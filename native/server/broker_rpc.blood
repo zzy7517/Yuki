@@ -3105,6 +3105,7 @@ priv fn broker_handle_session_control(
                 session.engine = .Some(move eng)
             }
 
+            let prev_ring_last = session.ring.last_seq
             let rseq = session.next_seq
             session.next_seq += 1
             let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", op, .Some(input)))
@@ -3124,6 +3125,9 @@ priv fn broker_handle_session_control(
             rw.field_str("turnId", turn_id)
             rw.end_object()
             result_json = rw.finish()
+            // Freeze any prior unfinished dispatch on this session BEFORE recording the new turn
+            // so Turn 1 never inherits Turn 2's ring.last_seq.
+            broker_mark_session_dispatches_finished(mut state, session_id, "completed", .None, prev_ring_last)
             if dispatch_key_opt is .Some(dkey) && !dkey.is_empty() {
                 let inst_id = match session.engine {
                     .Some(eng) => eng.identity.instance_id,
@@ -3688,6 +3692,7 @@ priv fn broker_handle_session_control(
                         session.running = false
                         session.died_at_ms = .Some(now_ms)
                         session.reason = .Some("aborted")
+                        broker_mark_session_dispatches_finished(mut state, session_id, "aborted", .Some("aborted"), session.ring.last_seq)
                         disposed_now = true
                         result_json = receipt.to_json()
                     }
@@ -3744,6 +3749,7 @@ priv fn broker_handle_session_control(
             session.died_at_ms = .Some(now_ms)
             session.reason = .Some("disposed")
             session.pending_requests.clear()
+            broker_mark_session_dispatches_finished(mut state, session_id, "aborted", .Some("disposed"), resp_seq)
             if session.read_to >= said_before {
                 session.read_to = session.ring.last_seq
             }
@@ -4345,6 +4351,29 @@ priv fn broker_handle_daemon_stop(
     state.stop_reason = "request"
 }
 
+priv fn broker_snapshot_session_final_end(
+    state: BrokerState,
+    session_id: str,
+) -> Option<(str, Option<str>, i64)> {
+    if session_id.is_empty() {
+        return .None
+    }
+    let .Some(s) = state.sessions.get_view(session_id) else { return .None }
+    let .Some(end) = s.pending_final_end else { return .None }
+    let (st, err): (str, Option<str>) = match end.status {
+        .Completed => ("completed", .None),
+        .Aborted => ("aborted", .None),
+        .Failed => (
+            "failed",
+            match end.error {
+                .Some(e) => .Some(e.clone()),
+                .None => .None,
+            },
+        ),
+    }
+    .Some((st, err, s.ring.last_seq))
+}
+
 priv fn broker_mark_session_dispatches_finished(
     mut state: BrokerState,
     session_id: str,
@@ -4493,16 +4522,32 @@ priv fn broker_handle_query_dispatch(
                                     },
                                 },
                             }
+                            let fin_last_seq = rec.finished_last_seq ?? s.ring.last_seq
                             .Finished {
                                 status: fin_status,
                                 error: fin_err,
-                                last_seq: s.ring.last_seq,
+                                last_seq: fin_last_seq,
                             }
                         }
                     },
                 }
             }
         },
+    }
+    // Persist derived terminal state back into `state.dispatches` so subsequent turns or
+    // session eviction preserve the exact `(runStatus, error, lastSeq)` for this dispatchKey.
+    if result is .Finished { status: fin_st, error: fin_err, last_seq: fin_seq } {
+        if state.dispatches.remove(dispatch_key) is .Some(rec) {
+            if rec.finished_status.is_none() {
+                rec.finished_status = .Some(fin_st.clone())
+                rec.finished_error = match fin_err {
+                    .Some(e) => .Some(e.clone()),
+                    .None => .None,
+                }
+                rec.finished_last_seq = .Some(fin_seq)
+            }
+            state.dispatches.insert(dispatch_key.clone(), move rec)
+        }
     }
     broker_send_result(mut state, mut client, req_id, result.to_json())
 }
@@ -4569,8 +4614,12 @@ pub fn broker_dispatch_json_frame(
             } else if method == "session.commitAck" {
                 if params_opt is .Some(p) {
                     let ack_sid = acp_json_opt_str(p, "nativeId") ?? ""
+                    let final_snap = broker_snapshot_session_final_end(state, ack_sid)
                     let (_, _, cleared_final) = broker_handle_commit_ack(mut state, mut client, p)
                     if cleared_final && !ack_sid.is_empty() {
+                        if final_snap is .Some((fst, ferr, flseq)) {
+                            broker_mark_session_dispatches_finished(mut state, ack_sid, fst, ferr, flseq)
+                        }
                         broker_dispatch_next_hold(mut state, mut drivers, mut client, ack_sid)
                     }
                 }
@@ -4622,7 +4671,13 @@ pub fn broker_dispatch_json_frame(
         broker_handle_session_control(mut state, mut drivers, mut client, req_id, params, now_ms, now_ns)
     } else if method == "session.commitAck" {
         let ack_sid = acp_json_opt_str(params, "nativeId") ?? ""
+        let final_snap = broker_snapshot_session_final_end(state, ack_sid)
         let (ok, outcome, cleared_final) = broker_handle_commit_ack(mut state, mut client, params)
+        if cleared_final && !ack_sid.is_empty() {
+            if final_snap is .Some((fst, ferr, flseq)) {
+                broker_mark_session_dispatches_finished(mut state, ack_sid, fst, ferr, flseq)
+            }
+        }
         let w = std.json.Writer.with_capacity(96)
         w.begin_object()
         w.field_bool("ok", ok)

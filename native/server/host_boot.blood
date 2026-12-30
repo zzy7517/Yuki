@@ -3149,7 +3149,7 @@ pub fn host_boot_server(
             let scan_tasks = tick_jobs || (for ev in pending_events {
                 if ev.target == "tasks" { break true }
             } else { false })
-            if !stopping && (scan_tasks || !runtime.pending_schedules.is_empty() || !runtime.pending_replies.is_empty()) {
+            if !stopping && (scan_tasks || !runtime.pending_schedules.is_empty() || !runtime.pending_replies.is_empty() || !runtime.cancelled_turns.is_empty()) {
                 if (try host_api_dispatch_ready(db, mut runtime, tick_wall_ms, scan_tasks)) is .Err(err) {
                     std.sys.Stdio.eprintln("dispatch: ${err.format()}")
                 }

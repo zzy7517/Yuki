@@ -1023,6 +1023,54 @@ describe.skipIf(!hasBloodBin)(
       expect(deliveredCtx.text).toBe(
         "delayed-turn:700:14:22:recovered-after-disconnect",
       );
+
+      // 7. Verifier #791-1: Aborted real ACP turn MUST report `runStatus: "aborted"` (NEVER `"completed"`).
+      const abortStart = await c2.call("session.start", {
+        hostId: "host-w13-abort",
+        runtimeId: "acp",
+        options: {
+          cwd: workDir,
+          acpCommand: process.execPath,
+          acpArgs: [
+            mockAcpPath,
+            "--load-session",
+            "--session-id",
+            "mock-acp-abort-1",
+          ],
+          timeoutMs: 8000,
+        },
+      });
+      const abortNatId =
+        isRecord(abortStart.result) &&
+        typeof abortStart.result.sessionId === "string"
+          ? abortStart.result.sessionId
+          : "";
+      expect(abortNatId).not.toBe("");
+      const abortPrompt = await c2.call("session.control", {
+        sessionId: abortNatId,
+        op: "prompt",
+        dispatchKey: "dk-abort-real-1",
+        runToken: "tok-abort-1",
+        args: {
+          input: "delayed-turn:5000:5:5:must-abort",
+          options: { turnId: "turn-abort-1" },
+        },
+      });
+      expect(isRecord(abortPrompt.result)).toBe(true);
+      const abortCtrl = await c2.call("session.control", {
+        sessionId: abortNatId,
+        op: "abort",
+        args: { turnId: "turn-abort-1", killProcessGroup: true },
+      });
+      expect(isRecord(abortCtrl.result)).toBe(true);
+      const qAborted = await c2.call("session.queryDispatch", {
+        dispatchKey: "dk-abort-real-1",
+        runToken: "tok-abort-1",
+        hostId: "host-w13-abort",
+      });
+      const qAbortedRes = isRecord(qAborted.result) ? qAborted.result : {};
+      expect(qAbortedRes.status).toBe("finished");
+      expect(qAbortedRes.runStatus).toBe("aborted");
     }, 30_000);
   },
 );

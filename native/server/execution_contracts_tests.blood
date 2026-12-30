@@ -691,3 +691,269 @@ test "W13-00 #9: ExecutionTarget separates TemporarilyOffline vs IdentityMismatc
         assert plans[0].1 is .HoldUnknown { .. }
     }
 }
+
+// ============================================================================
+// Verifier #791 Regressions: ACP failed/aborted queryDispatch persistence,
+// primary-UUID sweep/dispatch, missing-ledger fail-closed fence, pre-claim recheck & persistent cancel
+// ============================================================================
+
+test "W13-00 #791-1: failed ACP turn preserves runStatus=failed, error, and Turn 1 lastSeq after commitAck, Turn 2, and session eviction" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-v1")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let paths = BrokerPaths.for_root(root)
+        let cfg = BrokerConfig.default_for(root, "fp-v1")
+        let state = BrokerState.new(move cfg, move paths, 200u32, 1000i64, 1_000_000u64)
+        let c1 = BrokerClient.new(1u64, 12i32, 1000i64)
+
+        let _ = ec_test_dispatch_frame(
+            mut state,
+            mut c1,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}",
+        )?
+
+        let eng = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity {
+                session_id: "h-fail-1",
+                native_id: "s-fail-1",
+                runtime: "acp",
+                conn_gen: 1u64,
+                instance_id: 7u64,
+            },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: SessionCapabilities {
+                steer: false,
+                queue: true,
+                withdraw: false,
+                stop_task: false,
+                resume: true,
+                images: .None,
+                subagent_no_terminal: false,
+            },
+            model: "acp-default",
+            scope: .Solo,
+            persisted_committed_seq: .None,
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms: 1000i64,
+        })
+        let _ = eng.begin_turn(.Some("turn-fail-1"), .Some("boom"), 1000i64)
+        let _ = eng.ingest_event(1u64, "s-fail-1", SessionEvent {
+            session_id: "s-fail-1",
+            agent_path: [],
+            span_id: .None,
+            seq: 2i64,
+            received_at_ms: 1010i64,
+            kind: .TurnEnded {
+                end: SessionRunEnd.failed("acp_crash_boom", .None, .None),
+                input_id: .None,
+                input_ids: [],
+                fork_anchor: .None,
+                structured_output: .None,
+            },
+        })
+        let batch_opt = eng.peek_commit_batch(SessionCommitBatchOptions {
+            flush_cursor: true,
+            is_final: true,
+            end: .Some(SessionRunEnd.failed("acp_crash_boom", .None, .None)),
+        })
+        assert batch_opt.is_some()
+        let ring = BrokerRing.new(65_536u64, .None, 0u64, 0u64)
+        let _ = ring.push(1i64, "{\"seq\":1}")
+        let _ = ring.push(2i64, "{\"seq\":2}")
+        state.sessions.insert(
+            "s-fail-1",
+            BrokerSession {
+                session_id: "s-fail-1",
+                host_id: "h-fail-1",
+                runtime_id: "acp",
+                driver_kind: .Acp,
+                cwd: .Some(root.clone()),
+                profile_id: .None,
+                restricted: false,
+                additional_directories: [],
+                rust_signature: "sig",
+                started_at_ms: 1000i64,
+                next_seq: 3i64,
+                next_req_seq: 1u64,
+                ring,
+                ops: [],
+                pending_requests: Map.new(),
+                gaps: Map.new(),
+                running: false,
+                goal: .None,
+                dead: false,
+                died_at_ms: .None,
+                reason: .None,
+                quiet_since_ms: .None,
+                read_to: 2i64,
+                acp_child: .None,
+                engine: .Some(move eng),
+                pending_final_end: .Some(SessionRunEnd.failed("acp_crash_boom", .None, .None)),
+                in_flight_final: true,
+            },
+        )
+        state.dispatches.insert(
+            "dk-fail-1",
+            BrokerDispatchRecord {
+                dispatch_key: "dk-fail-1",
+                run_token: "tok-f1",
+                session_id: "s-fail-1",
+                host_id: "h-fail-1",
+                runtime_id: "acp",
+                turn_id: "turn-fail-1",
+                conn_gen: 1u64,
+                instance_id: 7u64,
+                delivered: true,
+                replay_from_seq: 1i64,
+                accepted_result_json: "{\"kind\":\"accepted\"}",
+                finished_status: .None,
+                finished_error: .None,
+                finished_last_seq: .None,
+            },
+        )
+
+        // commitAck clears `s.pending_final_end` — snapshot MUST have persisted `failed` + lastSeq=2 into state.dispatches!
+        let ack_frames = ec_test_dispatch_frame(
+            mut state,
+            mut c1,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.commitAck\",\"params\":{\"connGen\":1,\"sessionId\":\"h-fail-1\",\"nativeId\":\"s-fail-1\",\"turnId\":\"turn-fail-1\",\"batchSeq\":1,\"ok\":true,\"committedRemoteSeq\":2,\"committedEntrySeq\":2}}",
+        )?
+        let .Some(ack_raw) = ec_test_find_reply_json(ack_frames, 2i64) else {
+            assert false
+            return
+        }
+        assert ack_raw.contains("\"ok\":true")
+
+        // Simulate Turn 2 appending seq 3..5 to the same session's ring.
+        if state.sessions.remove("s-fail-1") is .Some(s) {
+            assert s.pending_final_end.is_none()
+            let _ = s.ring.push(3i64, "{\"seq\":3}")
+            let _ = s.ring.push(4i64, "{\"seq\":4}")
+            let _ = s.ring.push(5i64, "{\"seq\":5}")
+            state.sessions.insert("s-fail-1", move s)
+        }
+
+        // Query Turn 1 after commitAck + Turn 2: MUST return runStatus="failed", error="acp_crash_boom", lastSeq=2!
+        let q_after_frames = ec_test_dispatch_frame(
+            mut state,
+            mut c1,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-fail-1\",\"runToken\":\"tok-f1\",\"hostId\":\"h-fail-1\"}}",
+        )?
+        let .Some(q_after_raw) = ec_test_find_reply_json(q_after_frames, 3i64) else {
+            assert false
+            return
+        }
+        assert q_after_raw.contains("\"status\":\"finished\"")
+        assert q_after_raw.contains("\"runStatus\":\"failed\"")
+        assert q_after_raw.contains("acp_crash_boom")
+        assert q_after_raw.contains("\"lastSeq\":2")
+
+        // Evict session from state.sessions: queryDispatch MUST STILL return finished/failed/lastSeq=2 (NOT unknown)!
+        let _ = state.sessions.remove("s-fail-1")
+        let q_evicted_frames = ec_test_dispatch_frame(
+            mut state,
+            mut c1,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-fail-1\",\"runToken\":\"tok-f1\",\"hostId\":\"h-fail-1\"}}",
+        )?
+        let .Some(q_evicted_raw) = ec_test_find_reply_json(q_evicted_frames, 4i64) else {
+            assert false
+            return
+        }
+        assert q_evicted_raw.contains("\"status\":\"finished\"")
+        assert q_evicted_raw.contains("\"runStatus\":\"failed\"")
+        assert q_evicted_raw.contains("\"lastSeq\":2")
+    }
+}
+
+test "W13-00 #791-2/#3/#4: primary-UUID sweep/dispatch, missing-ledger fail-closed fence, pre-claim ConfigVersionMismatch, and persistent cancel across restart" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-v234")?
+        defer tmp.close_quiet()
+        let db = ec_test_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+
+        // 1. Node-upgraded DB with UUID primary machine (NO literal 'primary' row).
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, os, created_at, last_seen_at)
+             VALUES ('mach-primary-uuid', 'primary', 'MacBook', 'online', NULL, '/Users/dev', 'darwin', 1000, 1000),
+                    ('rem-off', 'ssh', 'Remote', 'offline', 'fp-rem', '/home/dev', 'linux', 1000, 1000);",
+        )?
+        assert host_db_primary_machine_id(db)? == "mach-primary-uuid"
+        let t_uuid = execution_resolve_target(db, "mach-primary-uuid", .None, 1i64)?
+        assert t_uuid.is_local_ready()
+
+        let uuid_rr = RunRef { session_id: "s-uuid", source: .Task { task_run_id: "tr-uuid" }, turn_id: "tr-uuid" }
+        let uuid_cf = RuntimeConfigRef { machine_id: "mach-primary-uuid", agent_id: "a1", runtime_id: "acp", profile_id: .None, model: "m", role: "task", config_version: 1000u64 }
+        let rem_rr = RunRef { session_id: "s-rem2", source: .Task { task_run_id: "tr-rem2" }, turn_id: "tr-rem2" }
+        let rem_cf = RuntimeConfigRef { machine_id: "rem-off", agent_id: "a2", runtime_id: "acp", profile_id: .None, model: "m", role: "task", config_version: 1000u64 }
+        let uuid_dk = uuid_rr.dispatch_key("primary")
+        let rem_dk = rem_rr.dispatch_key("primary")
+        db.with_transaction() {
+            let _ = host_db_dispatch_put_pending_tx(db, uuid_rr, uuid_cf, 1i64, 1000i64)?
+            let _ = host_db_dispatch_cas_claim_tx(db, uuid_dk, 1i64, 1000u64, 1u64, "tok-uuid", 1u64, 1001i64)?
+            let _ = host_db_dispatch_put_pending_tx(db, rem_rr, rem_cf, 1i64, 1000i64)?
+            let _ = host_db_dispatch_cas_claim_tx(db, rem_dk, 1i64, 1000u64, 2u64, "tok-rem2", 2u64, 1001i64)?
+        }?
+        let uf = ExecutionFence { turn: TurnFence { host_epoch: 1i64, session_id: "s-uuid", turn_gen: 1u64, run_token: "tok-uuid" }, conn_gen: 1u64 }
+        let rf = ExecutionFence { turn: TurnFence { host_epoch: 1i64, session_id: "s-rem2", turn_gen: 2u64, run_token: "tok-rem2" }, conn_gen: 2u64 }
+        assert host_db_dispatch_mark_delivered(db, uuid_dk, uf.clone_fence(), "nat-u", 1002i64)?
+        assert host_db_dispatch_mark_delivered(db, rem_dk, rf, "nat-r", 1002i64)?
+
+        // Sweep MUST mark UUID-primary local dispatch Failed while keeping remote Delivered!
+        host_db_sweep_orphaned_runs(db, "host_restarted", 2000i64)?
+        let .Some(uuid_after) = host_db_dispatch_get(db, uuid_dk)? else { assert false; return }
+        let .Some(rem_after) = host_db_dispatch_get(db, rem_dk)? else { assert false; return }
+        assert uuid_after.phase == .Failed
+        assert rem_after.phase == .Delivered
+
+        // 2. Fail-closed commit when dispatch_key is missing or unknown (ZERO writes!) + cleared active_fence rejects callbacks.
+        let agent_id = host_db_ensure_default_agent(db, "ag-v3", "V3", "acp", 1000i64)?
+        let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "s-v3", agent_id: .Some(agent_id.clone()), conversation_id: .None,
+            project_id: .None, task_id: .None, runtime: "acp", cwd: tmp.path(),
+            model: "acp-default", purpose: "chat", at: 1000i64,
+        })?
+        let dummy_commit = HostLiveTurnCommit {
+            session_id: "s-v3", conversation_id: .None, task_id: .None, task_run_id: .None,
+            agent_id: agent_id.clone(), native_id: "nat-v3", turn_id: "t-v3",
+            user_entry_id: "u-v3", user_text: "hi", assistant_entry_id: "a-v3", assistant_text: "yo",
+            status: "completed", error: .None, request_key: "t-v3:1:0",
+            provider: "acp", model: "acp-default", input: 10i64, output: 5i64,
+            remote_seq: 1i64, usage_seq: 1i64, charged_input: 10i64, charged_output: 5i64, at: 1010i64,
+        }
+        assert host_db_dispatch_commit_and_ack(db, "dk-missing-row", uf.clone_fence(), dummy_commit, .None)? is .StaleFence { .. }
+        assert host_db_dispatch_commit_and_ack(db, "", uf.clone_fence(), dummy_commit, .None)? is .StaleFence { .. }
+        assert db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 's-v3';")? == 0i64
+        assert db.query_i64("SELECT COUNT(*) FROM usage WHERE session_id = 's-v3';")? == 0i64
+        assert !host_api_accept_turn_callback(.None, 1u64, uf, 1i64)
+
+        // 3. Pre-claim ConfigVersionMismatch when agent config updated mid-preparation.
+        let cfg_rr = RunRef { session_id: "s-cfg", source: .Reply { reply_id: "rep-cfg" }, turn_id: "rep-cfg" }
+        let cfg_cf = RuntimeConfigRef { machine_id: "mach-primary-uuid", agent_id: agent_id.clone(), runtime_id: "acp", profile_id: .None, model: "m", role: "chat", config_version: 1000u64 }
+        let cfg_dk = cfg_rr.dispatch_key("primary")
+        let _ = db.with_transaction() {
+            host_db_dispatch_put_pending_tx(db, cfg_rr, cfg_cf, 1i64, 1000i64)?
+        }?
+        let mismatch = db.with_transaction() {
+            host_db_dispatch_cas_claim_tx(db, cfg_dk, 1i64, 2000u64, 1u64, "tok-cfg", 1u64, 2000i64)?
+        }?
+        assert mismatch is .ConfigVersionMismatch { expected: 2000u64, actual: 1000u64 }
+
+        // 4. Persistent cancel-before-claim via host_db_dispatch_cancel_pending_by_turn_id survives restart!
+        let canc_rr = RunRef { session_id: "s-canc", source: .Reply { reply_id: "rep-canc-persist" }, turn_id: "rep-canc-persist" }
+        let canc_dk = canc_rr.dispatch_key("primary")
+        let _ = db.with_transaction() {
+            host_db_dispatch_put_pending_tx(db, canc_rr, cfg_cf, 1i64, 1000i64)?
+        }?
+        assert host_db_dispatch_cancel_pending_by_turn_id(db, "rep-canc-persist", 1500i64)? == 1u64
+        let .Some(canc_rec) = host_db_dispatch_get(db, canc_dk)? else { assert false; return }
+        assert canc_rec.phase == .Cancelled
+        let blocked = db.with_transaction() {
+            host_db_dispatch_cas_claim_tx(db, canc_dk, 1i64, 1000u64, 1u64, "tok-no", 1u64, 1600i64)?
+        }?
+        assert blocked is .AlreadyCancelled
+    }
+}
