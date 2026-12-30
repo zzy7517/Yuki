@@ -119,6 +119,11 @@ rl.on("line", (line) => {
   } else if (msg.method === "turn/start") {
     send({ id: msg.id, result: { turn: { id: "lt-1", status: "inProgress" } } });
     const input = msg.params.input[0].text;
+    if (input.includes("check-proxy")) {
+      const ok = process.env.HTTPS_PROXY === "http://upper.invalid:1" &&
+        process.env.https_proxy === "http://lower.invalid:2" && process.env.no_proxy === "localhost";
+      send({ method: "item/agentMessage/delta", params: { threadId: "leader-thread-1", turnId: "lt-1", delta: ok ? "proxy-ok" : "proxy-missing" } });
+    }
     if (input.includes("simulate-exit")) process.exit(1);
     const error = { message: "private failure text", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } };
     const params = { threadId: "leader-thread-1", turnId: "lt-1", error, willRetry: false };
@@ -874,7 +879,11 @@ done
         port: 0,
         bloodServerBin,
         sqliteLib: resolveTestSqliteLib(),
-        env: buildIsolatedEnv(root, [binDir]),
+        env: buildIsolatedEnv(root, [binDir], {
+          HTTPS_PROXY: "http://upper.invalid:1",
+          https_proxy: "http://lower.invalid:2",
+          no_proxy: "localhost",
+        }),
       });
       hosts.push(host);
       const client = connectRealWire(host.wsUrl);
@@ -943,6 +952,7 @@ done
           "private failure text",
         );
       }
+      await send("check-proxy", "done", "proxy-ok");
       await send("simulate-disconnect", "failed", "Codex could not connect");
       await send("simulate-exit", "failed", "The agent exited");
       await send("after disconnect", "done", "leader-resumed");

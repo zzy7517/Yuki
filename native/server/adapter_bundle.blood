@@ -2673,6 +2673,7 @@ priv fn ab_collect_safe_process_env() -> Vec<str> needs { std.sys.Env } {
     for name in [
         "HOME", "PATH", "USER", "LOGNAME", "LANG", "TMPDIR", "SHELL", "TERM", "TZ",
         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "no_proxy", "all_proxy",
         "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
         "CODEX_PATH", "CLAUDE_CODE_EXECUTABLE", "GROK_PATH",
     ] {
