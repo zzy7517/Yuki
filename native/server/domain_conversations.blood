@@ -2114,6 +2114,22 @@ priv fn domain_conv_has_in_flight_messages(
     stmt.step()? is .Row
 }
 
+priv fn domain_conv_has_active_background_children(
+    db: SqliteDb,
+    cid: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT 1 FROM session_native_child nc
+         JOIN session s ON s.id = nc.session_id
+         WHERE s.conversation_id = ?1 AND s.retired = 0
+           AND nc.status = 'running' AND nc.no_terminal_event = 0
+         LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, cid)?
+    stmt.step()? is .Row
+}
+
 priv fn domain_conv_is_busy(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -2122,6 +2138,7 @@ priv fn domain_conv_is_busy(
     host_api_has_active_turn_for_conversation(rt, cid)
         || host_api_has_pending_commit_for_conversation(rt, cid)
         || domain_conv_has_in_flight_messages(db, cid)?
+        || domain_conv_has_active_background_children(db, cid)?
 }
 
 // ============================================================================
@@ -2254,22 +2271,36 @@ priv fn domain_conv_handle_ensure_global_leader(
     }
 }
 
-priv fn domain_conv_verify_idle_runtime_switch(
-    mut rt: HostRuntimeState,
+/// Pure pre-TX idle check across all live sessions for `cid` (ZERO mutation, ZERO reap).
+priv fn domain_conv_can_switch_runtime_live(
+    rt: HostRuntimeState,
     cid: str,
     new_runtime: str,
-    now_ms: i64,
-) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> bool {
     for i in 0..rt.sessions.len() {
         if rt.sessions[i].conversation_id is .Some(scid) && scid == cid {
-            let verdict = rt.sessions[i].engine.switch_runtime(new_runtime, "", "", now_ms)
-            if verdict != .Ok {
+            if rt.sessions[i].engine.can_switch_runtime(new_runtime) != .Ok {
                 return false
             }
         }
     }
-    let _ = host_api_reap_sessions_for_conversation(mut rt, cid, "runtime_switch")
     true
+}
+
+/// Post-COMMIT runtime switch finalizer: switches live engines and reaps idle sessions
+/// ONLY AFTER the SQLite transaction has durably committed.
+priv fn domain_conv_finalize_runtime_switch_live(
+    mut rt: HostRuntimeState,
+    cid: str,
+    new_runtime: str,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for i in 0..rt.sessions.len() {
+        if rt.sessions[i].conversation_id is .Some(scid) && scid == cid {
+            let _ = rt.sessions[i].engine.switch_runtime(new_runtime, "", "", now_ms)
+        }
+    }
+    let _ = host_api_reap_sessions_for_conversation(mut rt, cid, "runtime_switch")
 }
 
 priv fn domain_conv_handle_switch_global_leader(
@@ -2320,7 +2351,7 @@ priv fn domain_conv_handle_switch_global_leader(
     if next_agent.system_role.is_some() {
         return .Err { message: "Choose an ordinary agent for the Leader chat.", problem_code: .Some("global_leader_required") }
     }
-    if !domain_conv_verify_idle_runtime_switch(mut rt, cid, next_agent.runtime, now_ms) {
+    if !domain_conv_can_switch_runtime_live(rt, cid, next_agent.runtime) {
         return .Err { message: "Finish the active reply before switching the Leader.", problem_code: .Some("leader_busy") }
     }
 
@@ -2375,6 +2406,7 @@ priv fn domain_conv_handle_switch_global_leader(
     }) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
+    domain_conv_finalize_runtime_switch_live(mut rt, cid, next_agent.runtime, now_ms)
     let result_json = "{\"globalLeader\":{\"conversationId\":${std.json.encode<str>(cid)},\"agentId\":${std.json.encode<str>(next_aid)}}}"
     .Ok {
         result_json: result_json.clone(),
@@ -4096,45 +4128,61 @@ priv fn domain_conv_handle_answer_ask(
             }
         }
 
-        // 5) `conn_gen` fencing (against persisted ask metadata AND any live `rt.sessions` entry)
-        if pending_conn_gen is .Some(pcg) && pcg > 0u64 {
-            if opt_conn_gen is .Some(icg) && icg != pcg {
-                db.exec("ROLLBACK;") ?? ()
-                return .Ok { result_json: "{\"answered\":false}", events: [] }
-            }
-        }
-
-        // Validate against live `SessionEngine` when present in `rt.sessions` (PM 180 5-tuple check).
-        for i in 0..rt.sessions.len() {
+        // 5) `conn_gen` fencing + pure pre-COMMIT live `SessionEngine` validation (PM 180).
+        //    When a live session exists in `rt.sessions`, its `live_gen` is authoritative so a
+        //    reattached owner (`live_gen >= pending_conn_gen`) can answer while stale `connGen < live_gen`
+        //    is rejected. In-memory `pending_approvals` is consumed ONLY AFTER SQLite `COMMIT` succeeds!
+        let live_match_idx: Option<u64> = for i in 0..rt.sessions.len() {
             let matches_sess = (!expected_session_id.is_empty() && rt.sessions[i].session_id == expected_session_id)
                 || (rt.sessions[i].conversation_id is .Some(scid) && scid == cid)
             if matches_sess {
-                let live_gen = rt.sessions[i].conn_gen
-                if opt_conn_gen is .Some(icg) && live_gen > 0u64 && icg != live_gen {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+
+        let live_consume_fence: Option<(u64, SessionApprovalReplyFence)> = .None
+        if live_match_idx is .Some(idx) {
+            let live_gen = rt.sessions[idx].conn_gen
+            if live_gen > 0u64 {
+                if opt_conn_gen is .Some(icg) && icg != live_gen {
                     db.exec("ROLLBACK;") ?? ()
                     return .Ok { result_json: "{\"answered\":false}", events: [] }
                 }
-                if pending_conn_gen is .Some(pcg) && pcg > 0u64 && live_gen > 0u64 && pcg != live_gen {
+                if pending_conn_gen is .Some(pcg) && pcg > live_gen {
                     db.exec("ROLLBACK;") ?? ()
                     return .Ok { result_json: "{\"answered\":false}", events: [] }
                 }
-                if rt.sessions[i].engine.pending_approvals.contains(req_id) {
-                    let eff_gen = opt_conn_gen ?? live_gen
-                    let eff_sid = rt.sessions[i].session_id.clone()
-                    let eff_tid = opt_turn_id ?? (rt.sessions[i].active_turn_id.clone() ?? pending_turn_id.clone())
-                    let verdict = rt.sessions[i].engine.resolve_approval_fenced(SessionApprovalReplyFence {
-                        conn_gen: eff_gen,
-                        session_id: eff_sid,
-                        turn_id: eff_tid,
-                        request_id: req_id.clone(),
-                        request_kind: incoming_kind.clone(),
-                    })
-                    if !(verdict is .Accepted { .. }) {
-                        db.exec("ROLLBACK;") ?? ()
-                        return .Ok { result_json: "{\"answered\":false}", events: [] }
-                    }
+            } else if pending_conn_gen is .Some(pcg) && pcg > 0u64 {
+                if opt_conn_gen is .Some(icg) && icg != pcg {
+                    db.exec("ROLLBACK;") ?? ()
+                    return .Ok { result_json: "{\"answered\":false}", events: [] }
                 }
-                break
+            }
+            if rt.sessions[idx].engine.pending_approvals.contains(req_id) {
+                let eff_gen = opt_conn_gen ?? live_gen
+                let eff_sid = rt.sessions[idx].session_id.clone()
+                let eff_tid = opt_turn_id ?? (rt.sessions[idx].active_turn_id.clone() ?? pending_turn_id.clone())
+                let fence = SessionApprovalReplyFence {
+                    conn_gen: eff_gen,
+                    session_id: eff_sid,
+                    turn_id: eff_tid,
+                    request_id: req_id.clone(),
+                    request_kind: incoming_kind.clone(),
+                }
+                // Pure read-only check BEFORE SQLite UPDATE/COMMIT!
+                let verdict = rt.sessions[idx].engine.check_approval_fenced(fence)
+                if !(verdict is .Accepted { .. }) {
+                    db.exec("ROLLBACK;") ?? ()
+                    return .Ok { result_json: "{\"answered\":false}", events: [] }
+                }
+                live_consume_fence = .Some((idx, move fence))
+            }
+        } else if pending_conn_gen is .Some(pcg) && pcg > 0u64 {
+            if opt_conn_gen is .Some(icg) && icg != pcg {
+                db.exec("ROLLBACK;") ?? ()
+                return .Ok { result_json: "{\"answered\":false}", events: [] }
             }
         }
 
@@ -4162,6 +4210,10 @@ priv fn domain_conv_handle_answer_ask(
             false
         } else {
             db.exec("COMMIT;")?
+            // Consume in-memory pending approval ONLY AFTER durable SQLite COMMIT succeeded!
+            if live_consume_fence is .Some((idx, fence)) {
+                let _ = rt.sessions[idx].engine.resolve_approval_fenced(fence)
+            }
             true
         }
     } {
@@ -5466,7 +5518,7 @@ priv fn domain_conv_handle_switch_project_agent(
         .Ok(b) => b,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if busy || !domain_conv_verify_idle_runtime_switch(mut rt, cid, next_agent.runtime, now_ms) {
+    if busy || !domain_conv_can_switch_runtime_live(rt, cid, next_agent.runtime) {
         return .Err { message: "Finish the active reply before switching agents.", problem_code: .Some("leader_busy") }
     }
 
@@ -5499,6 +5551,7 @@ priv fn domain_conv_handle_switch_project_agent(
     }) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
+    domain_conv_finalize_runtime_switch_live(mut rt, cid, next_agent.runtime, now_ms)
     let updated = match try domain_conv_load_persisted(db, cid) {
         .Ok(.Some(u)) => u,
         _ => conv,
@@ -5594,7 +5647,7 @@ priv fn domain_conv_handle_switch_task_agent(
     if next_agent.system_role.is_some() {
         return .Err { message: "Choose a project agent.", problem_code: .Some("unknown_agent") }
     }
-    if prev_aid != next_aid && !domain_conv_verify_idle_runtime_switch(mut rt, cid, next_agent.runtime, now_ms) {
+    if prev_aid != next_aid && !domain_conv_can_switch_runtime_live(rt, cid, next_agent.runtime) {
         return .Err { message: "Finish the pending work before switching agents.", problem_code: .Some("leader_busy") }
     }
 
@@ -5645,6 +5698,9 @@ priv fn domain_conv_handle_switch_task_agent(
             ()
         }) is .Err(err) {
             return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        if prev_aid != next_aid {
+            domain_conv_finalize_runtime_switch_live(mut rt, cid, next_agent.runtime, now_ms)
         }
     }
     let json = "{\"taskId\":${std.json.encode<str>(tid)}}"

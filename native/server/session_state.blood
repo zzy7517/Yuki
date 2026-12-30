@@ -767,12 +767,11 @@ pub fn session_approval_kind_matches(expected_kind: str, incoming_kind: str) -> 
     !a.is_empty() && a == b
 }
 
-/// Resolves an approval strictly fenced on ALL 5 dimensions
-/// `(conn_gen, session_id, turn_id, request_id, request_kind)` (Contract C R4 / PM 180).
-/// Wrong-kind, stale-conn_gen, wrong-session, wrong-turn, or duplicate replies NEVER remove
-/// or close the active unconsumed pending request.
-pub fn SessionEngine.resolve_approval_fenced(
-    mut eng: SessionEngine,
+/// Pure read-only 5-tuple validation of `(conn_gen, session_id, turn_id, request_id, request_kind)`
+/// WITHOUT mutating `eng.pending_approvals` (PM 180). Allows callers to validate BEFORE DB `COMMIT`
+/// and consume in-memory pending approvals ONLY AFTER durable commit succeeds.
+pub fn SessionEngine.check_approval_fenced(
+    eng: SessionEngine,
     reply: SessionApprovalReplyFence,
 ) -> SessionApprovalVerdict {
     if reply.conn_gen == 0u64 || reply.conn_gen != eng.identity.conn_gen {
@@ -808,8 +807,22 @@ pub fn SessionEngine.resolve_approval_fenced(
             reason: "request_kind mismatch for '${reply.request_id}' (expected '${pending.kind}', got '${reply.request_kind}')",
         }
     }
-    let _ = eng.pending_approvals.remove(reply.request_id)
     .Accepted { request_id: reply.request_id.clone() }
+}
+
+/// Resolves an approval strictly fenced on ALL 5 dimensions
+/// `(conn_gen, session_id, turn_id, request_id, request_kind)` (Contract C R4 / PM 180).
+/// Wrong-kind, stale-conn_gen, wrong-session, wrong-turn, or duplicate replies NEVER remove
+/// or close the active unconsumed pending request.
+pub fn SessionEngine.resolve_approval_fenced(
+    mut eng: SessionEngine,
+    reply: SessionApprovalReplyFence,
+) -> SessionApprovalVerdict {
+    let verdict = eng.check_approval_fenced(reply)
+    if verdict is .Accepted { .. } {
+        let _ = eng.pending_approvals.remove(reply.request_id)
+    }
+    verdict
 }
 
 /// Serializes unconsumed pending approvals/input requests as canonical JSON so restart/reattach
@@ -938,15 +951,12 @@ pub fn SessionEngine.apply_dispatch_recovery(
     }
 }
 
-/// Switches an IDLE session's runtime & model while preserving session history, committed cursor,
-/// compaction timestamp, and subagent records. Strictly refuses while a turn is active, uncommitted,
-/// deferred, closing, or waiting on approvals.
-pub fn SessionEngine.switch_runtime(
-    mut eng: SessionEngine,
+/// Pure read-only eligibility check for idle runtime switching (pre-TX safe: ZERO mutation).
+/// Strictly refuses while a turn, uncommitted batch, deferred op, pending approval, OR
+/// active background child/subagent (`eng.children.has_active_work()`) is still running.
+pub fn SessionEngine.can_switch_runtime(
+    eng: SessionEngine,
     new_runtime: str,
-    new_model: str,
-    new_native_id: str,
-    at_ms: i64,
 ) -> SessionFaultVerdict {
     if eng.closing || eng.phase == .Closed {
         return .StaleOwner { detail: "cannot switch runtime on closed session" }
@@ -956,11 +966,29 @@ pub fn SessionEngine.switch_runtime(
         || eng.uncommitted_turn
         || eng.deferred_ops > 0u64
         || !eng.pending_approvals.is_empty()
+        || eng.children.has_active_work()
     {
-        return .StaleOwner { detail: "cannot switch runtime while turn or pending work is active" }
+        return .StaleOwner { detail: "cannot switch runtime while turn, pending work, or background child is active" }
     }
     if new_runtime.is_empty() {
         return .ScopeMismatch { detail: "new_runtime must be non-empty" }
+    }
+    .Ok
+}
+
+/// Switches an IDLE session's runtime & model while preserving session history, committed cursor,
+/// compaction timestamp, and subagent records. Strictly refuses while a turn, pending work, or
+/// background child is active.
+pub fn SessionEngine.switch_runtime(
+    mut eng: SessionEngine,
+    new_runtime: str,
+    new_model: str,
+    new_native_id: str,
+    at_ms: i64,
+) -> SessionFaultVerdict {
+    let check = eng.can_switch_runtime(new_runtime)
+    if check != .Ok {
+        return check
     }
     eng.identity.runtime = new_runtime.clone()
     eng.identity.native_id = new_native_id.clone()

@@ -336,6 +336,7 @@ describe.skipIf(!hasBloodBin)(
           toolName: "vision_tool",
           isError: false,
           exitCode: 0,
+          details: { exitCode: 0, source: "broker_driver" },
           content: [
             { type: "text", text: "parsed screenshot" },
             { type: "image", mimeType: "image/png", data: bigB64 },
@@ -454,6 +455,9 @@ describe.skipIf(!hasBloodBin)(
       expect(transcriptStr).toContain('"screen.png"');
       expect(transcriptStr).toContain('"childSteps"');
       expect(transcriptStr).toContain('"exitCode":0');
+      expect(transcriptStr).toContain(
+        '"details":{"exitCode":0,"source":"broker_driver"}',
+      );
       expect(transcriptStr).not.toContain("BBBBBBBBBBBBBBBBBBBB");
 
       // Full oversized image is still retrievable via `sessions.image`.
@@ -950,13 +954,65 @@ describe.skipIf(!hasBloodBin)(
             ?.status,
         ).toBe("waiting_for_input");
 
-        // Matching 5-tuple reply succeeds ONCE; duplicate returns `{ answered: false }`!
+        // Mismatched Running identity on `sessions.resync` MUST fail closed (`stale_owner`)!
+        await expect(
+          client2.wire.call("sessions", "resync", {
+            session: activeSessId,
+            connGen: 6,
+            dispatchQuery: {
+              status: "running",
+              sessionId: activeSessId,
+              nativeId: "nat-wrong-identity",
+              runtime: "claude",
+              connGen: 5,
+              instanceId: 1,
+              replayFromSeq: 1,
+              lastSeq: 3,
+            },
+          }),
+        ).rejects.toThrow(/identity mismatch|stale_owner/iu);
+
+        // Matching Running reattach advances `connGen` 5 -> 6 on both ledger and `$.ask.connGen`!
+        await wireCall(client2, "sessions", "resync", {
+          session: activeSessId,
+          connGen: 6,
+          dispatchQuery: {
+            status: "running",
+            sessionId: activeSessId,
+            nativeId: "nat-remote-1",
+            runtime: "claude",
+            connGen: 5,
+            instanceId: 1,
+            replayFromSeq: 1,
+            lastSeq: 3,
+          },
+        });
+
+        // Stale connGen=5 is now rejected, while reattached connGen=6 succeeds ONCE!
+        const staleAfterReattach = await wireCall(
+          client2,
+          "conversations",
+          "answerAsk",
+          {
+            conversationId: "conv-remote-pm180",
+            messageId: "reply-pm180",
+            requestId: "req-pm180",
+            requestKind: "input_form",
+            connGen: 5,
+            sessionId: activeSessId,
+            turnId: "reply-pm180",
+            answer: { kind: "answered", answers: { q1: { text: "stale" } } },
+          },
+        );
+        expect(staleAfterReattach).toEqual({ answered: false });
+
+        // Matching 5-tuple reply on reattached connGen=6 succeeds ONCE; duplicate returns `{ answered: false }`!
         const goodAns = await wireCall(client2, "conversations", "answerAsk", {
           conversationId: "conv-remote-pm180",
           messageId: "reply-pm180",
           requestId: "req-pm180",
           requestKind: "input_form",
-          connGen: 5,
+          connGen: 6,
           sessionId: activeSessId,
           turnId: "reply-pm180",
           answer: { kind: "answered", answers: { q1: { text: "proceed" } } },
@@ -968,20 +1024,20 @@ describe.skipIf(!hasBloodBin)(
           messageId: "reply-pm180",
           requestId: "req-pm180",
           requestKind: "input_form",
-          connGen: 5,
+          connGen: 6,
           sessionId: activeSessId,
           turnId: "reply-pm180",
           answer: { kind: "answered", answers: { q1: { text: "proceed" } } },
         });
         expect(dupAns).toEqual({ answered: false });
 
-        // `Delivered` unknown dispatch still holds `sessions.<id>.core.running == true` after restart (ZERO blind re-issue)!
+        // `Delivered` remote dispatch still holds `sessions.<id>.core.running == true` until reconciled!
         const unsubSess2 = client2.wire.subscribe(`sessions.${activeSessId}`);
         await waitUntil(
           () =>
             (client2.state().targets[`sessions.${activeSessId}`]?.version ??
               0) >= 1,
-          "restarted session with unknown dispatch",
+          "restarted session with delivered dispatch",
         );
         const core2 =
           client2.state().targets[`sessions.${activeSessId}`]?.sections.core;
@@ -996,6 +1052,28 @@ describe.skipIf(!hasBloodBin)(
           typeof dispRow?.value === "string" ? dispRow.value : "{}",
         );
         expect(isRecord(dispObj) && dispObj.deliveryAttempts).toBe(1);
+
+        // Reconciling via `Finished` settles the Delivered dispatch so `core.running` drops cleanly!
+        db2
+          .prepare("UPDATE message SET status='done' WHERE id='reply-pm180'")
+          .run();
+        await wireCall(client2, "sessions", "resync", {
+          session: activeSessId,
+          dispatchQuery: {
+            status: "finished",
+            runStatus: "completed",
+            lastSeq: 4,
+          },
+        });
+        const settledRow = db2
+          .prepare(
+            "SELECT value FROM setting WHERE key='execution.dispatch.w1304-unknown-1'",
+          )
+          .get();
+        const settledObj: unknown = JSON.parse(
+          typeof settledRow?.value === "string" ? settledRow.value : "{}",
+        );
+        expect(isRecord(settledObj) && settledObj.phase).toBe("committed");
         unsubSess2();
       } finally {
         db2.close();

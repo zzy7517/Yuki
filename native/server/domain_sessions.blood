@@ -539,6 +539,22 @@ priv fn domain_sess_sanitize_message_images(raw_msg_json: str) -> str {
             out.push_str(",\"exitCode\":")
             out.push_i64(ec)
         }
+        // Preserve `details` object verbatim (e.g. `broker_driver.blood` `{"exitCode":...}`).
+        if acp_json_opt_field(doc, "details").is_some() {
+            let parsed_details: Option<str> = try {
+                let v = std.json.Value.parse(raw_msg_json)?
+                match v.get_view("details") {
+                    .Some(dv) => .Some(dv.to_owned().encode()),
+                    .None => .None,
+                }
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if parsed_details is .Some(dj) && !dj.is_empty() {
+                out.push_str(",\"details\":")
+                out.push_str(dj)
+            }
+        }
     }
     out.push_str(",\"content\":")
     out.push_bytes(parts_out.view_of())
@@ -1245,101 +1261,241 @@ priv fn domain_sess_persisted_asks_json(
     w.finish()
 }
 
+priv fn domain_sess_pending_approvals_setting_key(session_id: str) -> str {
+    "session.pending_approvals.$session_id"
+}
+
+/// Persists or clears the engine's unconsumed pending approvals snapshot in `setting` (zero DDL drift).
+priv fn domain_sess_save_pending_approvals_setting(
+    db: SqliteDb,
+    session_id: str,
+    eng: SessionEngine,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let key = domain_sess_pending_approvals_setting_key(session_id)
+    if eng.pending_approvals.is_empty() {
+        let _ = host_db_delete_setting(db, key)?
+    } else {
+        let snap = eng.snapshot_pending_approvals_json()
+        let _ = host_db_set_setting(db, key, snap, now_ms)?
+    }
+}
+
+/// Synchronizes `$.ask.connGen` on persisted `waiting_for_input` asks when a session reattaches
+/// with a newer monotonic `conn_gen`, so the reattached owner can answer without deadlocking.
+priv fn domain_sess_update_waiting_asks_conn_gen(
+    db: SqliteDb,
+    rec: DomainSessionRecord,
+    new_conn_gen: u64,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let .Some(cid) = rec.conversation_id else { return }
+    let u = db.prepare(
+        "UPDATE message
+         SET data = json_set(data, '$.ask.connGen', ?1),
+             updated_at = ?2
+         WHERE conversation_id = ?3
+           AND agent_id = ?4
+           AND author = 'agent'
+           AND status = 'waiting_for_input'
+           AND json_extract(data, '$.ask.requestId') IS NOT NULL;",
+    )?
+    defer u.finalize_quiet()
+    u.bind_i64(1, new_conn_gen.to_i64())?
+    u.bind_i64(2, now_ms)?
+    u.bind_text(3, cid)?
+    u.bind_text(4, rec.agent_id)?
+    let _ = u.step()?
+}
+
+/// Reconciles a persisted `Delivered` dispatch ledger row in SQLite according to the
+/// `SessionDispatchRecoveryOutcome` returned by `SessionEngine.apply_dispatch_recovery`:
+/// - `StaleOwner`: fails closed (returns error; ZERO DB mutation).
+/// - `ReclaimAllowed` (`NotAccepted`): transitions ledger `Delivered -> Failed` so session is reclaimable.
+/// - `DrainRequired` (`Finished`): settles ledger to `Committed`/`Failed` with `last_seq` (ZERO resend).
+/// - `Reattached` (`Running`): advances `conn_gen` on ledger & waiting asks, keeping `Delivered` lease.
+/// - `HeldUnknown` (`Unknown`): preserves `Delivered` lease untouched (ZERO auto-resend).
+priv fn domain_sess_persist_resync_outcome(
+    db: SqliteDb,
+    rec: DomainSessionRecord,
+    matched_dispatch_key: Option<str>,
+    outcome: SessionDispatchRecoveryOutcome,
+    eng: SessionEngine,
+    now_ms: i64,
+) -> Result<(), (str, str)> needs { SqliteFfi } fails { ServerError } {
+    match outcome {
+        .StaleOwner { detail } => {
+            return .Err((detail.clone(), "stale_owner"))
+        },
+        .ReclaimAllowed { .. } => {
+            if matched_dispatch_key is .Some(dk) {
+                let _ = host_db_dispatch_mark_failed(db, dk, .None, now_ms)?
+            }
+        },
+        .DrainRequired { status, last_seq, .. } => {
+            if matched_dispatch_key is .Some(dk) {
+                db.with_transaction() {
+                    if host_db_dispatch_get(db, dk)? is .Some(drec) {
+                        if drec.phase == .Delivered {
+                            drec.phase = if status == "completed" { .Committed } else { .Failed }
+                            if last_seq >= 0i64 {
+                                drec.committed_remote_seq = .Some(last_seq)
+                            }
+                            drec.updated_at = now_ms
+                            let sk = execution_dispatch_setting_key(dk)
+                            let _ = host_db_set_setting(db, sk, drec.to_json(), now_ms)?
+                        }
+                    }
+                }?
+            }
+        },
+        .Reattached { new_conn_gen, .. } => {
+            db.with_transaction() {
+                domain_sess_update_waiting_asks_conn_gen(db, rec, new_conn_gen, now_ms)?
+                if matched_dispatch_key is .Some(dk) {
+                    if host_db_dispatch_get(db, dk)? is .Some(drec) {
+                        if drec.phase == .Delivered && new_conn_gen > drec.conn_gen {
+                            drec.conn_gen = new_conn_gen
+                            drec.updated_at = now_ms
+                            let sk = execution_dispatch_setting_key(dk)
+                            let _ = host_db_set_setting(db, sk, drec.to_json(), now_ms)?
+                        }
+                    }
+                }
+            }?
+        },
+        .HeldUnknown { .. } => {
+            // Retain `Delivered` lease untouched so `core.running` stays true with ZERO resend.
+        },
+    }
+    domain_sess_save_pending_approvals_setting(db, rec.id, eng, now_ms)?
+    .Ok(())
+}
+
 /// Evaluates W13-00 4-state `DispatchQueryResult` recovery for a session on `sessions.resync`,
-/// preserving unconsumed pending approvals across restart and NEVER re-issuing external actions on `Unknown`.
+/// failing closed on identity mismatch, reconciling `NotAccepted`/`Finished` dispatches in SQLite,
+/// advancing `conn_gen` on `Running` reattach, preserving `Delivered` lease on `Unknown`, and
+/// persisting/restoring unconsumed pending approvals across restart.
 priv fn domain_sess_apply_resync_recovery(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     rec: DomainSessionRecord,
     doc: std.json.Cursor,
     now_ms: i64,
-) needs { SqliteFfi } fails { ServerError } {
+) -> Result<(), (str, str)> needs { SqliteFfi } fails { ServerError } {
     let query_opt: Option<DispatchQueryResult> = match acp_json_opt_field(doc, "dispatchQuery") {
         .Some(qcur) => .Some(dispatch_query_result_from_json(qcur)),
         .None => .None,
     }
     let delivered = host_db_list_dispatches_by_phase(db, .Delivered)?
+    let matched_dispatch_key: Option<str> = .None
     let matched_turn_id: Option<str> = .None
+    let matched_conn_gen: u64 = 1u64
     for i in 0..delivered.len() {
         if delivered[i].run_ref.session_id == rec.id {
+            matched_dispatch_key = .Some(delivered[i].dispatch_key.clone())
             matched_turn_id = .Some(delivered[i].run_ref.turn_id.clone())
+            if delivered[i].conn_gen > matched_conn_gen {
+                matched_conn_gen = delivered[i].conn_gen
+            }
             break
         }
     }
     let effective_query_opt: Option<DispatchQueryResult> = match query_opt {
         .Some(q) => .Some(q),
-        .None => match matched_turn_id {
+        .None => match matched_dispatch_key {
             .Some(_) => .Some(.Unknown { reason: "dispatch outcome not yet verified with execution endpoint" }),
             .None => .None,
         },
     }
     let asks_json = domain_sess_persisted_asks_json(db, rec)?
+    let saved_approvals_opt: Option<str> = match host_db_get_setting(db, domain_sess_pending_approvals_setting_key(rec.id))? {
+        .Some(row) if !row.value.is_empty() => .Some(row.value),
+        _ => .None,
+    }
 
-    // Check if the session is live in `rt.sessions`; if so, restore any persisted asks and
+    // Check if the session is live in `rt.sessions`; restore any persisted asks and
     // run 4-state dispatch recovery directly on its `SessionEngine`.
-    let applied_live = for i in 0..rt.sessions.len() {
+    let live_idx: Option<u64> = for i in 0..rt.sessions.len() {
         if rt.sessions[i].session_id == rec.id {
-            let _ = rt.sessions[i].engine.restore_pending_approvals_json(asks_json)
-            let _ = rt.sessions[i].engine.snapshot_pending_approvals_json()
-            if effective_query_opt is .Some(q) {
-                let next_gen = acp_json_opt_u64(doc, "connGen") ?? (rt.sessions[i].conn_gen + 1u64)
-                let tid_opt: Option<str> = match matched_turn_id {
-                    .Some(t) => .Some(t.clone()),
-                    .None => match rt.sessions[i].active_turn_id {
-                        .Some(a) => .Some(a.clone()),
-                        .None => .None,
-                    },
-                }
-                let outcome = rt.sessions[i].engine.apply_dispatch_recovery(q, next_gen, tid_opt, now_ms)
-                if outcome is .Reattached { new_conn_gen, .. } {
-                    rt.sessions[i].conn_gen = new_conn_gen
-                }
-            }
-            break true
+            break .Some(i)
         }
     } else {
-        false
+        .None
     }
-    if !applied_live {
+
+    if live_idx is .Some(idx) {
+        if saved_approvals_opt is .Some(saved) {
+            let _ = rt.sessions[idx].engine.restore_pending_approvals_json(saved)
+        }
+        let _ = rt.sessions[idx].engine.restore_pending_approvals_json(asks_json)
         if effective_query_opt is .Some(q) {
-            let native_id = match rec.native_id { .Some(n) => n.clone(), .None => "" }
-            let model_str = match rec.model { .Some(m) => m.clone(), .None => "" }
-            let eng = SessionEngine.new(SessionEngineConfig {
-                identity: SessionIdentity {
-                    session_id: rec.id.clone(),
-                    native_id,
-                    runtime: rec.runtime.clone(),
-                    conn_gen: 1u64,
-                    instance_id: 1u64,
-                },
-                purpose: .Chat,
-                restricted: false,
-                capabilities: SessionCapabilities {
-                    steer: true,
-                    queue: true,
-                    withdraw: true,
-                    stop_task: true,
-                    resume: true,
-                    images: .Some(true),
-                    subagent_no_terminal: false,
-                },
-                model: model_str,
-                scope: .Solo,
-                persisted_committed_seq: .Some(rec.last_seq),
-                persisted_baseline: .None,
-                charged_unknown: false,
-                now_ms,
-            })
-            let _ = eng.restore_pending_approvals_json(asks_json)
-            let _ = eng.snapshot_pending_approvals_json()
+            let next_gen = acp_json_opt_u64(doc, "connGen") ?? (rt.sessions[idx].conn_gen + 1u64)
             let tid_opt: Option<str> = match matched_turn_id {
                 .Some(t) => .Some(t.clone()),
-                .None => .None,
+                .None => match rt.sessions[idx].active_turn_id {
+                    .Some(a) => .Some(a.clone()),
+                    .None => .None,
+                },
             }
-            let next_gen = acp_json_opt_u64(doc, "connGen") ?? 2u64
-            let _ = eng.apply_dispatch_recovery(q, next_gen, tid_opt, now_ms)
+            let outcome = rt.sessions[idx].engine.apply_dispatch_recovery(q, next_gen, tid_opt, now_ms)
+            if outcome is .Reattached { new_conn_gen, .. } {
+                rt.sessions[idx].conn_gen = new_conn_gen
+            }
+            return domain_sess_persist_resync_outcome(
+                db, rec, matched_dispatch_key, outcome, rt.sessions[idx].engine, now_ms,
+            )?
         }
+        domain_sess_save_pending_approvals_setting(db, rec.id, rt.sessions[idx].engine, now_ms)?
+        return .Ok(())
     }
+
+    // Cold/post-restart session: reconstruct `SessionEngine` from persisted state, apply
+    // 4-state dispatch recovery, and persist the reconciled outcome in SQLite.
+    if effective_query_opt is .Some(q) {
+        let native_id = match rec.native_id { .Some(n) => n.clone(), .None => "" }
+        let model_str = match rec.model { .Some(m) => m.clone(), .None => "" }
+        let eng = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity {
+                session_id: rec.id.clone(),
+                native_id,
+                runtime: rec.runtime.clone(),
+                conn_gen: matched_conn_gen,
+                instance_id: 1u64,
+            },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: SessionCapabilities {
+                steer: true,
+                queue: true,
+                withdraw: true,
+                stop_task: true,
+                resume: true,
+                images: .Some(true),
+                subagent_no_terminal: false,
+            },
+            model: model_str,
+            scope: .Solo,
+            persisted_committed_seq: .Some(rec.last_seq),
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms,
+        })
+        if saved_approvals_opt is .Some(saved) {
+            let _ = eng.restore_pending_approvals_json(saved)
+        }
+        let _ = eng.restore_pending_approvals_json(asks_json)
+        let tid_opt: Option<str> = match matched_turn_id {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        }
+        let next_gen = acp_json_opt_u64(doc, "connGen") ?? (matched_conn_gen + 1u64)
+        let outcome = eng.apply_dispatch_recovery(q, next_gen, tid_opt, now_ms)
+        return domain_sess_persist_resync_outcome(
+            db, rec, matched_dispatch_key, outcome, eng, now_ms,
+        )?
+    }
+    .Ok(())
 }
 
 priv fn domain_sess_handle_resync(
@@ -1359,8 +1515,10 @@ priv fn domain_sess_handle_resync(
     let .Some(rec) = rec_opt else {
         return .Err { message: "Session not found", problem_code: .Some("not_found") }
     }
-    if (try domain_sess_apply_resync_recovery(db, mut rt, rec, doc, now_ms)) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    match try domain_sess_apply_resync_recovery(db, mut rt, rec, doc, now_ms) {
+        .Ok(.Ok(())) => (),
+        .Ok(.Err((msg, code))) => return .Err { message: msg, problem_code: .Some(code) },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let snap_opt = match try domain_sess_project_session(db, rt, sid, now_ms) {
         .Ok(s) => s,
