@@ -232,13 +232,86 @@ test "W3C-8 M-102 real host.workspace.read: resolveTaskId (workspace_task_id), g
         )
         assert r_unbound is .Err(ExtServeHostCallError { error_code: "no_workspace", .. })
 
-        // 8. readPullRequestDiff rejects unsupported hosts cleanly!
+        // 8. Git-mode project (`project_repo_checkout` with NO `project_directory` row) resolves cleanly!
+        let git_repo_dir = std.path.join(tmp.path(), "git-mode-repo")
+        std.sys.Fs.make_dir_all(git_repo_dir)?
+        std.sys.Fs.write(std.path.join(git_repo_dir, "hello.ts"), std.bytes.of_str("export const a = 1;\n"))?
+        w3c8_git_ok(git_repo_dir, ["init", "-b", "main"])?
+        w3c8_git_ok(git_repo_dir, ["config", "user.email", "test@yuki.local"])?
+        w3c8_git_ok(git_repo_dir, ["config", "user.name", "Yuki Test"])?
+        w3c8_git_ok(git_repo_dir, ["add", "."])?
+        w3c8_git_ok(git_repo_dir, ["commit", "-m", "init git mode"])?
+        std.sys.Fs.write(std.path.join(git_repo_dir, "hello.ts"), std.bytes.of_str("export const a = 2;\n"))?
+        let gm_p = db.prepare("INSERT INTO project (id, project_mode, machine_id, name, kind, created_at, updated_at) VALUES ('p-gitmode', 'git', NULL, 'GitMode', 'project', ?1, ?1);")?
+        defer gm_p.finalize_quiet()
+        gm_p.bind_i64(1, now_ms)?
+        let _ = gm_p.step()?
+        let gm_r = db.prepare("INSERT INTO project_repo (id, project_id, position, name, remote_url, canonical_key, default_branch, created_at, updated_at) VALUES ('repo-gm', 'p-gitmode', 0, 'gm', 'https://github.com/o/gm.git', 'github.com/o/gm', 'main', ?1, ?1);")?
+        defer gm_r.finalize_quiet()
+        gm_r.bind_i64(1, now_ms)?
+        let _ = gm_r.step()?
+        let gm_d = db.prepare("INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at) VALUES ('dir-gm', 'primary', ?1, 1, 'main', ?2, ?2);")?
+        defer gm_d.finalize_quiet()
+        gm_d.bind_text(1, git_repo_dir)?
+        gm_d.bind_i64(2, now_ms)?
+        let _ = gm_d.step()?
+        let gm_c = db.prepare("INSERT INTO project_repo_checkout (project_id, repo_id, machine_id, directory_id, remote_name, created_at, updated_at) VALUES ('p-gitmode', 'repo-gm', 'primary', 'dir-gm', 'origin', ?1, ?1);")?
+        defer gm_c.finalize_quiet()
+        gm_c.bind_i64(1, now_ms)?
+        let _ = gm_c.step()?
+        let gm_t = db.prepare("INSERT INTO task (id, number, title, description, status, project_id, machine_id, workspace_mode, execution_mode, base_branch, worktree_path, worktree_branch, created_at, updated_at) VALUES ('t-gitmode', 43, 'Git Mode Task', 'desc', 'in_progress', 'p-gitmode', 'primary', 'local', 'single', 'main', ?1, 'main', ?2, ?2);")?
+        defer gm_t.finalize_quiet()
+        gm_t.bind_text(1, git_repo_dir)?
+        gm_t.bind_i64(2, now_ms)?
+        let _ = gm_t.step()?
+        let r_gm_snap = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"readSnapshot\",\"params\":{\"taskId\":\"t-gitmode\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_gm_snap is .Ok(gsj) && gsj.contains("\"hello.ts\"") && gsj.contains("+wt:")
+        let r_gm_diff = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"readDiff\",\"params\":{\"taskId\":\"t-gitmode\",\"path\":\"hello.ts\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_gm_diff is .Ok(gdj) && gdj.contains("export const a = 2;")
+
+        // 9. readPullRequestDiff parity: unsupported host, GitLab string changes_count, GitHub additions/hunk mismatch!
         let r_pr_bad = domain_plugins_handle_host_callback_rt(
             db, ext_db, mut rt, entries, "host.workspace.read",
             "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"readPullRequestDiff\",\"params\":{\"taskId\":\"t-w3c8\",\"url\":\"https://evil.example/a/b/pull/1\"}}",
             now_ms, mut peer_events,
         )
         assert r_pr_bad is .Ok(pj) && pj.contains("\"error\":\"unsupported\"")
+
+        let .Some(gl_link) = dplug_parse_linked_pr_url("https://gitlab.com/org/app/-/merge_requests/12") else { assert false; return }
+        let gl_rev = dplug_extract_pr_revision(
+            "{\"iid\":12,\"web_url\":\"https://gitlab.com/org/app/-/merge_requests/12\",\"diff_refs\":{\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"changes_count\":\"14\"}",
+            gl_link,
+        )
+        assert gl_rev is .Some((_, _, .Some(14i64)))
+        let gl_overflow = dplug_extract_pr_revision(
+            "{\"iid\":12,\"web_url\":\"https://gitlab.com/org/app/-/merge_requests/12\",\"diff_refs\":{\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"changes_count\":\"1000+\"}",
+            gl_link,
+        )
+        assert gl_overflow is .Some((_, _, .None))
+
+        // GitHub additions mismatch and hunk line count mismatch MUST mark truncated: true!
+        let gh_row_bytes = host_str_bytes("{\"filename\":\"a.ts\",\"status\":\"modified\",\"additions\":5,\"deletions\":0,\"patch\":\"@@ -1,1 +1,2 @@\\n keep\\n+added\"}")
+        let gh_cur = std.json.Cursor.new(gh_row_bytes.view_of())
+        let .Ok(gh_doc) = host_json_parse_object(mut gh_cur) else { assert false; return }
+        assert dplug_encode_pr_file_diff(gh_doc, false) is .Some(("a.ts", _, true))
+
+        let bad_hunk_bytes = host_str_bytes("{\"filename\":\"b.ts\",\"status\":\"modified\",\"additions\":1,\"deletions\":0,\"patch\":\"@@ -1,5 +1,2 @@\\n keep\\n+added\"}")
+        let bh_cur = std.json.Cursor.new(bad_hunk_bytes.view_of())
+        let .Ok(bh_doc) = host_json_parse_object(mut bh_cur) else { assert false; return }
+        assert dplug_encode_pr_file_diff(bh_doc, false) is .Some(("b.ts", _, true))
+
+        let good_gh_bytes = host_str_bytes("{\"filename\":\"c.ts\",\"status\":\"modified\",\"additions\":1,\"deletions\":0,\"patch\":\"@@ -1,1 +1,2 @@\\n keep\\n+added\"}")
+        let gg_cur = std.json.Cursor.new(good_gh_bytes.view_of())
+        let .Ok(gg_doc) = host_json_parse_object(mut gg_cur) else { assert false; return }
+        assert dplug_encode_pr_file_diff(gg_doc, false) is .Some(("c.ts", _, false))
 
         // 8. Pure helpers: comparison snapshot parser & working change fingerprint!
         let parsed = dplug_parse_comparison_snapshot("main:abcdef1:1234567:890abcd")
@@ -264,13 +337,20 @@ test "W3C-8 M-102 host.reviewSession.runReadOnly selects heterogeneous reviewer 
         let _ = host_apply_migrations(db, host_load_migrations("")?)?
         let now_ms: i64 = 1_700_000_000_000
 
-        // Seed primary machine, worker (claude), independent reviewer (codex), and system agent.
+        // Seed primary machine, an online remote SSH machine + remote agent (earlier created_at!),
+        // a soft-deleted worker (claude), a same-runtime local agent (claude), a system agent,
+        // and a heterogeneous local reviewer (codex).
         db.exec(
             "INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 100);
-             INSERT INTO agent (id, name, instructions, runtime, model, system_role, created_at, updated_at) VALUES
-             ('ag-worker', 'Claude Worker', '', 'claude', 'claude-sonnet-4', NULL, 1000, 1000),
-             ('ag-sys', 'Memory System', '', 'codex', 'gpt-5', 'memory', 1001, 1001),
-             ('ag-reviewer', 'Codex Reviewer', '', 'codex', 'gpt-5', NULL, 1002, 1002);",
+             INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-ssh-online', 'ssh', 'remote', 'online', 101);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at) VALUES ('sh-1', 'm-ssh-online', 'remote', '10.0.0.2', 22, 'dev', 'manual', 101, 101);
+             INSERT INTO ssh_connection (host_id, status, at) VALUES ('sh-1', 'connected', 101);
+             INSERT INTO agent (id, name, instructions, runtime, model, machine_id, system_role, deleted_at, created_at, updated_at) VALUES
+             ('ag-remote', 'Remote Codex', '', 'codex', 'gpt-5', 'm-ssh-online', NULL, NULL, 900, 900),
+             ('ag-worker-deleted', 'Deleted Claude Worker', '', 'claude', 'claude-sonnet-4', 'primary', NULL, 1050, 1000, 1000),
+             ('ag-same-rt', 'Local Claude', '', 'claude', 'claude-sonnet-4', 'primary', NULL, NULL, 1001, 1001),
+             ('ag-sys', 'Memory System', '', 'codex', 'gpt-5', 'primary', 'memory', NULL, 1002, 1002),
+             ('ag-reviewer', 'Codex Reviewer', '', 'codex', 'gpt-5', 'primary', NULL, NULL, 1003, 1003);",
         )?
         db.exec("INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 100);")?
     let primary_id = host_sql_primary_machine_id(db)?
@@ -313,9 +393,12 @@ done
 
         let rev_res = domain_plugins_handle_host_callback_rt(
             db, ext_db, mut rt, entries, "host.reviewSession.runReadOnly",
-            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"input\":{\"excludeAgentId\":\"ag-worker\",\"prompt\":\"Review this diff\",\"name\":\"code-review\",\"timeoutMs\":8000}}",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"input\":{\"excludeAgentId\":\"ag-worker-deleted\",\"prompt\":\"Review this diff\",\"name\":\"code-review\",\"timeoutMs\":8000}}",
             now_ms, mut peer_events,
         )
+        // Must skip online remote SSH agent (`ag-remote`), skip system agent (`ag-sys`), AND recognize
+        // soft-deleted `ag-worker-deleted` (claude) so it picks heterogeneous local `Codex Reviewer`
+        // over earlier-created `Local Claude`!
         assert rev_res is .Ok(rj)
             && rj.contains("\"available\":true")
             && rj.contains("\"reviewerLabel\":\"Codex Reviewer\"")
@@ -373,7 +456,8 @@ while IFS= read -r line; do
       ;;
     *'"method":"plugin.callTool"'*'"toolName":"show_widget"'*)
       gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"content":[{"type":"text","text":"Rendered widget ok"}],"isError":false}}}\n' "$id" "$gen"
+      cid=$(printf '%s' "$line" | sed -n 's/.*"conversationId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"content":[{"type":"text","text":"Rendered widget ok cid=%s"}],"isError":false}}}\n' "$id" "$gen" "$cid"
       ;;
     *'"method":"plugin.dispatchEvent"'*)
       gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
@@ -420,18 +504,25 @@ done
             && !dmgr_is_active(m, "ext.defaultoff")
             && !dmgr_is_active(m, DPLUG_ID_MARKET_WATCH)
 
-        // 2. `yuki.memory-log` reflects `memory.logIndexEnabled` and refuses direct toggle (`plugin_managed`)!
+        // 2. `yuki.memory-log` reflects legacy `memory.config` (`provider:"sqlite", enabled:true`),
+        //    `memory.logIndexEnabled`, and refuses direct toggle (`plugin_managed`)!
         let deny_mem = domain_plugins_dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"yuki.memory-log\",\"enabled\":true}", owner, now_ms)
         assert deny_mem is .Some(.Err { problem_code: .Some("plugin_managed"), .. })
+        assert !dplug_memory_log_is_enabled(db)
+        let _ = host_db_set_setting(db, "memory.config", "{\"provider\":\"sqlite\",\"enabled\":true}", now_ms + 1)?
+        assert dplug_memory_log_is_enabled(db)
+        let _ = host_db_set_setting(db, "memory.logIndexEnabled", "false", now_ms + 1)?
+        assert !dplug_memory_log_is_enabled(db)
         let _ = host_db_set_setting(db, "memory.logIndexEnabled", "true", now_ms + 1)?
         let snap_mem_on = domain_plugins_project_state(db, rt, "plugins", false, now_ms + 1)
         assert snap_mem_on is .Some(sm) && sm.sections[0].json.contains("\"id\":\"yuki.memory-log\"") && sm.sections[0].json.contains("\"managedBy\":\"memory\"")
         assert dplug_memory_log_is_enabled(db)
 
-        // 3. MCP Tool Bridge: `domain_plugins_register_mcp_tools` + `tools/list` + `tools/call` (`plugin.callTool`)!
+        // 3. MCP Tool Bridge: `domain_plugins_register_mcp_tools` + `tools/list` + `tools/call` forwarding `context_json`!
         let list_mcp = domain_plugins_route_mcp_jsonrpc(
             db, mut rt, "br-1", 1i64,
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
+            "{}",
             now_ms + 2,
         )
         assert list_mcp.status_code == 200u16
@@ -442,10 +533,11 @@ done
         let call_mcp = domain_plugins_route_mcp_jsonrpc(
             db, mut rt, "br-1", 1i64,
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"show_widget\",\"arguments\":{\"title\":\"Chart\"}}}",
+            "{\"agentId\":\"ag-1\",\"conversationId\":\"conv-ctx-77\"}",
             now_ms + 3,
         )
         assert call_mcp.status_code == 200u16
-            && call_mcp.body.contains("Rendered widget ok")
+            && call_mcp.body.contains("Rendered widget ok cid=conv-ctx-77")
             && !call_mcp.body.contains("\"isError\":true")
 
         // 4. Domain Event Dispatch (`task:status_changed`, `task:updated`, `workspace:changed`, `conversation:message`)!
@@ -476,6 +568,7 @@ done
         let list_after = domain_plugins_route_mcp_jsonrpc(
             db, mut rt, "br-1", 1i64,
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}",
+            "{}",
             now_ms + 21,
         )
         assert !list_after.body.contains("\"show_widget\"")

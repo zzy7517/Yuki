@@ -39,7 +39,8 @@ pub fn domain_plugins_memory_log_entry() -> PluginManifestEntry {
 }
 
 /// Resolves whether `yuki.memory-log` is enabled from `setting('memory.logIndexEnabled')`
-/// or Node-compat `setting('memory.config').logIndexEnabled` (defaults `false` on fresh DB).
+/// or Node-compat `setting('memory.config')` (`logIndexEnabled` boolean OR legacy
+/// `{ provider: "sqlite", enabled: true }`, matching `apps/host/src/memory/index.ts:189-196`).
 pub fn dplug_memory_log_is_enabled(db: SqliteDb) -> bool needs { SqliteFfi } {
     if (try host_db_get_setting(db, "memory.logIndexEnabled")) is .Ok(.Some(row)) {
         let v = host_ascii_lower(row.value.trim())
@@ -50,6 +51,8 @@ pub fn dplug_memory_log_is_enabled(db: SqliteDb) -> bool needs { SqliteFfi } {
         let cur = std.json.Cursor.new(bytes.view_of())
         if host_json_parse_object(mut cur) is .Ok(doc) {
             if acp_json_opt_bool(doc, "logIndexEnabled") is .Some(flag) { return flag }
+            let provider = acp_json_opt_str(doc, "provider") ?? ""
+            if provider == "sqlite" && acp_json_opt_bool(doc, "enabled") == .Some(true) { return true }
         }
     }
     false
@@ -247,9 +250,20 @@ priv fn dplug_svc_resolve_task_target(
             ) { .Ok(v) => v, .Err(_) => .None }
             if tw_first.is_some() { tw_first }
             else {
-                match try host_sql_query_opt_text_1(
+                let pd_first: Option<str> = match try host_sql_query_opt_text_1(
                     db, "SELECT directory_id FROM project_directory WHERE project_id = ?1 ORDER BY position ASC LIMIT 1;", project_id,
                 ) { .Ok(v) => v, .Err(_) => .None }
+                if pd_first.is_some() { pd_first }
+                else {
+                    match try host_sql_query_opt_text_1(
+                        db,
+                        "SELECT prc.directory_id FROM project_repo_checkout prc
+                         LEFT JOIN project_repo pr ON pr.id = prc.repo_id
+                         WHERE prc.project_id = ?1
+                         ORDER BY pr.position ASC, prc.created_at ASC, prc.directory_id ASC LIMIT 1;",
+                        project_id,
+                    ) { .Ok(v) => v, .Err(_) => .None }
+                }
             }
         },
     }
@@ -283,7 +297,25 @@ priv fn dplug_svc_resolve_task_target(
         } else { .None }
         out
     } { .Ok(v) => v, .Err(err) => return .Err(("db_error", err.format())) }
-    let .Some((machine_id, dir_path)) = pdir_row else {
+    let resolved_dir: Option<(str, str)> = if pdir_row.is_some() {
+        pdir_row
+    } else {
+        match try {
+            let s = db.prepare(
+                "SELECT d.machine_id, d.path FROM project_repo_checkout prc
+                 JOIN directory d ON d.id = prc.directory_id
+                 WHERE prc.project_id = ?1 AND prc.directory_id = ?2 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, project_id)?
+            s.bind_text(2, dir_id)?
+            let out: Option<(str, str)> = if s.step()? is .Row {
+                .Some((s.column_text(0)?, s.column_text(1)?))
+            } else { .None }
+            out
+        } { .Ok(v) => v, .Err(err) => return .Err(("db_error", err.format())) }
+    }
+    let .Some((machine_id, dir_path)) = resolved_dir else {
         return .Err(("no_workspace", "This workspace is unavailable"))
     }
     let mach_kind: str = match try host_sql_query_opt_text_1(db, "SELECT kind FROM machine WHERE id = ?1 LIMIT 1;", machine_id) {
@@ -787,15 +819,15 @@ priv fn dplug_ws_handle_read_project_docs(
 // M-102: `readPullRequestDiff` (Local `gh`/`glab` + Remote SSH `workspace.pullRequestDiff`)
 // ============================================================================
 
-priv struct DplugPrLink {
-    url: str
-    host: str
-    project: str
-    number: i64
-    is_lab: bool
+pub struct DplugPrLink {
+    pub url: str
+    pub host: str
+    pub project: str
+    pub number: i64
+    pub is_lab: bool
 }
 
-priv fn dplug_parse_i64_digits(s: str) -> Option<i64> {
+priv fn dplug_parse_nonneg_i64_digits(s: str) -> Option<i64> {
     if s.is_empty() || s.len() > 12u64 { return .None }
     let acc: i64 = 0i64
     for i in 0..s.len() {
@@ -803,7 +835,20 @@ priv fn dplug_parse_i64_digits(s: str) -> Option<i64> {
         if c < '0' || c > '9' { return .None }
         acc = acc * 10i64 + (c - '0').to_i64()
     }
-    if acc <= 0i64 { .None } else { .Some(acc) }
+    .Some(acc)
+}
+
+priv fn dplug_parse_i64_digits(s: str) -> Option<i64> {
+    match dplug_parse_nonneg_i64_digits(s) {
+        .Some(v) if v > 0i64 => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn dplug_parse_nonneg_count(doc: std.json.Cursor, key: str) -> Option<i64> {
+    if acp_json_opt_i64(doc, key) is .Some(v) && v >= 0i64 { return .Some(v) }
+    if acp_json_opt_str(doc, key) is .Some(s) { return dplug_parse_nonneg_i64_digits(s) }
+    .None
 }
 
 priv fn dplug_find_substr(hay: str, needle: str) -> Option<u64> {
@@ -814,7 +859,7 @@ priv fn dplug_find_substr(hay: str, needle: str) -> Option<u64> {
     .None
 }
 
-priv fn dplug_parse_linked_pr_url(raw_url: str) -> Option<DplugPrLink> {
+pub fn dplug_parse_linked_pr_url(raw_url: str) -> Option<DplugPrLink> {
     let url = raw_url.trim()
     if !host_starts_with(url, "https://") { return .None }
     let rest = host_str_slice(url, 8u64, url.len())
@@ -903,7 +948,7 @@ priv fn dplug_parse_hunk_hdr_simple(line: str) -> Option<(i64, i64, i64, i64, st
     .Some((os, ol, ns, nl, heading))
 }
 
-priv fn dplug_encode_pr_file_diff(row: std.json.Cursor, is_lab: bool) -> Option<(str, str, bool)> {
+pub fn dplug_encode_pr_file_diff(row: std.json.Cursor, is_lab: bool) -> Option<(str, str, bool)> {
     let path = if is_lab { acp_json_opt_str(row, "new_path") ?? "" } else { acp_json_opt_str(row, "filename") ?? "" }
     if path.is_empty() || !domain_workspace_valid_rel_path(path) { return .None }
     let prev_opt = if is_lab { acp_json_opt_str(row, "old_path") } else { acp_json_opt_str(row, "previous_filename") }
@@ -923,6 +968,10 @@ priv fn dplug_encode_pr_file_diff(row: std.json.Cursor, is_lab: bool) -> Option<
     let hunk_count: u64 = 0u64
     let in_hunk = false
     let line_in_hunk: u64 = 0u64
+    let cur_ol: i64 = 0i64
+    let cur_nl: i64 = 0i64
+    let seen_ol: i64 = 0i64
+    let seen_nl: i64 = 0i64
     let shown: u64 = 0u64
     let plus: i64 = 0i64
     let minus: i64 = 0i64
@@ -931,12 +980,19 @@ priv fn dplug_encode_pr_file_diff(row: std.json.Cursor, is_lab: bool) -> Option<
         let raw_l = lines[i]
         let line = if !raw_l.is_empty() && raw_l.byte(raw_l.len() - 1u64) == '\r' { host_str_slice(raw_l, 0u64, raw_l.len() - 1u64) } else { raw_l }
         if dplug_parse_hunk_hdr_simple(line) is .Some((os, ol, ns, nl, heading)) {
-            if in_hunk { hunks_buf.push_str("]}") }
+            if in_hunk {
+                if seen_ol != cur_ol || seen_nl != cur_nl { truncated = true }
+                hunks_buf.push_str("]}")
+            }
             if shown >= DPLUG_PR_PATCH_MAX_LINES { truncated = true; in_hunk = false; continue }
             if hunk_count > 0 { hunks_buf.push_byte(',') }
             hunk_count += 1u64
             in_hunk = true
             line_in_hunk = 0u64
+            cur_ol = ol
+            cur_nl = nl
+            seen_ol = 0i64
+            seen_nl = 0i64
             hunks_buf.push_str("{\"oldStart\":$os,\"oldLines\":$ol,\"newStart\":$ns,\"newLines\":$nl")
             if !heading.is_empty() { hunks_buf.push_str(",\"heading\":${std.json.encode<str>(heading)}") }
             hunks_buf.push_str(",\"lines\":[")
@@ -946,7 +1002,9 @@ priv fn dplug_encode_pr_file_diff(row: std.json.Cursor, is_lab: bool) -> Option<
             let pfx = line.byte(0)
             if pfx == '+' || pfx == '-' || pfx == ' ' {
                 if shown >= DPLUG_PR_PATCH_MAX_LINES { truncated = true; continue }
-                let kind = if pfx == '+' { plus += 1i64; "add" } else if pfx == '-' { minus += 1i64; "del" } else { "context" }
+                let kind = if pfx == '+' { plus += 1i64; seen_nl += 1i64; "add" }
+                    else if pfx == '-' { minus += 1i64; seen_ol += 1i64; "del" }
+                    else { seen_ol += 1i64; seen_nl += 1i64; "context" }
                 let body = host_str_slice(line, 1u64, line.len())
                 let capped = if body.len() > DPLUG_PR_LINE_MAX_BYTES { truncated = true; dplug_truncate_utf8_chars(body, 1024u64) } else { body }
                 if line_in_hunk > 0 { hunks_buf.push_byte(',') }
@@ -956,17 +1014,23 @@ priv fn dplug_encode_pr_file_diff(row: std.json.Cursor, is_lab: bool) -> Option<
             }
         }
     }
-    if in_hunk { hunks_buf.push_str("]}") }
+    if in_hunk {
+        if seen_ol != cur_ol || seen_nl != cur_nl { truncated = true }
+        hunks_buf.push_str("]}")
+    }
     hunks_buf.push_byte(']')
     let meta_only = change == "renamed" && (acp_json_opt_i64(row, "additions") ?? 0i64) == 0i64 && (acp_json_opt_i64(row, "deletions") ?? 0i64) == 0i64
     if (missing_patch && !meta_only) || (!missing_patch && hunk_count == 0u64) { truncated = true }
+    if !is_lab && (acp_json_opt_i64(row, "additions") != .Some(plus) || acp_json_opt_i64(row, "deletions") != .Some(minus)) {
+        truncated = true
+    }
     let from_json = match from_opt { .Some(f) => std.json.encode<str>(f), .None => "null" }
     let trunc_s = if truncated { "true" } else { "false" }
     let diff_json = "{\"path\":${std.json.encode<str>(path)},\"from\":$from_json,\"change\":${std.json.encode<str>(change)},\"binary\":false,\"truncated\":$trunc_s,\"plus\":$plus,\"minus\":$minus,\"hunks\":${hunks_buf.into_str_lossy()}}"
     .Some((path, diff_json, truncated))
 }
 
-priv fn dplug_extract_pr_revision(raw_json: str, link: DplugPrLink) -> Option<(str, str, Option<i64>)> {
+pub fn dplug_extract_pr_revision(raw_json: str, link: DplugPrLink) -> Option<(str, str, Option<i64>)> {
     let bytes = host_str_bytes(raw_json)
     let cur = std.json.Cursor.new(bytes.view_of())
     let doc = match host_json_parse_object(mut cur) { .Ok(d) => d, .Err(_) => return .None }
@@ -986,7 +1050,7 @@ priv fn dplug_extract_pr_revision(raw_json: str, link: DplugPrLink) -> Option<(s
         (h, b)
     }
     if !dplug_is_hex_oid(head_sha) || !dplug_is_hex_oid(base_sha) { return .None }
-    let count = if link.is_lab { acp_json_opt_i64(doc, "changes_count") } else { acp_json_opt_i64(doc, "changed_files") }
+    let count = if link.is_lab { dplug_parse_nonneg_count(doc, "changes_count") } else { dplug_parse_nonneg_count(doc, "changed_files") }
     .Some((head_sha, base_sha, count))
 }
 
@@ -1014,32 +1078,44 @@ priv fn dplug_ws_handle_read_pr_diff(
         return .Ok("{\"diff\":{\"error\":\"unavailable\"}}")
     }
     let .Some((head_sha, base_sha, count_opt)) = dplug_extract_pr_revision(meta_before, link) else { return .Ok("{\"diff\":{\"error\":\"unavailable\"}}") }
-    let files_ep = if link.is_lab { "$endpoint/diffs?per_page=100" } else { "$endpoint/files?per_page=100" }
-    let .Some(files_raw) = dplug_run_cli_capture(cli_bin, ["api", "--hostname", link.host.clone(), files_ep], target.root_path, 10_000u64, 8_388_608u64) else {
-        return .Ok("{\"diff\":{\"error\":\"unavailable\"}}")
-    }
-    let fbytes = host_str_bytes(files_raw)
-    let fcur = std.json.Cursor.new(fbytes.view_of())
-    let farr = match try fcur.next_doc() { .Ok(.Some(v)) if acp_json_kind_or_null(v) == .Array => v, _ => return .Ok("{\"diff\":{\"error\":\"unavailable\"}}") }
+    let files_base = if link.is_lab { "$endpoint/diffs?per_page=100" } else { "$endpoint/files?per_page=100" }
     let diffs_buf = std.bytes.Bytes.with_capacity(4096)
     diffs_buf.push_byte('[')
     let diff_count: u64 = 0u64
     let used_bytes: u64 = 0u64
     let truncated = false
     let seen: Set<str> = Set.new()
-    let it = farr
-    loop {
-        let .Some(item) = acp_json_next_elem(mut it) else { break }
-        if acp_json_kind_or_null(item) != .Object { truncated = true; continue }
-        let .Some((fpath, djson, dtrunc)) = dplug_encode_pr_file_diff(item, link.is_lab) else { truncated = true; continue }
-        if seen.contains(fpath) { truncated = true; continue }
-        if used_bytes + djson.len() + 2u64 > DPLUG_PR_DIFF_MAX_BYTES { truncated = true; break }
-        seen.insert(fpath)
-        if diff_count > 0 { diffs_buf.push_byte(',') }
-        diffs_buf.push_str(djson)
-        diff_count += 1u64
-        used_bytes += djson.len() + 2u64
-        if dtrunc { truncated = true }
+    let page: u64 = 1u64
+    while page <= 5u64 {
+        let page_ep = if page == 1u64 { files_base.clone() } else { "$files_base&page=$page" }
+        let .Some(files_raw) = dplug_run_cli_capture(cli_bin, ["api", "--hostname", link.host.clone(), page_ep], target.root_path, 10_000u64, 8_388_608u64) else {
+            return .Ok("{\"diff\":{\"error\":\"unavailable\"}}")
+        }
+        let fbytes = host_str_bytes(files_raw)
+        let fcur = std.json.Cursor.new(fbytes.view_of())
+        let farr = match try fcur.next_doc() { .Ok(.Some(v)) if acp_json_kind_or_null(v) == .Array => v, _ => return .Ok("{\"diff\":{\"error\":\"unavailable\"}}") }
+        let page_len: u64 = 0u64
+        let over_cap = false
+        let it = farr
+        loop {
+            let .Some(item) = acp_json_next_elem(mut it) else { break }
+            page_len += 1u64
+            if page_len > 100u64 { return .Ok("{\"diff\":{\"error\":\"unavailable\"}}") }
+            if over_cap { continue }
+            if acp_json_kind_or_null(item) != .Object { truncated = true; continue }
+            let .Some((fpath, djson, dtrunc)) = dplug_encode_pr_file_diff(item, link.is_lab) else { truncated = true; continue }
+            if seen.contains(fpath) { truncated = true; continue }
+            if used_bytes + djson.len() + 2u64 > DPLUG_PR_DIFF_MAX_BYTES { truncated = true; over_cap = true; continue }
+            seen.insert(fpath)
+            if diff_count > 0 { diffs_buf.push_byte(',') }
+            diffs_buf.push_str(djson)
+            diff_count += 1u64
+            used_bytes += djson.len() + 2u64
+            if dtrunc { truncated = true }
+        }
+        if page_len < 100u64 || over_cap { break }
+        if count_opt is .Some(c) && (page * 100u64).to_i64() >= c { break }
+        page += 1u64
     }
     diffs_buf.push_byte(']')
     let .Some(meta_after) = dplug_run_cli_capture(cli_bin, ["api", "--hostname", link.host.clone(), endpoint], target.root_path, 10_000u64, 1_048_576u64) else {
@@ -1161,18 +1237,9 @@ priv fn dplug_choose_independent_reviewer(
     .Some(dplug_clone_cand(candidates[0]))
 }
 
-priv fn dplug_is_machine_online(db: SqliteDb, primary_id: str, machine_id_opt: Option<str>) -> bool needs { SqliteFfi } {
+priv fn dplug_is_primary_machine(primary_id: str, machine_id_opt: Option<str>) -> bool {
     let .Some(mid) = machine_id_opt else { return true }
-    if mid.is_empty() || mid == primary_id || mid == "primary" { return true }
-    match try {
-        let s = db.prepare(
-            "SELECT 1 FROM ssh_connection sc JOIN ssh_host sh ON sh.id = sc.ssh_host_id
-             WHERE sh.machine_id = ?1 AND sh.removed_at IS NULL AND sc.status = 'connected' LIMIT 1;",
-        )?
-        defer s.finalize_quiet()
-        s.bind_text(1, mid)?
-        s.step()? is .Row
-    } { .Ok(v) => v, .Err(_) => false }
+    mid.is_empty() || mid == primary_id || mid == "primary"
 }
 
 priv fn dplug_encode_review_unavailable(label: str, model: Option<str>, reason: str) -> str {
@@ -1212,8 +1279,32 @@ pub fn dplug_svc_handle_review_session(
 
     let candidates: Vec<DplugReviewerCand> = []
     let excluded: Option<DplugReviewerCand> = .None
+    let has_mid = match try host_table_has_col(db, "agent", "machine_id") { .Ok(v) => v, .Err(_) => false }
+    // Look up `excludeAgentId` directly by ID (even if soft-deleted!) so older tasks still
+    // trigger heterogeneous runtime/model reviewer selection (`services.ts:316`).
+    if exclude_id is .Some(eid) {
+        let ex_sql = if has_mid {
+            "SELECT id, name, runtime, model, machine_id FROM agent WHERE id = ?1 LIMIT 1;"
+        } else {
+            "SELECT id, name, runtime, model, NULL FROM agent WHERE id = ?1 LIMIT 1;"
+        }
+        match try {
+            let es = db.prepare(ex_sql)?
+            defer es.finalize_quiet()
+            es.bind_text(1, eid)?
+            if es.step()? is .Row {
+                excluded = .Some(DplugReviewerCand {
+                    id: es.column_text(0)?,
+                    name: es.column_text(1)?,
+                    runtime: es.column_text(2)?,
+                    model: es.column_text_opt(3)?,
+                    machine_id: es.column_text_opt(4)?,
+                })
+            }
+            ()
+        } { .Ok(_) => (), .Err(_) => () }
+    }
     match try {
-        let has_mid = host_table_has_col(db, "agent", "machine_id")?
         let sql = if has_mid {
             "SELECT id, name, runtime, model, machine_id FROM agent WHERE deleted_at IS NULL AND system_role IS NULL ORDER BY created_at ASC, id ASC;"
         } else {
@@ -1229,8 +1320,11 @@ pub fn dplug_svc_handle_review_session(
                 model: s.column_text_opt(3)?,
                 machine_id: s.column_text_opt(4)?,
             }
-            if exclude_id is .Some(eid) && cand.id == eid { excluded = .Some(dplug_clone_cand(cand)) }
-            if dplug_is_machine_online(db, primary_id, cand.machine_id) { candidates.push(cand) }
+            // `host_api_oneshot` runs local/broker ACP sessions, so restrict reviewer
+            // candidates to primary-machine agents (never silently pick a remote SSH agent).
+            if dplug_is_primary_machine(primary_id, cand.machine_id) {
+                candidates.push(cand)
+            }
         }
         ()
     } { .Ok(_) => (), .Err(_) => () }
@@ -1408,13 +1502,14 @@ pub fn domain_plugins_call_mcp_tool(
 }
 
 /// Routes a full MCP JSON-RPC 2.0 request (`initialize`, `tools/list`, `tools/call`) against
-/// all currently mounted plugin tools, bridging `tools/call` to `plugin.callTool`.
+/// all currently mounted plugin tools, bridging `tools/call` to `plugin.callTool` with `context_json`.
 pub fn domain_plugins_route_mcp_jsonrpc(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     bridge_id: str,
     shim_epoch: i64,
     raw_json: str,
+    context_json: str,
     now_ms: i64,
 ) -> HostMcpRouteOutcome needs {
     SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
@@ -1428,7 +1523,7 @@ pub fn domain_plugins_route_mcp_jsonrpc(
     }
     let no_db: Option<SqliteDb> = .None
     let outcome = srv.route_jsonrpc_with(no_db, bridge_id, shim_epoch, raw_json, now_ms, { tname, targs =>
-        domain_plugins_call_mcp_tool(db, mut rt, tname, targs, "{}", now_ms)
+        domain_plugins_call_mcp_tool(db, mut rt, tname, targs, context_json, now_ms)
     })
     match move no_db { .Some(d) => d.close_quiet(), .None => () }
     outcome

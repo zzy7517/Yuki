@@ -932,14 +932,6 @@ pub fn domain_plugins_handle_host_callback_rt(
         }
         return dplug_svc_handle_review_session(db, mut rt, doc, now_ms)
     }
-    if method == "host.mcp.route" {
-        if !host_vec_contains_str(entry.capabilities, "mcp:tools") {
-            return dplug_cb_err(-32_003, "capability_denied", "capability_denied: plugin $plugin_id lacks mcp:tools")
-        }
-        let raw_mcp = dplug_raw_field(doc, "request", "{}")
-        let out = domain_plugins_route_mcp_jsonrpc(db, mut rt, "plugins", 1i64, raw_mcp, now_ms)
-        return .Ok("{\"status\":${out.status_code},\"body\":${std.json.encode<str>(out.body)}}")
-    }
     dplug_cb_err(-32_601, "method_not_found", "unknown host callback method: $method")
 }
 
@@ -1728,6 +1720,12 @@ pub fn domain_plugins_poll(
 ) -> bool needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !events.is_empty() && rt.subs.plugins.is_some() {
         let _ = dplug_forward_wire_events(db, mut rt, events, now_ms)
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.target == "plugins:mcp" && ev.name == "mcp:request" {
+                let _ = domain_plugins_route_mcp_jsonrpc(db, mut rt, "plugins", 1i64, ev.data_json, "{}", now_ms)
+            }
+        }
     }
     let .Some(mgr) = std.mem.take(mut rt.subs.plugins) else { return false }
     let ready = ext_serve_poll_output(mut mgr.host)
