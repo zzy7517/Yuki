@@ -1,0 +1,1403 @@
+namespace yuki_server
+
+// ============================================================================
+// Channels Platform Capabilities, Markdown Renderers, Splitter & Inbound Parsers
+// (`native/server/domain_channels_markdown.blood` · Layer L5)
+//
+// Direct Blood port of:
+//   - `apps/host/src/channels/capability.ts`
+//   - `apps/host/src/channels/markdown.ts`
+//   - `apps/host/src/channels/render.ts`
+//   - `apps/host/src/channels/split.ts`
+//   - `apps/host/src/channels/mark.ts`
+//   - `apps/host/src/channels/parse.ts`
+// ============================================================================
+
+/// Platform capability bitflags (`capability.ts`).
+pub const CH_CAP_QUOTE: u32 = 1u32
+pub const CH_CAP_ATTACHMENT: u32 = 2u32
+pub const CH_CAP_TYPING: u32 = 4u32
+
+pub fn ch_cap_has(caps: u32, cap: u32) -> bool {
+    (caps & cap) == cap
+}
+
+pub fn ch_platform_caps(platform: str) -> u32 {
+    if platform == "telegram" || platform == "discord" || platform == "slack" {
+        return CH_CAP_QUOTE | CH_CAP_ATTACHMENT | CH_CAP_TYPING
+    }
+    0u32
+}
+
+pub fn ch_platform_limit(platform: str) -> u64 {
+    if platform == "telegram" { return 4096u64 }
+    if platform == "discord" { return 2000u64 }
+    if platform == "dingtalk" { return 5000u64 }
+    if platform == "slack" { return 40_000u64 }
+    4096u64
+}
+
+pub fn ch_is_picture_extension(ext: str) -> bool {
+    let clean = ext.trim()
+    let body = if !clean.is_empty() && clean.byte(0u64) == '.' {
+        host_str_slice(clean, 1u64, clean.len())
+    } else {
+        clean
+    }
+    let lo = host_ascii_lower(body)
+    lo == "png" || lo == "jpg" || lo == "jpeg" || lo == "gif" || lo == "webp"
+}
+
+pub fn ch_is_picture_filename(name: str) -> bool {
+    let dot_opt: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == '.' {
+            dot_opt = .Some(i)
+        }
+    }
+    match dot_opt {
+        .Some(dot) if dot + 1u64 < name.len() => {
+            ch_is_picture_extension(host_str_slice(name, dot + 1u64, name.len()))
+        },
+        _ => false,
+    }
+}
+
+// ============================================================================
+// UTF-8 / UTF-16 Helpers (platform message limits count UTF-16 code units)
+// ============================================================================
+
+/// Returns byte length of one UTF-8 character starting at `pos` (1..=4, safe on invalid bytes).
+priv fn ch_utf8_char_len(s: str, pos: u64) -> u64 {
+    if pos >= s.len() {
+        return 0u64
+    }
+    let b = s.byte(pos)
+    let want: u64 = if b < 0x80u8 {
+        1u64
+    } else if (b & 0xE0u8) == 0xC0u8 {
+        2u64
+    } else if (b & 0xF0u8) == 0xE0u8 {
+        3u64
+    } else if (b & 0xF8u8) == 0xF0u8 {
+        4u64
+    } else {
+        1u64
+    }
+    if pos + want <= s.len() { want } else { s.len() - pos }
+}
+
+/// Counts UTF-16 code units (matching JavaScript `String.length`): 4-byte UTF-8 -> 2, others -> 1.
+pub fn ch_utf16_len(s: str) -> u64 {
+    let pos: u64 = 0u64
+    let units: u64 = 0u64
+    let n = s.len()
+    while pos < n {
+        let clen = ch_utf8_char_len(s, pos)
+        if clen == 0u64 {
+            break
+        }
+        units += if clen == 4u64 { 2u64 } else { 1u64 }
+        pos += clen
+    }
+    units
+}
+
+priv fn ch_normalize_newlines(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0u64
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == '\r' {
+            out.push_byte('\n')
+            if i + 1u64 < n && text.byte(i + 1u64) == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ch_split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let n = text.len()
+    for i in 0..n {
+        if text.byte(i) == '\n' {
+            lines.push(host_str_slice(text, start, i))
+            start = i + 1u64
+        }
+    }
+    lines.push(host_str_slice(text, start, n))
+    lines
+}
+
+priv fn ch_join_lines(lines: Vec<str>) -> str {
+    if lines.is_empty() {
+        return ""
+    }
+    let cap: u64 = lines.len()
+    for i in 0..lines.len() {
+        cap += lines[i].len()
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..lines.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        out.push_str(lines[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn ch_str_find_sub(haystack: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() {
+        return if from <= haystack.len() { .Some(from) } else { .None }
+    }
+    if needle.len() > haystack.len() || from > haystack.len() - needle.len() {
+        return .None
+    }
+    let last = haystack.len() - needle.len()
+    let i = from
+    while i <= last {
+        let ok = for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ch_escape_html(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16u64)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ch_is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn ch_is_valid_lang_tag(lang: str) -> bool {
+    if lang.is_empty() {
+        return false
+    }
+    for i in 0..lang.len() {
+        let b = lang.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '+'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Fenced Code Block Detection (`markdown.ts`)
+// ============================================================================
+
+@derive(Eq)
+pub struct ChannelFence {
+    pub open: str
+    pub close: str
+    pub lang: str
+}
+
+/// Returns `Some(ChannelFence)` when `line` opens a fenced code block (```` ``` ```` or `~~~`).
+pub fn ch_opening_fence(line: str) -> Option<ChannelFence> {
+    let trimmed = line.trim()
+    if trimmed.len() < 3u64 {
+        return .None
+    }
+    let ch = trimmed.byte(0u64)
+    if ch != '`' && ch != '~' {
+        return .None
+    }
+    let flen: u64 = 0u64
+    while flen < trimmed.len() && trimmed.byte(flen) == ch {
+        flen += 1u64
+    }
+    if flen < 3u64 {
+        return .None
+    }
+    let info = host_str_slice(trimmed, flen, trimmed.len())
+    if ch == '`' && host_str_contains_byte(info, '`') {
+        return .None
+    }
+    let info_trim = info.trim()
+    let lang_end: u64 = 0u64
+    while lang_end < info_trim.len() && !ch_is_ws_byte(info_trim.byte(lang_end)) {
+        lang_end += 1u64
+    }
+    let lang = host_str_slice(info_trim, 0u64, lang_end)
+    let close_b = std.bytes.Bytes.with_capacity(flen)
+    for _ in 0..flen {
+        close_b.push_byte(ch)
+    }
+    .Some(ChannelFence {
+        open: trimmed,
+        close: close_b.into_str_lossy(),
+        lang,
+    })
+}
+
+/// Whether `line` closes `fence` (only the fence character, at least as long).
+pub fn ch_closes_fence(line: str, fence: ChannelFence) -> bool {
+    let trimmed = line.trim()
+    if trimmed.len() < fence.close.len() || fence.close.is_empty() {
+        return false
+    }
+    let ch = fence.close.byte(0u64)
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) != ch {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Platform Markdown Renderers (`render.ts`)
+// ============================================================================
+
+priv fn ch_telegram_code_block(lang: str, lines: Vec<str>) -> str {
+    let body = ch_escape_html(ch_join_lines(lines))
+    if lang.is_empty() {
+        return "<pre>$body</pre>"
+    }
+    "<pre><code class=\"language-$lang\">$body</code></pre>"
+}
+
+/// Matches `[label](https?://url)` starting at `at` inside `text`.
+/// Returns `Some((label, url, next_pos))`.
+priv fn ch_match_md_link(text: str, at: u64) -> Option<(str, str, u64)> {
+    let n = text.len()
+    if at >= n || text.byte(at) != '[' {
+        return .None
+    }
+    let label_start = at + 1u64
+    let close_br: Option<u64> = .None
+    let i = label_start
+    while i < n {
+        let b = text.byte(i)
+        if b == '\n' {
+            return .None
+        }
+        if b == ']' {
+            close_br = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(br) = close_br else { return .None }
+    if br == label_start || br + 2u64 >= n || text.byte(br + 1u64) != '(' {
+        return .None
+    }
+    let url_start = br + 2u64
+    let tail = host_str_slice(text, url_start, n)
+    if !host_starts_with(tail, "https://") && !host_starts_with(tail, "http://") {
+        return .None
+    }
+    let close_par: Option<u64> = .None
+    let j = url_start
+    while j < n {
+        let b = text.byte(j)
+        if ch_is_ws_byte(b) {
+            return .None
+        }
+        if b == ')' {
+            close_par = .Some(j)
+            break
+        }
+        j += 1u64
+    }
+    let .Some(cp) = close_par else { return .None }
+    if cp == url_start {
+        return .None
+    }
+    let label = host_str_slice(text, label_start, br)
+    let url = host_str_slice(text, url_start, cp)
+    .Some((label, url, cp + 1u64))
+}
+
+priv fn ch_telegram_inline(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 32u64)
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        if at + 1u64 < n && text.byte(at) == '*' && text.byte(at + 1u64) == '*' {
+            if ch_str_find_sub(text, "**", at + 2u64) is .Some(end) {
+                out.push_str("<b>")
+                out.push_str(ch_telegram_inline(host_str_slice(text, at + 2u64, end)))
+                out.push_str("</b>")
+                at = end + 2u64
+                continue
+            }
+        }
+        if text.byte(at) == '`' {
+            if host_str_find_byte(text, '`', at + 1u64) is .Some(end) {
+                out.push_str("<code>")
+                out.push_str(ch_escape_html(host_str_slice(text, at + 1u64, end)))
+                out.push_str("</code>")
+                at = end + 1u64
+                continue
+            }
+        }
+        if text.byte(at) == '[' {
+            if ch_match_md_link(text, at) is .Some((label, url, next_pos)) {
+                out.push_str("<a href=\"")
+                out.push_str(ch_escape_html(url))
+                out.push_str("\">")
+                out.push_str(ch_telegram_inline(label))
+                out.push_str("</a>")
+                at = next_pos
+                continue
+            }
+        }
+        if text.byte(at) == '*' && (at + 1u64 >= n || text.byte(at + 1u64) != '*') {
+            if host_str_find_byte(text, '*', at + 1u64) is .Some(end) {
+                if end > at + 1u64 && (end + 1u64 >= n || text.byte(end + 1u64) != '*') {
+                    out.push_str("<i>")
+                    out.push_str(ch_telegram_inline(host_str_slice(text, at + 1u64, end)))
+                    out.push_str("</i>")
+                    at = end + 1u64
+                    continue
+                }
+            }
+        }
+        let clen = ch_utf8_char_len(text, at)
+        if clen == 0u64 {
+            break
+        }
+        if clen == 1u64 {
+            let b = text.byte(at)
+            if b == '&' { out.push_str("&amp;") }
+            else if b == '<' { out.push_str("&lt;") }
+            else if b == '>' { out.push_str("&gt;") }
+            else { out.push_byte(b) }
+        } else {
+            out.push_str(host_str_slice(text, at, at + clen))
+        }
+        at += clen
+    }
+    out.into_str_lossy()
+}
+
+/// Checks for ATX heading `^#{1,6}\s+(.*)$`, returning heading body if matched.
+priv fn ch_strip_heading_prefix(line: str) -> Option<str> {
+    let hashes: u64 = 0u64
+    while hashes < line.len() && hashes < 6u64 && line.byte(hashes) == '#' {
+        hashes += 1u64
+    }
+    if hashes == 0u64 || hashes >= line.len() {
+        return .None
+    }
+    if line.byte(hashes) != ' ' && line.byte(hashes) != '\t' {
+        return .None
+    }
+    let body_start = hashes
+    while body_start < line.len() && (line.byte(body_start) == ' ' || line.byte(body_start) == '\t') {
+        body_start += 1u64
+    }
+    .Some(host_str_slice(line, body_start, line.len()))
+}
+
+/// Telegram `parse_mode: "HTML"` renderer (`render.ts::telegramHtml`).
+pub fn ch_render_telegram_html(markdown: str) -> str {
+    let norm = ch_normalize_newlines(markdown)
+    let lines = ch_split_lines(norm)
+    let out: Vec<str> = []
+    let open_fence: Option<ChannelFence> = .None
+    let lang = ""
+    let code: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if open_fence is .Some(f) {
+            if ch_closes_fence(line, f) {
+                out.push(ch_telegram_code_block(lang, code))
+                open_fence = .None
+                lang = ""
+                code = []
+            } else {
+                code.push(line.clone())
+            }
+            continue
+        }
+        if ch_opening_fence(line) is .Some(f) {
+            if line.trim() == f.open {
+                lang = if ch_is_valid_lang_tag(f.lang) { f.lang.clone() } else { "" }
+                open_fence = .Some(f)
+                continue
+            }
+        }
+        if ch_strip_heading_prefix(line) is .Some(heading_body) {
+            out.push("<b>${ch_telegram_inline(heading_body)}</b>")
+        } else {
+            out.push(ch_telegram_inline(line))
+        }
+    }
+    if open_fence is .Some(_) {
+        out.push(ch_telegram_code_block(lang, code))
+    }
+    let joined = ch_join_lines(out)
+    let end = joined.len()
+    while end > 0u64 && joined.byte(end - 1u64) == '\n' {
+        end -= 1u64
+    }
+    host_str_slice(joined, 0u64, end)
+}
+
+/// Discord renders ordinary markdown in `content`.
+pub fn ch_render_discord_markdown(markdown: str) -> str {
+    ch_normalize_newlines(markdown)
+}
+
+/// DingTalk markdown message text.
+pub fn ch_render_dingtalk_markdown(markdown: str) -> str {
+    ch_normalize_newlines(markdown)
+}
+
+/// Short title required by DingTalk markdown messages (max 40 UTF-16 code units + `…`).
+pub fn ch_dingtalk_title(markdown: str) -> str {
+    let norm = ch_normalize_newlines(markdown)
+    let lines = ch_split_lines(norm)
+    let first_line = ""
+    for i in 0..lines.len() {
+        if !lines[i].trim().is_empty() {
+            first_line = lines[i]
+            break
+        }
+    }
+    let stripped = match ch_strip_heading_prefix(first_line) {
+        .Some(b) => b,
+        .None => first_line,
+    }
+    let cleaned = std.bytes.Bytes.with_capacity(stripped.len())
+    for i in 0..stripped.len() {
+        let b = stripped.byte(i)
+        if b != '*' && b != '_' && b != '`' {
+            cleaned.push_byte(b)
+        }
+    }
+    let plain = cleaned.into_str_lossy().trim()
+    let title = if plain.is_empty() { "回复" } else { plain }
+    if ch_utf16_len(title) <= 40u64 {
+        return title
+    }
+    // Truncate at code-point boundary <= 40 UTF-16 units.
+    let pos: u64 = 0u64
+    let units: u64 = 0u64
+    while pos < title.len() {
+        let clen = ch_utf8_char_len(title, pos)
+        if clen == 0u64 { break }
+        let u: u64 = if clen == 4u64 { 2u64 } else { 1u64 }
+        if units + u > 40u64 { break }
+        units += u
+        pos += clen
+    }
+    "${host_str_slice(title, 0u64, pos)}…"
+}
+
+priv fn ch_slack_stash(mut saved: Vec<str>, val: str) -> str {
+    let idx = saved.len()
+    saved.push(val.clone())
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_byte(0u8)
+    out.push_str("$idx")
+    out.push_byte(0u8)
+    out.into_str_lossy()
+}
+
+priv fn ch_slack_replace_pair(
+    text: str,
+    open_delim: str,
+    close_delim: str,
+    forbid_byte: u8,
+    wrap_open: str,
+    wrap_close: str,
+    mut saved: Vec<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 32u64)
+    let i: u64 = 0u64
+    let n = text.len()
+    let olen = open_delim.len()
+    let clen = close_delim.len()
+    while i < n {
+        let starts = if i + olen <= n {
+            for k in 0..olen {
+                if text.byte(i + k) != open_delim.byte(k) { break false }
+            } else { true }
+        } else { false }
+        if starts {
+            let j = i + olen
+            let found: Option<u64> = .None
+            while j + clen <= n {
+                if text.byte(j) == '\n' { break }
+                let ends = for k in 0..clen {
+                    if text.byte(j + k) != close_delim.byte(k) { break false }
+                } else { true }
+                if ends {
+                    if j > i + olen {
+                        found = .Some(j)
+                    }
+                    break
+                }
+                if text.byte(j) == forbid_byte { break }
+                j += 1u64
+            }
+            if found is .Some(end_pos) {
+                let inner = host_str_slice(text, i + olen, end_pos)
+                let tok = ch_slack_stash(mut saved, "$wrap_open$inner$wrap_close")
+                out.push_str(tok)
+                i = end_pos + clen
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Slack mrkdwn renderer (`render.ts::slackMrkdwn`).
+pub fn ch_render_slack_mrkdwn(markdown: str) -> str {
+    let saved: Vec<str> = []
+    let text = ch_normalize_newlines(markdown)
+
+    // 1. Stash fenced code blocks: /```[^\n]*\n[\s\S]*?```/
+    {
+        let out = std.bytes.Bytes.with_capacity(text.len())
+        let i: u64 = 0u64
+        let n = text.len()
+        while i < n {
+            if i + 2u64 < n && text.byte(i) == '`' && text.byte(i + 1u64) == '`' && text.byte(i + 2u64) == '`' {
+                if host_str_find_byte(text, '\n', i + 3u64) is .Some(nl) {
+                    if ch_str_find_sub(text, "```", nl + 1u64) is .Some(close_pos) {
+                        let block = host_str_slice(text, i, close_pos + 3u64)
+                        out.push_str(ch_slack_stash(mut saved, block))
+                        i = close_pos + 3u64
+                        continue
+                    }
+                }
+            }
+            out.push_byte(text.byte(i))
+            i += 1u64
+        }
+        text = out.into_str_lossy()
+    }
+
+    // 2. Stash inline code: /`[^`\n]+`/
+    {
+        let out = std.bytes.Bytes.with_capacity(text.len())
+        let i: u64 = 0u64
+        let n = text.len()
+        while i < n {
+            if text.byte(i) == '`' {
+                let j = i + 1u64
+                let end_opt: Option<u64> = .None
+                while j < n {
+                    let b = text.byte(j)
+                    if b == '\n' { break }
+                    if b == '`' {
+                        if j > i + 1u64 { end_opt = .Some(j) }
+                        break
+                    }
+                    j += 1u64
+                }
+                if end_opt is .Some(end_pos) {
+                    let code = host_str_slice(text, i, end_pos + 1u64)
+                    out.push_str(ch_slack_stash(mut saved, code))
+                    i = end_pos + 1u64
+                    continue
+                }
+            }
+            out.push_byte(text.byte(i))
+            i += 1u64
+        }
+        text = out.into_str_lossy()
+    }
+
+    // 3. Stash links: [label](https?://url) -> <url|label>
+    {
+        let out = std.bytes.Bytes.with_capacity(text.len())
+        let i: u64 = 0u64
+        let n = text.len()
+        while i < n {
+            if text.byte(i) == '[' {
+                if ch_match_md_link(text, i) is .Some((label, url, next_pos)) {
+                    out.push_str(ch_slack_stash(mut saved, "<$url|$label>"))
+                    i = next_pos
+                    continue
+                }
+            }
+            out.push_byte(text.byte(i))
+            i += 1u64
+        }
+        text = out.into_str_lossy()
+    }
+
+    // 4. Escape &, <, >
+    text = ch_escape_html(text)
+
+    // 5. Headings: ^#{1,6}\s+(.+)$ -> *title* (stripping **)
+    {
+        let lines = ch_split_lines(text)
+        let next_lines: Vec<str> = Vec.with_capacity(lines.len())
+        for i in 0..lines.len() {
+            if ch_strip_heading_prefix(lines[i]) is .Some(hbody) {
+                if !hbody.is_empty() {
+                    let cleaned = ch_replace_all(hbody, "**", "").trim()
+                    next_lines.push(ch_slack_stash(mut saved, "*$cleaned*"))
+                } else {
+                    next_lines.push(lines[i].clone())
+                }
+            } else {
+                next_lines.push(lines[i].clone())
+            }
+        }
+        text = ch_join_lines(next_lines)
+    }
+
+    // 6. **bold** -> *bold*, *italic* -> _italic_, ~~strike~~ -> ~strike~
+    text = ch_slack_replace_pair(text, "**", "**", '*', "*", "*", mut saved)
+    text = ch_slack_replace_pair(text, "*", "*", '*', "_", "_", mut saved)
+    text = ch_slack_replace_pair(text, "~~", "~~", '~', "~", "~", mut saved)
+
+    // 7. Restore stashed tokens in reverse order.
+    let idx = saved.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let tok_b = std.bytes.Bytes.with_capacity(16u64)
+        tok_b.push_byte(0u8)
+        tok_b.push_str("$idx")
+        tok_b.push_byte(0u8)
+        text = ch_replace_all(text, tok_b.into_str_lossy(), saved[idx])
+    }
+    text
+}
+
+pub fn ch_render_platform(platform: str, markdown: str) -> str {
+    if platform == "telegram" {
+        return ch_render_telegram_html(markdown)
+    }
+    if platform == "slack" {
+        return ch_render_slack_mrkdwn(markdown)
+    }
+    if platform == "discord" {
+        return ch_render_discord_markdown(markdown)
+    }
+    ch_render_dingtalk_markdown(markdown)
+}
+
+// ============================================================================
+// Fence-Preserving Markdown Splitter (`split.ts`)
+// ============================================================================
+
+priv fn ch_split_preview(rows: Vec<str>, open: Option<ChannelFence>) -> str {
+    let body = ch_join_lines(rows)
+    match open {
+        .None => body,
+        .Some(f) => if body.is_empty() { f.close.clone() } else { "$body\n${f.close}" },
+    }
+}
+
+priv fn ch_split_fits(markdown: str, limit: u64, platform: str) -> bool {
+    ch_utf16_len(ch_render_platform(platform, markdown)) <= limit
+}
+
+priv fn ch_split_emit(mut pieces: Vec<str>, rows: Vec<str>, open: Option<ChannelFence>) {
+    if rows.is_empty() {
+        return
+    }
+    if open is .Some(f) {
+        if rows.len() == 1u64 && rows[0] == f.open {
+            return
+        }
+    }
+    let body = ch_split_preview(rows, open)
+    if body.trim().is_empty() {
+        return
+    }
+    pieces.push(body)
+}
+
+priv fn ch_codepoint_boundaries(line: str) -> Vec<u64> {
+    let cuts: Vec<u64> = [0u64]
+    let at: u64 = 0u64
+    while at < line.len() {
+        let clen = ch_utf8_char_len(line, at)
+        if clen == 0u64 { break }
+        at += clen
+        cuts.push(at)
+    }
+    cuts
+}
+
+priv fn ch_longest_fitting_prefix(
+    base: Vec<str>,
+    line: str,
+    carried: Option<ChannelFence>,
+    limit: u64,
+    platform: str,
+) -> u64 {
+    let cuts = ch_codepoint_boundaries(line)
+    let best: u64 = 0u64
+    let lo: u64 = 1u64
+    let hi: u64 = if cuts.len() > 0u64 { cuts.len() - 1u64 } else { 0u64 }
+    while lo <= hi {
+        let mid = (lo + hi) / 2u64
+        let at = cuts[mid]
+        let cand: Vec<str> = Vec.with_capacity(base.len() + 1u64)
+        for i in 0..base.len() { cand.push(base[i].clone()) }
+        cand.push(host_str_slice(line, 0u64, at))
+        if ch_split_fits(ch_split_preview(cand, carried), limit, platform) {
+            best = at
+            lo = mid + 1u64
+        } else {
+            if mid == 0u64 { break }
+            hi = mid - 1u64
+        }
+    }
+    best
+}
+
+/// Splits markdown into rendered-limit-safe pieces without breaking fenced code blocks
+/// or splitting UTF-8/UTF-16 code points (`split.ts::splitMarkdown`).
+pub fn ch_split_markdown(source: str, limit: u64, platform: str) -> Vec<str> {
+    let text = ch_normalize_newlines(source)
+    if text.trim().is_empty() {
+        return []
+    }
+    if ch_split_fits(text, limit, platform) {
+        return [text]
+    }
+    let lines = ch_split_lines(text)
+    let pieces: Vec<str> = []
+    let buf: Vec<str> = []
+    let fence: Option<ChannelFence> = .None
+    let index: u64 = 0u64
+
+    while index < lines.len() {
+        let line = lines[index]
+        let next_fence: Option<ChannelFence> = match fence {
+            .Some(f) => if ch_closes_fence(line, f) { .None } else { .Some(f.clone()) },
+            .None => ch_opening_fence(line),
+        }
+        let candidate: Vec<str> = Vec.with_capacity(buf.len() + 1u64)
+        for i in 0..buf.len() { candidate.push(buf[i].clone()) }
+        candidate.push(line.clone())
+        if ch_split_fits(ch_split_preview(candidate, next_fence), limit, platform) {
+            buf = candidate
+            fence = next_fence
+            index += 1u64
+            continue
+        }
+        let only_reopen = match fence {
+            .Some(f) => buf.len() == 1u64 && buf[0] == f.open,
+            .None => false,
+        }
+        if !buf.is_empty() && !only_reopen {
+            let carried = fence.clone()
+            ch_split_emit(mut pieces, buf, carried)
+            buf = match carried {
+                .Some(f) => [f.open.clone()],
+                .None => [],
+            }
+            fence = carried
+            continue
+        }
+        let carried = fence.clone()
+        let take = ch_longest_fitting_prefix(buf, line, carried, limit, platform)
+        let cut = if take > 0u64 { take } else { ch_utf8_char_len(line, 0u64) }
+        let chunk_rows: Vec<str> = Vec.with_capacity(buf.len() + 1u64)
+        for i in 0..buf.len() { chunk_rows.push(buf[i].clone()) }
+        chunk_rows.push(host_str_slice(line, 0u64, cut))
+        ch_split_emit(mut pieces, chunk_rows, carried)
+        let rest = host_str_slice(line, cut, line.len())
+        buf = match carried {
+            .Some(f) => [f.open.clone()],
+            .None => [],
+        }
+        fence = carried
+        if rest.is_empty() {
+            index += 1u64
+        } else {
+            lines[index] = rest
+        }
+    }
+    ch_split_emit(mut pieces, buf, fence)
+    pieces
+}
+
+// ============================================================================
+// Channel Mark & Inbound Formatting (`mark.ts`)
+// ============================================================================
+
+@derive(Eq)
+pub struct ChannelMark {
+    pub channel_id: str
+    pub platform: str
+    pub sender_id: str
+    pub sender_name: str
+    pub reply_to: str
+    pub message_id: Option<str>
+}
+
+pub fn ch_parse_channel_mark(data_json: str) -> Option<ChannelMark> {
+    let b = host_str_bytes(if data_json.is_empty() { "{}" } else { data_json })
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return .None }
+    let .Some(ch_cur) = acp_json_opt_field(doc, "channel") else { return .None }
+    if acp_json_kind_or_null(ch_cur) != .Object {
+        return .None
+    }
+    let .Some(channel_id) = acp_json_opt_str(ch_cur, "channelId") else { return .None }
+    let .Some(platform) = acp_json_opt_str(ch_cur, "platform") else { return .None }
+    let .Some(sender_id) = acp_json_opt_str(ch_cur, "senderId") else { return .None }
+    let sender_name = acp_json_opt_str(ch_cur, "senderName") ?? sender_id.clone()
+    let .Some(reply_to) = acp_json_opt_str(ch_cur, "replyTo") else { return .None }
+    let msg_id_opt: Option<str> = match acp_json_opt_str(ch_cur, "messageId") {
+        .Some(m) if !m.is_empty() => .Some(m),
+        _ => .None,
+    }
+    .Some(ChannelMark {
+        channel_id,
+        platform,
+        sender_id,
+        sender_name,
+        reply_to,
+        message_id: msg_id_opt,
+    })
+}
+
+pub fn ch_encode_channel_mark(mark: ChannelMark) -> str {
+    let w = std.json.Writer.with_capacity(224u64)
+    w.begin_object()
+    w.field_str("channelId", mark.channel_id)
+    w.field_str("platform", mark.platform)
+    w.field_str("senderId", mark.sender_id)
+    w.field_str("senderName", mark.sender_name)
+    w.field_str("replyTo", mark.reply_to)
+    if mark.message_id is .Some(mid) {
+        if !mid.is_empty() {
+            w.field_str("messageId", mid)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn ch_format_inbound_text(mark: ChannelMark, text: str) -> str {
+    let header = "[${mark.platform}] ${mark.sender_name} (${mark.sender_id})"
+    if text.trim().is_empty() {
+        return header
+    }
+    let lines = ch_split_lines(text)
+    let out = std.bytes.Bytes.with_capacity(header.len() + text.len() + lines.len() * 3u64 + 8u64)
+    out.push_str(header)
+    for i in 0..lines.len() {
+        out.push_str("\n> ")
+        out.push_str(lines[i])
+    }
+    out.into_str_lossy()
+}
+
+pub fn ch_strip_channel_mark(text: str) -> str {
+    let .Some(nl) = host_str_find_byte(text, '\n', 0u64) else {
+        return ""
+    }
+    let rest = host_str_slice(text, nl + 1u64, text.len())
+    let lines = ch_split_lines(rest)
+    let out: Vec<str> = Vec.with_capacity(lines.len())
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if host_starts_with(l, "> ") {
+            out.push(host_str_slice(l, 2u64, l.len()))
+        } else if host_starts_with(l, ">") {
+            out.push(host_str_slice(l, 1u64, l.len()))
+        } else {
+            out.push(l.clone())
+        }
+    }
+    ch_join_lines(out)
+}
+
+// ============================================================================
+// Inbound Payload Types & Platform Parsers (`parse.ts`)
+// ============================================================================
+
+@derive(Eq)
+pub struct ChannelInboundFile {
+    pub kind: str
+    pub name: str
+    pub ref_id: str
+    pub content_type: Option<str>
+    pub size: Option<i64>
+}
+
+@derive(Eq)
+pub struct ChannelInbound {
+    pub id: str
+    pub cursor: str
+    pub sender_id: str
+    pub sender_name: str
+    pub text: str
+    pub reply_to: str
+    pub quote_id: Option<str>
+    pub files: Vec<ChannelInboundFile>
+}
+
+/// Fallback note inserted into conversation when a picture/file could not be fetched.
+pub fn ch_file_note(file: ChannelInboundFile) -> str {
+    let trimmed = file.name.trim()
+    let fallback = if file.kind == "image" { "图片" } else { "文件" }
+    let display = if trimmed.is_empty() { fallback } else { trimmed }
+    if file.kind == "image" {
+        "发来了一张图：$display"
+    } else {
+        "发来了一个文件：$display"
+    }
+}
+
+priv fn ch_json_opt_str_or_i64(obj: std.json.Cursor, key: str) -> Option<str> {
+    let .Some(f) = acp_json_opt_field(obj, key) else { return .None }
+    let k = acp_json_kind_or_null(f)
+    if k == .Str {
+        return match try f.as_str() { .Ok(s) => .Some(s), .Err(_) => .None }
+    }
+    if k == .Number {
+        return match try f.as_i64() { .Ok(n) => .Some("$n"), .Err(_) => .None }
+    }
+    .None
+}
+
+priv fn ch_telegram_extract_files(msg: std.json.Cursor) -> Vec<ChannelInboundFile> {
+    let files: Vec<ChannelInboundFile> = []
+    if acp_json_opt_field(msg, "photo") is .Some(p_cur) {
+        if acp_json_kind_or_null(p_cur) == .Array {
+            let iter = p_cur
+            let last_id: Option<str> = .None
+            let last_sz: Option<i64> = .None
+            loop {
+                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                if acp_json_kind_or_null(el) == .Object {
+                    last_id = acp_json_opt_str(el, "file_id")
+                    last_sz = acp_json_opt_i64(el, "file_size")
+                }
+            }
+            if last_id is .Some(fid) {
+                files.push(ChannelInboundFile {
+                    kind: "image",
+                    name: "photo.jpg",
+                    ref_id: fid,
+                    content_type: .Some("image/jpeg"),
+                    size: last_sz,
+                })
+            }
+        }
+    }
+    if acp_json_opt_field(msg, "document") is .Some(d_cur) {
+        if acp_json_kind_or_null(d_cur) == .Object {
+            if acp_json_opt_str(d_cur, "file_id") is .Some(fid) {
+                let raw_name = acp_json_opt_str(d_cur, "file_name") ?? ""
+                let name = if raw_name.is_empty() { "file" } else { raw_name }
+                let mime = acp_json_opt_str(d_cur, "mime_type")
+                let is_img = match mime {
+                    .Some(m) => domain_attachments_is_picture_type(m),
+                    .None => false,
+                }
+                files.push(ChannelInboundFile {
+                    kind: if is_img { "image" } else { "file" },
+                    name,
+                    ref_id: fid,
+                    content_type: mime,
+                    size: acp_json_opt_i64(d_cur, "file_size"),
+                })
+            }
+        }
+    }
+    files
+}
+
+/// Parses Telegram `getUpdates` JSON into private inbound messages and next cursor.
+pub fn ch_parse_telegram_inbound(body_json: str) -> Option<(Vec<ChannelInbound>, str)> {
+    let b = host_str_bytes(body_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return .None }
+    let .Some(res_cur) = acp_json_opt_field(doc, "result") else { return .None }
+    if acp_json_kind_or_null(res_cur) != .Array {
+        return .None
+    }
+    let iter = res_cur
+    let messages: Vec<ChannelInbound> = []
+    let cursor = ""
+    loop {
+        let .Some(upd) = acp_json_next_elem(mut iter) else { break }
+        if acp_json_kind_or_null(upd) != .Object { continue }
+        let .Some(uid) = acp_json_opt_i64(upd, "update_id") else { continue }
+        let next_cur = "${uid + 1i64}"
+        cursor = next_cur.clone()
+        let .Some(msg) = acp_json_opt_field(upd, "message") else { continue }
+        if acp_json_kind_or_null(msg) != .Object { continue }
+        let .Some(chat) = acp_json_opt_field(msg, "chat") else { continue }
+        if acp_json_kind_or_null(chat) != .Object { continue }
+        if (acp_json_opt_str(chat, "type") ?? "") != "private" { continue }
+        let text = match acp_json_opt_str(msg, "text") {
+            .Some(t) => t,
+            .None => acp_json_opt_str(msg, "caption") ?? "",
+        }
+        let files = ch_telegram_extract_files(msg)
+        if text.trim().is_empty() && files.is_empty() { continue }
+        let .Some(from) = acp_json_opt_field(msg, "from") else { continue }
+        if acp_json_kind_or_null(from) != .Object { continue }
+        let .Some(from_id) = acp_json_opt_i64(from, "id") else { continue }
+        let .Some(chat_id) = acp_json_opt_i64(chat, "id") else { continue }
+        let sender_id = "$from_id"
+        let fname = acp_json_opt_str(from, "first_name") ?? ""
+        let uname = acp_json_opt_str(from, "username") ?? ""
+        let sender_name = if !fname.is_empty() {
+            fname
+        } else if !uname.is_empty() {
+            uname
+        } else {
+            sender_id.clone()
+        }
+        let quote_id: Option<str> = match acp_json_opt_i64(msg, "message_id") {
+            .Some(mid) => .Some("$mid"),
+            .None => .None,
+        }
+        messages.push(ChannelInbound {
+            id: "$uid",
+            cursor: next_cur,
+            sender_id,
+            sender_name,
+            text,
+            reply_to: "$chat_id",
+            quote_id,
+            files,
+        })
+    }
+    .Some((messages, cursor))
+}
+
+/// Parses a Discord Gateway `MESSAGE_CREATE` dispatch frame into a direct inbound message.
+pub fn ch_parse_discord_inbound(frame_json: str) -> Option<ChannelInbound> {
+    let b = host_str_bytes(frame_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return .None }
+    if (acp_json_opt_str(doc, "t") ?? "") != "MESSAGE_CREATE" {
+        return .None
+    }
+    let .Some(msg) = acp_json_opt_field(doc, "d") else { return .None }
+    if acp_json_kind_or_null(msg) != .Object { return .None }
+    if acp_json_opt_field(msg, "guild_id") is .Some(g) {
+        if acp_json_kind_or_null(g) != .Null { return .None }
+    }
+    let .Some(author) = acp_json_opt_field(msg, "author") else { return .None }
+    if acp_json_kind_or_null(author) != .Object { return .None }
+    if (acp_json_opt_bool(author, "bot") ?? false) { return .None }
+    let .Some(mid) = acp_json_opt_str(msg, "id") else { return .None }
+    let .Some(ch_id) = acp_json_opt_str(msg, "channel_id") else { return .None }
+    let .Some(aid) = acp_json_opt_str(author, "id") else { return .None }
+    let text = acp_json_opt_str(msg, "content") ?? ""
+    let files: Vec<ChannelInboundFile> = []
+    if acp_json_opt_field(msg, "attachments") is .Some(att_cur) {
+        if acp_json_kind_or_null(att_cur) == .Array {
+            let iter = att_cur
+            loop {
+                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                if acp_json_kind_or_null(el) != .Object { continue }
+                let url = acp_json_opt_str(el, "url") ?? ""
+                if url.is_empty() { continue }
+                let raw_name = acp_json_opt_str(el, "filename") ?? ""
+                let name = if raw_name.is_empty() { "file" } else { raw_name }
+                let ct = acp_json_opt_str(el, "content_type")
+                let is_img = (match ct { .Some(m) => domain_attachments_is_picture_type(m), .None => false })
+                    || ch_is_picture_filename(name)
+                files.push(ChannelInboundFile {
+                    kind: if is_img { "image" } else { "file" },
+                    name,
+                    ref_id: url,
+                    content_type: ct,
+                    size: acp_json_opt_i64(el, "size"),
+                })
+            }
+        }
+    }
+    if text.trim().is_empty() && files.is_empty() {
+        return .None
+    }
+    let uname = acp_json_opt_str(author, "username") ?? aid.clone()
+    .Some(ChannelInbound {
+        id: mid.clone(),
+        cursor: mid.clone(),
+        sender_id: aid,
+        sender_name: uname,
+        text,
+        reply_to: ch_id,
+        quote_id: .Some(mid),
+        files,
+    })
+}
+
+priv fn ch_ding_ref(code: str, robot: str) -> str {
+    if robot.is_empty() { code.clone() } else { "$code\n$robot" }
+}
+
+/// Parses a DingTalk Stream frame, returning `(maybe_inbound, ack_json)` whenever `headers.messageId` exists.
+pub fn ch_parse_dingtalk_inbound(frame_json: str) -> Option<(Option<ChannelInbound>, str)> {
+    let b = host_str_bytes(frame_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return .None }
+    let .Some(hdrs) = acp_json_opt_field(doc, "headers") else { return .None }
+    if acp_json_kind_or_null(hdrs) != .Object { return .None }
+    let .Some(msg_id) = acp_json_opt_str(hdrs, "messageId") else { return .None }
+
+    let aw = std.json.Writer.with_capacity(160u64)
+    aw.begin_object()
+    aw.field_i64("code", 200i64)
+    aw.key("headers")
+    aw.begin_object()
+    aw.field_str("contentType", "application/json")
+    aw.field_str("messageId", msg_id)
+    aw.end_object()
+    aw.field_str("message", "OK")
+    aw.field_str("data", "{}")
+    aw.end_object()
+    let ack = aw.finish()
+
+    if (acp_json_opt_str(doc, "type") ?? "") != "CALLBACK" {
+        return .Some((.None, ack))
+    }
+    if (acp_json_opt_str(hdrs, "topic") ?? "") != "/v1.0/im/bot/messages/get" {
+        return .Some((.None, ack))
+    }
+    let data_str = acp_json_opt_str(doc, "data") ?? ""
+    if data_str.is_empty() {
+        return .Some((.None, ack))
+    }
+    let db = host_str_bytes(data_str)
+    let dcur = std.json.Cursor.new(db.view_of())
+    let .Ok(data) = host_json_parse_object(mut dcur) else { return .Some((.None, ack)) }
+
+    let conv_type = ch_json_opt_str_or_i64(data, "conversationType") ?? ""
+    if conv_type != "1" {
+        return .Some((.None, ack))
+    }
+    let mtype_opt = acp_json_opt_str(data, "msgtype")
+    let mtype = mtype_opt ?? "text"
+    if mtype != "text" && mtype != "picture" && mtype != "file" && mtype != "richText" {
+        return .Some((.None, ack))
+    }
+    let robot = acp_json_opt_str(data, "robotCode") ?? ""
+    let files: Vec<ChannelInboundFile> = []
+    let texts = std.bytes.Bytes.with_capacity(128u64)
+
+    if mtype == "text" {
+        if acp_json_opt_field(data, "text") is .Some(tcur) {
+            if acp_json_kind_or_null(tcur) == .Object {
+                if acp_json_opt_str(tcur, "content") is .Some(tc) {
+                    texts.push_str(tc)
+                }
+            }
+        }
+    } else if mtype == "picture" {
+        let code = if acp_json_opt_field(data, "content") is .Some(cc) && acp_json_kind_or_null(cc) == .Object {
+            acp_json_opt_str(cc, "downloadCode") ?? (acp_json_opt_str(cc, "pictureDownloadCode") ?? "")
+        } else { "" }
+        files.push(ChannelInboundFile {
+            kind: "image",
+            name: "photo.jpg",
+            ref_id: if code.is_empty() { "" } else { ch_ding_ref(code, robot) },
+            content_type: .None,
+            size: .None,
+        })
+    } else if mtype == "file" {
+        let (code, fname) = if acp_json_opt_field(data, "content") is .Some(cc) && acp_json_kind_or_null(cc) == .Object {
+            let c = acp_json_opt_str(cc, "downloadCode") ?? ""
+            let n = acp_json_opt_str(cc, "fileName") ?? ""
+            (c, if n.is_empty() { "file" } else { n })
+        } else { ("", "file") }
+        files.push(ChannelInboundFile {
+            kind: "file",
+            name: fname,
+            ref_id: if code.is_empty() { "" } else { ch_ding_ref(code, robot) },
+            content_type: .None,
+            size: .None,
+        })
+    } else if mtype == "richText" {
+        if acp_json_opt_field(data, "content") is .Some(cc) && acp_json_kind_or_null(cc) == .Object {
+            if acp_json_opt_field(cc, "richText") is .Some(rc) && acp_json_kind_or_null(rc) == .Array {
+                let iter = rc
+                loop {
+                    let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                    if acp_json_kind_or_null(el) != .Object { continue }
+                    if acp_json_opt_str(el, "text") is .Some(t) {
+                        if !t.is_empty() { texts.push_str(t) }
+                    }
+                    let dc = acp_json_opt_str(el, "downloadCode")
+                    let pdc = acp_json_opt_str(el, "pictureDownloadCode")
+                    let is_pic = (acp_json_opt_str(el, "type") ?? "") == "picture" || dc.is_some() || pdc.is_some()
+                    if is_pic {
+                        let code = dc ?? (pdc ?? "")
+                        if !code.is_empty() {
+                            files.push(ChannelInboundFile {
+                                kind: "image",
+                                name: "photo.jpg",
+                                ref_id: ch_ding_ref(code, robot),
+                                content_type: .None,
+                                size: .None,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let text = texts.into_str_lossy().trim()
+    let staff_id = acp_json_opt_str(data, "senderStaffId") ?? ""
+    let raw_sender = acp_json_opt_str(data, "senderId") ?? ""
+    let sender_id = if !staff_id.is_empty() { staff_id } else { raw_sender }
+    let .Some(ding_msg_id) = acp_json_opt_str(data, "msgId") else { return .Some((.None, ack)) }
+    let .Some(webhook) = acp_json_opt_str(data, "sessionWebhook") else { return .Some((.None, ack)) }
+    if (text.is_empty() && files.is_empty()) || sender_id.is_empty() {
+        return .Some((.None, ack))
+    }
+    let nick = acp_json_opt_str(data, "senderNick") ?? ""
+    let sender_name = if nick.is_empty() { sender_id.clone() } else { nick }
+    .Some((
+        .Some(ChannelInbound {
+            id: ding_msg_id.clone(),
+            cursor: ding_msg_id,
+            sender_id,
+            sender_name,
+            text,
+            reply_to: webhook,
+            quote_id: .None,
+            files,
+        }),
+        ack,
+    ))
+}
+
+/// Parses a Slack Socket Mode envelope, returning `(maybe_inbound, ack_json, team_id_opt)`.
+pub fn ch_parse_slack_inbound(frame_json: str) -> Option<(Option<ChannelInbound>, str, Option<str>)> {
+    let b = host_str_bytes(frame_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return .None }
+    let .Some(env_id) = acp_json_opt_str(doc, "envelope_id") else { return .None }
+
+    let aw = std.json.Writer.with_capacity(64u64)
+    aw.begin_object()
+    aw.field_str("envelope_id", env_id)
+    aw.end_object()
+    let ack = aw.finish()
+
+    let .Some(payload) = acp_json_opt_field(doc, "payload") else { return .Some((.None, ack, .None)) }
+    if acp_json_kind_or_null(payload) != .Object { return .Some((.None, ack, .None)) }
+    let team_id = acp_json_opt_str(payload, "team_id")
+
+    if (acp_json_opt_str(doc, "type") ?? "") != "events_api" {
+        return .Some((.None, ack, team_id))
+    }
+    let .Some(ev) = acp_json_opt_field(payload, "event") else { return .Some((.None, ack, team_id)) }
+    if acp_json_kind_or_null(ev) != .Object { return .Some((.None, ack, team_id)) }
+    if (acp_json_opt_str(ev, "type") ?? "") != "message" {
+        return .Some((.None, ack, team_id))
+    }
+    if acp_json_opt_field(ev, "bot_id") is .Some(bid) {
+        if acp_json_kind_or_null(bid) != .Null { return .Some((.None, ack, team_id)) }
+    }
+    if acp_json_opt_field(ev, "subtype") is .Some(st_cur) {
+        if acp_json_kind_or_null(st_cur) != .Null {
+            let st = acp_json_opt_str(ev, "subtype") ?? ""
+            if st != "file_share" {
+                return .Some((.None, ack, team_id))
+            }
+        }
+    }
+    let ch_type_opt = acp_json_opt_str(ev, "channel_type")
+    let ch_str = acp_json_opt_str(ev, "channel") ?? ""
+    let direct = match ch_type_opt {
+        .Some(ct) => ct == "im",
+        .None => !ch_str.is_empty() && ch_str.byte(0u64) == 'D',
+    }
+    if !direct {
+        return .Some((.None, ack, team_id))
+    }
+    let text = acp_json_opt_str(ev, "text") ?? ""
+    let files: Vec<ChannelInboundFile> = []
+    if acp_json_opt_field(ev, "files") is .Some(fcur) {
+        if acp_json_kind_or_null(fcur) == .Array {
+            let iter = fcur
+            loop {
+                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                if acp_json_kind_or_null(el) != .Object { continue }
+                let up = acp_json_opt_str(el, "url_private") ?? ""
+                if up.is_empty() { continue }
+                let raw_name = acp_json_opt_str(el, "name") ?? ""
+                let name = if raw_name.is_empty() { "file" } else { raw_name }
+                let mime = acp_json_opt_str(el, "mimetype")
+                let ftype = acp_json_opt_str(el, "filetype") ?? ""
+                let is_img = (match mime { .Some(m) => domain_attachments_is_picture_type(m), .None => false })
+                    || ch_is_picture_extension(ftype)
+                files.push(ChannelInboundFile {
+                    kind: if is_img { "image" } else { "file" },
+                    name,
+                    ref_id: up,
+                    content_type: mime,
+                    size: acp_json_opt_i64(el, "size"),
+                })
+            }
+        }
+    }
+    let .Some(user) = acp_json_opt_str(ev, "user") else { return .Some((.None, ack, team_id)) }
+    let .Some(ts) = acp_json_opt_str(ev, "ts") else { return .Some((.None, ack, team_id)) }
+    if ch_str.is_empty() || (text.trim().is_empty() && files.is_empty()) {
+        return .Some((.None, ack, team_id))
+    }
+    .Some((
+        .Some(ChannelInbound {
+            id: ts.clone(),
+            cursor: ts.clone(),
+            sender_id: user.clone(),
+            sender_name: user,
+            text,
+            reply_to: ch_str,
+            quote_id: .Some(ts),
+            files,
+        }),
+        ack,
+        team_id,
+    ))
+}
