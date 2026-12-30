@@ -4,9 +4,9 @@ import {
   UnsupportedOptionError,
   type CredentialProblem,
   type FailureClass,
-} from "@yuki/runtimes";
+} from "@yuki/runtimes/contracts";
 
-export { UnsupportedOptionError } from "@yuki/runtimes";
+export { UnsupportedOptionError } from "@yuki/runtimes/contracts";
 
 export type ResumeCwdReason =
   | "other_cwd"

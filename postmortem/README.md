@@ -241,3 +241,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 190  | 2026-12-30 | [原生 ACP 任务未收到所属会话的 Yuki 工具](190-acp-task-tool-bridge.md)                                                                 | Wave 6 验收       |
 | 191  | 2026-12-30 | [自动选路让 Codex Leader 的首条回复无法启动](191-codex-leader-launch.md)                                                               | Wave 6 验收       |
 | 192  | 2026-12-30 | [Host 启动忽略后端选择，清理时可能删除调用方文件](192-standalone-host-entry.md)                                                        | Wave 7 复审       |
+| 193  | 2026-12-30 | [远端错误编解码意外加载旧运行时注册表](193-remote-error-registry-import.md)                                                            | Wave 7 复审       |
