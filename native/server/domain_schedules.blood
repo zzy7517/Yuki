@@ -103,7 +103,7 @@ pub fn domain_schedules_dispatch(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if target != "schedules" {
         return .None
     }
@@ -145,16 +145,16 @@ pub fn domain_schedules_dispatch(
     }
     let _ = rt.auth_required
     if action == "create" {
-        return .Some(dsched_handle_create(db, doc, now_ms))
+        return .Some(dsched_handle_create(db, rt, doc, now_ms))
     }
     if action == "update" {
-        return .Some(dsched_handle_update(db, doc, now_ms))
+        return .Some(dsched_handle_update(db, rt, doc, now_ms))
     }
     if action == "pause" {
         return .Some(dsched_handle_pause(db, mut rt, doc, now_ms))
     }
     if action == "resume" {
-        return .Some(dsched_handle_resume(db, doc, now_ms))
+        return .Some(dsched_handle_resume(db, rt, doc, now_ms))
     }
     if action == "delete" {
         return .Some(dsched_handle_delete(db, mut rt, doc, now_ms))
@@ -595,14 +595,15 @@ priv fn dsched_resolve_cwd(db: SqliteDb, project_id: str, directory_id: str) -> 
 }
 
 /// ADR-0013 fail-closed remote schedule guard using `execution_resolve_target` +
-/// `schedules_engine.blood::sched_verify_remote_mutation`.
+/// live SSH remote-daemon verification + `schedules_engine.blood::sched_verify_remote_mutation`.
 /// Supports UUID `machine.kind == 'primary'` local machines and fails closed (`queued_for_later: false`)
-/// whenever a remote machine is offline, identity-mismatched, or has `DispatchQueryResult.Unknown`.
+/// whenever a remote machine is offline, identity-mismatched, unreachable, or lacks verification capability.
 priv fn dsched_guard_remote(
     db: SqliteDb,
+    rt: HostRuntimeState,
     op: SchedGuardOp,
     target: DschedGuardTarget,
-) -> Option<HostApiCallResult> needs { SqliteFfi } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let primary_id = match try dsched_primary_machine_id(db) {
         .Ok(id) => id,
         .Err(err) => return .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
@@ -610,7 +611,7 @@ priv fn dsched_guard_remote(
     if sched_is_primary_machine(target.machine_id, primary_id) {
         return .None
     }
-    let exec_target = match try execution_resolve_target(db, target.machine_id, .None, 1i64) {
+    let exec_target = match try execution_resolve_target(db, target.machine_id, .None, rt.writer_epoch) {
         .Ok(t) => t,
         .Err(err) => return .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
     }
@@ -620,6 +621,55 @@ priv fn dsched_guard_remote(
         SchedStatus.Completed
     } else {
         SchedStatus.Active
+    }
+    let remotes: Vec<SchedRemoteMachine> = []
+    let expected_gens: Vec<SchedConnExpectation> = []
+    let in_flight_now = false
+    let remote_query: DispatchQueryResult = match exec_target {
+        .RemoteSsh { machine_id, .. } => {
+            let sched_opt: Option<str> = if target.schedule_id == "new" { .None } else { .Some(target.schedule_id.clone()) }
+            match host_api_verify_remote_daemon_live(db, rt, machine_id, sched_opt) {
+                .Ok((verified_gen, in_flight)) => {
+                    in_flight_now = in_flight
+                    let in_flight_ids: Vec<str> = if in_flight && target.schedule_id != "new" {
+                        [target.schedule_id.clone()]
+                    } else {
+                        []
+                    }
+                    remotes.push(SchedRemoteMachine {
+                        machine_id: machine_id.clone(),
+                        online: true,
+                        conn_gen: verified_gen,
+                        has_bind_cap: true,
+                        has_guard_cap: true,
+                        held_by_other: false,
+                        in_flight_schedule_ids: in_flight_ids,
+                        in_flight_profile_ids: [],
+                    })
+                    expected_gens.push(SchedConnExpectation {
+                        machine_id: machine_id.clone(),
+                        expected_conn_gen: verified_gen,
+                    })
+                    if in_flight {
+                        DispatchQueryResult.Running {
+                            identity: SessionIdentity {
+                                session_id: target.schedule_id.clone(),
+                                native_id: target.schedule_id.clone(),
+                                runtime: "acp",
+                                conn_gen: verified_gen,
+                                instance_id: 1u64,
+                            },
+                            replay_from_seq: 0i64,
+                            last_seq: 0i64,
+                        }
+                    } else {
+                        DispatchQueryResult.NotAccepted { sealed_token: "live-verified-$verified_gen" }
+                    }
+                },
+                .Err((_, reason)) => DispatchQueryResult.Unknown { reason },
+            }
+        },
+        _ => DispatchQueryResult.Unknown { reason: "remote machine offline or unverified" },
     }
     let plans: Vec<SchedPlan> = [SchedPlan {
         id: target.schedule_id.clone(),
@@ -632,11 +682,9 @@ priv fn dsched_guard_remote(
         next_run_at: .None,
         run_count: 0,
         max_runs: .None,
-        in_flight: false,
+        in_flight: in_flight_now,
         guarded: false,
     }]
-    let remotes: Vec<SchedRemoteMachine> = []
-    let expected_gens: Vec<SchedConnExpectation> = []
     match sched_verify_remote_mutation(
         op,
         exec_target,
@@ -644,7 +692,7 @@ priv fn dsched_guard_remote(
         plans.slice(0, plans.len()),
         remotes.slice(0, remotes.len()),
         expected_gens.slice(0, expected_gens.len()),
-        DispatchQueryResult.Unknown { reason: "no verified remote schedules.guard session" },
+        remote_query,
     ) {
         .Allowed { .. } => .None,
         .Refused { code, reason, .. } => .Some(.Err {
@@ -1058,9 +1106,10 @@ priv fn dsched_encode_all_views(db: SqliteDb) -> str needs { SqliteFfi } fails {
 
 priv fn dsched_handle_create(
     db: SqliteDb,
+    rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let name_raw = match dsched_opt_str_checked(doc, "name") {
         .Ok(.Some(s)) => s.trim(),
         .Ok(.None) => "",
@@ -1151,7 +1200,7 @@ priv fn dsched_handle_create(
     }
 
     // ADR-0013: refuse creating schedules targeting an offline remote machine.
-    if dsched_guard_remote(db, .PauseSchedule, DschedGuardTarget {
+    if dsched_guard_remote(db, rt, .PauseSchedule, DschedGuardTarget {
         schedule_id: "new",
         machine_id: target.machine_id.clone(),
         project_id: target.project_id.clone(),
@@ -1255,9 +1304,10 @@ priv fn dsched_handle_create(
 
 priv fn dsched_handle_update(
     db: SqliteDb,
+    rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let id = match dsched_opt_str_checked(doc, "id") {
         .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
         .Ok(_) => return .Err { message: "schedules.update requires id", problem_code: .Some("bad_args") },
@@ -1348,7 +1398,7 @@ priv fn dsched_handle_update(
     }
 
     // ADR-0013: refuse mutating remote schedules when offline (both source and destination machine).
-    if dsched_guard_remote(db, .DeleteSchedule, DschedGuardTarget {
+    if dsched_guard_remote(db, rt, .DeleteSchedule, DschedGuardTarget {
         schedule_id: current.id.clone(),
         machine_id: current.machine_id.clone(),
         project_id: current.project_id.clone(),
@@ -1358,7 +1408,7 @@ priv fn dsched_handle_update(
         return err
     }
     if target.machine_id != current.machine_id {
-        if dsched_guard_remote(db, .PauseSchedule, DschedGuardTarget {
+        if dsched_guard_remote(db, rt, .PauseSchedule, DschedGuardTarget {
             schedule_id: current.id.clone(),
             machine_id: target.machine_id.clone(),
             project_id: target.project_id.clone(),
@@ -1557,7 +1607,7 @@ priv fn dsched_handle_pause(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let id = match dsched_opt_str_checked(doc, "id") {
         .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
         .Ok(_) => return .Err { message: "schedules.pause requires id", problem_code: .Some("bad_args") },
@@ -1572,7 +1622,7 @@ priv fn dsched_handle_pause(
         return .Err { message: "Schedule is already completed", problem_code: .Some("bad_state") }
     }
     // ADR-0013: verify remote machine online before pausing.
-    if dsched_guard_remote(db, .PauseSchedule, DschedGuardTarget {
+    if dsched_guard_remote(db, rt, .PauseSchedule, DschedGuardTarget {
         schedule_id: current.id.clone(),
         machine_id: current.machine_id.clone(),
         project_id: current.project_id.clone(),
@@ -1644,9 +1694,10 @@ priv fn dsched_handle_pause(
 
 priv fn dsched_handle_resume(
     db: SqliteDb,
+    rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let id = match dsched_opt_str_checked(doc, "id") {
         .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
         .Ok(_) => return .Err { message: "schedules.resume requires id", problem_code: .Some("bad_args") },
@@ -1665,7 +1716,7 @@ priv fn dsched_handle_resume(
         return err
     }
     // ADR-0013: verify remote machine online before resuming.
-    if dsched_guard_remote(db, .PauseSchedule, DschedGuardTarget {
+    if dsched_guard_remote(db, rt, .PauseSchedule, DschedGuardTarget {
         schedule_id: current.id.clone(),
         machine_id: current.machine_id.clone(),
         project_id: current.project_id.clone(),
@@ -1752,7 +1803,7 @@ priv fn dsched_handle_delete(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let id = match dsched_opt_str_checked(doc, "id") {
         .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
         .Ok(_) => return .Err { message: "schedules.delete requires id", problem_code: .Some("bad_args") },
@@ -1766,7 +1817,7 @@ priv fn dsched_handle_delete(
         return .Ok { result_json: "{\"deleted\":false}", events: [] }
     }
     // ADR-0013: verify remote machine online before deleting.
-    if dsched_guard_remote(db, .DeleteSchedule, DschedGuardTarget {
+    if dsched_guard_remote(db, rt, .DeleteSchedule, DschedGuardTarget {
         schedule_id: current.id.clone(),
         machine_id: current.machine_id.clone(),
         project_id: current.project_id.clone(),
@@ -1824,7 +1875,7 @@ priv fn dsched_handle_run_now(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let id = match dsched_opt_str_checked(doc, "id") {
         .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
         .Ok(_) => return .Err { message: "schedules.runNow requires id", problem_code: .Some("bad_args") },
@@ -1846,8 +1897,8 @@ priv fn dsched_handle_run_now(
     if dsched_check_agent_active(db, current.agent_id, "running") is .Some(err) {
         return err
     }
-    // ADR-0013: refuse triggering remote schedules when offline.
-    if dsched_guard_remote(db, .PauseSchedule, DschedGuardTarget {
+    // ADR-0013: refuse triggering remote schedules when offline or unverified.
+    if dsched_guard_remote(db, rt, .PauseSchedule, DschedGuardTarget {
         schedule_id: current.id.clone(),
         machine_id: current.machine_id.clone(),
         project_id: current.project_id.clone(),
@@ -1855,6 +1906,30 @@ priv fn dsched_handle_run_now(
         status_str: current.status.clone(),
     }) is .Some(err) {
         return err
+    }
+
+    let primary_outer = match try dsched_primary_machine_id(db) {
+        .Ok(id) => id,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let verified_remote_query: Option<DispatchQueryResult> = if sched_is_primary_machine(current.machine_id, primary_outer) {
+        .None
+    } else {
+        match host_api_verify_remote_daemon_live(db, rt, current.machine_id, .Some(current.id.clone())) {
+            .Ok((verified_gen, false)) => .Some(DispatchQueryResult.NotAccepted { sealed_token: "live-verified-$verified_gen" }),
+            .Ok((verified_gen, true)) => .Some(DispatchQueryResult.Running {
+                identity: SessionIdentity {
+                    session_id: current.id.clone(),
+                    native_id: current.id.clone(),
+                    runtime: "acp",
+                    conn_gen: verified_gen,
+                    instance_id: 1u64,
+                },
+                replay_from_seq: 0i64,
+                last_seq: 0i64,
+            }),
+            .Err((_, reason)) => .Some(DispatchQueryResult.Unknown { reason }),
+        }
     }
 
     let run_id = dsched_new_id("srun", now_ms)
@@ -1894,7 +1969,7 @@ priv fn dsched_handle_run_now(
             let remote_q: Option<DispatchQueryResult> = if sched_is_primary_machine(claim.machine_id, primary_id) {
                 .None
             } else {
-                .Some(DispatchQueryResult.Unknown { reason: "remote schedule runNow unverified" })
+                verified_remote_query
             }
             if sched_prestart_recheck(claim, live_opt, primary_id, remote_q) is .Abort { code, reason } {
                 return .Aborted { code, reason }
