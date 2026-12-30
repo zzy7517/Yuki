@@ -214,6 +214,72 @@ priv fn sched_civil_from_days(z_in: i64) -> (i64, i64, i64, i64) {
     (year, m, d, dow)
 }
 
+/// Howard Hinnant's exact inverse of `sched_civil_from_days`: returns days since 1970-01-01.
+priv fn sched_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = sched_floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn sched_is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+priv fn sched_days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if sched_is_leap_year(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+priv fn sched_push_2digits(mut b: std.bytes.Bytes, v: i64) {
+    let n = if v < 0 { 0 } else { v }
+    b.push_byte((48 + (n / 10) % 10).to_u8())
+    b.push_byte((48 + (n % 10)).to_u8())
+}
+
+/// Formats UTC epoch milliseconds as ISO-8601 (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn sched_format_iso_utc(ms: i64) -> str {
+    let secs = sched_floor_div(ms, 1000)
+    let rem_ms = ms - secs * 1000
+    let days = sched_floor_div(secs, 86400)
+    let sec_of_day = secs - days * 86400
+    let (year, month, day, _) = sched_civil_from_days(days)
+    let hh = sec_of_day / 3600
+    let mm = (sec_of_day % 3600) / 60
+    let ss = sec_of_day % 60
+    let b = std.bytes.Bytes.with_capacity(28)
+    let y_abs = if year < 0 { -year } else { year }
+    if year < 0 { b.push_byte('-') }
+    if y_abs < 1000 { b.push_byte('0') }
+    if y_abs < 100 { b.push_byte('0') }
+    if y_abs < 10 { b.push_byte('0') }
+    b.push_i64(y_abs)
+    b.push_byte('-')
+    sched_push_2digits(mut b, month)
+    b.push_byte('-')
+    sched_push_2digits(mut b, day)
+    b.push_byte('T')
+    sched_push_2digits(mut b, hh)
+    b.push_byte(':')
+    sched_push_2digits(mut b, mm)
+    b.push_byte(':')
+    sched_push_2digits(mut b, ss)
+    b.push_byte('.')
+    b.push_byte((48 + (rem_ms / 100) % 10).to_u8())
+    b.push_byte((48 + (rem_ms / 10) % 10).to_u8())
+    b.push_byte((48 + (rem_ms % 10)).to_u8())
+    b.push_byte('Z')
+    b.into_str_lossy()
+}
+
 priv fn sched_date_matches(cron: SchedCron, month: i64, day: i64, dow: i64) -> bool {
     if !sched_field_has(cron.month, month) {
         return false
@@ -262,6 +328,276 @@ pub fn sched_next_run_utc(cron: SchedCron, after_ms: i64, tz_offset_min: i32) ->
     .None
 }
 
+// ============================================================================
+// RFC 8536 TZif v2/v3 POSIX TZ Footer Parser & Recurring DST Evaluator
+// ============================================================================
+
+@derive(Copy, std.Eq)
+pub enum SchedPosixRuleKind {
+    /// `Mm.w.d`: month (1..12), week (1..5, 5 = last), weekday (0=Sun..6=Sat).
+    MonthWeekDay { month: i64, week: i64, dow: i64 }
+    /// `Jn`: 1-based Julian day ignoring Feb 29 (1..365).
+    JulianNoLeap { day: i64 }
+    /// `n`: 0-based Julian day counting Feb 29 (0..365).
+    JulianZero { day: i64 }
+}
+
+@derive(Copy)
+pub struct SchedPosixRule {
+    pub kind: SchedPosixRuleKind
+    /// Transition time-of-day in seconds (default 7200 = 02:00:00; TZif v3 allows -167h..+167h).
+    pub time_sec: i64
+}
+
+/// Parsed POSIX TZ footer (`std offset[dst[offset][,start[/time],end[/time]]]`).
+pub struct SchedPosixTz {
+    /// Standard UTC offset in seconds (east positive: e.g. EST5 -> -18000, CET-1 -> +3600).
+    pub std_offset_sec: i64
+    pub has_dst: bool
+    /// DST UTC offset in seconds (east positive: e.g. EDT -> -14400, CEST -> +7200).
+    pub dst_offset_sec: i64
+    pub dst_start: SchedPosixRule
+    pub dst_end: SchedPosixRule
+}
+
+priv fn sched_posix_skip_name(s: str, start_pos: u64) -> Option<u64> {
+    let pos = start_pos
+    let n = s.len()
+    if pos >= n { return .None }
+    if s.byte(pos) == '<' {
+        pos += 1
+        let start = pos
+        while pos < n && s.byte(pos) != '>' {
+            let b = s.byte(pos)
+            let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+                || (b >= '0' && b <= '9') || b == '+' || b == '-'
+            if !ok { return .None }
+            pos += 1
+        }
+        if pos >= n || pos - start < 3u64 { return .None }
+        return .Some(pos + 1)
+    }
+    let start = pos
+    while pos < n {
+        let b = s.byte(pos)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos - start < 3u64 { return .None }
+    .Some(pos)
+}
+
+priv fn sched_posix_parse_digits(s: str, start_pos: u64, max_digits: u64) -> Option<(i64, u64)> {
+    let pos = start_pos
+    let n = s.len()
+    let start = pos
+    let acc: i64 = 0
+    while pos < n && (pos - start) < max_digits {
+        let b = s.byte(pos)
+        if b < 48u8 || b > 57u8 { break }
+        acc = acc * 10 + (b - 48u8).to_i64()
+        pos += 1
+    }
+    if pos == start { return .None }
+    .Some((acc, pos))
+}
+
+/// Parses `[+-]hh[:mm[:ss]]` returning `(signed_seconds, next_pos)`.
+priv fn sched_posix_parse_hms(s: str, start_pos: u64, max_hours: i64) -> Option<(i64, u64)> {
+    let pos = start_pos
+    let n = s.len()
+    if pos >= n { return .None }
+    let sign: i64 = 1
+    if s.byte(pos) == '+' {
+        pos += 1
+    } else if s.byte(pos) == '-' {
+        sign = -1
+        pos += 1
+    }
+    let .Some((hh, p1)) = sched_posix_parse_digits(s, pos, 3u64) else { return .None }
+    if hh > max_hours { return .None }
+    pos = p1
+    let mm: i64 = 0
+    let ss: i64 = 0
+    if pos < n && s.byte(pos) == ':' {
+        let .Some((m_val, p2)) = sched_posix_parse_digits(s, pos + 1, 2u64) else { return .None }
+        if m_val > 59 { return .None }
+        mm = m_val
+        pos = p2
+        if pos < n && s.byte(pos) == ':' {
+            let .Some((s_val, p3)) = sched_posix_parse_digits(s, pos + 1, 2u64) else { return .None }
+            if s_val > 59 { return .None }
+            ss = s_val
+            pos = p3
+        }
+    }
+    .Some((sign * (hh * 3600 + mm * 60 + ss), pos))
+}
+
+priv fn sched_posix_parse_rule(s: str, start_pos: u64) -> Option<(SchedPosixRule, u64)> {
+    let pos = start_pos
+    let n = s.len()
+    if pos >= n { return .None }
+    let kind: SchedPosixRuleKind = if s.byte(pos) == 'M' || s.byte(pos) == 'm' {
+        pos += 1
+        let .Some((month, p1)) = sched_posix_parse_digits(s, pos, 2u64) else { return .None }
+        if month < 1 || month > 12 || p1 >= n || s.byte(p1) != '.' { return .None }
+        let .Some((week, p2)) = sched_posix_parse_digits(s, p1 + 1, 1u64) else { return .None }
+        if week < 1 || week > 5 || p2 >= n || s.byte(p2) != '.' { return .None }
+        let .Some((dow, p3)) = sched_posix_parse_digits(s, p2 + 1, 1u64) else { return .None }
+        if dow < 0 || dow > 6 { return .None }
+        pos = p3
+        .MonthWeekDay { month, week, dow }
+    } else if s.byte(pos) == 'J' || s.byte(pos) == 'j' {
+        let .Some((day, p1)) = sched_posix_parse_digits(s, pos + 1, 3u64) else { return .None }
+        if day < 1 || day > 365 { return .None }
+        pos = p1
+        .JulianNoLeap { day }
+    } else {
+        let .Some((day, p1)) = sched_posix_parse_digits(s, pos, 3u64) else { return .None }
+        if day < 0 || day > 365 { return .None }
+        pos = p1
+        .JulianZero { day }
+    }
+    let time_sec: i64 = 7200
+    if pos < n && s.byte(pos) == '/' {
+        let .Some((t_val, p_next)) = sched_posix_parse_hms(s, pos + 1, 167) else { return .None }
+        time_sec = t_val
+        pos = p_next
+    }
+    .Some((SchedPosixRule { kind, time_sec }, pos))
+}
+
+/// Parses a POSIX TZ string (`std offset[dst[offset][,start[/time],end[/time]]]`).
+pub fn sched_parse_posix_tz(raw: str) -> Option<SchedPosixTz> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let .Some(p1) = sched_posix_skip_name(s, 0u64) else { return .None }
+    let .Some((std_posix_sec, p2)) = sched_posix_parse_hms(s, p1, 167) else { return .None }
+    // POSIX offsets have inverted sign vs UTC (e.g. EST5 == UTC-5, CET-1 == UTC+1).
+    let std_offset_sec = -std_posix_sec
+    let dummy_rule = SchedPosixRule { kind: .JulianZero { day: 0 }, time_sec: 7200 }
+    if p2 >= s.len() {
+        return .Some(SchedPosixTz {
+            std_offset_sec,
+            has_dst: false,
+            dst_offset_sec: std_offset_sec,
+            dst_start: dummy_rule,
+            dst_end: dummy_rule,
+        })
+    }
+    let .Some(p3) = sched_posix_skip_name(s, p2) else { return .None }
+    let dst_offset_sec = std_offset_sec + 3600
+    let pos = p3
+    if pos < s.len() && s.byte(pos) != ',' {
+        let .Some((dst_posix_sec, p4)) = sched_posix_parse_hms(s, pos, 167) else { return .None }
+        dst_offset_sec = -dst_posix_sec
+        pos = p4
+    }
+    if pos >= s.len() {
+        // DST name with no explicit transition rules (rare); treat as US default M3.2.0/2,M11.1.0/2.
+        return .Some(SchedPosixTz {
+            std_offset_sec,
+            has_dst: true,
+            dst_offset_sec,
+            dst_start: SchedPosixRule { kind: .MonthWeekDay { month: 3, week: 2, dow: 0 }, time_sec: 7200 },
+            dst_end: SchedPosixRule { kind: .MonthWeekDay { month: 11, week: 1, dow: 0 }, time_sec: 7200 },
+        })
+    }
+    if s.byte(pos) != ',' { return .None }
+    let .Some((dst_start, p5)) = sched_posix_parse_rule(s, pos + 1) else { return .None }
+    if p5 >= s.len() || s.byte(p5) != ',' { return .None }
+    let .Some((dst_end, p6)) = sched_posix_parse_rule(s, p5 + 1) else { return .None }
+    if p6 != s.len() { return .None }
+    .Some(SchedPosixTz {
+        std_offset_sec,
+        has_dst: true,
+        dst_offset_sec,
+        dst_start,
+        dst_end,
+    })
+}
+
+priv fn sched_posix_rule_utc_ms(year: i64, rule: SchedPosixRule, active_offset_sec: i64) -> i64 {
+    let day_num: i64 = match rule.kind {
+        .MonthWeekDay { month, week, dow } => {
+            let first_day = sched_days_from_civil(year, month, 1)
+            let (_, _, _, first_dow) = sched_civil_from_days(first_day)
+            let delta = (dow - first_dow + 7) % 7
+            let dom = 1 + delta + (week - 1) * 7
+            let last_dom = sched_days_in_month(year, month)
+            let final_dom = if dom > last_dom { dom - 7 } else { dom }
+            sched_days_from_civil(year, month, final_dom)
+        },
+        .JulianNoLeap { day } => {
+            let jan1 = sched_days_from_civil(year, 1, 1)
+            let leap_adj = if day > 59 && sched_is_leap_year(year) { 1 } else { 0 }
+            jan1 + (day - 1) + leap_adj
+        },
+        .JulianZero { day } => sched_days_from_civil(year, 1, 1) + day,
+    }
+    (day_num * 86400 + rule.time_sec - active_offset_sec) * 1000
+}
+
+/// Computes the next UTC epoch ms strictly after `after_ms` using a parsed POSIX TZ rule set,
+/// handling both Northern and Southern Hemisphere recurring DST transitions across 400 years.
+pub fn sched_next_run_posix(cron: SchedCron, after_ms: i64, posix: SchedPosixTz) -> Option<i64> {
+    let std_min = posix.std_offset_sec / 60
+    if !posix.has_dst || posix.std_offset_sec == posix.dst_offset_sec {
+        return sched_next_run_utc(cron, after_ms, std_min.to_i32())
+    }
+    let dst_min = posix.dst_offset_sec / 60
+    let approx_days = sched_floor_div(after_ms, 86_400_000)
+    let (start_year, _, _, _) = sched_civil_from_days(approx_days)
+    let cursor = after_ms
+
+    // Start one year early so a transition or fall-back rollback right across Jan 1 is handled.
+    let y0 = start_year - 1
+    let t_s0 = sched_posix_rule_utc_ms(y0, posix.dst_start, posix.std_offset_sec)
+    let t_e0 = sched_posix_rule_utc_ms(y0, posix.dst_end, posix.dst_offset_sec)
+    // Northern Hemisphere (t_s < t_e) starts the year in STD; Southern (t_e < t_s) starts in DST.
+    let offset = if t_s0 <= t_e0 { std_min } else { dst_min }
+
+    for dy in 0..404 {
+        let year = y0 + dy.to_i64()
+        let t_start = sched_posix_rule_utc_ms(year, posix.dst_start, posix.std_offset_sec)
+        let t_end = sched_posix_rule_utc_ms(year, posix.dst_end, posix.dst_offset_sec)
+        let (first_t, first_next_off, second_t, second_next_off) = if t_start <= t_end {
+            (t_start, dst_min, t_end, std_min)
+        } else {
+            (t_end, std_min, t_start, dst_min)
+        }
+
+        // First transition of `year`
+        if first_t > cursor {
+            let .Some(cand) = sched_next_run_utc(cron, cursor, offset.to_i32()) else { return .None }
+            if cand < first_t { return .Some(cand) }
+            cursor = first_t - 1
+        }
+        if first_next_off < offset {
+            let repeated_end = first_t + (offset - first_next_off) * SCHED_MINUTE_MS
+            if repeated_end > cursor { cursor = repeated_end - 1 }
+        }
+        offset = first_next_off
+
+        // Second transition of `year`
+        if second_t > cursor {
+            let .Some(cand) = sched_next_run_utc(cron, cursor, offset.to_i32()) else { return .None }
+            if cand < second_t { return .Some(cand) }
+            cursor = second_t - 1
+        }
+        if second_next_off < offset {
+            let repeated_end = second_t + (offset - second_next_off) * SCHED_MINUTE_MS
+            if repeated_end > cursor { cursor = repeated_end - 1 }
+        }
+        offset = second_next_off
+    }
+    .None
+}
+
 // Read the system TZif transition table without changing process-wide TZ (also
 // inherited by every spawned agent). Each segment reuses the fixed-offset cron
 // search. A rollback starts its next segment after the repeated local minutes.
@@ -273,33 +609,103 @@ priv fn sched_be(bytes: [u8], pos: u64, width: u64) -> i64 {
     value
 }
 
-pub fn sched_next_run_zoned(
-    cron: SchedCron, after_ms: i64, timezone: str,
-) -> Option<i64> needs { std.sys.Fs } fails { ServerError } {
-    if timezone == "UTC" || timezone == "Etc/UTC" || timezone == "GMT" {
-        return sched_next_run_utc(cron, after_ms, 0)
+priv fn sched_extract_posix_footer(bytes: [u8], start: u64) -> Option<str> {
+    if start >= bytes.len() { return .None }
+    let lo = start
+    while lo < bytes.len() && (bytes[lo] == '\n' || bytes[lo] == '\r') {
+        lo += 1
     }
-    if timezone.is_empty() || timezone.starts_with("/") {
+    let hi = lo
+    while hi < bytes.len() && bytes[hi] != '\n' && bytes[hi] != '\r' && bytes[hi] != 0u8 {
+        hi += 1
+    }
+    if hi <= lo { return .None }
+    let buf = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi { buf.push_byte(bytes[i]) }
+    .Some(buf.into_str_lossy())
+}
+
+/// Built-in fixed-offset fallback for `UTC`, `GMT`, `Etc/GMT[+-]N`, and `[UTC|GMT][+-]HH[:MM]`.
+priv fn sched_parse_fixed_tz_fallback(timezone: str) -> Option<i32> {
+    if timezone == "UTC" || timezone == "Etc/UTC" || timezone == "Etc/UCT"
+        || timezone == "GMT" || timezone == "Etc/GMT" || timezone == "Etc/GMT0"
+        || timezone == "Etc/Greenwich" || timezone == "Etc/Universal"
+        || timezone == "Etc/Zulu" || timezone == "Z" || timezone == "UCT"
+    {
+        return .Some(0i32)
+    }
+    if host_starts_with(timezone, "Etc/GMT") && timezone.len() > 7u64 {
+        let sign_b = timezone.byte(7)
+        if sign_b == '+' || sign_b == '-' {
+            let rest = host_str_slice(timezone, 8u64, timezone.len())
+            if sched_parse_uint(rest) is .Some(h) && h >= 0 && h <= 14 {
+                // POSIX sign inversion: Etc/GMT+5 == UTC-5, Etc/GMT-8 == UTC+8.
+                let mins = if sign_b == '+' { -h * 60 } else { h * 60 }
+                return .Some(mins.to_i32())
+            }
+        }
+    }
+    let off_str: Option<str> = if host_starts_with(timezone, "UTC") && timezone.len() > 3u64 {
+        .Some(host_str_slice(timezone, 3u64, timezone.len()))
+    } else if host_starts_with(timezone, "GMT") && timezone.len() > 3u64 {
+        .Some(host_str_slice(timezone, 3u64, timezone.len()))
+    } else if !timezone.is_empty() && (timezone.byte(0) == '+' || timezone.byte(0) == '-') {
+        .Some(timezone.clone())
+    } else {
+        .None
+    }
+    if off_str is .Some(raw) {
+        if raw.len() >= 2u64 && (raw.byte(0) == '+' || raw.byte(0) == '-') {
+            if sched_posix_parse_hms(raw, 0u64, 14) is .Some((sec, end_pos)) && end_pos == raw.len() {
+                return .Some((sec / 60).to_i32())
+            }
+        }
+    }
+    .None
+}
+
+priv fn sched_read_zoneinfo_file(timezone: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let roots: Vec<str> = [
+        "/usr/share/zoneinfo",
+        "/var/db/timezone/zoneinfo",
+        "/usr/lib/zoneinfo",
+        "/etc/zoneinfo",
+    ]
+    for i in 0..roots.len() {
+        let candidate = "${roots[i]}/$timezone"
+        if (try std.sys.Fs.read(candidate)) is .Ok(raw) {
+            return .Some(raw)
+        }
+    }
+    .None
+}
+
+priv fn sched_check_tz_syntax(timezone: str) fails { ServerError } {
+    if timezone.is_empty() || timezone.starts_with("/") || timezone.contains("..") {
         fail ServerError.InvalidArg { detail: "expected IANA timezone" }
     }
     for i in 0..timezone.len() {
         let b = timezone.byte(i)
         if !(b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9'
-            || b == '/' || b == '_' || b == '-' || b == '+') {
+            || b == '/' || b == '_' || b == '-' || b == '+' || b == ':') {
             fail ServerError.InvalidArg { detail: "invalid timezone name" }
         }
     }
-    let raw = try {
-        std.sys.Fs.read("/usr/share/zoneinfo/$timezone")?
-    } catch {
-        _ => fail ServerError.InvalidArg { detail: "unknown timezone '$timezone'" },
-    }
-    let bytes = raw.slice(0, raw.len())
+}
+
+/// Evaluates `cron` strictly after `after_ms` against raw TZif binary bytes (supporting v1/v2/v3
+/// transition tables AND RFC 8536 POSIX TZ DST footers beyond the final table transition).
+pub fn sched_next_run_tzif_bytes(
+    cron: SchedCron,
+    after_ms: i64,
+    bytes: [u8],
+    tz_label: str,
+) -> Option<i64> fails { ServerError } {
     let base = 0u64
     let width = 4u64
     loop {
         if base + 44 > bytes.len() || sched_be(bytes, base, 4) != 0x545a6966 {
-            fail ServerError.InvalidArg { detail: "invalid zoneinfo for '$timezone'" }
+            fail ServerError.InvalidArg { detail: "invalid zoneinfo for '$tz_label'" }
         }
         // The six counts at the end of each TZif header are big-endian.
         let counts: Vec<u64> = []
@@ -314,7 +720,7 @@ pub fn sched_next_run_zoned(
         let offsets = kinds + n
         let end = offsets + counts[4] * 6 + counts[5] + counts[2] * (width + 4) + counts[1] + counts[0]
         if end > bytes.len() || counts[4] == 0 {
-            fail ServerError.InvalidArg { detail: "incomplete zoneinfo for '$timezone'" }
+            fail ServerError.InvalidArg { detail: "incomplete zoneinfo for '$tz_label'" }
         }
         if width == 4 && bytes[4] != 0 {
             base = end
@@ -347,16 +753,114 @@ pub fn sched_next_run_zoned(
             }
             offset = next_offset
         }
-        // A POSIX footer with recurring rules needs more transition data.
+        // RFC 8536 TZif v2/v3 POSIX TZ footer: evaluate recurring DST transitions beyond
+        // the explicit transition table instead of failing with transitions exhausted!
         if width == 8 {
-            for i in end..bytes.len() {
-                if bytes[i] == ',' {
-                    fail ServerError.InvalidArg { detail: "zoneinfo transitions exhausted for '$timezone'" }
+            if sched_extract_posix_footer(bytes, end) is .Some(footer) {
+                if sched_parse_posix_tz(footer) is .Some(posix) {
+                    return sched_next_run_posix(cron, cursor, posix)
                 }
             }
         }
         return sched_next_run_utc(cron, cursor, offset.to_i32())
     }
+}
+
+pub fn sched_next_run_zoned(
+    cron: SchedCron, after_ms: i64, timezone: str,
+) -> Option<i64> needs { std.sys.Fs } fails { ServerError } {
+    let tz = timezone.trim()
+    if sched_parse_fixed_tz_fallback(tz) is .Some(fixed_off) {
+        return sched_next_run_utc(cron, after_ms, fixed_off)
+    }
+    sched_check_tz_syntax(tz)?
+    let raw = match sched_read_zoneinfo_file(tz) {
+        .Some(r) => r,
+        .None => fail ServerError.InvalidArg { detail: "unknown timezone '$tz'" },
+    }
+    sched_next_run_tzif_bytes(cron, after_ms, raw.slice(0, raw.len()), tz)?
+}
+
+/// Validates an IANA timezone name (or UTC/GMT/offset fallback) without mutating process TZ.
+pub fn sched_validate_timezone(timezone: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let tz = timezone.trim()
+    if tz.is_empty() {
+        return .Err("Timezone is required")
+    }
+    if sched_parse_fixed_tz_fallback(tz).is_some() {
+        return .Ok(true)
+    }
+    if (try sched_check_tz_syntax(tz)) is .Err(e) {
+        return .Err(e.format())
+    }
+    match sched_read_zoneinfo_file(tz) {
+        .Some(raw) => {
+            if raw.len() >= 44 && sched_be(raw.slice(0, raw.len()), 0u64, 4u64) == 0x545a6966 {
+                .Ok(true)
+            } else {
+                .Err("Invalid timezone: $tz")
+            }
+        },
+        .None => .Err("Invalid timezone: $tz"),
+    }
+}
+
+/// Computes up to `count` (clamped 0..20) upcoming UTC epoch ms fire times strictly after `after_ms`.
+pub fn sched_preview_next_runs_zoned(
+    cron: SchedCron,
+    after_ms: i64,
+    timezone: str,
+    count: i64,
+) -> Vec<i64> needs { std.sys.Fs } fails { ServerError } {
+    let lim = if count < 0 { 0i64 } else if count > 20 { 20i64 } else { count }
+    let out: Vec<i64> = []
+    let cursor = after_ms
+    let i: i64 = 0
+    while i < lim {
+        let .Some(next) = sched_next_run_zoned(cron, cursor, timezone)? else { break }
+        out.push(next)
+        cursor = next
+        i += 1
+    }
+    out
+}
+
+/// IANA-timezone-aware post-run cadence recomputation (`scheduleAfterRun` parity):
+/// - Manual runs and non-active schedules preserve current `(status, next_run_at)`.
+/// - Reaches `Completed` when `max_runs` is met on settled `completed` count.
+/// - Preserves `claim_floor` when `(cron, timezone)` is unchanged; recomputes from `finished_at`
+///   and takes `max(floor, next)` so cadence never moves backwards or replays missed windows.
+pub fn sched_after_run_zoned(
+    latest_status: SchedStatus,
+    latest_cron: str,
+    latest_tz: str,
+    latest_next_run_at: Option<i64>,
+    latest_max_runs: Option<i64>,
+    claimed_cron: str,
+    claimed_tz: str,
+    trigger: SchedTrigger,
+    completed: i64,
+    finished_at: i64,
+    claim_floor: Option<i64>,
+) -> SchedProgress needs { std.sys.Fs } fails { ServerError } {
+    if trigger == .Manual || latest_status != .Active {
+        return SchedProgress { status: latest_status, next_run_at: latest_next_run_at }
+    }
+    if sched_reached_limit(latest_max_runs, completed) {
+        return SchedProgress { status: .Completed, next_run_at: .None }
+    }
+    let cron = sched_parse_cron(latest_cron)?
+    let next = match sched_next_run_zoned(cron, finished_at, latest_tz)? {
+        .Some(t) => t,
+        .None => return SchedProgress { status: .Completed, next_run_at: .None },
+    }
+    let same_cadence = latest_cron == claimed_cron && latest_tz == claimed_tz
+    let floor_opt = if same_cadence { claim_floor } else { latest_next_run_at }
+    let final_next = match floor_opt {
+        .Some(f) => if f > next { f } else { next },
+        .None => next,
+    }
+    SchedProgress { status: .Active, next_run_at: .Some(final_next) }
 }
 
 /// Exact minimum interval in wall-clock minutes between any two consecutive occurrences

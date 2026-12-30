@@ -1,0 +1,875 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3B Track 8 (`M-074`, `M-075`, `M-076`) Revert-Fails Tests:
+//   - M-074: Remote SSH Schedules Host Client (`schedules.{bind,guard,sync,
+//            upsert,delete,pullRuns,runNow}`), endpoint pinning/cleanup,
+//            pre-bind `remote_upgrade_required` refusal, PM 045 malformed
+//            receipt resilience, PM 018 claim-time snapshot ingestion
+//   - M-075: Local Schedule Materialization (`own_context=1`, archive_on_finish,
+//            `schedule_run.conversation_id`, `inbox_item(kind='schedule')`,
+//            dirty targets, 64 KiB cap, 30m timeout) & Git Worktree Isolation
+//            (git-mode `project_repo_checkout`, PM 040 collision & dev:ino,
+//            `stat(cwd)` `targetGone`)
+//   - M-076: Schedule MCP Tools (`list_schedules`, `manage_schedule`),
+//            `ScheduleAccess`, 5m min cadence, 50/30/10 caps, duplicate check,
+//            creator provenance, `resolveExecutor`, TZif POSIX DST footer +
+//            fallback, pending-run revocation, `'succeeded'` status, deferred
+//            `maxRuns` & `last_run_at`, and `sched_after_run_zoned`
+//
+// Isolated `TempDir` only; NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn w3b8_write_exec_script(dir: str, name: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ServerError } {
+    let p = std.path.join(dir, name)
+    let b = host_str_bytes(body)
+    try {
+        std.sys.Fs.write_atomic(p, b.view_of())?
+    } catch {
+        err => fail ServerError.Io { context: "w3b8_write_exec_script", detail: err.kind.message() },
+    }
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "755")
+    std.sys.arg(mut cmd, p)
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(err) => fail ServerError.Process { detail: err.kind.message() },
+    }
+    try { let _ = child.wait()? } catch { err => fail ServerError.Process { detail: err.kind.message() } }
+    p
+}
+
+priv fn w3b8_mock_schedule_daemon_py(caps_json: str, endpoint: str, busy_guard: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str("#!/usr/bin/env python3\n")
+    b.push_str("import json, struct, sys\n")
+    b.push_str("SHA = 'c' * 64\n")
+    b.push_str("CAPS = ")
+    b.push_str(caps_json)
+    b.push_str("\nENDPOINT = ")
+    b.push_str(std.json.encode<str>(endpoint))
+    b.push_str("\nBUSY_GUARD = ")
+    b.push_str(if busy_guard { "True" } else { "False" })
+    b.push_str("\n")
+    b.push_str("bound_scope = None\n")
+    b.push_str("stored = {}\n")
+    b.push_str("acked = []\n")
+    b.push_str("sys.stdout.buffer.write(b'YUKI-REMOTE v1 READY\\n')\n")
+    b.push_str("sys.stdout.buffer.flush()\n")
+    b.push_str("fid = 1\n")
+    b.push_str("def send_json(obj):\n")
+    b.push_str("    global fid\n")
+    b.push_str("    payload = json.dumps(obj, separators=(',', ':')).encode('utf-8')\n")
+    b.push_str("    sys.stdout.buffer.write(struct.pack('>BIII', 1, fid, 0, len(payload)) + payload)\n")
+    b.push_str("    fid += 1\n")
+    b.push_str("    sys.stdout.buffer.flush()\n")
+    b.push_str("def read_exact(n):\n")
+    b.push_str("    buf = bytearray()\n")
+    b.push_str("    while len(buf) < n:\n")
+    b.push_str("        chunk = sys.stdin.buffer.read(n - len(buf))\n")
+    b.push_str("        if not chunk: return None\n")
+    b.push_str("        buf.extend(chunk)\n")
+    b.push_str("    return bytes(buf)\n")
+    b.push_str("while True:\n")
+    b.push_str("    hdr = read_exact(13)\n")
+    b.push_str("    if hdr is None: break\n")
+    b.push_str("    kind, in_id, in_ack, length = struct.unpack('>BIII', hdr)\n")
+    b.push_str("    body = read_exact(length) if length > 0 else b''\n")
+    b.push_str("    if body is None: break\n")
+    b.push_str("    if kind == 9:\n")
+    b.push_str("        sys.stdout.buffer.write(struct.pack('>BIII', 9, fid, in_ack, 0))\n")
+    b.push_str("        fid += 1\n")
+    b.push_str("        sys.stdout.buffer.flush()\n")
+    b.push_str("        continue\n")
+    b.push_str("    msg = json.loads(body.decode('utf-8'))\n")
+    b.push_str("    mid = msg.get('id')\n")
+    b.push_str("    method = msg.get('method', '')\n")
+    b.push_str("    params = msg.get('params', {})\n")
+    b.push_str("    if mid is None: continue\n")
+    b.push_str("    if method == 'hello':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{\n")
+    b.push_str("            'protocol':1,'sha256':SHA,'version':'1.0.0','node':'blood-0.0.25',\n")
+    b.push_str("            'platform':'linux','arch':'x64','libc':'glibc','pid':4321,'connGen':9,\n")
+    b.push_str("            'home':'/home/dev','runtimes':['claude'],'capabilities':CAPS\n")
+    b.push_str("        }})\n")
+    b.push_str("    elif method == 'schedules.bind':\n")
+    b.push_str("        exp = params.get('expectedEndpoint')\n")
+    b.push_str("        if exp is not None and exp != ENDPOINT:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'endpoint mismatch'}})\n")
+    b.push_str("        else:\n")
+    b.push_str("            bound_scope = params.get('scope')\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'bound':True,'endpoint':ENDPOINT}})\n")
+    b.push_str("    elif method == 'schedules.guard':\n")
+    b.push_str("        if bound_scope is None:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'not bound'}})\n")
+    b.push_str("            continue\n")
+    b.push_str("        ph = params.get('phase')\n")
+    b.push_str("        tok = params.get('token')\n")
+    b.push_str("        if ph == 'prepare':\n")
+    b.push_str("            st = 'busy' if BUSY_GUARD else 'ready'\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'token':tok,'status':st}})\n")
+    b.push_str("        elif ph == 'apply':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'token':tok,'status':'applied'}})\n")
+    b.push_str("        elif ph == 'release':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'token':tok,'status':'released'}})\n")
+    b.push_str("    elif method == 'schedules.upsert':\n")
+    b.push_str("        sc = params.get('schedule', {})\n")
+    b.push_str("        stored[sc['id']] = sc\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'synced':True,'hasProfile':('profile' in sc)}})\n")
+    b.push_str("    elif method == 'schedules.sync':\n")
+    b.push_str("        lst = params.get('schedules', [])\n")
+    b.push_str("        stored = {s['id']: s for s in lst}\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'synced':len(lst)}})\n")
+    b.push_str("    elif method == 'schedules.delete':\n")
+    b.push_str("        sid = params.get('id')\n")
+    b.push_str("        existed = sid in stored\n")
+    b.push_str("        stored.pop(sid, None)\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'deleted':existed}})\n")
+    b.push_str("    elif method == 'schedules.pullRuns':\n")
+    b.push_str("        if 'ackRunIds' in params:\n")
+    b.push_str("            acked.extend(params['ackRunIds'])\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'runs':[],'schedules':list(stored.values()),'acked':len(acked)}})\n")
+    b.push_str("        else:\n")
+    b.push_str("            runs = [\n")
+    b.push_str("                {'id':'corrupt-missing-schedule-id'},\n")
+    b.push_str("                {\n")
+    b.push_str("                    'id':'rem-run-offline-1','scheduleId':'sched-rem-1','trigger':'schedule',\n")
+    b.push_str("                    'scheduledFor':1767000000000,'startedAt':1767000001000,'finishedAt':1767000005000,\n")
+    b.push_str("                    'status':'succeeded','runtimeId':'claude','cwd':'/srv/rem-proj',\n")
+    b.push_str("                    'nativeSessionId':'ns-1','output':'Offline report OK','error':None,\n")
+    b.push_str("                    'targetGone':False,'nextRunAt':1767003600000,'scheduleStatus':'active','runCount':1,\n")
+    b.push_str("                    'definition':{\n")
+    b.push_str("                        'name':'Original Snapshot Name','prompt':'Original Snapshot Prompt',\n")
+    b.push_str("                        'cwd':'/srv/rem-proj','cron':'0 * * * *','timezone':'UTC',\n")
+    b.push_str("                        'maxRuns':5,'archiveOnFinish':True,\n")
+    b.push_str("                        'owner':{'projectId':'proj-rem','directoryId':'dir-rem','agentId':'ag-rem'}\n")
+    b.push_str("                    }\n")
+    b.push_str("                }\n")
+    b.push_str("            ]\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'runs':runs,'schedules':list(stored.values())}})\n")
+    b.push_str("    elif method == 'schedules.runNow':\n")
+    b.push_str("        sid = params.get('id')\n")
+    b.push_str("        sc = stored.get(sid, {})\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'run':{\n")
+    b.push_str("            'id':'rem-run-manual-1','scheduleId':sid,'trigger':'manual',\n")
+    b.push_str("            'scheduledFor':1767000010000,'startedAt':1767000010000,'finishedAt':1767000012000,\n")
+    b.push_str("            'status':'succeeded','runtimeId':'claude','cwd':sc.get('cwd','/srv/rem-proj'),\n")
+    b.push_str("            'nativeSessionId':'ns-2','output':'Manual remote output','error':None,\n")
+    b.push_str("            'targetGone':False,'nextRunAt':None,'scheduleStatus':'active','runCount':1,\n")
+    b.push_str("            'definition':{\n")
+    b.push_str("                'name':sc.get('name','Rem'),'prompt':sc.get('prompt','p'),\n")
+    b.push_str("                'cwd':sc.get('cwd','/srv/rem-proj'),'cron':sc.get('cron','0 * * * *'),\n")
+    b.push_str("                'timezone':sc.get('timezone','UTC'),'maxRuns':sc.get('maxRuns',None),\n")
+    b.push_str("                'archiveOnFinish':sc.get('archiveOnFinish',True),\n")
+    b.push_str("                'owner':sc.get('owner',{'projectId':'proj-rem','directoryId':'dir-rem','agentId':'ag-rem'})\n")
+    b.push_str("            }\n")
+    b.push_str("        }}})\n")
+    b.push_str("    else:\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32601,'message':'unknown method'}})\n")
+    b.into_str_lossy()
+}
+
+priv fn w3b8_push_be32(mut out: Vec<u8>, v: i64) {
+    out.push(((v >> 24) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+priv fn w3b8_make_tzif_v2(std_offset_sec: i64, footer: str) -> Vec<u8> {
+    // Minimal valid TZif v2 file: 44-byte v1 header + 1 ttinfo (6B) + 1 abbrev (4B) = 54B,
+    // followed by 44-byte v2 header + 1 ttinfo (6B) + 1 abbrev (4B) + "\n<footer>\n".
+    let out: Vec<u8> = []
+    for _ in 0..2 {
+        // Magic "TZif" + version '2' + 15 reserved zero bytes
+        out.push('T'); out.push('Z'); out.push('i'); out.push('f')
+        out.push('2')
+        for _ in 0..15 { out.push(0u8) }
+        w3b8_push_be32(mut out, 0) // isutcnt
+        w3b8_push_be32(mut out, 0) // isstdcnt
+        w3b8_push_be32(mut out, 0) // leapcnt
+        w3b8_push_be32(mut out, 0) // timecnt
+        w3b8_push_be32(mut out, 1) // typecnt = 1
+        w3b8_push_be32(mut out, 4) // charcnt = 4 ("STD\0")
+        // ttinfo[0]: utoff (4B), isdst (1B), idx (1B)
+        w3b8_push_be32(mut out, std_offset_sec)
+        out.push(0u8)
+        out.push(0u8)
+        // abbrev: "STD\0"
+        out.push('S'); out.push('T'); out.push('D'); out.push(0u8)
+    }
+    out.push('\n')
+    for i in 0..footer.len() { out.push(footer.byte(i)) }
+    out.push('\n')
+    out
+}
+
+test "W3B-8 M-074: Remote SSH schedules bind, guard, sync, upsert, delete, pullRuns (PM 045/018), runNow, endpoint pinning & legacy refusal" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b8-rem")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let now = 1_767_000_020_000i64
+        let _ = host_db_ensure_primary_machine(db, "local-host", .Some(tmp.path()), server_platform(), now)?
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('ssh-dev', 'ssh', 'DevBox', 'online', 1000);
+             INSERT INTO project (id, machine_id, name, kind, archived, created_at, updated_at) VALUES ('proj-rem', 'ssh-dev', 'RemProj', 'project', 0, 1000, 1000);
+             INSERT INTO directory (id, machine_id, path, created_at, updated_at) VALUES ('dir-rem', 'ssh-dev', '/srv/rem-proj', 1000, 1000);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-rem', 'dir-rem', 0);
+             INSERT INTO runtime_profile (id, machine_id, runtime, label, shared_host_assets, created_at, updated_at)
+               VALUES ('prof-1', 'ssh-dev', 'claude', 'Work', 1, 1000, 1000);
+             INSERT INTO agent (id, name, runtime, profile_id, machine_id, created_at, updated_at)
+               VALUES ('ag-rem', 'RemWorker', 'claude', 'prof-1', 'ssh-dev', 1000, 1000);
+             INSERT INTO schedule (
+               id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id,
+               cron, timezone, isolation, archive_on_finish, max_runs, status, next_run_at,
+               created_by_kind, created_at, updated_at
+             ) VALUES (
+               'sched-rem-1', 'Edited Name', 'Edited Prompt', 'proj-rem', 'dir-rem', 'ssh-dev',
+               'ag-rem', 'claude', '0 * * * *', 'UTC', 'local', 1, 5, 'active', 1767000000000,
+               'user', 1000, 1767000015000
+             );",
+        )?
+
+        let sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+        let .Some(rec1) = dsched_get(db, "sched-rem-1")? else { assert false; return }
+
+        // 1. Pre-bind legacy daemon (missing `schedules.bind`) MUST be refused with `remote_upgrade_required`!
+        {
+            let leg_py = w3b8_write_exec_script(tmp.path(), "legacy_daemon.py", w3b8_mock_schedule_daemon_py("[\"hello\",\"schedules.sync\",\"schedules.upsert\",\"schedules.pullRuns\",\"schedules.runNow\"]", "ep-legacy", false))?
+            let leg_ssh = w3b8_write_exec_script(tmp.path(), "legacy_ssh.sh", "#!/bin/sh\nexec \"$leg_py\"\n")?
+            let leg_spec = HostRemoteSshSpec {
+                machine_id: "ssh-dev", ssh_host_id: "sh-1", owner_host_id: "primary", ssh_conn_gen: 1u64,
+                ssh_bin: leg_ssh, base_args: [], remote_root: tmp.path(),
+                socket_path: std.path.join(tmp.path(), "leg.sock"), binary_path: leg_py, remote_home: .Some(tmp.path()),
+            }
+            let .Some(leg_client) = (ssh_client_open_bridge(leg_spec, .Some(sha.clone()), 1u64, 5_000u64)?) else { assert false; return }
+            defer leg_client.close()
+            assert match dsched_remote_bind_client(db, mut leg_client, "ssh-dev") {
+                .Err(.Err { problem_code: .Some("remote_upgrade_required"), .. }) => true,
+                _ => false,
+            }
+            assert match dsched_remote_sync_client(db, mut leg_client, "ssh-dev", now) {
+                .Err(.Err { problem_code: .Some("remote_upgrade_required"), .. }) => true,
+                _ => false,
+            }
+            assert match dsched_remote_upsert_client(db, mut leg_client, rec1, now) {
+                .Err(.Err { problem_code: .Some("remote_upgrade_required"), .. }) => true,
+                _ => false,
+            }
+            assert match dsched_remote_run_now_client(db, mut leg_client, rec1, now) {
+                .Err(.Err { problem_code: .Some("remote_upgrade_required"), .. }) => true,
+                _ => false,
+            }
+        }
+
+        // 2. Full bound daemon: bind, guard (prepare/apply/release), sync + pullRuns (PM 045 malformed skipped + PM 018 snapshot preserved), upsert (with profile), runNow, delete!
+        let full_caps = "[\"hello\",\"schedules.bind\",\"schedules.guard\",\"schedules.sync\",\"schedules.upsert\",\"schedules.delete\",\"schedules.pullRuns\",\"schedules.runNow\",\"runtime.profilePrepare\"]"
+        {
+            let ok_py = w3b8_write_exec_script(tmp.path(), "ok_daemon.py", w3b8_mock_schedule_daemon_py(full_caps, "ep-uuid-1", false))?
+            let ok_ssh = w3b8_write_exec_script(tmp.path(), "ok_ssh.sh", "#!/bin/sh\nexec \"$ok_py\"\n")?
+            let ok_spec = HostRemoteSshSpec {
+                machine_id: "ssh-dev", ssh_host_id: "sh-1", owner_host_id: "primary", ssh_conn_gen: 2u64,
+                ssh_bin: ok_ssh, base_args: [], remote_root: tmp.path(),
+                socket_path: std.path.join(tmp.path(), "ok.sock"), binary_path: ok_py, remote_home: .Some(tmp.path()),
+            }
+            let .Some(client) = (ssh_client_open_bridge(ok_spec, .Some(sha.clone()), 2u64, 5_000u64)?) else { assert false; return }
+            defer client.close()
+
+            // Spec serialization includes isolated profile + owner.
+            let spec_json = match dsched_remote_build_spec_json(db, rec1, true) {
+                .Some(s) => s,
+                .None => { assert false; return },
+            }
+            assert spec_json.contains("\"profile\":{\"id\":\"prof-1\",\"sharedHostAssets\":true}")
+            assert spec_json.contains("\"owner\":{\"projectId\":\"proj-rem\",\"directoryId\":\"dir-rem\",\"agentId\":\"ag-rem\"}")
+            // Without `runtime.profilePrepare`, profile-bound schedule is skipped safely.
+            assert dsched_remote_build_spec_json(db, rec1, false).is_none()
+
+            // Full sync: binds, pulls 2 runs (1 corrupt skipped per PM 045, 1 valid ingested!), pins endpoint, syncs 1 schedule.
+            let (ingested, synced) = match dsched_remote_sync_client(db, mut client, "ssh-dev", now) {
+                .Ok(v) => v,
+                .Err(_) => { assert false; return },
+            }
+            assert ingested == 1u64
+            assert synced == 1u64
+            // Endpoint pinned in `setting`!
+            assert match dsched_remote_get_endpoint(db, "ssh-dev") {
+                .Ok(.Some(ep)) => ep == "ep-uuid-1",
+                _ => false,
+            }
+            // `remote_synced_at` stamped!
+            assert db.query_i64("SELECT remote_synced_at FROM schedule WHERE id = 'sched-rem-1';")? == now
+            // PM 018: ingested offline receipt materialized conversation with claim-time snapshot prompt & archived=1 & inbox_item!
+            assert db.query_text("SELECT status FROM schedule_run WHERE id = 'rem-run-offline-1';")? == "succeeded"
+            let off_cid = db.query_text("SELECT conversation_id FROM schedule_run WHERE id = 'rem-run-offline-1';")?
+            assert !off_cid.is_empty()
+            assert db.query_i64("SELECT own_context FROM conversation WHERE id = '$off_cid';")? == 1i64
+            assert db.query_i64("SELECT archived FROM conversation WHERE id = '$off_cid';")? == 1i64
+            assert db.query_text("SELECT text FROM message WHERE conversation_id = '$off_cid' AND seq = 1;")? == "Original Snapshot Prompt"
+            assert db.query_text("SELECT text FROM message WHERE conversation_id = '$off_cid' AND seq = 2;")? == "Offline report OK"
+            assert db.query_text("SELECT kind FROM inbox_item WHERE id = 'schedule:rem-run-offline-1';")? == "schedule"
+
+            // Two-phase `schedules.guard`: prepare -> apply -> release!
+            assert dsched_remote_guard_prepare_client(mut client, "ssh-dev", "tok-g1", DschedRemoteGuardReq {
+                operation: "pause", ids: ["sched-rem-1"], profile_id: .None, busy_code: "busy",
+            }).is_ok()
+            assert dsched_remote_guard_apply_client(mut client, "ssh-dev", "tok-g1", "busy").is_ok()
+            dsched_remote_guard_release_client(mut client, "tok-g1")
+
+            // Remote `schedules.runNow`: upserts, runs remotely, ingests finished receipt, ACKs!
+            let .Some(rec_fresh) = dsched_get(db, "sched-rem-1")? else { assert false; return }
+            let (_, manual_run, evs) = match dsched_remote_run_now_client(db, mut client, rec_fresh, now + 5000) {
+                .Ok(v) => v,
+                .Err(_) => { assert false; return },
+            }
+            assert manual_run.id == "rem-run-manual-1"
+            assert manual_run.status == "succeeded"
+            assert manual_run.trigger == "manual"
+            assert manual_run.conversation_id.is_some()
+            assert evs.len() >= 2u64
+
+            // Remote `schedules.delete`!
+            assert match dsched_remote_delete_client(db, mut client, "ssh-dev", "sched-rem-1") {
+                .Ok(true) => true,
+                _ => false,
+            }
+        }
+
+        // 3. Mismatched endpoint on same machine row MUST fail closed (`machine_offline`)!
+        {
+            let ep2_py = w3b8_write_exec_script(tmp.path(), "ep2_daemon.py", w3b8_mock_schedule_daemon_py(full_caps, "ep-different-box", true))?
+            let ep2_ssh = w3b8_write_exec_script(tmp.path(), "ep2_ssh.sh", "#!/bin/sh\nexec \"$ep2_py\"\n")?
+            let ep2_spec = HostRemoteSshSpec {
+                machine_id: "ssh-dev", ssh_host_id: "sh-1", owner_host_id: "primary", ssh_conn_gen: 3u64,
+                ssh_bin: ep2_ssh, base_args: [], remote_root: tmp.path(),
+                socket_path: std.path.join(tmp.path(), "ep2.sock"), binary_path: ep2_py, remote_home: .Some(tmp.path()),
+            }
+            let .Some(c2) = (ssh_client_open_bridge(ep2_spec, .Some(sha.clone()), 3u64, 5_000u64)?) else { assert false; return }
+            defer c2.close()
+            assert match dsched_remote_bind_client(db, mut c2, "ssh-dev") {
+                .Err(.Err { problem_code: .Some("machine_offline"), .. }) => true,
+                _ => false,
+            }
+        }
+
+        // 4. Busy remote guard returns exact `busy_code` (`project_in_use`)!
+        {
+            let busy_py = w3b8_write_exec_script(tmp.path(), "busy_daemon.py", w3b8_mock_schedule_daemon_py(full_caps, "ep-uuid-1", true))?
+            let busy_ssh = w3b8_write_exec_script(tmp.path(), "busy_ssh.sh", "#!/bin/sh\nexec \"$busy_py\"\n")?
+            let busy_spec = HostRemoteSshSpec {
+                machine_id: "ssh-dev", ssh_host_id: "sh-1", owner_host_id: "primary", ssh_conn_gen: 4u64,
+                ssh_bin: busy_ssh, base_args: [], remote_root: tmp.path(),
+                socket_path: std.path.join(tmp.path(), "busy.sock"), binary_path: busy_py, remote_home: .Some(tmp.path()),
+            }
+            let .Some(c3) = (ssh_client_open_bridge(busy_spec, .Some(sha), 4u64, 5_000u64)?) else { assert false; return }
+            defer c3.close()
+            assert dsched_remote_bind_client(db, mut c3, "ssh-dev").is_ok()
+            assert match dsched_remote_guard_prepare_client(mut c3, "ssh-dev", "tok-busy", DschedRemoteGuardReq {
+                operation: "delete", ids: ["sched-rem-1"], profile_id: .None, busy_code: "project_in_use",
+            }) {
+                .Err(.Err { problem_code: .Some("project_in_use"), .. }) => true,
+                _ => false,
+            }
+        }
+
+        // 5. Endpoint cleanup deletes pinned endpoint once no schedules remain for `ssh-dev`.
+        db.exec("DELETE FROM schedule WHERE machine_id = 'ssh-dev';")?
+        dsched_remote_forget_unused_endpoint(db, "ssh-dev")
+        assert match dsched_remote_get_endpoint(db, "ssh-dev") {
+            .Ok(.None) => true,
+            _ => false,
+        }
+    }
+}
+
+test "W3B-8 M-075: Local schedule materialization, 64 KiB cap, deferred maxRuns/last_run_at, git-mode project_repo_checkout & worktree PM 040 isolation" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b8-m75")?
+        defer tmp.close_quiet()
+
+        // Create a real Git repo in TempDir for worktree isolation testing.
+        let repo_dir = std.path.join(tmp.path(), "git-repo")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        assert ws_git_run(repo_dir, ["init"], 15_000u64)?.ok
+        assert ws_git_run(repo_dir, ["config", "user.email", "test@example.com"], 15_000u64)?.ok
+        assert ws_git_run(repo_dir, ["config", "user.name", "Test"], 15_000u64)?.ok
+        let readme = std.path.join(repo_dir, "README.md")
+        let readme_b = host_str_bytes("hello worktree\n")
+        std.sys.Fs.write_atomic(readme, readme_b.view_of())?
+        assert ws_git_run(repo_dir, ["add", "README.md"], 15_000u64)?.ok
+        assert ws_git_run(repo_dir, ["commit", "-m", "init"], 15_000u64)?.ok
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let now = 1_767_000_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "local", .Some(tmp.path()), server_platform(), now)?
+
+        // Git-mode project wired ONLY via `project_repo` + `project_repo_checkout` (NOT `project_directory`!)
+        db.exec(
+            "INSERT INTO project (id, machine_id, name, kind, project_mode, archived, created_at, updated_at)
+               VALUES ('proj-git', NULL, 'GitProj', 'project', 'git', 0, 1000, 1000);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('dir-git', 'primary', '$repo_dir', 1, 1000, 1000);
+             INSERT INTO project_repo (id, project_id, position, name, remote_url, canonical_key, created_at, updated_at)
+               VALUES ('repo-1', 'proj-git', 0, 'r', 'https://example.com/r.git', 'example.com/r', 1000, 1000);
+             INSERT INTO project_repo_checkout (project_id, repo_id, machine_id, directory_id, created_at, updated_at)
+               VALUES ('proj-git', 'repo-1', 'primary', 'dir-git', 1000, 1000);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('ag-local', 'LocalBot', 'claude', 'primary', 1000, 1000);
+             INSERT INTO schedule (
+               id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id,
+               thinking_level, cron, timezone, isolation, archive_on_finish, max_runs, status,
+               next_run_at, created_by_kind, created_at, updated_at
+             ) VALUES (
+               'sched-wt', 'Git Check', 'Inspect repo', 'proj-git', 'dir-git', 'primary',
+               'ag-local', 'claude', 'high', '0 * * * *', 'UTC', 'worktree', 1, 1, 'active',
+               1767003600000, 'user', 1000, 1000
+             );",
+        )?
+
+        // 1. Timeout & 64 KiB output cap helpers.
+        assert dsched_effective_timeout_ms(.None) == 1_800_000i64
+        assert dsched_effective_timeout_ms(.Some(45_000i64)) == 45_000i64
+        assert dsched_format_timeout(1_800_000i64) == "1800s"
+        assert dsched_format_timeout(500i64) == "500ms"
+        let big = std.bytes.Bytes.with_capacity(70_000)
+        for _ in 0..70_000 { big.push_byte('A') }
+        let capped = dsched_cap_output(.Some(big.into_str_lossy()))
+        assert match capped { .Some(s) => s.len() == DSCHED_MAX_OUTPUT_CHARS, .None => false }
+
+        // 2. `dsched_prepare_run_workspace` resolves git-mode `project_repo_checkout` & creates detached worktree!
+        let ws = dsched_prepare_run_workspace(db, tmp.path(), "sched-wt", "srun-wt-1")
+        assert ws.status == .Ready
+        assert ws.isolation == "worktree"
+        assert ws.thinking_level == .Some("high")
+        assert ws.archive_on_finish
+        let .Some(wt_cwd) = ws.cwd else { assert false; return }
+        assert wt_cwd == std.path.join(std.path.join(tmp.path(), "schedule-worktrees"), "srun-wt-1")
+        assert std.sys.Fs.exists(std.path.join(wt_cwd, "README.md"))?
+
+        // 3. PM 040 collision protection: pre-existing directory with user draft MUST fail without deleting draft!
+        let col_dir = std.path.join(std.path.join(tmp.path(), "schedule-worktrees"), "srun-collide")
+        std.sys.Fs.make_dir_all(col_dir)?
+        let draft_path = std.path.join(col_dir, "draft.txt")
+        let draft_b = host_str_bytes("keep me")
+        std.sys.Fs.write_atomic(draft_path, draft_b.view_of())?
+        let ws_col = dsched_prepare_run_workspace(db, tmp.path(), "sched-wt", "srun-collide")
+        assert ws_col.status == .Failed
+        assert std.sys.Fs.exists(draft_path)?
+
+        // Cleanup owned worktree succeeds and removes directory; replaced directory (PM 040 dev:ino mismatch) is preserved!
+        let ws_rep = dsched_prepare_run_workspace(db, tmp.path(), "sched-wt", "srun-wt-rep")
+        assert ws_rep.status == .Ready
+        let .Some(rep_path) = ws_rep.worktree_path else { assert false; return }
+        let moved_path = std.path.join(tmp.path(), "moved-wt-orig")
+        std.sys.Fs.rename(rep_path, moved_path)?
+        std.sys.Fs.make_dir_all(rep_path)?
+        let keep_file = std.path.join(rep_path, "new-user-file.txt")
+        let keep_b = host_str_bytes("preserve")
+        std.sys.Fs.write_atomic(keep_file, keep_b.view_of())?
+        assert !dsched_cleanup_run_workspace(ws_rep)
+        assert std.sys.Fs.exists(keep_file)?
+
+        assert dsched_cleanup_run_workspace(ws)
+        assert !std.sys.Fs.exists(wt_cwd)?
+
+        // 4. `dsched_materialize_run_result`:
+        //    - Normalizes `"completed"` -> `'succeeded'` (NEVER writes `'completed'`!)
+        //    - Materializes `own_context=1` conversation (archived when `archive_on_finish=1`, unarchived when `0`)
+        //    - Links `schedule_run.conversation_id`, inserts `inbox_item(kind='schedule')`
+        //    - Defers `maxRuns` & `last_run_at` to settlement (manual run does NOT consume `maxRuns`!)
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+        assert domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"sched-wt\"}", owner, now + 100) is .Some(.Ok { .. })
+        // Manual runNow MUST NOT prematurely set `last_run_at` before settlement!
+        assert host_sql_query_opt_i64_1(db, "SELECT last_run_at FROM schedule WHERE id = ?1;", "sched-wt")?.is_none()
+
+        let manual_id = db.query_text("SELECT id FROM schedule_run WHERE schedule_id = 'sched-wt' LIMIT 1;")?
+        let mat_m = dsched_materialize_run_result(db, DschedRunResultInput {
+            run_id: manual_id.clone(), schedule_id: "sched-wt", trigger: "manual",
+            scheduled_for: now + 100, started_at: now + 100, finished_at: now + 500,
+            status: "completed", agent_id: .Some("ag-local"), runtime_id: .Some("claude"),
+            cwd: .Some(repo_dir.clone()), output: .Some("All green"), error: .None,
+            synced_from_remote: false, target_gone: false, skip_conversation: false,
+            claim_floor: .None, claimed_cron: .None, claimed_timezone: .None,
+            override_project_id: .None, override_directory_id: .None,
+            override_name: .None, override_prompt: .None, override_archive_on_finish: .None,
+        })?
+        // Persisted status MUST be `'succeeded'` (NEVER `'completed'`)!
+        assert db.query_text("SELECT status FROM schedule_run WHERE id = '$manual_id';")? == "succeeded"
+        let .Some(mcid) = mat_m.conversation_id else { assert false; return }
+        assert db.query_text("SELECT conversation_id FROM schedule_run WHERE id = '$manual_id';")? == mcid
+        assert db.query_i64("SELECT own_context FROM conversation WHERE id = '$mcid';")? == 1i64
+        assert db.query_i64("SELECT archived FROM conversation WHERE id = '$mcid';")? == 1i64
+        assert db.query_text("SELECT kind FROM inbox_item WHERE id = 'schedule:$manual_id';")? == "schedule"
+        assert db.query_text("SELECT status FROM inbox_item WHERE id = 'schedule:$manual_id';")? == "succeeded"
+        assert host_vec_contains_str(mat_m.dirty_targets, "schedules")
+        assert host_vec_contains_str(mat_m.dirty_targets, "inbox")
+        assert host_vec_contains_str(mat_m.dirty_targets, "conversations")
+        assert host_vec_contains_str(mat_m.dirty_targets, "archivedConversations")
+        // Manual run updated `last_run_at` on settlement, and did NOT consume `maxRuns=1`!
+        assert db.query_i64("SELECT last_run_at FROM schedule WHERE id = 'sched-wt';")? == now + 500
+        assert db.query_text("SELECT status FROM schedule WHERE id = 'sched-wt';")? == "active"
+
+        // Scheduled run with `archive_on_finish=false` leaves conversation unarchived and reaches `maxRuns=1` -> `'completed'`!
+        let mat_a = dsched_materialize_run_result(db, DschedRunResultInput {
+            run_id: "srun-auto-1", schedule_id: "sched-wt", trigger: "schedule",
+            scheduled_for: 1767003600000, started_at: 1767003600000, finished_at: 1767003610000,
+            status: "succeeded", agent_id: .Some("ag-local"), runtime_id: .Some("claude"),
+            cwd: .Some(repo_dir.clone()), output: .Some("Scheduled done"), error: .None,
+            synced_from_remote: false, target_gone: false, skip_conversation: false,
+            claim_floor: .Some(1767007200000), claimed_cron: .Some("0 * * * *"), claimed_timezone: .Some("UTC"),
+            override_project_id: .None, override_directory_id: .None,
+            override_name: .None, override_prompt: .None, override_archive_on_finish: .Some(false),
+        })?
+        let .Some(acid) = mat_a.conversation_id else { assert false; return }
+        assert db.query_i64("SELECT archived FROM conversation WHERE id = '$acid';")? == 0i64
+        assert !host_vec_contains_str(mat_a.dirty_targets, "archivedConversations")
+        assert db.query_text("SELECT status FROM schedule WHERE id = 'sched-wt';")? == "completed"
+        assert host_sql_query_opt_i64_1(db, "SELECT next_run_at FROM schedule WHERE id = ?1;", "sched-wt")?.is_none()
+
+        // 5. `stat(cwd)` `targetGone` when directory is deleted from disk!
+        db.exec("UPDATE schedule SET status = 'active', max_runs = NULL WHERE id = 'sched-wt';")?
+        let gone_dir = std.path.join(tmp.path(), "deleted-dir")
+        db.exec("UPDATE directory SET path = '$gone_dir' WHERE id = 'dir-git';")?
+        let ws_gone = dsched_prepare_run_workspace(db, tmp.path(), "sched-wt", "srun-gone")
+        assert ws_gone.status == .TargetGone
+    }
+}
+
+test "W3B-8 M-076: TZif POSIX DST footer (North/South Hemisphere, spring-forward, fall-back), fallback, resolveExecutor & pending-run revocation" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        // 1. POSIX TZ footer parser + Northern Hemisphere DST (EST5EDT,M3.2.0,M11.1.0) in 2045!
+        let ny_tzif = w3b8_make_tzif_v2(-18000, "EST5EDT,M3.2.0,M11.1.0")
+        let cron_230 = sched_parse_cron("30 2 * * *")?
+        // 2045-03-12 is 2nd Sunday of March: 02:00 EST -> 03:00 EDT (02:30 does NOT exist!).
+        // Start at 2045-03-12 06:50 UTC (01:50 EST): MUST skip 2045-03-12 and fire 2045-03-13 02:30 EDT = 06:30 UTC!
+        let before_spring = 2_372_914_200_000i64 // 2045-03-12T06:50:00Z
+        let expected_after_spring = 2_372_999_400_000i64 // 2045-03-13T06:30:00Z
+        let got_spring = sched_next_run_tzif_bytes(cron_230, before_spring, ny_tzif.slice(0, ny_tzif.len()), "America/New_York")?
+        assert got_spring == .Some(expected_after_spring)
+
+        // Fall-back on 2045-11-05 (1st Sunday of November): 02:00 EDT -> 01:00 EST.
+        // Cron `30 1 * * *`: first fire at 2045-11-05 01:30 EDT (05:30 UTC); next MUST skip repeated 01:30 EST (06:30 UTC)
+        // and fire on 2045-11-06 01:30 EST (06:30 UTC)!
+        let cron_130 = sched_parse_cron("30 1 * * *")?
+        let first_fall = 2_393_472_600_000i64 // 2045-11-05T05:30:00Z
+        let next_day_est = 2_393_562_600_000i64 // 2045-11-06T06:30:00Z
+        let got_fall_1 = sched_next_run_tzif_bytes(cron_130, first_fall - 60_000, ny_tzif.slice(0, ny_tzif.len()), "America/New_York")?
+        assert got_fall_1 == .Some(first_fall)
+        let got_fall_2 = sched_next_run_tzif_bytes(cron_130, first_fall, ny_tzif.slice(0, ny_tzif.len()), "America/New_York")?
+        assert got_fall_2 == .Some(next_day_est)
+
+        // 2. Southern Hemisphere DST (`AEST-10AEDT,M10.1.0,M4.1.0/3` — Australia/Sydney):
+        //    In January 2045 -> AEDT (UTC+11); in July 2045 -> AEST (UTC+10)!
+        let syd_tzif = w3b8_make_tzif_v2(36000, "AEST-10AEDT,M10.1.0,M4.1.0/3")
+        let cron_noon = sched_parse_cron("0 12 * * *")?
+        let jan_start = 2_367_964_800_000i64 // 2045-01-14T00:00:00Z -> 12:00 AEDT = 01:00 UTC
+        let got_jan = sched_next_run_tzif_bytes(cron_noon, jan_start, syd_tzif.slice(0, syd_tzif.len()), "Australia/Sydney")?
+        assert got_jan == .Some(jan_start + 3_600_000)
+        let jul_start = 2_383_603_200_000i64 // 2045-07-14T00:00:00Z -> 12:00 AEST = 02:00 UTC
+        let got_jul = sched_next_run_tzif_bytes(cron_noon, jul_start, syd_tzif.slice(0, syd_tzif.len()), "Australia/Sydney")?
+        assert got_jul == .Some(jul_start + 7_200_000)
+
+        // 3. Real OS `/usr/share/zoneinfo/America/New_York` in 2045 succeeds (no "transitions exhausted"!).
+        if std.sys.Fs.exists("/usr/share/zoneinfo/America/New_York")? {
+            let real_ny = sched_next_run_zoned(cron_230, before_spring, "America/New_York")?
+            assert real_ny == .Some(expected_after_spring)
+        }
+
+        // 4. Quoted `<+03>-3` fixed-offset POSIX footer + built-in fallback + traversal rejection.
+        let q3_tzif = w3b8_make_tzif_v2(10800, "<+03>-3")
+        let q3_next = sched_next_run_tzif_bytes(sched_parse_cron("0 6 * * *")?, 0i64, q3_tzif.slice(0, q3_tzif.len()), "Etc/GMT-3")?
+        assert q3_next == .Some(10_800_000i64) // 03:00 UTC == 06:00 UTC+3
+        assert sched_validate_timezone("UTC").is_ok()
+        assert sched_validate_timezone("Etc/GMT-8").is_ok()
+        assert sched_validate_timezone("UTC+05:30").is_ok()
+        assert sched_validate_timezone("../etc/passwd").is_err()
+        assert sched_validate_timezone("Mars/Olympus_Mons").is_err()
+        let utc_530 = sched_next_run_zoned(sched_parse_cron("0 6 * * *")?, 0i64, "UTC+05:30")?
+        assert utc_530 == .Some(1_800_000i64) // 00:30 UTC == 06:00 UTC+05:30
+
+        // 5. `sched_after_run_zoned` preserves claim floor on unchanged cadence, recomputes on changed cadence.
+        let p_same = sched_after_run_zoned(
+            .Active, "0 * * * *", "UTC", .Some(3_600_000i64), .None,
+            "0 * * * *", "UTC", .Schedule, 1i64, 1_000i64, .Some(7_200_000i64),
+        )?
+        assert p_same.status == .Active && p_same.next_run_at == .Some(7_200_000i64)
+        let p_changed = sched_after_run_zoned(
+            .Active, "*/10 * * * *", "UTC", .Some(600_000i64), .None,
+            "0 * * * *", "UTC", .Schedule, 1i64, 1_000i64, .Some(7_200_000i64),
+        )?
+        assert p_changed.status == .Active && p_changed.next_run_at == .Some(600_000i64)
+
+        // 6. Full `resolveExecutor` + pending-run revocation on `update` & local `delete`.
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b8-m76")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let now = 1_767_000_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "local", .Some(tmp.path()), server_platform(), now)?
+        db.exec(
+            "INSERT INTO project (id, machine_id, name, kind, archived, created_at, updated_at) VALUES ('p1', 'primary', 'P1', 'project', 0, 1000, 1000);
+             INSERT INTO directory (id, machine_id, path, created_at, updated_at) VALUES
+               ('d1', 'primary', '/tmp/p1-a', 1000, 1000),
+               ('d2', 'primary', '/tmp/p1-b', 1000, 1000);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0), ('p1', 'd2', 1);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('ag-a', 'Alpha', 'claude', 'claude:sonnet', 'primary', 1000, 1000);",
+        )?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+
+        // Unknown runtime rejected.
+        assert match domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"prompt\":\"x\",\"projectId\":\"p1\",\"runtimeId\":\"nonexistent_rt\",\"cron\":\"*/10 * * * *\"}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("bad_args"), .. }) => true,
+            _ => false,
+        }
+        // Runtime + bare model scopes model (`codex:gpt-5`).
+        let r_rt = domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"name\":\"Scoped\",\"prompt\":\"x\",\"projectId\":\"p1\",\"runtimeId\":\"codex\",\"model\":\"gpt-5\",\"cron\":\"*/10 * * * *\"}",
+            owner, now,
+        )
+        assert match r_rt { .Some(.Ok { result_json, .. }) => result_json.contains("\"model\":\"codex:gpt-5\""), _ => false }
+        // Omitted agentId & runtimeId falls back to first same-machine regular agent (`ag-a`)!
+        let r_fb = domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"name\":\"Fallback\",\"prompt\":\"y\",\"projectId\":\"p1\",\"cron\":\"*/15 * * * *\"}",
+            owner, now,
+        )
+        assert match r_fb { .Some(.Ok { result_json, .. }) => result_json.contains("\"agentId\":\"ag-a\""), _ => false }
+        let sid = db.query_text("SELECT id FROM schedule WHERE name = 'Fallback' LIMIT 1;")?
+
+        // Queue a pending automatic run -> changing target via `update` revokes it!
+        db.exec(
+            "INSERT INTO schedule_run (id, schedule_id, trigger, scheduled_for, started_at, status)
+             VALUES ('srun-pend-u', '$sid', 'schedule', 1767000000000, 1767000000000, 'running');",
+        )?
+        rt.pending_schedules.push((sid.clone(), "srun-pend-u"))
+        assert domain_schedules_dispatch(
+            db, mut rt, "schedules", "update",
+            "{\"id\":\"$sid\",\"directoryId\":\"d2\"}",
+            owner, now + 1000,
+        ) is .Some(.Ok { .. })
+        assert rt.pending_schedules.is_empty()
+        assert db.query_i64("SELECT COUNT(*) FROM schedule_run WHERE id = 'srun-pend-u';")? == 0i64
+
+        // Queue another pending automatic run -> local `delete` revokes it and deletes schedule!
+        db.exec(
+            "INSERT INTO schedule_run (id, schedule_id, trigger, scheduled_for, started_at, status)
+             VALUES ('srun-pend-d', '$sid', 'schedule', 1767000000000, 1767000000000, 'running');",
+        )?
+        rt.pending_schedules.push((sid.clone(), "srun-pend-d"))
+        assert match domain_schedules_dispatch(db, mut rt, "schedules", "delete", "{\"id\":\"$sid\"}", owner, now + 2000) {
+            .Some(.Ok { result_json, .. }) => result_json == "{\"deleted\":true}",
+            _ => false,
+        }
+        assert rt.pending_schedules.is_empty()
+        assert db.query_i64("SELECT COUNT(*) FROM schedule_run WHERE id = 'srun-pend-d';")? == 0i64
+    }
+}
+
+test "W3B-8 M-076: Schedule MCP tools (list_schedules, manage_schedule), HostMcpServer registration, ScheduleAccess & 5m/50-30-10/duplicate policy caps" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b8-mcp")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let now = 1_767_000_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "local", .Some(tmp.path()), server_platform(), now)?
+
+        db.exec(
+            "INSERT INTO project (id, machine_id, name, kind, archived, created_at, updated_at) VALUES
+               ('p-a', 'primary', 'AlphaApp', 'project', 0, 1000, 1000),
+               ('p-b', 'primary', 'BetaApp', 'project', 0, 1000, 1000),
+               ('p-home', 'primary', 'Home', 'agent_home', 0, 1000, 1000);
+             INSERT INTO directory (id, machine_id, path, created_at, updated_at) VALUES
+               ('d-a', 'primary', '/tmp/alpha', 1000, 1000),
+               ('d-b', 'primary', '/tmp/beta', 1000, 1000),
+               ('d-home', 'primary', '/tmp/home', 1000, 1000);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES
+               ('p-a', 'd-a', 0), ('p-b', 'd-b', 0), ('p-home', 'd-home', 0);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES
+               ('ag-1', 'Alice', 'claude', 'primary', 1000, 1000);",
+        )?
+
+        // 1. Register tools on `HostMcpServer` & verify `tools/list` JSON-RPC schema export!
+        let no_db: Option<SqliteDb> = .None
+        defer { match move no_db { .Some(d) => d.close_quiet(), .None => () } }
+        let srv = HostMcpServer.new("yuki", .Yuki, .Some(DSCHED_MCP_TOOLS_INSTRUCTIONS), "secret")?
+        domain_schedules_register_mcp_tools(mut srv)?
+        let list_rpc = srv.route_jsonrpc(no_db, "br-1", 1i64, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", now)
+        assert list_rpc.body.contains("\"name\":\"list_schedules\"")
+        assert list_rpc.body.contains("\"name\":\"manage_schedule\"")
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        // Default guardrail caps match spec (5m / 10 per project / 30 active / 50 non-completed).
+        let defs = DschedPolicyLimits.defaults()
+        assert defs.min_interval_minutes == 5i64
+        assert defs.max_active_per_project == 10i64
+        assert defs.max_active_total == 30i64
+        assert defs.max_non_completed_total == 50i64
+
+        // Tight limits for deterministic cap testing: 5m min, 2/project, 3 active, 4 non-completed.
+        let tight = DschedPolicyLimits {
+            min_interval_minutes: 5i64,
+            max_active_per_project: 2i64,
+            max_active_total: 3i64,
+            max_non_completed_total: 4i64,
+        }
+        let ctx_a = DschedMcpContext {
+            agent_id: "ag-1",
+            conversation_id: .Some("conv-a"),
+            bound_project_id: .Some("p-a"),
+            is_general_chat: false,
+            led_project_ids: .None,
+            limits: .Some(tight),
+        }
+
+        // 2. 5-minute minimum cadence enforcement: `* * * * *` and `*/4 * * * *` rejected!
+        let r_1m = domain_schedules_mcp_call(
+            db, mut rt, ctx_a, "manage_schedule",
+            "{\"action\":\"create\",\"name\":\"TooFast\",\"prompt\":\"p\",\"cron\":\"* * * * *\"}",
+            now,
+        )
+        assert match r_1m { .Some(res) => res.is_error && res.content_json.contains("5-minute minimum"), .None => false }
+
+        // 3. Create valid schedule via `HostMcpServer.route_jsonrpc_with` -> records agent creator provenance!
+        let rpc_create = srv.route_jsonrpc_with(
+            no_db, "br-1", 1i64,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"manage_schedule\",\"arguments\":{\"action\":\"create\",\"name\":\"Daily Lint\",\"prompt\":\"Run lint\",\"cron\":\"*/5 * * * *\",\"timezone\":\"UTC\"}}}",
+            now,
+            { tname, args => domain_schedules_mcp_call(db, mut rt, ctx_a, tname, args, now) },
+        )
+        assert !rpc_create.body.contains("\"isError\":true")
+        assert rpc_create.body.contains("Created schedule.")
+        assert rpc_create.body.contains("agent:Alice")
+        let s1 = db.query_text("SELECT id FROM schedule WHERE name = 'Daily Lint' LIMIT 1;")?
+        assert db.query_text("SELECT created_by_kind FROM schedule WHERE id = '$s1';")? == "agent"
+        assert db.query_text("SELECT created_by_agent_id FROM schedule WHERE id = '$s1';")? == "ag-1"
+        assert db.query_text("SELECT created_by_conversation_id FROM schedule WHERE id = '$s1';")? == "conv-a"
+
+        // 4. Duplicate check rejects duplicate unless `allow_duplicate: true`!
+        let r_dup = domain_schedules_mcp_call(
+            db, mut rt, ctx_a, "manage_schedule",
+            "{\"action\":\"create\",\"name\":\"daily lint\",\"prompt\":\"Different prompt\",\"cron\":\"*/5  * * * *\"}",
+            now + 100,
+        )
+        assert match r_dup { .Some(res) => res.is_error && res.content_json.contains("already exists"), .None => false }
+        let r_dup_ok = domain_schedules_mcp_call(
+            db, mut rt, ctx_a, "manage_schedule",
+            "{\"action\":\"create\",\"name\":\"Daily Lint 2\",\"prompt\":\"Run lint\",\"cron\":\"*/5 * * * *\",\"allow_duplicate\":true}",
+            now + 200,
+        )
+        assert match r_dup_ok { .Some(res) => !res.is_error, .None => false }
+
+        // 5. Per-project active cap (`max_active_per_project = 2`) blocks 3rd active in AlphaApp!
+        let r_pcap = domain_schedules_mcp_call(
+            db, mut rt, ctx_a, "manage_schedule",
+            "{\"action\":\"create\",\"name\":\"Third\",\"prompt\":\"p3\",\"cron\":\"0 * * * *\"}",
+            now + 300,
+        )
+        assert match r_pcap { .Some(res) => res.is_error && res.content_json.contains("Active schedule limit reached for"), .None => false }
+
+        // 6. ScheduleAccess: project chat bound to `p-a` CANNOT create or inspect schedules in `p-b`!
+        let r_cross = domain_schedules_mcp_call(
+            db, mut rt, ctx_a, "manage_schedule",
+            "{\"action\":\"create\",\"name\":\"Cross\",\"prompt\":\"p\",\"cron\":\"0 * * * *\",\"project\":\"BetaApp\"}",
+            now + 400,
+        )
+        assert match r_cross { .Some(res) => res.is_error && res.content_json.contains("only manage schedules for"), .None => false }
+
+        // General chat creates 3rd active schedule in `BetaApp` (hitting `max_active_total = 3`).
+        let ctx_gen = DschedMcpContext {
+            agent_id: "ag-1",
+            conversation_id: .Some("conv-gen"),
+            bound_project_id: .None,
+            is_general_chat: true,
+            led_project_ids: .Some(["p-a", "p-b"]),
+            limits: .Some(tight),
+        }
+        let r_b1 = domain_schedules_mcp_call(
+            db, mut rt, ctx_gen, "manage_schedule",
+            "{\"action\":\"create\",\"name\":\"Beta 1\",\"prompt\":\"b1\",\"cron\":\"0 * * * *\",\"project\":\"BetaApp\"}",
+            now + 500,
+        )
+        assert match r_b1 { .Some(res) => !res.is_error, .None => false }
+        // 4th active across host blocked by `max_active_total = 3`!
+        let r_acap = domain_schedules_mcp_call(
+            db, mut rt, ctx_gen, "manage_schedule",
+            "{\"action\":\"create\",\"name\":\"Beta 2\",\"prompt\":\"b2\",\"cron\":\"0 2 * * *\",\"project\":\"BetaApp\"}",
+            now + 600,
+        )
+        assert match r_acap { .Some(res) => res.is_error && res.content_json.contains("max 3 active on host"), .None => false }
+        // Creating paused schedule succeeds (4th non-completed = `max_non_completed_total = 4`), then 5th blocked!
+        let r_p4 = domain_schedules_mcp_call(
+            db, mut rt, ctx_gen, "manage_schedule",
+            "{\"action\":\"create\",\"name\":\"Beta Paused\",\"prompt\":\"b3\",\"cron\":\"0 3 * * *\",\"project\":\"BetaApp\",\"paused\":true}",
+            now + 700,
+        )
+        assert match r_p4 { .Some(res) => !res.is_error, .None => false }
+        let r_tcap = domain_schedules_mcp_call(
+            db, mut rt, ctx_gen, "manage_schedule",
+            "{\"action\":\"create\",\"name\":\"Beta Overflow\",\"prompt\":\"b4\",\"cron\":\"0 4 * * *\",\"project\":\"BetaApp\",\"paused\":true}",
+            now + 800,
+        )
+        assert match r_tcap { .Some(res) => res.is_error && res.content_json.contains("max 4 non-completed schedules"), .None => false }
+
+        // 7. `list_schedules`: scoped list + single inspect + pause/update/resume/delete lifecycle!
+        let ls_a = domain_schedules_mcp_call(db, mut rt, ctx_a, "list_schedules", "{}", now + 900)
+        assert match ls_a {
+            .Some(res) => !res.is_error && res.content_json.contains("Daily Lint") && !res.content_json.contains("Beta 1"),
+            .None => false,
+        }
+        let insp = domain_schedules_mcp_call(db, mut rt, ctx_a, "list_schedules", "{\"id\":\"$s1\"}", now + 950)
+        assert match insp {
+            .Some(res) => !res.is_error && res.content_json.contains("Prompt:") && res.content_json.contains("Upcoming runs:") && res.content_json.contains("Recent runs: none."),
+            .None => false,
+        }
+        assert match domain_schedules_mcp_call(db, mut rt, ctx_a, "manage_schedule", "{\"action\":\"pause\",\"id\":\"$s1\"}", now + 1000) {
+            .Some(res) => !res.is_error && res.content_json.contains("Paused schedule."),
+            .None => false,
+        }
+        assert match domain_schedules_mcp_call(db, mut rt, ctx_a, "manage_schedule", "{\"action\":\"update\",\"id\":\"$s1\",\"name\":\"Daily Lint v2\"}", now + 1100) {
+            .Some(res) => !res.is_error && res.content_json.contains("Daily Lint v2"),
+            .None => false,
+        }
+        assert match domain_schedules_mcp_call(db, mut rt, ctx_a, "manage_schedule", "{\"action\":\"resume\",\"id\":\"$s1\"}", now + 1200) {
+            .Some(res) => !res.is_error && res.content_json.contains("Resumed schedule."),
+            .None => false,
+        }
+        assert match domain_schedules_mcp_call(db, mut rt, ctx_a, "manage_schedule", "{\"action\":\"delete\",\"id\":\"$s1\"}", now + 1300) {
+            .Some(res) => !res.is_error && res.content_json.contains("Deleted schedule"),
+            .None => false,
+        }
+    }
+}

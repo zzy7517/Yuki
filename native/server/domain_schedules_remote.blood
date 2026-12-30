@@ -1,0 +1,1696 @@
+namespace yuki_server
+
+// ============================================================================
+// M-074 Remote SSH Schedules Host Client (`domain_schedules_remote.blood`)
+// ============================================================================
+//
+// Wires host schedule operations to remote daemons over framed SSH RPC
+// (`host_ssh_client.blood`: `ssh_remote_open_for_machine` / `ssh_remote_machine_rpc`):
+//   - `schedules.bind`, `schedules.guard` (2-phase prepare -> apply -> release),
+//     `schedules.sync`, `schedules.upsert`, `schedules.delete`,
+//     `schedules.pullRuns`, `schedules.runNow`
+//   - Endpoint pinning & cleanup (`setting` key `schedules.endpoint.<machineId>`)
+//   - Consistent `remote_upgrade_required` refusal for pre-bind legacy daemons
+//   - Strict receipt validation (PM 045) & claim-time snapshot ingestion (PM 018)
+//     delegating conversation/inbox materialization to `dsched_materialize_run_result`
+
+pub const DSCHED_ENDPOINT_SETTING_PREFIX: str = "schedules.endpoint."
+pub const DSCHED_REMOTE_RPC_TIMEOUT_MS: u64 = 15_000u64
+pub const DSCHED_REMOTE_RUN_NOW_TIMEOUT_MS: u64 = 600_000u64
+
+/// Scope key shared between this host DB and a specific remote machine alias.
+pub fn dsched_remote_scope(primary_machine_id: str, machine_id: str) -> str {
+    "$primary_machine_id:$machine_id"
+}
+
+/// Reads the pinned SSH schedule endpoint for `machine_id` from `setting`, if present.
+pub fn dsched_remote_get_endpoint(
+    db: SqliteDb,
+    machine_id: str,
+) -> Result<Option<str>, HostApiCallResult> needs { SqliteFfi } {
+    let key = "$DSCHED_ENDPOINT_SETTING_PREFIX$machine_id"
+    let raw_opt = match try host_sql_query_opt_text_1(db, "SELECT value FROM setting WHERE key = ?1 LIMIT 1;", key) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let .Some(raw) = raw_opt else { return .Ok(.None) }
+    // `setting.value` is JSON-encoded string (matching `Settings.set`), with raw fallback.
+    let decoded = host_json_with_doc(raw, { doc =>
+        match try doc.as_str() {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    })
+    let val = match decoded {
+        .Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() && trimmed.byte(0) != '"' && trimmed.byte(0) != '{' && trimmed.byte(0) != '[' {
+                trimmed
+            } else {
+                return .Err(.Err {
+                    message: "Invalid stored SSH schedule endpoint for '$machine_id'",
+                    problem_code: .Some("bad_state"),
+                })
+            }
+        },
+    }
+    .Ok(.Some(val))
+}
+
+/// Pins the remote daemon's schedule endpoint for `machine_id` on first publication, or
+/// fails closed (`machine_offline`) if a different endpoint is observed on the same machine row.
+pub fn dsched_remote_pin_endpoint(
+    db: SqliteDb,
+    machine_id: str,
+    endpoint: str,
+    now_ms: i64,
+) -> Result<(), HostApiCallResult> needs { SqliteFfi } {
+    let ep = endpoint.trim()
+    if ep.is_empty() {
+        return .Err(.Err {
+            message: "Missing SSH schedule endpoint for '$machine_id'",
+            problem_code: .Some("machine_offline"),
+        })
+    }
+    let existing = dsched_remote_get_endpoint(db, machine_id)?
+    match existing {
+        .Some(expected) => {
+            if expected != ep {
+                return .Err(.Err {
+                    message: "Reconnect the original SSH machine to verify its scheduled work.",
+                    problem_code: .Some("machine_offline"),
+                })
+            }
+            .Ok(())
+        },
+        .None => {
+            let key = "$DSCHED_ENDPOINT_SETTING_PREFIX$machine_id"
+            let val_json = std.json.encode<str>(ep)
+            match try host_db_set_setting(db, key, val_json, now_ms) {
+                .Ok(_) => .Ok(()),
+                .Err(err) => .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+            }
+        },
+    }
+}
+
+/// Deletes the pinned endpoint for `machine_id` once no `schedule` rows remain for it.
+pub fn dsched_remote_forget_unused_endpoint(
+    db: SqliteDb,
+    machine_id: str,
+) needs { SqliteFfi } {
+    let key = "$DSCHED_ENDPOINT_SETTING_PREFIX$machine_id"
+    let del_res: Result<(), ServerError> = try {
+        let stmt = db.prepare(
+            "DELETE FROM setting WHERE key = ?1 AND NOT EXISTS (SELECT 1 FROM schedule WHERE machine_id = ?2);",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, key)?
+        stmt.bind_text(2, machine_id)?
+        let _ = stmt.step()?
+    }
+    let _ = del_res.is_ok()
+}
+
+/// Verifies that the remote daemon advertises `schedules.bind` (plus optional `extra_cap`).
+/// Consistently refuses pre-bind legacy daemons with `remote_upgrade_required`.
+pub fn dsched_remote_require_caps(
+    client: SshRemoteClient,
+    machine_id: str,
+    extra_cap: Option<str>,
+) -> Option<HostApiCallResult> {
+    if !client.has_capability("schedules.bind") {
+        return .Some(.Err {
+            message: "Remote daemon on '$machine_id' lacks schedules.bind capability; reconnect to upgrade it before trying again.",
+            problem_code: .Some("remote_upgrade_required"),
+        })
+    }
+    if extra_cap is .Some(cap) && !cap.is_empty() && !client.has_capability(cap) {
+        return .Some(.Err {
+            message: "Remote daemon on '$machine_id' lacks $cap capability; reconnect to upgrade it before trying again.",
+            problem_code: .Some("remote_upgrade_required"),
+        })
+    }
+    .None
+}
+
+priv fn dsched_remote_list_ids_for_machine(
+    db: SqliteDb,
+    machine_id: str,
+) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT id FROM schedule WHERE machine_id = ?1 ORDER BY created_at ASC;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    let out: Vec<str> = []
+    while stmt.step()? is .Row {
+        out.push(stmt.column_text(0)?)
+    }
+    out
+}
+
+priv fn dsched_remote_list_records_for_machine(
+    db: SqliteDb,
+    machine_id: str,
+) -> Vec<DschedRecord> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT $DSCHED_SELECT_COLS FROM schedule WHERE machine_id = ?1 ORDER BY created_at ASC;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    let out: Vec<DschedRecord> = []
+    while stmt.step()? is .Row {
+        out.push(dsched_read_record(stmt)?)
+    }
+    out
+}
+
+/// Binds an open `SshRemoteClient` connection to this host's schedule scope via `schedules.bind`.
+/// Refuses pre-bind legacy daemons (`remote_upgrade_required`) and mismatched endpoints (`machine_offline`).
+pub fn dsched_remote_bind_client(
+    db: SqliteDb,
+    mut client: SshRemoteClient,
+    machine_id: str,
+) -> Result<str, HostApiCallResult> needs { SqliteFfi, std.sys.Clock } {
+    if dsched_remote_require_caps(client, machine_id, .None) is .Some(err) {
+        return .Err(err)
+    }
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let local_ids = match try dsched_remote_list_ids_for_machine(db, machine_id) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let guarded = client.has_capability("schedules.guard")
+    let expected_ep: Option<str> = if guarded {
+        dsched_remote_get_endpoint(db, machine_id)?
+    } else {
+        .None
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("scope", dsched_remote_scope(primary_id, machine_id))
+    host_json_write_str_array(mut w, "localIds", local_ids)
+    if expected_ep is .Some(ep) {
+        w.field_str("expectedEndpoint", ep)
+    }
+    w.end_object()
+    let raw = match client.rpc_call("schedules.bind", w.finish(), DSCHED_REMOTE_RPC_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(.Err {
+            message: "Remote schedules.bind failed on '$machine_id': ${err.message}",
+            problem_code: .Some("machine_offline"),
+        }),
+    }
+    let parsed = host_json_with_object(raw, { doc =>
+        let bound = match host_json_opt_bool_checked(doc, "bound") {
+            .Ok(.Some(true)) => true,
+            _ => false,
+        }
+        let ep = match host_json_opt_str_checked(doc, "endpoint") {
+            .Ok(.Some(s)) => s.trim(),
+            _ => "",
+        }
+        (bound, ep)
+    })
+    let (bound, ep) = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.Err {
+            message: "Malformed schedules.bind reply from '$machine_id'",
+            problem_code: .Some("machine_offline"),
+        }),
+    }
+    if !bound {
+        return .Err(.Err {
+            message: "Remote schedule binding failed on '$machine_id'",
+            problem_code: .Some("machine_offline"),
+        })
+    }
+    if guarded {
+        if ep.is_empty() {
+            return .Err(.Err {
+                message: "Missing SSH schedule endpoint from '$machine_id'",
+                problem_code: .Some("machine_offline"),
+            })
+        }
+        if expected_ep is .Some(exp) && exp != ep {
+            return .Err(.Err {
+                message: "Reconnect the original SSH machine to verify its scheduled work.",
+                problem_code: .Some("machine_offline"),
+            })
+        }
+    }
+    .Ok(ep)
+}
+
+/// Parameters for a two-phase `schedules.guard` request (`prepare` -> `apply` -> `release`).
+pub struct DschedRemoteGuardReq {
+    pub operation: str
+    pub ids: Vec<str>
+    pub profile_id: Option<str>
+    pub busy_code: str
+}
+
+priv fn dsched_remote_guard_op_str(op: SchedGuardOp) -> str {
+    match op {
+        .ArchiveProject => "archive",
+        .DeleteProject | .DeleteAccount | .DeleteSchedule => "delete",
+        .PauseSchedule => "pause",
+    }
+}
+
+priv fn dsched_remote_guard_busy_code(op: SchedGuardOp) -> str {
+    match op {
+        .DeleteProject => "project_in_use",
+        .DeleteAccount => "profile_in_use",
+        _ => "busy",
+    }
+}
+
+priv struct DschedGuardExpect {
+    machine_id: str
+    expected_token: str
+    expected_status: str
+    busy_code: str
+}
+
+priv fn dsched_remote_guard_check_reply(
+    raw: str,
+    exp: DschedGuardExpect,
+) -> Result<(), HostApiCallResult> {
+    let parsed = host_json_with_object(raw, { doc =>
+        let tok = match host_json_opt_str_checked(doc, "token") { .Ok(.Some(s)) => s, _ => "" }
+        let st = match host_json_opt_str_checked(doc, "status") { .Ok(.Some(s)) => s, _ => "" }
+        (tok, st)
+    })
+    let .Ok((tok, st)) = parsed else {
+        return .Err(.Err {
+            message: "Reconnect this SSH machine to verify its scheduled work before trying again.",
+            problem_code: .Some("machine_offline"),
+        })
+    }
+    if tok != exp.expected_token {
+        return .Err(.Err {
+            message: "Reconnect this SSH machine to verify its scheduled work before trying again.",
+            problem_code: .Some("machine_offline"),
+        })
+    }
+    if st == "busy" {
+        return .Err(.Err {
+            message: "A remote schedule is running on '${exp.machine_id}'. Wait for it to finish and try again.",
+            problem_code: .Some(if exp.busy_code.is_empty() { "busy" } else { exp.busy_code.clone() }),
+        })
+    }
+    if st != exp.expected_status {
+        return .Err(.Err {
+            message: "Reconnect this SSH machine to verify its scheduled work before trying again.",
+            problem_code: .Some("machine_offline"),
+        })
+    }
+    .Ok(())
+}
+
+/// Phase 1 (`prepare`) of `schedules.guard` on an already-bound `SshRemoteClient`.
+pub fn dsched_remote_guard_prepare_client(
+    mut client: SshRemoteClient,
+    machine_id: str,
+    token: str,
+    req: DschedRemoteGuardReq,
+) -> Result<(), HostApiCallResult> needs { std.sys.Clock } {
+    if dsched_remote_require_caps(client, machine_id, .Some("schedules.guard")) is .Some(err) {
+        return .Err(err)
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("phase", "prepare")
+    w.field_str("token", token)
+    w.field_str("operation", req.operation)
+    host_json_write_str_array(mut w, "ids", req.ids)
+    if req.profile_id is .Some(pid) && !pid.is_empty() {
+        w.field_str("profileId", pid)
+    }
+    w.end_object()
+    let raw = match client.rpc_call("schedules.guard", w.finish(), DSCHED_REMOTE_RPC_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(.Err {
+            message: "Remote schedules.guard(prepare) failed on '$machine_id': ${err.message}",
+            problem_code: .Some("machine_offline"),
+        }),
+    }
+    dsched_remote_guard_check_reply(raw, DschedGuardExpect {
+        machine_id: machine_id.clone(),
+        expected_token: token.clone(),
+        expected_status: "ready",
+        busy_code: req.busy_code.clone(),
+    })
+}
+
+/// Phase 2 (`apply`) of `schedules.guard` on an already-bound `SshRemoteClient`.
+pub fn dsched_remote_guard_apply_client(
+    mut client: SshRemoteClient,
+    machine_id: str,
+    token: str,
+    busy_code: str,
+) -> Result<(), HostApiCallResult> needs { std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_str("phase", "apply")
+    w.field_str("token", token)
+    w.end_object()
+    let raw = match client.rpc_call("schedules.guard", w.finish(), DSCHED_REMOTE_RPC_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(.Err {
+            message: "Remote schedules.guard(apply) failed on '$machine_id': ${err.message}",
+            problem_code: .Some("machine_offline"),
+        }),
+    }
+    dsched_remote_guard_check_reply(raw, DschedGuardExpect {
+        machine_id: machine_id.clone(),
+        expected_token: token.clone(),
+        expected_status: "applied",
+        busy_code: busy_code.clone(),
+    })
+}
+
+/// Phase 3 (`release`) of `schedules.guard` (best-effort; connection drop also releases on daemon).
+pub fn dsched_remote_guard_release_client(
+    mut client: SshRemoteClient,
+    token: str,
+) needs { std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_str("phase", "release")
+    w.field_str("token", token)
+    w.end_object()
+    let _ = client.rpc_call("schedules.guard", w.finish(), 5_000u64)
+}
+
+/// Builds a canonical `RemoteScheduleSpec` JSON object matching `apps/host/src/schedules/remote.ts`.
+pub fn dsched_remote_build_spec_json(
+    db: SqliteDb,
+    rec: DschedRecord,
+    has_profile_prepare: bool,
+) -> Option<str> needs { SqliteFfi } {
+    if dsched_check_project_active(db, rec.project_id).is_some() {
+        return .None
+    }
+    let cwd = dsched_resolve_effective_cwd(db, rec.project_id, rec.directory_id)
+    if cwd.is_empty() {
+        return .None
+    }
+    let eff_runtime: Option<str> = dsched_clone_opt_str(rec.runtime_id)
+    let profile_id: Option<str> = .None
+    if rec.agent_id is .Some(aid) {
+        let s = match try db.prepare(
+            "SELECT runtime, profile_id, deleted_at FROM agent WHERE id = ?1 LIMIT 1;",
+        ) {
+            .Ok(st) => st,
+            .Err(_) => return .None,
+        }
+        defer s.finalize_quiet()
+        if (try s.bind_text(1, aid)) is .Err(_) { return .None }
+        if !((try s.step()) is .Ok(.Row)) { return .None }
+        if (try s.column_i64_opt(2)) is .Ok(.Some(_)) { return .None }
+        if eff_runtime.is_none() {
+            if (try s.column_text(0)) is .Ok(r) && !r.is_empty() {
+                eff_runtime = .Some(r)
+            }
+        }
+        if (try s.column_text_opt(1)) is .Ok(.Some(pid)) && !pid.is_empty() {
+            profile_id = .Some(pid)
+        }
+    }
+    let .Some(runtime_id) = eff_runtime else { return .None }
+    if runtime_id.is_empty() { return .None }
+
+    let profile_shared: Option<(str, bool)> = match profile_id {
+        .Some(pid) => {
+            if !has_profile_prepare { return .None }
+            let ps = match try db.prepare(
+                "SELECT id, shared_host_assets FROM runtime_profile
+                 WHERE id = ?1 AND machine_id = ?2 AND runtime = ?3 AND deleted_at IS NULL LIMIT 1;",
+            ) {
+                .Ok(st) => st,
+                .Err(_) => return .None,
+            }
+            defer ps.finalize_quiet()
+            if (try ps.bind_text(1, pid)) is .Err(_) { return .None }
+            if (try ps.bind_text(2, rec.machine_id)) is .Err(_) { return .None }
+            if (try ps.bind_text(3, runtime_id)) is .Err(_) { return .None }
+            match try ps.step() {
+                .Ok(.Row) => {
+                    let id_v = match try ps.column_text(0) { .Ok(v) => v, .Err(_) => return .None }
+                    let sh = ps.column_i64(1) != 0
+                    .Some((id_v, sh))
+                },
+                _ => return .None,
+            }
+        },
+        .None => .None,
+    }
+    let run_count = match try dsched_count_completed_runs(db, rec.id) {
+        .Ok(c) => c,
+        .Err(_) => 0i64,
+    }
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.key("owner")
+    w.begin_object()
+    w.field_str("projectId", rec.project_id)
+    w.field_str("directoryId", rec.directory_id)
+    host_json_write_opt_str(mut w, "agentId", rec.agent_id)
+    w.end_object()
+    w.field_str("id", rec.id)
+    w.field_str("name", rec.name)
+    w.field_str("prompt", rec.prompt)
+    w.field_str("cwd", cwd)
+    w.field_str("runtimeId", runtime_id)
+    host_json_write_opt_str(mut w, "model", rec.model)
+    host_json_write_opt_str(mut w, "thinkingLevel", rec.thinking_level)
+    if profile_shared is .Some((pid, shared)) {
+        w.key("profile")
+        w.begin_object()
+        w.field_str("id", pid)
+        w.field_bool("sharedHostAssets", shared)
+        w.end_object()
+    }
+    w.field_str("cron", rec.cron)
+    w.field_str("timezone", rec.timezone)
+    w.field_str("isolation", rec.isolation)
+    w.field_bool("archiveOnFinish", rec.archive_on_finish)
+    host_json_write_opt_i64(mut w, "maxRuns", rec.max_runs)
+    w.field_str("status", rec.status)
+    host_json_write_opt_i64(mut w, "nextRunAt", rec.next_run_at)
+    w.field_i64("runCount", run_count)
+    w.field_i64("updatedAt", rec.updated_at)
+    w.end_object()
+    .Some(w.finish())
+}
+
+// ============================================================================
+// Strict Remote Schedule Run Receipt Validation & Ingestion (PM 018 & PM 045)
+// ============================================================================
+
+/// Validated `RemoteScheduleRun` receipt produced by a remote daemon.
+pub struct DschedRemoteRunReceipt {
+    pub id: str
+    pub schedule_id: str
+    pub trigger: str
+    pub scheduled_for: i64
+    pub started_at: i64
+    pub finished_at: Option<i64>
+    pub status: str
+    pub runtime_id: str
+    pub cwd: str
+    pub native_session_id: Option<str>
+    pub output: Option<str>
+    pub error: Option<str>
+    pub target_gone: bool
+    pub next_run_at: Option<i64>
+    pub schedule_status: str
+    pub run_count: i64
+    pub has_definition: bool
+    pub def_name: Option<str>
+    pub def_prompt: Option<str>
+    pub def_cwd: Option<str>
+    pub def_cron: Option<str>
+    pub def_timezone: Option<str>
+    pub def_max_runs: Option<i64>
+    pub def_archive_on_finish: Option<bool>
+    pub def_owner_project_id: Option<str>
+    pub def_owner_directory_id: Option<str>
+    pub def_owner_agent_id: Option<str>
+}
+
+/// Strictly validates a JSON object cursor as a `RemoteScheduleRun` receipt (PM 045).
+/// Returns `.None` for any malformed or incomplete receipt so one corrupt item never aborts a batch.
+pub fn dsched_parse_remote_run_receipt(doc: std.json.Cursor) -> Option<DschedRemoteRunReceipt> {
+    if acp_json_kind_or_null(doc) != .Object { return .None }
+    let id = match host_json_opt_str_checked(doc, "id") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        _ => return .None,
+    }
+    let schedule_id = match host_json_opt_str_checked(doc, "scheduleId") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        _ => return .None,
+    }
+    let trigger = match host_json_opt_str_checked(doc, "trigger") {
+        .Ok(.Some(s)) if s == "schedule" || s == "manual" => s,
+        _ => return .None,
+    }
+    let scheduled_for = match host_json_opt_i64_checked(doc, "scheduledFor") {
+        .Ok(.Some(v)) => v,
+        _ => return .None,
+    }
+    let started_at = match host_json_opt_i64_checked(doc, "startedAt") {
+        .Ok(.Some(v)) => v,
+        _ => return .None,
+    }
+    let finished_at: Option<i64> = match host_json_opt_nullable_i64(doc, "finishedAt") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(_) => return .None,
+    }
+    let raw_status = match host_json_opt_str_checked(doc, "status") {
+        .Ok(.Some(s)) if s == "running" || s == "succeeded" || s == "failed" => s,
+        _ => return .None,
+    }
+    let runtime_id = match host_json_opt_str_checked(doc, "runtimeId") {
+        .Ok(.Some(s)) if !s.is_empty() => s,
+        _ => return .None,
+    }
+    let cwd = match host_json_opt_str_checked(doc, "cwd") {
+        .Ok(.Some(s)) => s,
+        _ => return .None,
+    }
+    let native_session_id: Option<str> = match host_json_opt_nullable_str(doc, "nativeSessionId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(_) => return .None,
+    }
+    let output: Option<str> = match host_json_opt_nullable_str(doc, "output") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(_) => return .None,
+    }
+    let error: Option<str> = match host_json_opt_nullable_str(doc, "error") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(_) => return .None,
+    }
+    let target_gone = match host_json_opt_bool_checked(doc, "targetGone") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => false,
+        .Err(_) => return .None,
+    }
+    let next_run_at: Option<i64> = match host_json_opt_nullable_i64(doc, "nextRunAt") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(_) => return .None,
+    }
+    let schedule_status = match host_json_opt_str_checked(doc, "scheduleStatus") {
+        .Ok(.Some(s)) if s == "active" || s == "paused" || s == "completed" => s,
+        .Ok(.None) => "active",
+        _ => return .None,
+    }
+    let run_count = match host_json_opt_i64_checked(doc, "runCount") {
+        .Ok(.Some(v)) if v >= 0 => v,
+        .Ok(.None) => 0i64,
+        _ => return .None,
+    }
+
+    let has_definition = false
+    let def_name: Option<str> = .None
+    let def_prompt: Option<str> = .None
+    let def_cwd: Option<str> = .None
+    let def_cron: Option<str> = .None
+    let def_timezone: Option<str> = .None
+    let def_max_runs: Option<i64> = .None
+    let def_archive_on_finish: Option<bool> = .None
+    let def_owner_project_id: Option<str> = .None
+    let def_owner_directory_id: Option<str> = .None
+    let def_owner_agent_id: Option<str> = .None
+
+    if acp_json_opt_field(doc, "definition") is .Some(def_c) {
+        let dk = acp_json_kind_or_null(def_c)
+        if dk != .Null {
+            if dk != .Object { return .None }
+            has_definition = true
+            def_name = match host_json_opt_str_checked(def_c, "name") { .Ok(v) => v, .Err(_) => return .None }
+            def_prompt = match host_json_opt_str_checked(def_c, "prompt") { .Ok(v) => v, .Err(_) => return .None }
+            def_cwd = match host_json_opt_str_checked(def_c, "cwd") { .Ok(v) => v, .Err(_) => return .None }
+            def_cron = match host_json_opt_str_checked(def_c, "cron") { .Ok(v) => v, .Err(_) => return .None }
+            def_timezone = match host_json_opt_str_checked(def_c, "timezone") { .Ok(v) => v, .Err(_) => return .None }
+            def_max_runs = match host_json_opt_nullable_i64(def_c, "maxRuns") {
+                .Ok(.Some(v)) => v,
+                .Ok(.None) => .None,
+                .Err(_) => return .None,
+            }
+            def_archive_on_finish = match host_json_opt_bool_checked(def_c, "archiveOnFinish") {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            if acp_json_opt_field(def_c, "owner") is .Some(ow_c) && acp_json_kind_or_null(ow_c) != .Null {
+                if acp_json_kind_or_null(ow_c) != .Object { return .None }
+                def_owner_project_id = match host_json_opt_str_checked(ow_c, "projectId") { .Ok(v) => v, .Err(_) => return .None }
+                def_owner_directory_id = match host_json_opt_str_checked(ow_c, "directoryId") { .Ok(v) => v, .Err(_) => return .None }
+                def_owner_agent_id = match host_json_opt_nullable_str(ow_c, "agentId") {
+                    .Ok(.Some(v)) => v,
+                    .Ok(.None) => .None,
+                    .Err(_) => return .None,
+                }
+            }
+        }
+    }
+
+    .Some(DschedRemoteRunReceipt {
+        id,
+        schedule_id,
+        trigger,
+        scheduled_for,
+        started_at,
+        finished_at,
+        status: raw_status,
+        runtime_id,
+        cwd,
+        native_session_id,
+        output,
+        error,
+        target_gone,
+        next_run_at,
+        schedule_status,
+        run_count,
+        has_definition,
+        def_name,
+        def_prompt,
+        def_cwd,
+        def_cron,
+        def_timezone,
+        def_max_runs,
+        def_archive_on_finish,
+        def_owner_project_id,
+        def_owner_directory_id,
+        def_owner_agent_id,
+    })
+}
+
+/// Ingests a finished remote schedule run receipt (idempotent by `receipt.id`),
+/// materializes its standalone `own_context=1` conversation + `inbox_item(kind='schedule')`,
+/// and applies receipt progress to the live schedule row without clobbering newer edits (PM 018).
+pub fn dsched_remote_ingest_run(
+    db: SqliteDb,
+    machine_id: str,
+    receipt: DschedRemoteRunReceipt,
+    now_ms: i64,
+) -> Option<DschedMaterializedResult> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    if receipt.status == "running" {
+        return .None
+    }
+    let sched = match try dsched_get(db, receipt.schedule_id) {
+        .Ok(.Some(r)) => r,
+        _ => return .None,
+    }
+    if sched.machine_id != machine_id {
+        return .None
+    }
+    // Idempotency: if this run ID is already settled in SQLite, return without duplicating.
+    let existing_opt: Option<DschedRunRecord> = match try dsched_get_run(db, receipt.id) {
+        .Ok(r) => r,
+        .Err(_) => .None,
+    }
+    if existing_opt is .Some(existing) && existing.status != "running" {
+        return .Some(DschedMaterializedResult {
+            run_id: existing.id,
+            conversation_id: existing.conversation_id,
+            reply_message_id: .None,
+            inbox_item_id: "schedule:${receipt.id}",
+            dirty_targets: [],
+            events: [],
+        })
+    }
+
+    let exec_project_id = match receipt.def_owner_project_id {
+        .Some(p) if !p.is_empty() => p.clone(),
+        _ => sched.project_id.clone(),
+    }
+    let exec_directory_id = match receipt.def_owner_directory_id {
+        .Some(d) if !d.is_empty() => d.clone(),
+        _ => sched.directory_id.clone(),
+    }
+    let exec_agent_raw: Option<str> = if receipt.def_owner_project_id.is_some() {
+        dsched_clone_opt_str(receipt.def_owner_agent_id)
+    } else {
+        dsched_clone_opt_str(sched.agent_id)
+    }
+    // Verify executed agent still belongs to `machine_id` and is a regular agent.
+    let exec_agent_id: Option<str> = match exec_agent_raw {
+        .Some(aid) => {
+            let ok = match try db.prepare(
+                "SELECT machine_id, system_role, deleted_at FROM agent WHERE id = ?1 LIMIT 1;",
+            ) {
+                .Ok(st) => {
+                    defer st.finalize_quiet()
+                    if (try st.bind_text(1, aid)) is .Ok(_) && (try st.step()) is .Ok(.Row) {
+                        let ag_mid = match try st.column_text_opt(0) { .Ok(.Some(m)) => m, _ => "" }
+                        let sys_role: Option<str> = match try st.column_text_opt(1) { .Ok(v) => v, .Err(_) => .None }
+                        let deleted: Option<i64> = match try st.column_i64_opt(2) { .Ok(v) => v, .Err(_) => .None }
+                        ag_mid == machine_id && sys_role.is_none() && deleted.is_none()
+                    } else {
+                        false
+                    }
+                },
+                .Err(_) => false,
+            }
+            if ok { .Some(aid) } else { .None }
+        },
+        .None => .None,
+    }
+    let exec_prompt = match receipt.def_prompt {
+        .Some(p) => p.clone(),
+        .None => if sched.updated_at > receipt.started_at {
+            "Original prompt unavailable from this remote version."
+        } else {
+            sched.prompt.clone()
+        },
+    }
+    let exec_name = match receipt.def_name {
+        .Some(n) => n.clone(),
+        .None => sched.name.clone(),
+    }
+    let exec_archive = receipt.def_archive_on_finish ?? sched.archive_on_finish
+
+    // Verify target directory belongs to `machine_id` and matches claim-time cwd (PM 018).
+    let resolved_dir_cwd = dsched_resolve_effective_cwd(db, exec_project_id, exec_directory_id)
+    let dir_machine = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT machine_id FROM directory WHERE id = ?1 LIMIT 1;",
+        exec_directory_id,
+    ) {
+        .Ok(.Some(m)) => m,
+        _ => "",
+    }
+    let valid_target = !resolved_dir_cwd.is_empty()
+        && dir_machine == machine_id
+        && match receipt.def_cwd {
+            .Some(dc) => resolved_dir_cwd == dc,
+            .None => true,
+        }
+    let finished_at = receipt.finished_at ?? now_ms
+    let mat = match try dsched_materialize_run_result(db, DschedRunResultInput {
+        run_id: receipt.id.clone(),
+        schedule_id: sched.id.clone(),
+        trigger: receipt.trigger.clone(),
+        scheduled_for: receipt.scheduled_for,
+        started_at: receipt.started_at,
+        finished_at,
+        status: receipt.status.clone(),
+        agent_id: exec_agent_id,
+        runtime_id: .Some(receipt.runtime_id.clone()),
+        cwd: if receipt.cwd.is_empty() { .None } else { .Some(receipt.cwd.clone()) },
+        output: dsched_clone_opt_str(receipt.output),
+        error: dsched_clone_opt_str(receipt.error),
+        synced_from_remote: true,
+        target_gone: receipt.target_gone,
+        skip_conversation: !valid_target,
+        claim_floor: .None,
+        claimed_cron: dsched_clone_opt_str(receipt.def_cron),
+        claimed_timezone: dsched_clone_opt_str(receipt.def_timezone),
+        override_project_id: .Some(exec_project_id.clone()),
+        override_directory_id: .Some(exec_directory_id.clone()),
+        override_name: .Some(exec_name),
+        override_prompt: .Some(exec_prompt),
+        override_archive_on_finish: .Some(exec_archive),
+    }) {
+        .Ok(m) => m,
+        .Err(_) => return .None,
+    }
+
+    // Apply remote receipt progression to `schedule` (PM 018: never overwrite newer edits).
+    let same_target = valid_target
+        && sched.project_id == exec_project_id
+        && sched.directory_id == exec_directory_id
+    let newer_run = match sched.last_run_at {
+        .Some(lra) => lra > finished_at,
+        .None => false,
+    }
+    let same_plan = if receipt.has_definition {
+        (receipt.def_cron ?? "") == sched.cron
+            && (receipt.def_timezone ?? "") == sched.timezone
+            && receipt.def_max_runs == sched.max_runs
+    } else {
+        sched.updated_at <= receipt.started_at
+    }
+    let current_receipt = same_target && same_plan && !newer_run
+    let next_status = sched.status.clone()
+    let next_run_at = sched.next_run_at
+    if next_status == "active" {
+        let scheduled = receipt.trigger == "schedule"
+        let completed_now = match try dsched_count_completed_runs(db, sched.id) {
+            .Ok(c) => c,
+            .Err(_) => 0i64,
+        }
+        let reached_limit = scheduled && match sched.max_runs {
+            .Some(lim) => completed_now >= lim,
+            .None => false,
+        }
+        if reached_limit || (current_receipt && receipt.target_gone) {
+            next_status = "completed"
+            next_run_at = .None
+        } else if scheduled && current_receipt && receipt.next_run_at is .Some(rn) {
+            let cur_n = next_run_at ?? 0i64
+            next_run_at = .Some(if rn > cur_n { rn } else { cur_n })
+        } else if scheduled && same_target && !newer_run && next_run_at is .Some(cur_n) && cur_n <= finished_at {
+            let recomputed: Option<i64> = match try sched_parse_cron(sched.cron) {
+                .Ok(c) => match try sched_next_run_zoned(c, finished_at, sched.timezone) {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                },
+                .Err(_) => .None,
+            }
+            next_run_at = recomputed
+            if recomputed.is_none() {
+                next_status = "completed"
+            }
+        }
+    }
+    let next_updated = if sched.updated_at > finished_at { sched.updated_at } else { finished_at }
+    let next_last_run: Option<i64> = if newer_run { sched.last_run_at } else { .Some(finished_at) }
+    let next_last_err = if newer_run { sched.last_error } else { dsched_clone_opt_str(receipt.error) }
+    let upd_res: Result<(), ServerError> = try {
+        let su = db.prepare(
+            "UPDATE schedule SET status = ?1, next_run_at = ?2, last_run_at = ?3, last_error = ?4, updated_at = ?5 WHERE id = ?6;",
+        )?
+        defer su.finalize_quiet()
+        su.bind_text(1, next_status)?
+        su.bind_opt_i64(2, next_run_at)?
+        su.bind_opt_i64(3, next_last_run)?
+        su.bind_opt_text(4, next_last_err)?
+        su.bind_i64(5, next_updated)?
+        su.bind_text(6, sched.id)?
+        let _ = su.step()?
+    }
+    if upd_res.is_err() { return .None }
+    .Some(mat)
+}
+
+/// Pulls pending remote schedule run receipts over an already-bound `SshRemoteClient`,
+/// ingests valid finished runs (skipping malformed items per PM 045), and ACKs them.
+pub fn dsched_remote_pull_runs_client(
+    db: SqliteDb,
+    mut client: SshRemoteClient,
+    machine_id: str,
+    now_ms: i64,
+) -> Result<(u64, Vec<str>), HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if dsched_remote_require_caps(client, machine_id, .Some("schedules.pullRuns")) is .Some(err) {
+        return .Err(err)
+    }
+    let raw = match client.rpc_call("schedules.pullRuns", "{}", DSCHED_REMOTE_RPC_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(.Err {
+            message: "Remote schedules.pullRuns failed on '$machine_id': ${err.message}",
+            problem_code: .Some("machine_offline"),
+        }),
+    }
+    let receipts_opt = host_json_with_object(raw, { doc =>
+        let out: Vec<DschedRemoteRunReceipt> = []
+        if acp_json_opt_field(doc, "runs") is .Some(runs_c) && acp_json_kind_or_null(runs_c) == .Array {
+            let arr = runs_c
+            loop {
+                let .Some(elem) = acp_json_next_elem(mut arr) else { break }
+                // PM 045: malformed receipt is skipped without interrupting the rest of the batch.
+                if dsched_parse_remote_run_receipt(elem) is .Some(rec) {
+                    out.push(rec)
+                }
+            }
+        }
+        out
+    })
+    let .Ok(receipts) = receipts_opt else {
+        return .Err(.Err {
+            message: "Incomplete SSH schedule snapshot from '$machine_id'",
+            problem_code: .Some("bad_state"),
+        })
+    }
+    let ingested: u64 = 0u64
+    let ack_ids: Vec<str> = []
+    for i in 0..receipts.len() {
+        let r = receipts[i]
+        if r.status == "running" { continue }
+        let rid = r.id.clone()
+        if dsched_remote_ingest_run(db, machine_id, r, now_ms).is_some() {
+            ingested += 1u64
+        }
+        // Bound daemon scopes receipts to this host; ACK finished receipts (including deleted plans).
+        ack_ids.push(rid)
+    }
+    if !ack_ids.is_empty() {
+        let aw = std.json.Writer.with_capacity(64 + ack_ids.len() * 40)
+        aw.begin_object()
+        host_json_write_str_array(mut aw, "ackRunIds", ack_ids)
+        aw.end_object()
+        let _ = client.rpc_call("schedules.pullRuns", aw.finish(), DSCHED_REMOTE_RPC_TIMEOUT_MS)
+    }
+    .Ok((ingested, ack_ids))
+}
+
+/// Full remote machine sync over an open `SshRemoteClient`:
+/// `schedules.bind` -> `schedules.pullRuns` (ingest & ACK) -> `schedules.sync` -> pin endpoint & stamp `remote_synced_at`.
+pub fn dsched_remote_sync_client(
+    db: SqliteDb,
+    mut client: SshRemoteClient,
+    machine_id: str,
+    now_ms: i64,
+) -> Result<(u64, u64), HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if dsched_remote_require_caps(client, machine_id, .Some("schedules.sync")) is .Some(err) {
+        return .Err(err)
+    }
+    let ep = dsched_remote_bind_client(db, mut client, machine_id)?
+    let (ingested, _) = dsched_remote_pull_runs_client(db, mut client, machine_id, now_ms)?
+    let records = match try dsched_remote_list_records_for_machine(db, machine_id) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let has_prof = client.has_capability("runtime.profilePrepare")
+    let specs_raw: Vec<(str, str)> = []
+    for i in 0..records.len() {
+        let rec = records[i]
+        if dsched_remote_build_spec_json(db, rec, has_prof) is .Some(spec_json) {
+            specs_raw.push((rec.id.clone(), spec_json))
+        }
+    }
+    if !specs_raw.is_empty() && !ep.is_empty() {
+        dsched_remote_pin_endpoint(db, machine_id, ep, now_ms)?
+    }
+    let buf = std.bytes.Bytes.with_capacity(64 + specs_raw.len() * 384)
+    buf.push_str("{\"schedules\":[")
+    for i in 0..specs_raw.len() {
+        if i > 0 { buf.push_byte(',') }
+        let (_, sj) = specs_raw[i]
+        buf.push_str(sj)
+    }
+    buf.push_str("]}")
+    let sync_raw = match client.rpc_call("schedules.sync", buf.into_str_lossy(), DSCHED_REMOTE_RPC_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(.Err {
+            message: "Remote schedules.sync failed on '$machine_id': ${err.message}",
+            problem_code: .Some("machine_offline"),
+        }),
+    }
+    let synced_count = match host_json_with_object(sync_raw, { doc =>
+        match host_json_opt_i64_checked(doc, "synced") { .Ok(.Some(n)) => n, _ => -1i64 }
+    }) {
+        .Ok(n) => n,
+        .Err(_) => -1i64,
+    }
+    if synced_count != specs_raw.len().to_i64() {
+        return .Err(.Err {
+            message: "Incomplete schedule snapshot acknowledgment from '$machine_id'",
+            problem_code: .Some("bad_state"),
+        })
+    }
+    for i in 0..specs_raw.len() {
+        let (sid, _) = specs_raw[i]
+        let mark_res: Result<(), ServerError> = try {
+            let u = db.prepare("UPDATE schedule SET remote_synced_at = ?1 WHERE id = ?2 AND machine_id = ?3;")?
+            defer u.finalize_quiet()
+            u.bind_i64(1, now_ms)?
+            u.bind_text(2, sid)?
+            u.bind_text(3, machine_id)?
+            let _ = u.step()?
+        }
+        if mark_res is .Err(err) {
+            return .Err(.Err { message: err.format(), problem_code: .Some("db_error") })
+        }
+    }
+    .Ok((ingested, specs_raw.len()))
+}
+
+/// Upserts a single schedule spec to the remote daemon over an open `SshRemoteClient`.
+pub fn dsched_remote_upsert_client(
+    db: SqliteDb,
+    mut client: SshRemoteClient,
+    rec: DschedRecord,
+    now_ms: i64,
+) -> Result<bool, HostApiCallResult> needs { SqliteFfi, std.sys.Clock } {
+    if dsched_remote_require_caps(client, rec.machine_id, .Some("schedules.upsert")) is .Some(err) {
+        return .Err(err)
+    }
+    let ep = dsched_remote_bind_client(db, mut client, rec.machine_id)?
+    let has_prof = client.has_capability("runtime.profilePrepare")
+    let .Some(spec_json) = dsched_remote_build_spec_json(db, rec, has_prof) else {
+        return .Ok(false)
+    }
+    if !ep.is_empty() {
+        dsched_remote_pin_endpoint(db, rec.machine_id, ep, now_ms)?
+    }
+    let payload = "{\"schedule\":$spec_json}"
+    let raw = match client.rpc_call("schedules.upsert", payload, DSCHED_REMOTE_RPC_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(.Err {
+            message: "Remote schedules.upsert failed on '${rec.machine_id}': ${err.message}",
+            problem_code: .Some("machine_offline"),
+        }),
+    }
+    let synced = match host_json_with_object(raw, { doc =>
+        match host_json_opt_bool_checked(doc, "synced") { .Ok(.Some(true)) => true, _ => false }
+    }) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !synced {
+        return .Err(.Err {
+            message: "Missing schedule acknowledgment from '${rec.machine_id}'",
+            problem_code: .Some("bad_state"),
+        })
+    }
+    let mark_res: Result<(), ServerError> = try {
+        let u = db.prepare("UPDATE schedule SET remote_synced_at = ?1 WHERE id = ?2 AND machine_id = ?3;")?
+        defer u.finalize_quiet()
+        u.bind_i64(1, now_ms)?
+        u.bind_text(2, rec.id)?
+        u.bind_text(3, rec.machine_id)?
+        let _ = u.step()?
+    }
+    if mark_res is .Err(err) {
+        return .Err(.Err { message: err.format(), problem_code: .Some("db_error") })
+    }
+    .Ok(true)
+}
+
+/// Deletes a single schedule definition on the remote daemon over an open `SshRemoteClient`.
+pub fn dsched_remote_delete_client(
+    db: SqliteDb,
+    mut client: SshRemoteClient,
+    machine_id: str,
+    schedule_id: str,
+) -> Result<bool, HostApiCallResult> needs { SqliteFfi, std.sys.Clock } {
+    if dsched_remote_require_caps(client, machine_id, .Some("schedules.delete")) is .Some(err) {
+        return .Err(err)
+    }
+    let _ = dsched_remote_bind_client(db, mut client, machine_id)?
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("id", schedule_id)
+    w.end_object()
+    let raw = match client.rpc_call("schedules.delete", w.finish(), DSCHED_REMOTE_RPC_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(.Err {
+            message: "Remote schedules.delete failed on '$machine_id': ${err.message}",
+            problem_code: .Some("machine_offline"),
+        }),
+    }
+    let deleted = match host_json_with_object(raw, { doc =>
+        match host_json_opt_bool_checked(doc, "deleted") { .Ok(.Some(true)) => true, _ => false }
+    }) {
+        .Ok(b) => b,
+        .Err(_) => true,
+    }
+    .Ok(deleted)
+}
+
+/// Runs a remote schedule immediately via `schedules.upsert` + `schedules.runNow`,
+/// ingests the finished receipt, and ACKs it via `schedules.pullRuns`.
+pub fn dsched_remote_run_now_client(
+    db: SqliteDb,
+    mut client: SshRemoteClient,
+    rec: DschedRecord,
+    now_ms: i64,
+) -> Result<(DschedRecord, DschedRunRecord, Vec<HostWireOutboundEvent>), HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if dsched_remote_require_caps(client, rec.machine_id, .Some("schedules.runNow")) is .Some(err) {
+        return .Err(err)
+    }
+    let upserted = dsched_remote_upsert_client(db, mut client, rec, now_ms)?
+    if !upserted {
+        return .Err(.Err {
+            message: "Could not verify the remote schedule before running it.",
+            problem_code: .Some("bad_state"),
+        })
+    }
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("id", rec.id)
+    w.end_object()
+    let raw = match client.rpc_call("schedules.runNow", w.finish(), DSCHED_REMOTE_RUN_NOW_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(.Err {
+            message: "Remote schedules.runNow failed on '${rec.machine_id}': ${err.message}",
+            problem_code: .Some("machine_offline"),
+        }),
+    }
+    let receipt_opt: Result<Option<DschedRemoteRunReceipt>, str> = host_json_with_object(raw, { doc =>
+        match acp_json_opt_field(doc, "run") {
+            .Some(rc) => dsched_parse_remote_run_receipt(rc),
+            .None => Option<DschedRemoteRunReceipt>.None,
+        }
+    })
+    let .Ok(.Some(receipt)) = receipt_opt else {
+        return .Err(.Err {
+            message: "Expected a finished remote schedule receipt.",
+            problem_code: .Some("bad_state"),
+        })
+    }
+    if receipt.status == "running" || receipt.schedule_id != rec.id {
+        return .Err(.Err {
+            message: "Unexpected remote schedule receipt.",
+            problem_code: .Some("bad_state"),
+        })
+    }
+    let rid = receipt.id.clone()
+    let mat_opt = dsched_remote_ingest_run(db, rec.machine_id, receipt, now_ms)
+    if client.has_capability("schedules.pullRuns") {
+        let aw = std.json.Writer.with_capacity(96)
+        aw.begin_object()
+        host_json_write_str_array(mut aw, "ackRunIds", [rid.clone()])
+        aw.end_object()
+        let _ = client.rpc_call("schedules.pullRuns", aw.finish(), 5_000u64)
+    }
+    let updated_sched = match try dsched_get(db, rec.id) {
+        .Ok(.Some(s)) => s,
+        _ => rec,
+    }
+    let saved_run = match try dsched_get_run(db, rid) {
+        .Ok(.Some(r)) => r,
+        _ => return .Err(.Err {
+            message: "Remote schedule receipt missing after ingestion.",
+            problem_code: .Some("db_error"),
+        }),
+    }
+    let events: Vec<HostWireOutboundEvent> = match mat_opt {
+        .Some(m) => m.events,
+        .None => [],
+    }
+    .Ok((updated_sched, saved_run, events))
+}
+
+// ============================================================================
+// Top-Level Host Machine Entrypoints (`ssh_remote_open_for_machine` / `ssh_remote_machine_rpc`)
+// ============================================================================
+
+/// Single-shot remote status/capability probe via `ssh_remote_machine_rpc`.
+pub fn dsched_remote_probe_capabilities(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+) -> Result<u64, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match ssh_remote_machine_rpc(
+        db,
+        rt,
+        machine_id,
+        "status",
+        "{}",
+        8_000u64,
+        .Some("schedules.bind"),
+    ) {
+        .Ok((_, conn_gen)) => .Ok(conn_gen),
+        .Err((code, msg)) => .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+}
+
+/// Live ADR-0013 remote schedule guard verification (replaces hardcoded `Unknown`):
+/// - Resolves `ExecutionTarget` (`LocalBroker` -> allowed; `IdentityMismatch`/`TemporarilyOffline` -> refused).
+/// - Opens live `SshRemoteClient` via `ssh_remote_open_for_machine`.
+/// - Refuses pre-bind legacy daemons (`remote_upgrade_required`) when `schedules.bind`/`schedules.guard` absent.
+/// - Executes `schedules.bind` + `schedules.guard(prepare)` + `schedules.guard(apply)` (when `apply_on_remote`)
+///   + `schedules.guard(release)` and evaluates `sched_verify_remote_mutation` against live verified capabilities.
+pub fn dsched_remote_guard_live(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    op: SchedGuardOp,
+    target: DschedGuardTarget,
+    apply_on_remote: bool,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) => id,
+        .Err(err) => return .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    if sched_is_primary_machine(target.machine_id, primary_id) {
+        return .None
+    }
+    let exec_target = match try execution_resolve_target(db, target.machine_id, .None, rt.writer_epoch) {
+        .Ok(t) => t,
+        .Err(err) => return .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    match exec_target {
+        .LocalBroker { .. } => return .None,
+        .IdentityMismatch { machine_id, .. } => return .Some(.Err {
+            message: "SSH host identity mismatch on '$machine_id'; refusing remote schedule mutation",
+            problem_code: .Some("machine_identity_mismatch"),
+        }),
+        .TemporarilyOffline { reason, .. } => return .Some(.Err {
+            message: reason.clone(),
+            problem_code: .Some("machine_offline"),
+        }),
+        .RemoteSsh { machine_id, .. } => {
+            let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+                .Ok(pair) => move pair,
+                .Err((code, msg)) => return .Some(.Err { message: msg, problem_code: .Some(code) }),
+            }
+            let (client, spec) = move opened
+            let has_bind = client.has_capability("schedules.bind")
+            let has_guard = client.has_capability("schedules.guard")
+            let status_enum = dsched_status_enum(target.status_str)
+            let plans: Vec<SchedPlan> = [SchedPlan {
+                id: target.schedule_id.clone(),
+                machine_id: target.machine_id.clone(),
+                project_id: target.project_id.clone(),
+                profile_id: .None,
+                cron_expr: target.cron_expr.clone(),
+                tz_offset_min: 0i32,
+                status: status_enum,
+                next_run_at: .None,
+                run_count: 0,
+                max_runs: .None,
+                in_flight: false,
+                guarded: false,
+            }]
+            let remotes: Vec<SchedRemoteMachine> = [SchedRemoteMachine {
+                machine_id: machine_id.clone(),
+                online: true,
+                conn_gen: spec.ssh_conn_gen,
+                has_bind_cap: has_bind,
+                has_guard_cap: has_guard,
+                held_by_other: false,
+                in_flight_schedule_ids: [],
+                in_flight_profile_ids: [],
+            }]
+            let expected_gens: Vec<SchedConnExpectation> = [SchedConnExpectation {
+                machine_id: machine_id.clone(),
+                expected_conn_gen: spec.ssh_conn_gen,
+            }]
+            let verdict = sched_verify_remote_mutation(
+                op,
+                exec_target,
+                primary_id,
+                plans.slice(0, plans.len()),
+                remotes.slice(0, remotes.len()),
+                expected_gens.slice(0, expected_gens.len()),
+                DispatchQueryResult.NotAccepted { sealed_token: "live-bind-${spec.ssh_conn_gen}" },
+            )
+            if verdict is .Refused { code, reason, .. } {
+                client.close()
+                return .Some(.Err { message: reason, problem_code: .Some(code) })
+            }
+            // Bind this connection and verify endpoint pinning.
+            if dsched_remote_bind_client(db, mut client, machine_id) is .Err(err) {
+                client.close()
+                return .Some(err)
+            }
+            // For existing schedule IDs, execute real 2-phase `schedules.guard` on the remote daemon.
+            if target.schedule_id != "new" {
+                let tok = dsched_new_id("grd", spec.ssh_conn_gen.to_i64())
+                let busy_code = dsched_remote_guard_busy_code(op)
+                let prep_res = dsched_remote_guard_prepare_client(mut client, machine_id, tok, DschedRemoteGuardReq {
+                    operation: dsched_remote_guard_op_str(op),
+                    ids: [target.schedule_id.clone()],
+                    profile_id: .None,
+                    busy_code: busy_code.clone(),
+                })
+                if prep_res is .Err(err) {
+                    client.close()
+                    return .Some(err)
+                }
+                if apply_on_remote {
+                    let app_res = dsched_remote_guard_apply_client(mut client, machine_id, tok, busy_code)
+                    dsched_remote_guard_release_client(mut client, tok)
+                    client.close()
+                    return match app_res {
+                        .Ok(_) => .None,
+                        .Err(err) => .Some(err),
+                    }
+                }
+                dsched_remote_guard_release_client(mut client, tok)
+            }
+            client.close()
+            .None
+        },
+    }
+}
+
+/// Top-level remote machine sync (`schedules.{bind,pullRuns,sync}`) via `ssh_remote_open_for_machine`.
+pub fn dsched_remote_sync_machine(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    now_ms: i64,
+) -> Result<(u64, u64), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let (client, _) = move opened
+    let res = dsched_remote_sync_client(db, mut client, machine_id, now_ms)
+    client.close()
+    res
+}
+
+/// Top-level remote schedule upsert (`schedules.{bind,upsert}`) via `ssh_remote_open_for_machine`.
+pub fn dsched_remote_upsert(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    rec: DschedRecord,
+    now_ms: i64,
+) -> Result<bool, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let opened = match ssh_remote_open_for_machine(db, rt, rec.machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let (client, _) = move opened
+    let res = dsched_remote_upsert_client(db, mut client, rec, now_ms)
+    client.close()
+    res
+}
+
+/// Top-level remote schedule delete (`schedules.{bind,delete}`) via `ssh_remote_open_for_machine`.
+pub fn dsched_remote_delete_plan(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    schedule_id: str,
+) -> Result<bool, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let (client, _) = move opened
+    let res = dsched_remote_delete_client(db, mut client, machine_id, schedule_id)
+    client.close()
+    res
+}
+
+/// Top-level remote `schedules.runNow` via `ssh_remote_open_for_machine`.
+pub fn dsched_remote_run_now(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    rec: DschedRecord,
+    now_ms: i64,
+) -> Result<(DschedRecord, DschedRunRecord, Vec<HostWireOutboundEvent>), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let opened = match ssh_remote_open_for_machine(db, rt, rec.machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let (client, _) = move opened
+    let res = dsched_remote_run_now_client(db, mut client, rec, now_ms)
+    client.close()
+    res
+}
+
+// ============================================================================
+// M-075 Run Result Materialization (`dsched_materialize_run_result`)
+// ============================================================================
+
+/// Inputs for settling a finished local or remote schedule run into SQLite.
+pub struct DschedRunResultInput {
+    pub run_id: str
+    pub schedule_id: str
+    pub trigger: str
+    pub scheduled_for: i64
+    pub started_at: i64
+    pub finished_at: i64
+    pub status: str
+    pub agent_id: Option<str>
+    pub runtime_id: Option<str>
+    pub cwd: Option<str>
+    pub output: Option<str>
+    pub error: Option<str>
+    pub synced_from_remote: bool
+    pub target_gone: bool
+    pub skip_conversation: bool
+    pub claim_floor: Option<i64>
+    pub claimed_cron: Option<str>
+    pub claimed_timezone: Option<str>
+    pub override_project_id: Option<str>
+    pub override_directory_id: Option<str>
+    pub override_name: Option<str>
+    pub override_prompt: Option<str>
+    pub override_archive_on_finish: Option<bool>
+}
+
+/// Output produced by `dsched_materialize_run_result` (including dirty targets & Wire events).
+pub struct DschedMaterializedResult {
+    pub run_id: str
+    pub conversation_id: Option<str>
+    pub reply_message_id: Option<str>
+    pub inbox_item_id: str
+    pub dirty_targets: Vec<str>
+    pub events: Vec<HostWireOutboundEvent>
+}
+
+/// Settles a finished local or remote schedule run atomically:
+/// - Normalizes status to `'succeeded'` or `'failed'` (NEVER writes `'completed'`).
+/// - Caps output at 64 KiB (`DSCHED_MAX_OUTPUT_CHARS`).
+/// - Materializes a standalone `own_context=1` conversation (archived when `archive_on_finish`),
+///   with prompt + reply messages, `conversation_directory`, `conversation_project`, & `participant`.
+/// - Links `schedule_run.conversation_id` and inserts `inbox_item(kind='schedule')`.
+/// - For local runs, defers `maxRuns` & `last_run_at` to settlement using `sched_after_run_zoned`.
+pub fn dsched_materialize_run_result(
+    db: SqliteDb,
+    inp: DschedRunResultInput,
+) -> DschedMaterializedResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } fails { ServerError } {
+    let norm_status = dsched_settled_run_status(inp.status)
+    let norm_trigger = if inp.trigger == "manual" { "manual" } else { "schedule" }
+    let capped_out = dsched_cap_output(inp.output)
+    let inbox_id = "schedule:${inp.run_id}"
+    let cid_out: Option<str> = .None
+    let reply_id_out: Option<str> = .None
+    let archived_conv = false
+
+    db.with_transaction({ =>
+        let .Some(sched) = dsched_get(db, inp.schedule_id)? else {
+            fail ServerError.InvalidArg { detail: "unknown schedule '${inp.schedule_id}'" }
+        }
+        let eff_pid = match inp.override_project_id { .Some(v) if !v.is_empty() => v, _ => sched.project_id.clone() }
+        let eff_did = match inp.override_directory_id { .Some(v) if !v.is_empty() => v, _ => sched.directory_id.clone() }
+        let eff_name = match inp.override_name { .Some(v) => v, .None => sched.name.clone() }
+        let eff_prompt = match inp.override_prompt { .Some(v) => v, .None => sched.prompt.clone() }
+        let eff_archive = inp.override_archive_on_finish ?? sched.archive_on_finish
+        let title = dsched_title_for(eff_name, eff_prompt)
+
+        // Materialize standalone `own_context=1` conversation when target is valid and not gone.
+        let can_conv = !inp.skip_conversation && !inp.target_gone && !dsched_is_project_deleted(db, eff_pid)?
+        let eff_cwd = if can_conv { dsched_resolve_effective_cwd(db, eff_pid, eff_did) } else { "" }
+        if can_conv && !eff_cwd.is_empty() {
+            let valid_agent: Option<str> = match inp.agent_id {
+                .Some(aid) => {
+                    let exists = host_sql_exists_1(db, "SELECT 1 FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", aid)?
+                    if exists { .Some(aid.clone()) } else { .None }
+                },
+                .None => .None,
+            }
+            let cid = dsched_new_id("conv-sched", inp.finished_at)
+            let prompt_msg_id = dsched_new_id("msg-sp", inp.started_at)
+            let reply_msg_id = dsched_new_id("msg-sr", inp.finished_at)
+            let arch_at: Option<i64> = if eff_archive { .Some(inp.finished_at) } else { .None }
+            let ins_c = db.prepare(
+                "INSERT INTO conversation (
+                   id, project_id, kind, name, name_source, goal, decided, steward_id,
+                   archived, archived_at, read_seq, last_seq, scope, main, own_context,
+                   created_at, updated_at
+                 ) VALUES (
+                   ?1, ?2, 'group', ?3, 'user', '', '', ?4,
+                   ?5, ?6, 0, 2, 'project', 0, 1,
+                   ?7, ?8
+                 );",
+            )?
+            defer ins_c.finalize_quiet()
+            ins_c.bind_text(1, cid)?
+            ins_c.bind_text(2, eff_pid)?
+            ins_c.bind_text(3, title)?
+            ins_c.bind_opt_text(4, valid_agent)?
+            ins_c.bind_bool(5, eff_archive)?
+            ins_c.bind_opt_i64(6, arch_at)?
+            ins_c.bind_i64(7, inp.started_at)?
+            ins_c.bind_i64(8, inp.finished_at)?
+            let _ = ins_c.step()?
+
+            let ins_cd = db.prepare("INSERT OR IGNORE INTO conversation_directory (conversation_id, directory_id, position) VALUES (?1, ?2, 0);")?
+            defer ins_cd.finalize_quiet()
+            ins_cd.bind_text(1, cid)?
+            ins_cd.bind_text(2, eff_did)?
+            let _ = ins_cd.step()?
+
+            if host_sql_has_table(db, "conversation_project") {
+                let ins_cp = db.prepare("INSERT OR IGNORE INTO conversation_project (conversation_id, project_id, position) VALUES (?1, ?2, 0);")?
+                defer ins_cp.finalize_quiet()
+                ins_cp.bind_text(1, cid)?
+                ins_cp.bind_text(2, eff_pid)?
+                let _ = ins_cp.step()?
+            }
+
+            if valid_agent is .Some(aid) {
+                let ins_p = db.prepare("INSERT OR IGNORE INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at) VALUES (?1, ?2, NULL, 2, ?3);")?
+                defer ins_p.finalize_quiet()
+                ins_p.bind_text(1, cid)?
+                ins_p.bind_text(2, aid)?
+                ins_p.bind_i64(3, inp.started_at)?
+                let _ = ins_p.step()?
+            }
+
+            let p_data = "{\"scheduleId\":${std.json.encode<str>(sched.id)}}"
+            let ins_pm = db.prepare(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'message', 'user', NULL, ?3, '', 'done', 1, '[]', NULL, NULL, ?4, ?5, ?5);",
+            )?
+            defer ins_pm.finalize_quiet()
+            ins_pm.bind_text(1, prompt_msg_id)?
+            ins_pm.bind_text(2, cid)?
+            ins_pm.bind_text(3, eff_prompt)?
+            ins_pm.bind_text(4, p_data)?
+            ins_pm.bind_i64(5, inp.started_at)?
+            let _ = ins_pm.step()?
+
+            let rw = std.json.Writer.with_capacity(96)
+            rw.begin_object()
+            rw.field_str("scheduleId", sched.id)
+            if inp.error is .Some(e) { rw.field_str("error", e) }
+            rw.end_object()
+            let r_author = if valid_agent.is_some() { "agent" } else { "system" }
+            let r_status = if norm_status == "succeeded" { "done" } else { "failed" }
+            let r_text = if norm_status == "succeeded" {
+                capped_out ?? ""
+            } else {
+                inp.error ?? "Scheduled run failed"
+            }
+            let ins_rm = db.prepare(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                 VALUES (?1, ?2, 2, 'message', ?3, ?4, ?5, '', ?6, 1, '[]', ?7, ?7, ?8, ?9, ?9);",
+            )?
+            defer ins_rm.finalize_quiet()
+            ins_rm.bind_text(1, reply_msg_id)?
+            ins_rm.bind_text(2, cid)?
+            ins_rm.bind_text(3, r_author)?
+            ins_rm.bind_opt_text(4, valid_agent)?
+            ins_rm.bind_text(5, r_text)?
+            ins_rm.bind_text(6, r_status)?
+            ins_rm.bind_text(7, prompt_msg_id)?
+            ins_rm.bind_text(8, rw.finish())?
+            ins_rm.bind_i64(9, inp.finished_at)?
+            let _ = ins_rm.step()?
+
+            cid_out = .Some(cid)
+            reply_id_out = .Some(reply_msg_id)
+            archived_conv = eff_archive
+        }
+
+        // Upsert settled `schedule_run` row linking `conversation_id` and writing `'succeeded'`|`'failed'`.
+        if dsched_get_run(db, inp.run_id)?.is_some() {
+            let ur = db.prepare(
+                "UPDATE schedule_run SET
+                   finished_at = ?1, status = ?2, conversation_id = ?3,
+                   agent_id = ?4, runtime_id = ?5, cwd = ?6, output = ?7, error = ?8,
+                   synced_from_remote = ?9
+                 WHERE id = ?10;",
+            )?
+            defer ur.finalize_quiet()
+            ur.bind_i64(1, inp.finished_at)?
+            ur.bind_text(2, norm_status)?
+            ur.bind_opt_text(3, cid_out)?
+            ur.bind_opt_text(4, inp.agent_id)?
+            ur.bind_opt_text(5, inp.runtime_id)?
+            ur.bind_opt_text(6, inp.cwd)?
+            ur.bind_opt_text(7, capped_out)?
+            ur.bind_opt_text(8, inp.error)?
+            ur.bind_bool(9, inp.synced_from_remote)?
+            ur.bind_text(10, inp.run_id)?
+            let _ = ur.step()?
+        } else {
+            let ir = db.prepare(
+                "INSERT INTO schedule_run (
+                   id, schedule_id, trigger, scheduled_for, started_at, finished_at, status,
+                   conversation_id, agent_id, runtime_id, cwd, output, error, synced_from_remote
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);",
+            )?
+            defer ir.finalize_quiet()
+            ir.bind_text(1, inp.run_id)?
+            ir.bind_text(2, sched.id)?
+            ir.bind_text(3, norm_trigger)?
+            ir.bind_i64(4, inp.scheduled_for)?
+            ir.bind_i64(5, inp.started_at)?
+            ir.bind_i64(6, inp.finished_at)?
+            ir.bind_text(7, norm_status)?
+            ir.bind_opt_text(8, cid_out)?
+            ir.bind_opt_text(9, inp.agent_id)?
+            ir.bind_opt_text(10, inp.runtime_id)?
+            ir.bind_opt_text(11, inp.cwd)?
+            ir.bind_opt_text(12, capped_out)?
+            ir.bind_opt_text(13, inp.error)?
+            ir.bind_bool(14, inp.synced_from_remote)?
+            let _ = ir.step()?
+        }
+
+        // Insert `inbox_item(kind='schedule')` matching `apps/host/src/tasks/inbox.ts:schedule`.
+        let detail = if norm_status == "succeeded" {
+            dsched_summarize_detail(capped_out, "Scheduled run finished")
+        } else {
+            dsched_summarize_detail(inp.error, "Scheduled run failed")
+        }
+        let ins_ib = db.prepare(
+            "INSERT OR REPLACE INTO inbox_item (
+               id, task_id, kind, unread, archived, snooze_until, held, woke,
+               title, number, detail, status, actor_agent, conversation_id,
+               message_id, source_id, at, surfaced_at
+             ) VALUES (
+               ?1, NULL, 'schedule', 1, 0, NULL, 0, NULL,
+               ?2, NULL, ?3, ?4, ?5, ?6,
+               ?7, ?1, ?8, ?8
+             );",
+        )?
+        defer ins_ib.finalize_quiet()
+        ins_ib.bind_text(1, inbox_id)?
+        ins_ib.bind_text(2, title)?
+        ins_ib.bind_text(3, detail)?
+        ins_ib.bind_text(4, norm_status)?
+        ins_ib.bind_opt_text(5, inp.agent_id)?
+        ins_ib.bind_opt_text(6, cid_out)?
+        ins_ib.bind_opt_text(7, reply_id_out)?
+        ins_ib.bind_i64(8, inp.finished_at)?
+        let _ = ins_ib.step()?
+
+        // For local runs, recompute schedule progression via `sched_after_run_zoned`
+        // (deferring `maxRuns` & `last_run_at` to settlement!).
+        if !inp.synced_from_remote {
+            let next_status = sched.status.clone()
+            let next_run_at = sched.next_run_at
+            if inp.target_gone {
+                next_status = "completed"
+                next_run_at = .None
+            } else {
+                let completed_cnt = dsched_count_completed_runs(db, sched.id)?
+                let trig_enum = if norm_trigger == "manual" { SchedTrigger.Manual } else { SchedTrigger.Schedule }
+                let floor_eff: Option<i64> = match inp.claim_floor { .Some(v) => .Some(v), .None => sched.next_run_at }
+                let prog = sched_after_run_zoned(
+                    dsched_status_enum(sched.status),
+                    sched.cron.clone(),
+                    sched.timezone.clone(),
+                    sched.next_run_at,
+                    sched.max_runs,
+                    inp.claimed_cron ?? sched.cron.clone(),
+                    inp.claimed_timezone ?? sched.timezone.clone(),
+                    trig_enum,
+                    completed_cnt,
+                    inp.finished_at,
+                    floor_eff,
+                )?
+                next_status = match prog.status { .Active => "active", .Paused => "paused", .Completed => "completed" }
+                next_run_at = prog.next_run_at
+            }
+            let us = db.prepare(
+                "UPDATE schedule SET status = ?1, next_run_at = ?2, last_run_at = ?3,
+                        last_error = ?4, updated_at = ?3 WHERE id = ?5;",
+            )?
+            defer us.finalize_quiet()
+            us.bind_text(1, next_status)?
+            us.bind_opt_i64(2, next_run_at)?
+            us.bind_i64(3, inp.finished_at)?
+            us.bind_opt_text(4, inp.error)?
+            us.bind_text(5, sched.id)?
+            let _ = us.step()?
+        }
+    })?
+
+    let dirty_targets: Vec<str> = ["schedules", "inbox"]
+    let ev_data = "{\"id\":${std.json.encode<str>(inp.run_id)},\"scheduleId\":${std.json.encode<str>(inp.schedule_id)},\"status\":${std.json.encode<str>(norm_status)}}"
+    let events: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "schedules", name: "schedule:run_completed", data_json: ev_data.clone(), at_ms: inp.finished_at },
+        HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{\"id\":${std.json.encode<str>(inbox_id)}}", at_ms: inp.finished_at },
+    ]
+    if cid_out is .Some(cid) {
+        dirty_targets.push("conversations")
+        dirty_targets.push("conversations.$cid")
+        let conv_ev = "{\"conversationId\":${std.json.encode<str>(cid)}}"
+        events.push(HostWireOutboundEvent { target: "conversations", name: "conversation:created", data_json: conv_ev.clone(), at_ms: inp.finished_at })
+        events.push(HostWireOutboundEvent { target: "conversations.$cid", name: "conversation:updated", data_json: conv_ev, at_ms: inp.finished_at })
+        if archived_conv {
+            dirty_targets.push("archivedConversations")
+            events.push(HostWireOutboundEvent { target: "archivedConversations", name: "conversation:archived", data_json: "{\"conversationId\":${std.json.encode<str>(cid)}}", at_ms: inp.finished_at })
+        }
+    }
+    DschedMaterializedResult {
+        run_id: inp.run_id.clone(),
+        conversation_id: cid_out,
+        reply_message_id: reply_id_out,
+        inbox_item_id: inbox_id,
+        dirty_targets,
+        events,
+    }
+}
