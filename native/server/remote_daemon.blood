@@ -35,619 +35,6 @@ priv const REMOTE_BRIDGE_TOKEN_SIGNAL: u64 = 3
 priv const REMOTE_BRIDGE_HIGH_WATER: u64 = 1_048_576
 priv const REMOTE_BRIDGE_LOW_WATER: u64 = 524_288
 
-@derive(Copy)
-priv enum RemoteIoStep {
-    Moved { n: u64 }
-    Blocked
-    Ended
-    Failed
-}
-
-priv struct RemotePtyChunk {
-    seq: i64
-    b64: str
-    bytes: u64
-}
-
-priv struct RemotePtyEntry {
-    pty_id: str
-    pty: PtySession
-    owner_conn_gen: u64
-    cols: u16
-    rows: u16
-    next_seq: i64
-    chunks: Vec<RemotePtyChunk>
-    retained_bytes: u64
-    exited: bool
-    exit_code: Option<i32>
-    exit_notified: bool
-}
-
-/// Canonical W13-00 / W13-07 remote dispatch query status.
-/// Never assume `NotAccepted` when ownership cannot be verified or an older remote lacks the capability.
-@derive(Copy, Eq)
-pub enum RemoteDispatchQueryStatus {
-    NotAccepted
-    Running
-    Finished
-    Unknown
-}
-
-/// Verified result of `session.queryDispatch` (direct or passthrough).
-pub struct RemoteDispatchQueryResult {
-    pub status: RemoteDispatchQueryStatus
-    pub reason: str
-    pub session_id: Option<str>
-    pub host_id: Option<str>
-    pub first_seq: Option<i64>
-    pub last_seq: Option<i64>
-    pub sealed: bool
-    pub verified: bool
-}
-
-priv struct RemoteDispatchRecord {
-    dispatch_key: str
-    run_token: str
-    host_owner: str
-    session_id: str
-    host_id: str
-    owner_conn_gen: u64
-    input_delivered: bool
-    delivery_uncertain: bool
-    is_active_turn: bool
-    finished_outcome: Option<str>
-    finished_error: Option<str>
-    finished_last_seq: Option<i64>
-}
-
-priv struct RemoteMagpieJob {
-    client_fd: i32
-    client_id: u64
-    req_id: i64
-    file: str
-    has_saved: bool
-    port: u64
-    refresh_id: Option<str>
-    post: bool
-    child: std.sys.IoChild
-    output: std.bytes.Bytes
-    deadline: u64
-}
-
-priv struct RemoteQuotaJob {
-    client_fd: i32
-    client_id: u64
-    req_id: i64
-    reading: DsubReading
-    initialized: bool
-    child: std.sys.IoChild
-    output: std.bytes.Bytes
-    deadline: u64
-}
-
-priv struct RemoteDaemonExt {
-    draining: bool
-    stop_when_idle: bool
-    next_pty_seq: u64
-    ptys: Vec<RemotePtyEntry>
-    session_owner_gens: Map<str, u64>
-    dispatches: Vec<RemoteDispatchRecord>
-    sealed_tokens: Map<str, i64>
-    pending_magpie: Vec<RemoteMagpieJob>
-    pending_quota: Vec<RemoteQuotaJob>
-}
-
-priv fn remote_new_ext() -> RemoteDaemonExt {
-    RemoteDaemonExt {
-        draining: false,
-        stop_when_idle: false,
-        next_pty_seq: 1,
-        ptys: [],
-        session_owner_gens: Map.new(),
-        dispatches: [],
-        sealed_tokens: Map.new(),
-        pending_magpie: [],
-        pending_quota: [],
-    }
-}
-
-priv fn remote_client_has_pending_rpc(remote: RemoteDaemonExt, client_id: u64) -> bool {
-    for job in remote.pending_magpie {
-        if job.client_id == client_id { return true }
-    }
-    for job in remote.pending_quota {
-        if job.client_id == client_id { return true }
-    }
-    false
-}
-
-priv fn remote_has_pending_rpcs(remote: RemoteDaemonExt) -> bool {
-    !remote.pending_magpie.is_empty() || !remote.pending_quota.is_empty()
-}
-
-/// Checks whether a remote daemon's `hello.capabilities` list advertises `cap`.
-pub fn remote_has_capability(caps: Vec<str>, cap: str) -> bool {
-    for i in 0..caps.len() {
-        if caps[i] == cap {
-            return true
-        }
-    }
-    false
-}
-
-/// Checks whether a remote daemon's `hello.capabilities` advertises `session.queryDispatch`
-/// (accepting both `"session.queryDispatch"` and W13-00's `"session.queryDispatchV1"`).
-pub fn remote_supports_query_dispatch(caps: Vec<str>) -> bool {
-    remote_has_capability(caps, "session.queryDispatch")
-        || remote_has_capability(caps, "session.queryDispatchV1")
-}
-
-priv fn remote_dispatch_unknown(reason: str) -> RemoteDispatchQueryResult {
-    RemoteDispatchQueryResult {
-        status: .Unknown, reason: reason.clone(), session_id: .None, host_id: .None,
-        first_seq: .None, last_seq: .None, sealed: false, verified: false,
-    }
-}
-
-/// Only a verified answer for this exact dispatch and run can authorize recovery.
-pub fn remote_parse_query_dispatch_response(
-    caps: Vec<str>,
-    rpc_ok: bool,
-    result_json: str,
-    err_code: Option<i64>,
-    dispatch_key: str,
-    run_token: str,
-) -> RemoteDispatchQueryResult {
-    if !remote_supports_query_dispatch(caps) {
-        return remote_dispatch_unknown("remote_lacks_query_dispatch_capability")
-    }
-    if !rpc_ok {
-        return remote_dispatch_unknown(match err_code {
-            .Some(c) => "remote_rpc_error_$c",
-            .None => "remote_rpc_failed",
-        })
-    }
-    let buf = std.bytes.Bytes.with_capacity(result_json.len())
-    buf.push_str(result_json)
-    let cur = std.json.Cursor.new(buf.view_of())
-    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
-    let .Some(doc) = doc_opt else { return remote_dispatch_unknown("malformed_query_dispatch_response") }
-    if dispatch_key.is_empty() || run_token.is_empty()
-        || acp_json_opt_str(doc, "dispatchKey") != .Some(dispatch_key.clone())
-        || acp_json_opt_str(doc, "runToken") != .Some(run_token.clone()) {
-        return remote_dispatch_unknown("dispatch_identity_mismatch")
-    }
-    let reason = acp_json_opt_str(doc, "reason") ?? ""
-    if !acp_json_bool_or(doc, "verified", false) {
-        return remote_dispatch_unknown(if reason.is_empty() { "unverified_or_unknown_status" } else { reason })
-    }
-    let sealed = acp_json_bool_or(doc, "sealed", false)
-    let status = match dispatch_query_result_from_json(doc) {
-        .NotAccepted { sealed_token } if sealed && sealed_token == run_token => RemoteDispatchQueryStatus.NotAccepted,
-        .Running { .. } => RemoteDispatchQueryStatus.Running,
-        .Finished { .. } => RemoteDispatchQueryStatus.Finished,
-        _ => return remote_dispatch_unknown("unverified_or_unknown_status"),
-    }
-    RemoteDispatchQueryResult {
-        status, reason, session_id: acp_json_opt_str(doc, "sessionId"), host_id: acp_json_opt_str(doc, "hostId"),
-        first_seq: acp_json_opt_i64(doc, "firstSeq"), last_seq: acp_json_opt_i64(doc, "lastSeq"),
-        sealed, verified: true,
-    }
-}
-
-priv fn remote_is_input_control_op(op: str) -> bool {
-    op == "prompt" || op == "steer" || op == "queue" || op == "send" || op == "turn" || op == "message"
-}
-
-priv fn remote_extract_session_outcome(s: BrokerSession) -> (str, Option<str>) {
-    if s.pending_final_end is .Some(end) {
-        let st = match end.status {
-            .Completed => "completed",
-            .Aborted => "aborted",
-            .Failed => "failed",
-        }
-        return (st, end.error.clone())
-    }
-    if s.reason is .Some(r) && !r.is_empty() {
-        return (r.clone(), .None)
-    }
-    ("completed", .None)
-}
-
-priv fn remote_snapshot_session_dispatches_finished(
-    mut remote: RemoteDaemonExt,
-    state: BrokerState,
-    session_id: str,
-    forced_outcome: Option<str>,
-) {
-    let (outcome, err_opt, last_seq): (str, Option<str>, i64) = match state.sessions.get_view(session_id) {
-        .Some(s) => {
-            let (base_out, base_err) = remote_extract_session_outcome(s)
-            let eff_out = match forced_outcome {
-                .Some(fo) => fo.clone(),
-                .None => base_out,
-            }
-            (eff_out, base_err, s.ring.last_seq)
-        },
-        .None => {
-            let fallback_out = match forced_outcome {
-                .Some(fo) => fo.clone(),
-                .None => "completed",
-            }
-            (fallback_out, .None, -1i64)
-        },
-    }
-    for i in 0..remote.dispatches.len() {
-        if remote.dispatches[i].session_id == session_id
-            && remote.dispatches[i].input_delivered
-            && remote.dispatches[i].finished_outcome.is_none()
-        {
-            remote.dispatches[i].finished_outcome = .Some(outcome.clone())
-            remote.dispatches[i].finished_error = err_opt.clone()
-            if last_seq >= 0i64 {
-                remote.dispatches[i].finished_last_seq = .Some(last_seq)
-            }
-            remote.dispatches[i].is_active_turn = false
-        }
-    }
-}
-
-priv fn remote_sync_finished_dispatches(mut remote: RemoteDaemonExt, state: BrokerState) {
-    for i in 0..remote.dispatches.len() {
-        if remote.dispatches[i].input_delivered
-            && remote.dispatches[i].is_active_turn
-            && remote.dispatches[i].finished_outcome.is_none()
-        {
-            let sid = remote.dispatches[i].session_id.clone()
-            if state.sessions.get_view(sid) is .Some(s) {
-                if s.pending_final_end.is_some() || s.dead || !s.running {
-                    let (outcome, err_opt) = remote_extract_session_outcome(s)
-                    remote.dispatches[i].finished_outcome = .Some(outcome)
-                    remote.dispatches[i].finished_error = err_opt
-                    remote.dispatches[i].finished_last_seq = .Some(s.ring.last_seq)
-                    remote.dispatches[i].is_active_turn = false
-                }
-            }
-        }
-    }
-}
-
-priv fn remote_extract_dispatch_meta(params: std.json.Cursor) -> (Option<str>, Option<str>, Option<str>) {
-    let dk = acp_json_opt_str(params, "dispatchKey")
-    let rt = acp_json_opt_str(params, "runToken")
-    let ho = acp_json_opt_str(params, "hostOwner")
-    if acp_json_opt_field(params, "args") is .Some(args_c) {
-        if dk.is_none() { dk = acp_json_opt_str(args_c, "dispatchKey") }
-        if rt.is_none() { rt = acp_json_opt_str(args_c, "runToken") }
-        if ho.is_none() { ho = acp_json_opt_str(args_c, "hostOwner") }
-    }
-    (dk, rt, ho)
-}
-
-priv struct RemoteDispatchInput {
-    dispatch_key: str
-    run_token: str
-    host_owner: str
-    session_id: str
-    host_id: str
-    owner_conn_gen: u64
-    input_delivered: bool
-    delivery_uncertain: bool
-    is_active_turn: bool
-}
-
-priv fn remote_record_dispatch(mut remote: RemoteDaemonExt, inp: RemoteDispatchInput) {
-    for i in 0..remote.dispatches.len() {
-        if remote.dispatches[i].dispatch_key == inp.dispatch_key && remote.dispatches[i].run_token == inp.run_token {
-            if !inp.host_owner.is_empty() && remote.dispatches[i].host_owner.is_empty() {
-                remote.dispatches[i].host_owner = inp.host_owner.clone()
-            }
-            if !inp.session_id.is_empty() {
-                remote.dispatches[i].session_id = inp.session_id.clone()
-            }
-            if !inp.host_id.is_empty() {
-                remote.dispatches[i].host_id = inp.host_id.clone()
-            }
-            if inp.owner_conn_gen > remote.dispatches[i].owner_conn_gen {
-                remote.dispatches[i].owner_conn_gen = inp.owner_conn_gen
-            }
-            if inp.input_delivered {
-                remote.dispatches[i].input_delivered = true
-                remote.dispatches[i].delivery_uncertain = false
-                remote.dispatches[i].is_active_turn = inp.is_active_turn
-            } else if inp.delivery_uncertain && !remote.dispatches[i].input_delivered {
-                remote.dispatches[i].delivery_uncertain = true
-            }
-            return
-        }
-    }
-    if remote.dispatches.len() >= 512u64 {
-        let next: Vec<RemoteDispatchRecord> = Vec.with_capacity(512u64)
-        for i in 1..remote.dispatches.len() {
-            let r = remote.dispatches[i]
-            next.push(RemoteDispatchRecord {
-                dispatch_key: r.dispatch_key.clone(),
-                run_token: r.run_token.clone(),
-                host_owner: r.host_owner.clone(),
-                session_id: r.session_id.clone(),
-                host_id: r.host_id.clone(),
-                owner_conn_gen: r.owner_conn_gen,
-                input_delivered: r.input_delivered,
-                delivery_uncertain: r.delivery_uncertain,
-                is_active_turn: r.is_active_turn,
-                finished_outcome: r.finished_outcome.clone(),
-                finished_error: r.finished_error.clone(),
-                finished_last_seq: r.finished_last_seq,
-            })
-        }
-        remote.dispatches = next
-    }
-    remote.dispatches.push(RemoteDispatchRecord {
-        dispatch_key: inp.dispatch_key.clone(),
-        run_token: inp.run_token.clone(),
-        host_owner: inp.host_owner.clone(),
-        session_id: inp.session_id.clone(),
-        host_id: inp.host_id.clone(),
-        owner_conn_gen: inp.owner_conn_gen,
-        input_delivered: inp.input_delivered,
-        delivery_uncertain: inp.delivery_uncertain,
-        is_active_turn: inp.is_active_turn,
-        finished_outcome: .None,
-        finished_error: .None,
-        finished_last_seq: .None,
-    })
-}
-
-priv fn remote_encode_query_dispatch_unknown(
-    dispatch_key: str,
-    run_token: str,
-    reason: str,
-) -> str {
-    let w = std.json.Writer.with_capacity(192)
-    w.begin_object()
-    w.field_str("status", "unknown")
-    w.field_str("dispatchKey", dispatch_key)
-    w.field_str("runToken", run_token)
-    w.field_str("reason", reason)
-    w.field_bool("sealed", false)
-    w.field_bool("verified", false)
-    w.end_object()
-    w.finish()
-}
-
-priv fn remote_handle_query_dispatch(
-    mut state: BrokerState,
-    mut remote: RemoteDaemonExt,
-    mut client: BrokerClient,
-    req_id: i64,
-    params: std.json.Cursor,
-    now_ms: i64,
-) {
-    let dispatch_key = acp_json_opt_str(params, "dispatchKey") ?? ""
-    let run_token = acp_json_opt_str(params, "runToken") ?? ""
-    if dispatch_key.is_empty() || run_token.is_empty() {
-        remote_send_error(
-            mut state,
-            mut client,
-            req_id,
-            BROKER_ERR_BAD_REQUEST,
-            "session.queryDispatch requires non-empty dispatchKey and runToken",
-            .None,
-        )
-        return
-    }
-    // Passthrough capability gate: if caller provides `remoteCapabilities` of an older remote
-    // lacking `"session.queryDispatch"`, fail closed to `Unknown` (NEVER assume `NotAccepted`!).
-    if acp_json_opt_field(params, "remoteCapabilities").is_some() {
-        let caps = remote_parse_str_array(params, "remoteCapabilities")
-        if !remote_supports_query_dispatch(caps) {
-            remote_send_result(
-                mut state,
-                mut client,
-                req_id,
-                remote_encode_query_dispatch_unknown(
-                    dispatch_key,
-                    run_token,
-                    "remote_lacks_query_dispatch_capability",
-                ),
-            )
-            return
-        }
-    }
-    // Connection generation fencing (PM 083): reject unhandshaked or stale callers.
-    let explicit_gen = remote_explicit_conn_gen(params)
-    let min_gen = if state.conn_gen > 0u64 { state.conn_gen } else { 1u64 }
-    if remote_check_stale_min_gen(client.conn_gen, explicit_gen, min_gen) is .Some((cg, og)) {
-        remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
-        return
-    }
-
-    let req_host_owner = acp_json_opt_str(params, "hostOwner") ?? ""
-    let req_session_id = acp_json_opt_str(params, "sessionId") ?? ""
-    let req_host_id = acp_json_opt_str(params, "hostId") ?? ""
-
-    // Look up tracked dispatch record matching (dispatchKey, runToken).
-    let found_idx: Option<u64> = .None
-    for i in 0..remote.dispatches.len() {
-        if remote.dispatches[i].dispatch_key == dispatch_key && remote.dispatches[i].run_token == run_token {
-            found_idx = .Some(i)
-            break
-        }
-    }
-
-    if found_idx is .Some(idx) {
-        let rec = remote.dispatches[idx]
-        if rec.host_owner.is_empty() || rec.host_owner != req_host_owner {
-            remote_send_result(
-                mut state,
-                mut client,
-                req_id,
-                remote_encode_query_dispatch_unknown(dispatch_key, run_token, "ownership_mismatch"),
-            )
-            return
-        }
-        if !req_session_id.is_empty() && !rec.session_id.is_empty() && rec.session_id != req_session_id {
-            remote_send_result(
-                mut state,
-                mut client,
-                req_id,
-                remote_encode_query_dispatch_unknown(dispatch_key, run_token, "identity_mismatch"),
-            )
-            return
-        }
-        if !req_host_id.is_empty() && !rec.host_id.is_empty() && rec.host_id != req_host_id {
-            remote_send_result(
-                mut state,
-                mut client,
-                req_id,
-                remote_encode_query_dispatch_unknown(dispatch_key, run_token, "identity_mismatch"),
-            )
-            return
-        }
-        if rec.delivery_uncertain {
-            remote_send_result(
-                mut state,
-                mut client,
-                req_id,
-                remote_encode_query_dispatch_unknown(dispatch_key, run_token, "delivery_uncertain"),
-            )
-            return
-        }
-        // W13-00 invariant: opening a session alone (`!input_delivered`) MUST NOT return `running`.
-        if !rec.input_delivered {
-            remote.sealed_tokens.insert(run_token.clone(), now_ms)
-            let w = std.json.Writer.with_capacity(224)
-            w.begin_object()
-            w.field_str("status", "not_accepted")
-            w.field_str("sealedToken", run_token)
-            w.field_str("dispatchKey", dispatch_key)
-            w.field_str("runToken", run_token)
-            if !rec.session_id.is_empty() {
-                w.field_str("sessionId", rec.session_id)
-            }
-            w.field_bool("sealed", true)
-            w.field_bool("verified", true)
-            w.end_object()
-            remote_send_result(mut state, mut client, req_id, w.finish())
-            return
-        }
-        // If this dispatch ALREADY finished (including before a subsequent Turn 2 started or
-        // before commitAck/dispose cleared `pending_final_end`), preserve its exact outcome & seq!
-        let sid = rec.session_id.clone()
-        if rec.finished_outcome is .Some(fout) {
-            let owner_gen = remote_session_owner_gen(state, remote, sid)
-            let (first_seq, fallback_last_seq, host_id_val) = match state.sessions.get_view(sid) {
-                .Some(s) => (s.ring.first_seq, s.ring.last_seq, s.host_id.clone()),
-                .None => (0i64, -1i64, rec.host_id.clone()),
-            }
-            let last_seq = rec.finished_last_seq ?? fallback_last_seq
-            let w = std.json.Writer.with_capacity(256)
-            w.begin_object()
-            w.field_str("status", "finished")
-            w.field_str("runStatus", fout)
-            match rec.finished_error {
-                .Some(ferr) => w.field_str("error", ferr),
-                .None => w.field_null("error"),
-            }
-            w.field_str("dispatchKey", dispatch_key)
-            w.field_str("runToken", run_token)
-            w.field_str("sessionId", sid)
-            w.field_str("hostId", host_id_val)
-            w.field_u64("ownerConnGen", owner_gen)
-            w.field_i64("firstSeq", first_seq)
-            w.field_i64("lastSeq", last_seq)
-            w.field_bool("sealed", false)
-            w.field_bool("verified", true)
-            w.end_object()
-            remote_send_result(mut state, mut client, req_id, w.finish())
-            return
-        }
-        // Input was delivered and not yet finalized: inspect authoritative session state in BrokerState.
-        match state.sessions.get_view(sid) {
-            .None => {
-                // State lost on remote -> MUST return unknown, NEVER not_accepted!
-                remote_send_result(
-                    mut state,
-                    mut client,
-                    req_id,
-                    remote_encode_query_dispatch_unknown(dispatch_key, run_token, "session_state_lost"),
-                )
-            },
-            .Some(s) => {
-                let owner_gen = remote_session_owner_gen(state, remote, s.session_id)
-                let still_running = !s.dead && s.running && s.pending_final_end.is_none() && rec.is_active_turn
-                let w = std.json.Writer.with_capacity(320)
-                w.begin_object()
-                if still_running {
-                    let inst_id = match s.engine {
-                        .Some(eng) => eng.identity.instance_id,
-                        .None => 0u64,
-                    }
-                    w.field_str("status", "running")
-                    w.field_str("nativeId", s.session_id)
-                    w.field_str("runtime", s.runtime_id)
-                    w.field_u64("connGen", owner_gen)
-                    w.field_u64("instanceId", inst_id)
-                    w.field_i64("replayFromSeq", s.ring.first_seq)
-                } else {
-                    let (outcome, err_opt) = remote_extract_session_outcome(s)
-                    remote.dispatches[idx].finished_outcome = .Some(outcome.clone())
-                    remote.dispatches[idx].finished_error = err_opt.clone()
-                    remote.dispatches[idx].finished_last_seq = .Some(s.ring.last_seq)
-                    remote.dispatches[idx].is_active_turn = false
-                    w.field_str("status", "finished")
-                    w.field_str("runStatus", outcome)
-                    match err_opt {
-                        .Some(e) => w.field_str("error", e),
-                        .None => w.field_null("error"),
-                    }
-                }
-                w.field_str("dispatchKey", dispatch_key)
-                w.field_str("runToken", run_token)
-                w.field_str("sessionId", s.session_id)
-                w.field_str("hostId", s.host_id)
-                w.field_u64("ownerConnGen", owner_gen)
-                w.field_i64("firstSeq", s.ring.first_seq)
-                w.field_i64("lastSeq", s.ring.last_seq)
-                if s.engine is .Some(eng) {
-                    if eng.cursors.committed_seq is .Some(cs) {
-                        w.field_i64("committedSeq", cs)
-                    }
-                }
-                w.field_bool("sealed", false)
-                w.field_bool("verified", true)
-                w.end_object()
-                remote_send_result(mut state, mut client, req_id, w.finish())
-            },
-        }
-        return
-    }
-
-    // The in-memory history is bounded and does not survive daemon restarts.
-    // Sealing stops a late request here, but cannot prove it never ran elsewhere.
-    let reason = if req_host_owner.trim().is_empty() {
-        "missing_host_owner"
-    } else {
-        remote.sealed_tokens.insert(run_token.clone(), now_ms)
-        "dispatch_record_missing"
-    }
-    remote_send_result(mut state, mut client, req_id, remote_encode_query_dispatch_unknown(dispatch_key, run_token, reason))
-
-}
-
-priv fn remote_step_of_io(err: std.sys.IoError) -> RemoteIoStep {
-    match err.kind {
-        .WouldBlock => .Blocked,
-        .Other { code } => if code == std.os.EINTR { .Blocked } else { .Failed },
-        _ => .Failed,
-    }
-}
-
-priv fn remote_close_fd(fd: i32) needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    std.sys.Net.close_quiet(move f)
-}
-
 priv fn remote_watch(
     mut poll: std.sys.Poller,
     fd: i32,
@@ -683,1272 +70,6 @@ priv fn remote_watch_client(
     remote_watch(mut poll, fd, fd.to_u64() + 1, interest)
 }
 
-priv fn remote_read_fd(fd: i32, mut into: std.bytes.Bytes) -> RemoteIoStep needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    let step: RemoteIoStep = try {
-        let n = std.sys.Net.recv_upto(f, mut into, REMOTE_READ_CHUNK)?
-        if n == 0 { .Ended } else { .Moved { n } }
-    } catch {
-        err => remote_step_of_io(err),
-    }
-    let _ = std.os.into_raw(move f)
-    step
-}
-
-priv fn remote_write_fd(fd: i32, tx: std.bytes.Bytes, from: u64) -> RemoteIoStep needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    let step: RemoteIoStep = try {
-        .Moved { n: std.sys.Net.send_from(f, tx, from)? }
-    } catch {
-        err => remote_step_of_io(err),
-    }
-    let _ = std.os.into_raw(move f)
-    step
-}
-
-priv fn remote_send_result(
-    mut state: BrokerState,
-    mut client: BrokerClient,
-    req_id: i64,
-    result_json: str,
-) {
-    let w = std.json.Writer.with_capacity(result_json.len() + 48)
-    w.begin_object()
-    w.field_str("jsonrpc", "2.0")
-    w.field_i64("id", req_id)
-    w.field_raw("result", result_json) ?? w.field_null("result")
-    w.end_object()
-    let _ = broker_queue_json_frame(mut state, mut client, w.finish())
-}
-
-priv fn remote_send_error(
-    mut state: BrokerState,
-    mut client: BrokerClient,
-    req_id: i64,
-    code: i64,
-    message: str,
-    data_json: Option<str>,
-) {
-    let w = std.json.Writer.with_capacity(message.len() + 128)
-    w.begin_object()
-    w.field_str("jsonrpc", "2.0")
-    w.field_i64("id", req_id)
-    w.key("error")
-    w.begin_object()
-    w.field_i64("code", code)
-    w.field_str("message", message)
-    if data_json is .Some(dj) {
-        w.field_raw("data", dj) ?? ()
-    }
-    w.end_object()
-    w.end_object()
-    let _ = broker_queue_json_frame(mut state, mut client, w.finish())
-}
-
-priv fn remote_stale_owner_json(caller_gen: u64, owner_gen: u64) -> str {
-    let w = std.json.Writer.with_capacity(192)
-    w.begin_object()
-    w.field_str("kind", "rejected")
-    w.field_str("code", "stale_owner")
-    w.field_str("reason", "stale connection generation $caller_gen != owner $owner_gen")
-    w.field_u64("connGen", caller_gen)
-    w.field_u64("ownerConnGen", owner_gen)
-    w.end_object()
-    w.finish()
-}
-
-/// Pure connection-generation ownership check (Postmortem 083).
-/// Rejects unhandshaked callers (`client_conn_gen == 0`), stale connections, AND explicit
-/// stale `connGen` params (a stale connection can NEVER spoof a newer `connGen` param).
-pub fn remote_check_stale_owner(
-    client_conn_gen: u64,
-    explicit_conn_gen: Option<u64>,
-    owner_conn_gen: u64,
-) -> Option<(u64, u64)> {
-    if owner_conn_gen == 0 {
-        return .None
-    }
-    if client_conn_gen != owner_conn_gen {
-        return .Some((client_conn_gen, owner_conn_gen))
-    }
-    if explicit_conn_gen is .Some(g) && g != owner_conn_gen {
-        return .Some((g, owner_conn_gen))
-    }
-    .None
-}
-
-/// Pure connection-generation monotonic check for attach/rebind/daemon-level ops.
-/// Rejects unhandshaked callers (`client_conn_gen == 0`), any connection strictly older
-/// than `min_gen`, AND any explicit `connGen` param strictly older than `min_gen`.
-pub fn remote_check_stale_min_gen(
-    client_conn_gen: u64,
-    explicit_conn_gen: Option<u64>,
-    min_gen: u64,
-) -> Option<(u64, u64)> {
-    if min_gen == 0 {
-        return .None
-    }
-    if client_conn_gen < min_gen {
-        return .Some((client_conn_gen, min_gen))
-    }
-    if explicit_conn_gen is .Some(g) && g < min_gen {
-        return .Some((g, min_gen))
-    }
-    .None
-}
-
-priv fn remote_explicit_conn_gen(params: std.json.Cursor) -> Option<u64> {
-    if acp_json_opt_u64(params, "connGen") is .Some(g) {
-        return .Some(g)
-    }
-    if acp_json_opt_field(params, "args") is .Some(args_c) {
-        if acp_json_opt_u64(args_c, "connGen") is .Some(g) {
-            return .Some(g)
-        }
-    }
-    .None
-}
-
-priv fn remote_session_owner_gen(state: BrokerState, remote: RemoteDaemonExt, session_id: str) -> u64 {
-    let eng_gen = match state.sessions.get_view(session_id) {
-        .Some(s) => match s.engine {
-            .Some(eng) => eng.identity.conn_gen,
-            .None => 0u64,
-        },
-        .None => 0u64,
-    }
-    let tracked = match remote.session_owner_gens.lookup(session_id) {
-        .Some(g) => g,
-        .None => 0u64,
-    }
-    if eng_gen > tracked { eng_gen } else { tracked }
-}
-
-priv fn remote_libc_str() -> Option<str> {
-    match std.os.target() {
-        .Linux => .Some("glibc"),
-        .MacOs | .Windows | .Wasm => .None,
-    }
-}
-
-priv fn remote_hello_result_json(state: BrokerState, remote: RemoteDaemonExt, conn_gen: u64) -> str {
-    let w = std.json.Writer.with_capacity(768)
-    w.begin_object()
-    w.field_str("name", REMOTE_DAEMON_NAME)
-    w.field_str("version", SERVER_VERSION)
-    w.field_i64("protocol", BROKER_PROTOCOL)
-    w.field_str("oar", "blood-native")
-    w.field_str("node", "blood-0.0.25")
-    w.field_str("execPath", state.config.exec_path)
-    w.field_str("bundle", "")
-    w.field_str("sha256", state.config.fingerprint)
-    w.field_str("platform", server_platform())
-    w.field_str("arch", broker_arch_str())
-    match remote_libc_str() {
-        .Some(l) => w.field_str("libc", l),
-        .None => w.field_null("libc"),
-    }
-    w.field_u64("pid", state.pid.to_u64())
-    w.field_u64("connGen", conn_gen)
-    w.field_bool("draining", remote.draining)
-    w.key("capabilities")
-    w.begin_array()
-    w.str("hello")
-    w.str("ping")
-    w.str("status")
-    w.str("drain")
-    w.str("shutdown")
-    w.str("daemon.status")
-    w.str("daemon.stop")
-    w.str("session.start")
-    w.str("session.attach")
-    w.str("session.control")
-    w.str("session.members")
-    w.str("session.contextBreakdown")
-    w.str("session.nativeUsage")
-    w.str("session.records")
-    w.str("session.engineV1")
-    w.str("session.driverConfigV1")
-    w.str("session.taskMcpV1")
-    w.str("session.commitBatchV1")
-    w.str("session.commitAck")
-    w.str("session.planRecovery")
-    w.str("session.commands")
-    w.str("session.queryDispatch")
-    w.str("session.queryDispatchV1")
-    w.str("runtime.magpieCards")
-    w.str("runtime.accountUsage")
-    w.str("runtime.profilePrepare")
-    if std.os.target() is .Linux {
-        w.str("machine.resources")
-        w.str("pty.spawn")
-        w.str("pty.write")
-        w.str("pty.resize")
-        w.str("pty.attach")
-        w.str("pty.list")
-        w.str("pty.close")
-    }
-    w.end_array()
-    w.key("runtimes")
-    w.begin_array()
-    w.str("blood-echo")
-    w.str("blood-script")
-    w.str("acp")
-    w.str("oar")
-    w.end_array()
-    w.key("loginShell")
-    w.begin_object()
-    w.field_str("status", "skipped")
-    w.field_str("shell", "")
-    w.field_u64("ms", 0)
-    w.field_bool("timedOut", false)
-    w.field_u64("pathSegments", 0)
-    w.end_object()
-    w.field_u64("idleMs", state.config.idle_ms)
-    w.field_u64("unattendedMs", state.config.unattended_ms)
-    w.field_u64("retainBytes", state.config.retain_bytes)
-    w.field_str("home", state.config.home)
-    w.key("own")
-    w.begin_object()
-    w.field_u64("pid", state.pid.to_u64())
-    w.field_null("ppid")
-    w.field_null("pgrp")
-    w.field_null("session")
-    w.end_object()
-    w.end_object()
-    w.finish()
-}
-
-priv fn remote_active_pty_count(remote: RemoteDaemonExt) -> u64 {
-    let count: u64 = 0
-    for i in 0..remote.ptys.len() {
-        if !remote.ptys[i].exited {
-            count += 1
-        }
-    }
-    count
-}
-
-priv fn remote_has_live_ptys(remote: RemoteDaemonExt) -> bool {
-    remote_active_pty_count(remote) > 0
-}
-
-priv fn remote_status_result_json(
-    state: BrokerState,
-    remote: RemoteDaemonExt,
-    active_client: BrokerClient,
-    now_ms: i64,
-) -> str {
-    let uptime = if now_ms > state.started_at_ms { (now_ms - state.started_at_ms).to_u64() } else { 0u64 }
-    let (live_sessions, unread_sessions, _) = broker_work_counts(state)
-    let active_ptys = remote_active_pty_count(remote)
-    let w = std.json.Writer.with_capacity(1024)
-    w.begin_object()
-    w.field_str("mode", "remote-daemon")
-    w.field_str("name", REMOTE_DAEMON_NAME)
-    w.field_str("version", SERVER_VERSION)
-    w.field_i64("protocol", BROKER_PROTOCOL)
-    w.field_str("sha256", state.config.fingerprint)
-    w.field_u64("pid", state.pid.to_u64())
-    w.field_u64("connGen", state.conn_gen)
-    w.field_u64("clientConnGen", active_client.conn_gen)
-    w.field_bool("draining", remote.draining)
-    w.field_str("socketPath", state.paths.socket_path)
-    w.field_u64("uptimeMs", uptime)
-    w.field_u64("liveSessions", live_sessions)
-    w.field_u64("unreadSessions", unread_sessions)
-    w.field_u64("activePtys", active_ptys)
-    w.key("sessions")
-    w.begin_array()
-    state.sessions.for_each { _, s =>
-        w.begin_object()
-        w.field_str("sessionId", s.session_id)
-        w.field_str("hostId", s.host_id)
-        w.field_str("runtimeId", s.runtime_id)
-        w.field_str("driverKind", s.driver_kind.as_str())
-        w.field_bool("live", !s.dead)
-        w.field_bool("running", !s.dead && s.running)
-        if s.acp_child is .Some(cpid) {
-            w.field_u64("childPid", cpid.pid.to_u64())
-        }
-        let owner_gen = remote_session_owner_gen(state, remote, s.session_id)
-        w.field_u64("ownerConnGen", owner_gen)
-        w.field_i64("firstSeq", s.ring.first_seq)
-        w.field_i64("lastSeq", s.ring.last_seq)
-        w.end_object()
-    }
-    w.end_array()
-    w.key("ptys")
-    w.begin_array()
-    for i in 0..remote.ptys.len() {
-        let pe = remote.ptys[i]
-        let pid_info = pe.pty.proc_id()
-        w.begin_object()
-        w.field_str("ptyId", pe.pty_id)
-        w.field_u64("pid", pid_info.pid.to_u64())
-        w.field_u64("starttime", pid_info.starttime_ticks)
-        w.field_bool("alive", !pe.exited)
-        match pe.exit_code {
-            .Some(c) => w.field_i64("exitCode", c.to_i64()),
-            .None => w.field_null("exitCode"),
-        }
-        w.field_u64("ownerConnGen", pe.owner_conn_gen)
-        w.field_i64("lastSeq", pe.next_seq - 1)
-        w.end_object()
-    }
-    w.end_array()
-    w.key("clients")
-    w.begin_array()
-    w.begin_object()
-    w.field_u64("id", active_client.id)
-    w.field_u64("connGen", active_client.conn_gen)
-    w.end_object()
-    state.clients.for_each { _, c =>
-        w.begin_object()
-        w.field_u64("id", c.id)
-        w.field_u64("connGen", c.conn_gen)
-        w.end_object()
-    }
-    w.end_array()
-    w.end_object()
-    w.finish()
-}
-
-// ---------------------------------------------------------------- PTY management
-
-priv fn remote_pty_take(mut remote: RemoteDaemonExt, pty_id: str) -> Option<RemotePtyEntry> {
-    let old = std.mem.replace(mut remote.ptys, [])
-    let found: Option<RemotePtyEntry> = .None
-    for entry in move old {
-        if found.is_none() && entry.pty_id == pty_id {
-            let prev = std.mem.replace(mut found, .Some(move entry))
-            match move prev {
-                .None => (),
-                .Some(dup) => remote.ptys.push(move dup),
-            }
-        } else {
-            remote.ptys.push(move entry)
-        }
-    }
-    move found
-}
-
-priv fn remote_pty_push_chunk(mut entry: RemotePtyEntry, chunk: [u8]) -> (i64, str) {
-    let seq = entry.next_seq
-    entry.next_seq += 1
-    let b64 = pty_serve_b64_encode(chunk)
-    let sz = b64.len()
-    entry.chunks.push(RemotePtyChunk { seq, b64: b64.clone(), bytes: sz })
-    entry.retained_bytes += sz
-    while entry.retained_bytes > REMOTE_PTY_RETAIN_BYTES && entry.chunks.len() > 1 {
-        let drop_bytes = entry.chunks[0].bytes
-        let next_chunks: Vec<RemotePtyChunk> = []
-        for i in 1..entry.chunks.len() {
-            next_chunks.push(RemotePtyChunk {
-                seq: entry.chunks[i].seq,
-                b64: entry.chunks[i].b64.clone(),
-                bytes: entry.chunks[i].bytes,
-            })
-        }
-        entry.chunks = next_chunks
-        if entry.retained_bytes >= drop_bytes {
-            entry.retained_bytes -= drop_bytes
-        } else {
-            entry.retained_bytes = 0
-        }
-    }
-    (seq, b64)
-}
-
-priv fn remote_broadcast_pty_event(
-    mut state: BrokerState,
-    owner_conn_gen: u64,
-    method: str,
-    params_json: str,
-) {
-    let fds = state.clients.keys()
-    for i in 0..fds.len() {
-        let fd = fds[i]
-        if state.clients.remove(fd) is .Some(cli) {
-            if cli.conn_gen >= owner_conn_gen || owner_conn_gen == 0 {
-                broker_send_notify(mut state, mut cli, method, params_json)
-            }
-            state.clients.insert(fd, move cli)
-        }
-    }
-}
-
-priv fn remote_poll_ptys(
-    mut state: BrokerState,
-    mut remote: RemoteDaemonExt,
-) needs { PtyFfi, std.sys.Fs } {
-    if remote.ptys.is_empty() {
-        return
-    }
-    let scratch = std.bytes.Bytes.with_capacity(8192)
-    let notifications: Vec<(u64, str, str)> = []
-    let old = std.mem.replace(mut remote.ptys, [])
-    for entry in move old {
-        if !entry.exited {
-            for _ in 0..16 {
-                scratch.clear()
-                let step: PtyReadOutcome = try {
-                    entry.pty.read_within(mut scratch, 0)?
-                } catch {
-                    ServerError.Io { .. }
-                    | ServerError.Process { .. }
-                    | ServerError.Framing { .. }
-                    | ServerError.Sqlite { .. }
-                    | ServerError.Timeout { .. }
-                    | ServerError.Cancelled { .. }
-                    | ServerError.InvalidArg { .. }
-                    | ServerError.Assertion { .. } => .Eof,
-                }
-                match step {
-                    .Data { n } if n > 0 => {
-                        let (seq, b64) = remote_pty_push_chunk(mut entry, scratch.view_of())
-                        let nw = std.json.Writer.with_capacity(b64.len() + 64)
-                        nw.begin_object()
-                        nw.field_str("ptyId", entry.pty_id)
-                        nw.field_i64("seq", seq)
-                        nw.field_str("b64", b64)
-                        nw.end_object()
-                        notifications.push((entry.owner_conn_gen, "pty.data", nw.finish()))
-                        continue
-                    },
-                    _ => break,
-                }
-            }
-            if entry.pty.try_exit() is .Some(code) {
-                entry.exited = true
-                entry.exit_code = .Some(code)
-                // Best-effort final drain before notifying exit.
-                for _ in 0..16 {
-                    scratch.clear()
-                    let step: PtyReadOutcome = try {
-                        entry.pty.read_within(mut scratch, 0)?
-                    } catch {
-                        ServerError.Io { .. }
-                        | ServerError.Process { .. }
-                        | ServerError.Framing { .. }
-                        | ServerError.Sqlite { .. }
-                        | ServerError.Timeout { .. }
-                        | ServerError.Cancelled { .. }
-                        | ServerError.InvalidArg { .. }
-                        | ServerError.Assertion { .. } => .Eof,
-                    }
-                    match step {
-                        .Data { n } if n > 0 => {
-                            let (seq, b64) = remote_pty_push_chunk(mut entry, scratch.view_of())
-                            let nw = std.json.Writer.with_capacity(b64.len() + 64)
-                            nw.begin_object()
-                            nw.field_str("ptyId", entry.pty_id)
-                            nw.field_i64("seq", seq)
-                            nw.field_str("b64", b64)
-                            nw.end_object()
-                            notifications.push((entry.owner_conn_gen, "pty.data", nw.finish()))
-                            continue
-                        },
-                        _ => break,
-                    }
-                }
-            }
-        }
-        if entry.exited && !entry.exit_notified {
-            entry.exit_notified = true
-            let ew = std.json.Writer.with_capacity(96)
-            ew.begin_object()
-            ew.field_str("ptyId", entry.pty_id)
-            match entry.exit_code {
-                .Some(c) => ew.field_i64("code", c.to_i64()),
-                .None => ew.field_null("code"),
-            }
-            ew.end_object()
-            notifications.push((entry.owner_conn_gen, "pty.exit", ew.finish()))
-        }
-        remote.ptys.push(move entry)
-    }
-    for i in 0..notifications.len() {
-        let (owner_gen, method, params_json) = notifications[i]
-        remote_broadcast_pty_event(mut state, owner_gen, method, params_json)
-    }
-}
-
-priv fn remote_shutdown_all_ptys(
-    move remote: RemoteDaemonExt,
-) needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let RemoteDaemonExt {
-        draining: _,
-        stop_when_idle: _,
-        next_pty_seq: _,
-        ptys,
-        session_owner_gens: _,
-        dispatches: _,
-        sealed_tokens: _,
-        pending_magpie,
-        pending_quota,
-    } = move remote
-    for job in move pending_magpie { job.child.abort() }
-    for job in move pending_quota { job.child.abort() }
-    for entry in move ptys {
-        let RemotePtyEntry {
-            pty_id: _,
-            pty,
-            owner_conn_gen: _,
-            cols: _,
-            rows: _,
-            next_seq: _,
-            chunks: _,
-            retained_bytes: _,
-            exited: _,
-            exit_code: _,
-            exit_notified: _,
-        } = move entry
-        let _ = pty.cancel_and_close()
-    }
-}
-
-// ---------------------------------------------------------------- Remote Quota & Magpie RPCs
-
-priv fn remote_reply_async_client(
-    mut state: BrokerState,
-    client_fd: i32,
-    client_id: u64,
-    req_id: i64,
-    result_json: str,
-) needs { std.sys.Fs } {
-    if state.clients.remove(client_fd) is .Some(cli) {
-        if cli.id == client_id {
-            remote_send_result(mut state, mut cli, req_id, result_json)
-            broker_pump_client(mut state, mut cli)
-        }
-        state.clients.insert(client_fd, move cli)
-    }
-}
-
-priv fn remote_handle_magpie_cards(
-    mut state: BrokerState,
-    mut remote: RemoteDaemonExt,
-    mut client: BrokerClient,
-    req_id: i64,
-    params: std.json.Cursor,
-    now_ms: i64,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let enabled = acp_json_bool_or(params, "enabled", false)
-    let refresh_id = acp_json_opt_str(params, "refreshId")
-    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
-    if config.is_empty() {
-        let home = std.sys.Env.var("HOME") ?? state.config.home
-        if !home.is_empty() {
-            config = std.path.join(home, ".config")
-        }
-    }
-    if !config.starts_with("/") {
-        remote_send_result(mut state, mut client, req_id, "null")
-        return
-    }
-    let root = std.path.join(config, "magpie")
-    let file = std.path.join(root, "quotas.json")
-    let gateway = std.path.join(root, "gateway.json")
-    let serving = (try std.sys.Fs.lstat(gateway)) is .Ok(s) && s.kind == .File
-    let saved = (try std.sys.Fs.lstat(file)) is .Ok(s) && s.kind == .File
-    let detected = serving || saved || places_find_in_path("magpie").is_some()
-    if !detected {
-        remote_send_result(mut state, mut client, req_id, "null")
-        return
-    }
-    if !enabled {
-        remote_send_result(mut state, mut client, req_id, "{}")
-        return
-    }
-    if serving && magpie_port(gateway) is .Some(port) && magpie_http(port, "") is .Some(child) {
-        if remote.pending_magpie.len() >= 16 {
-            child.abort()
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BUSY, "Magpie quota queries busy", .None)
-            return
-        }
-        remote.pending_magpie.push(RemoteMagpieJob {
-            client_fd: client.fd,
-            client_id: client.id,
-            req_id,
-            file,
-            has_saved: saved,
-            port,
-            refresh_id,
-            post: false,
-            child: move child,
-            output: std.bytes.Bytes.with_capacity(4096),
-            deadline: std.sys.Clock.now() + 2_000_000_000u64,
-        })
-        return
-    }
-    if refresh_id.is_some() {
-        remote_send_result(mut state, mut client, req_id, "{\"unread\":true}")
-        return
-    }
-    if saved {
-        match magpie_file(file, now_ms) {
-            .Some(cards) => remote_send_result(mut state, mut client, req_id, magpie_encode_remote_cards(cards)),
-            .None => remote_send_result(mut state, mut client, req_id, "{\"unread\":true}"),
-        }
-        return
-    }
-    if serving {
-        remote_send_result(mut state, mut client, req_id, "{\"unread\":true}")
-        return
-    }
-    remote_send_result(mut state, mut client, req_id, "{}")
-}
-
-priv fn remote_handle_profile_prepare(
-    mut state: BrokerState,
-    mut client: BrokerClient,
-    req_id: i64,
-    params: std.json.Cursor,
-) needs { std.sys.Fs } {
-    let runtime_id = acp_json_opt_str(params, "runtimeId") ?? ""
-    let profile_id = acp_json_opt_str(params, "profileId") ?? ""
-    if !(runtime_id == "codex" || runtime_id == "claude") {
-        remote_send_error(
-            mut state,
-            mut client,
-            req_id,
-            BROKER_ERR_BAD_REQUEST,
-            "Runtime $runtime_id does not support account profiles",
-            .None,
-        )
-        return
-    }
-    if !domain_attachments_valid_id(profile_id) {
-        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Invalid profileId", .None)
-        return
-    }
-    match try rp_prepare_local_dir(state.config.root, runtime_id, profile_id) {
-        .Ok(_) => remote_send_result(mut state, mut client, req_id, "{\"ready\":true}"),
-        .Err(err) => remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err.format(), .None),
-    }
-}
-
-priv fn remote_handle_account_usage(
-    mut state: BrokerState,
-    mut remote: RemoteDaemonExt,
-    mut client: BrokerClient,
-    req_id: i64,
-    params: std.json.Cursor,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let runtime_id = acp_json_opt_str(params, "runtimeId") ?? ""
-    if !dsub_is_native_source(runtime_id) {
-        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Unknown subscription source", .None)
-        return
-    }
-    let raw_timeout = acp_json_opt_i64(params, "timeoutMs") ?? 30_000i64
-    let timeout_ms = if raw_timeout < 1_000i64 {
-        1_000i64
-    } else if raw_timeout > 30_000i64 {
-        30_000i64
-    } else {
-        raw_timeout
-    }
-    let profile_id: Option<str> = match acp_json_opt_field(params, "profile") {
-        .Some(pf) => acp_json_opt_str(pf, "id"),
-        .None => acp_json_opt_str(params, "profileId"),
-    }
-    let reading = dsub_idle_reading(runtime_id, profile_id, .None)
-    let env = domain_upgrade_sanitized_child_env()
-    if profile_id is .Some(pid) {
-        match dsub_verify_isolated_profile(state.config.root, runtime_id, pid) {
-            .Ok(profile_env) => { env = move profile_env },
-            .Err(reason) => {
-                remote_send_result(mut state, mut client, req_id, dsub_encode_account_read(reading, reason))
-                return
-            },
-        }
-    }
-    let adapter = match runtime_id {
-        "codex" => "acp-extension-codex",
-        "claude" => "acp-extension-claude",
-        "antigravity" => "agy",
-        "vibe" => "vibe-acp",
-        _ => "",
-    }
-    let bin = ""
-    let args: Vec<str> = []
-    let launch_cmd_opt: Option<std.sys.Command> = .None
-    if runtime_id == "codex" || runtime_id == "claude" {
-        if places_find_in_path(dsub_binary_for_source(runtime_id)) is .Some(cli_path) {
-            let req = adapter_launch_request(runtime_id, "remote", profile_id, state.config.root, "subscription", state.config.root)
-            req.vendor_cli_path = .Some(cli_path)
-            match adapter_build_launch_config(move req) {
-                .Ok(launch) => {
-                    let c = std.sys.command(launch.executable)
-                    for arg in launch.argv { std.sys.arg(mut c, arg) }
-                    c.env = .Some(launch.env_pairs.clone())
-                    launch_cmd_opt = .Some(move c)
-                },
-                .Err(.MissingBundle { .. }) => (),
-                .Err(_) => {
-                    remote_send_result(mut state, mut client, req_id, dsub_encode_account_read(reading, "unreadable"))
-                    return
-                },
-            }
-        }
-    }
-    let cmd = match move launch_cmd_opt {
-        .Some(c) => move c,
-        .None => {
-            if adapter.is_empty() {
-                let reason = if places_find_in_path(dsub_binary_for_source(runtime_id)).is_some() {
-                    "usage_unsupported"
-                } else {
-                    "not_installed"
-                }
-                remote_send_result(mut state, mut client, req_id, dsub_encode_account_read(reading, reason))
-                return
-            }
-            let .Some(path) = places_find_in_path(adapter) else {
-                let reason = if places_find_in_path(dsub_binary_for_source(runtime_id)).is_some() {
-                    "usage_unsupported"
-                } else {
-                    "not_installed"
-                }
-                remote_send_result(mut state, mut client, req_id, dsub_encode_account_read(reading, reason))
-                return
-            }
-            bin = path
-            if runtime_id == "antigravity" { args.push("acp") }
-            let c = std.sys.command(bin)
-            for arg in args { std.sys.arg(mut c, arg) }
-            c.env = .Some(env)
-            move c
-        },
-    }
-    if remote.pending_quota.len() >= 32 {
-        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BUSY, "Quota probes busy", .None)
-        return
-    }
-    let child = try {
-        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
-        })?
-    } catch {
-        std.sys.IoError { .. } => {
-            remote_send_result(mut state, mut client, req_id, dsub_encode_account_read(reading, "provider_error"))
-            return
-        },
-    }
-    if !acp_try_write_line(mut child, acp_encode_initialize(1, ACP_CLIENT_PROTOCOL_VERSION)) {
-        child.abort()
-        remote_send_result(mut state, mut client, req_id, dsub_encode_account_read(reading, "provider_error"))
-        return
-    }
-    remote.pending_quota.push(RemoteQuotaJob {
-        client_fd: client.fd,
-        client_id: client.id,
-        req_id,
-        reading,
-        initialized: false,
-        child: move child,
-        output: std.bytes.Bytes.with_capacity(4096),
-        deadline: std.sys.Clock.now() + timeout_ms.to_u64() * 1_000_000u64,
-    })
-}
-
-priv fn remote_step_magpie_job(mut job: RemoteMagpieJob) -> Option<bool> needs { std.sys.Clock } {
-    if std.sys.Clock.now() >= job.deadline { return .Some(false) }
-    for _ in 0..32 {
-        let got = try { job.child.read_stdout_within(mut job.output, 0)? } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => return .None,
-            std.sys.IoError { .. } => return .Some(false),
-        }
-        if job.output.len() > 4194308 { return .Some(false) }
-        if got == 0 { return .Some(true) }
-    }
-    .None
-}
-
-priv fn remote_poll_magpie(
-    mut state: BrokerState,
-    mut remote: RemoteDaemonExt,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let now_ms = broker_now_ms()
-    for job in move std.mem.take(mut remote.pending_magpie) {
-        let .Some(done) = remote_step_magpie_job(mut job) else {
-            remote.pending_magpie.push(move job)
-            continue
-        }
-        let RemoteMagpieJob { client_fd, client_id, req_id, file, has_saved, port, refresh_id, post, child, output, .. } = move job
-        child.abort()
-        let body = output.into_str_lossy()
-        let raw = body.strip_suffix("\n200") ?? ""
-        let cards: Option<Vec<DsubReading>> = if done && !raw.is_empty() { magpie_cards(raw, true, now_ms) } else { .None }
-        if cards.is_some() && !post && refresh_id is .Some(rid) {
-            let query = magpie_query(raw, rid)
-            if !query.is_empty() {
-                if magpie_http(port, query) is .Some(next) {
-                    remote.pending_magpie.push(RemoteMagpieJob {
-                        client_fd,
-                        client_id,
-                        req_id,
-                        file,
-                        has_saved,
-                        port,
-                        refresh_id,
-                        post: true,
-                        child: move next,
-                        output: std.bytes.Bytes.with_capacity(4096),
-                        deadline: std.sys.Clock.now() + 31_000_000_000u64,
-                    })
-                    continue
-                }
-                cards = .None
-            }
-        }
-        let reply_json = match move cards {
-            .Some(readings) => magpie_encode_remote_cards(readings),
-            .None => {
-                if refresh_id.is_none() && has_saved {
-                    match magpie_file(file, now_ms) {
-                        .Some(readings) => magpie_encode_remote_cards(readings),
-                        .None => "{\"unread\":true}",
-                    }
-                } else {
-                    "{\"unread\":true}"
-                }
-            },
-        }
-        remote_reply_async_client(mut state, client_fd, client_id, req_id, reply_json)
-    }
-}
-
-priv fn remote_step_quota_job(mut job: RemoteQuotaJob) -> Option<str> needs { std.sys.Clock } {
-    if std.sys.Clock.now() >= job.deadline { return .Some("timeout") }
-    for _ in 0..32 {
-        let frame = match try decode_line_frame(job.output, 262_144) {
-            .Err(_) => return .Some("unreadable"),
-            .Ok(.Ready { line, consumed }) => {
-                job.output.consume(consumed)
-                line
-            },
-            .Ok(.Incomplete) => {
-                let got = try {
-                    job.child.read_stdout_within(mut job.output, 0)?
-                } catch {
-                    std.sys.IoError { kind: .TimedOut, .. } => return .None,
-                    std.sys.IoError { .. } => 0u64,
-                }
-                if got == 0 { return .Some("provider_error") }
-                continue
-            },
-        }
-        match try acp_parse_frame(frame) {
-            .Err(_) => return .Some("unreadable"),
-            .Ok(.Notification { .. }) => continue,
-            .Ok(.Request { .. }) => return .Some("provider_error"),
-            .Ok(.Response { id_raw, result_raw, error_code, error_data_raw, .. }) => {
-                if id_raw != (if job.initialized { "2" } else { "1" }) { return .Some("unreadable") }
-                if error_code.is_some() { return .Some(dsub_rpc_reason(error_code, error_data_raw)) }
-                let .Some(raw) = result_raw else { return .Some("unreadable") }
-                if job.initialized { return .Some(dsub_snapshot(mut job.reading, std.json.Cursor.new(raw))) }
-                let caps = acp_parse_initialize_result(raw) ?? { return .Some("unreadable") }
-                if !caps.features.contains("queryLimits") { return .Some("usage_unsupported") }
-                let query = acp_rpc(2, "_lody/rate_limits/get", "{}")
-                if !acp_try_write_line(mut job.child, query) { return .Some("provider_error") }
-                job.initialized = true
-            },
-        }
-    }
-    .None
-}
-
-priv fn remote_poll_quota(
-    mut state: BrokerState,
-    mut remote: RemoteDaemonExt,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    for job in move std.mem.take(mut remote.pending_quota) {
-        let .Some(reason) = remote_step_quota_job(mut job) else {
-            remote.pending_quota.push(move job)
-            continue
-        }
-        let RemoteQuotaJob { client_fd, client_id, req_id, reading, child, .. } = move job
-        child.abort()
-        let reply_json = dsub_encode_account_read(reading, reason)
-        remote_reply_async_client(mut state, client_fd, client_id, req_id, reply_json)
-    }
-}
-
-priv fn remote_parse_dim_or(params: std.json.Cursor, key: str, fallback: u16) -> Option<u16> {
-    match acp_json_opt_u64(params, key) {
-        .None => .Some(fallback),
-        .Some(raw) => {
-            if raw > 65_535u64 {
-                .None
-            } else {
-                pty_validate_cell(raw.to_u32(), 1u32, 65_535u32)
-            }
-        },
-    }
-}
-
-priv fn remote_parse_dim_required(params: std.json.Cursor, key: str) -> Option<u16> {
-    match acp_json_opt_u64(params, key) {
-        .None => .None,
-        .Some(raw) => {
-            if raw > 65_535u64 {
-                .None
-            } else {
-                pty_validate_cell(raw.to_u32(), 1u32, 65_535u32)
-            }
-        },
-    }
-}
-
-priv fn remote_parse_str_array(params: std.json.Cursor, key: str) -> Vec<str> {
-    let out: Vec<str> = []
-    if acp_json_opt_field(params, key) is .Some(arr) {
-        let iter = arr
-        loop {
-            let .Some(elem) = acp_json_next_elem(mut iter) else { break }
-            if acp_json_as_str_opt(elem) is .Some(s) {
-                out.push(s)
-            }
-            continue
-        }
-    }
-    out
-}
-
-priv fn remote_handle_pty_rpc(
-    mut state: BrokerState,
-    mut remote: RemoteDaemonExt,
-    mut client: BrokerClient,
-    req_id: i64,
-    method: str,
-    params: std.json.Cursor,
-) needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if method == "pty.spawn" {
-        let explicit_gen = remote_explicit_conn_gen(params)
-        if remote_check_stale_min_gen(client.conn_gen, explicit_gen, state.conn_gen) is .Some((cg, og)) {
-            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
-            return
-        }
-        if remote.draining {
-            remote_send_error(
-                mut state,
-                mut client,
-                req_id,
-                BROKER_ERR_BUSY,
-                "remote daemon is draining; refusing new PTY",
-                .None,
-            )
-            return
-        }
-        let .Some(file) = acp_json_opt_str(params, "file") else {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "pty.spawn requires 'file'", .None)
-            return
-        }
-        if file.is_empty() {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "pty.spawn 'file' must be non-empty", .None)
-            return
-        }
-        let .Some(cols) = remote_parse_dim_or(params, "cols", 80u16) else {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid cols", .None)
-            return
-        }
-        let .Some(rows) = remote_parse_dim_or(params, "rows", 24u16) else {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid rows", .None)
-            return
-        }
-        let cwd = acp_json_opt_str(params, "cwd") ?? ""
-        let args = remote_parse_str_array(params, "args")
-        let pty_id = match acp_json_opt_str(params, "ptyId") {
-            .Some(id) if !id.is_empty() => id,
-            _ => {
-                let n = remote.next_pty_seq
-                remote.next_pty_seq += 1
-                "pty-$n"
-            },
-        }
-        // Reject duplicate live pty_id.
-        for i in 0..remote.ptys.len() {
-            if remote.ptys[i].pty_id == pty_id {
-                remote_send_error(
-                    mut state,
-                    mut client,
-                    req_id,
-                    BROKER_ERR_ALREADY_EXISTS,
-                    "pty $pty_id already exists",
-                    .None,
-                )
-                return
-            }
-        }
-        let pty = try {
-            PtySession.spawn(file, args, cwd, cols, rows)?
-        } catch {
-            err => {
-                remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err.format(), .None)
-                return
-            },
-        }
-        let id_info = pty.proc_id()
-        let owner_gen = if client.conn_gen > 0 { client.conn_gen } else { state.conn_gen }
-        remote.ptys.push(RemotePtyEntry {
-            pty_id: pty_id.clone(),
-            pty,
-            owner_conn_gen: owner_gen,
-            cols,
-            rows,
-            next_seq: 0,
-            chunks: [],
-            retained_bytes: 0,
-            exited: false,
-            exit_code: .None,
-            exit_notified: false,
-        })
-        let w = std.json.Writer.with_capacity(160)
-        w.begin_object()
-        w.field_str("ptyId", pty_id)
-        w.field_u64("pid", id_info.pid.to_u64())
-        w.field_u64("starttime", id_info.starttime_ticks)
-        w.field_u64("cols", cols.to_u64())
-        w.field_u64("rows", rows.to_u64())
-        w.field_u64("connGen", owner_gen)
-        w.end_object()
-        remote_send_result(mut state, mut client, req_id, w.finish())
-        return
-    }
-
-    if method == "pty.list" {
-        let w = std.json.Writer.with_capacity(256)
-        w.begin_object()
-        w.key("ptys")
-        w.begin_array()
-        for i in 0..remote.ptys.len() {
-            let pe = remote.ptys[i]
-            let pid_info = pe.pty.proc_id()
-            w.begin_object()
-            w.field_str("ptyId", pe.pty_id)
-            w.field_u64("pid", pid_info.pid.to_u64())
-            w.field_u64("starttime", pid_info.starttime_ticks)
-            w.field_u64("cols", pe.cols.to_u64())
-            w.field_u64("rows", pe.rows.to_u64())
-            w.field_bool("alive", !pe.exited)
-            match pe.exit_code {
-                .Some(c) => w.field_i64("exitCode", c.to_i64()),
-                .None => w.field_null("exitCode"),
-            }
-            w.field_u64("ownerConnGen", pe.owner_conn_gen)
-            w.field_i64("lastSeq", pe.next_seq - 1)
-            w.end_object()
-        }
-        w.end_array()
-        w.end_object()
-        remote_send_result(mut state, mut client, req_id, w.finish())
-        return
-    }
-
-    let .Some(pty_id) = acp_json_opt_str(params, "ptyId") else {
-        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "$method requires 'ptyId'", .None)
-        return
-    }
-    let explicit_gen = remote_explicit_conn_gen(params)
-
-    if method == "pty.attach" {
-        let after_seq = acp_json_opt_i64(params, "afterSeq") ?? -1i64
-        let .Some(entry) = remote_pty_take(mut remote, pty_id) else {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_SESSION, "unknown pty $pty_id", .None)
-            return
-        }
-        if remote_check_stale_min_gen(client.conn_gen, explicit_gen, entry.owner_conn_gen) is .Some((cg, og)) {
-            remote.ptys.push(move entry)
-            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
-            return
-        }
-        if client.conn_gen > entry.owner_conn_gen {
-            entry.owner_conn_gen = client.conn_gen
-        }
-        let pid_info = entry.pty.proc_id()
-        let w = std.json.Writer.with_capacity(512)
-        w.begin_object()
-        w.field_str("ptyId", entry.pty_id)
-        w.field_u64("pid", pid_info.pid.to_u64())
-        w.field_u64("starttime", pid_info.starttime_ticks)
-        w.field_u64("cols", entry.cols.to_u64())
-        w.field_u64("rows", entry.rows.to_u64())
-        w.field_bool("alive", !entry.exited)
-        match entry.exit_code {
-            .Some(c) => w.field_i64("exitCode", c.to_i64()),
-            .None => w.field_null("exitCode"),
-        }
-        w.field_u64("ownerConnGen", entry.owner_conn_gen)
-        w.field_i64("fromSeq", after_seq)
-        w.field_i64("toSeq", entry.next_seq - 1)
-        w.key("chunks")
-        w.begin_array()
-        for i in 0..entry.chunks.len() {
-            if entry.chunks[i].seq > after_seq {
-                w.begin_object()
-                w.field_i64("seq", entry.chunks[i].seq)
-                w.field_str("b64", entry.chunks[i].b64)
-                w.end_object()
-            }
-        }
-        w.end_array()
-        w.end_object()
-        let reply = w.finish()
-        remote.ptys.push(move entry)
-        remote_send_result(mut state, mut client, req_id, reply)
-        return
-    }
-
-    if method == "pty.write" {
-        if remote_check_stale_min_gen(client.conn_gen, explicit_gen, state.conn_gen) is .Some((cg, og)) {
-            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
-            return
-        }
-        let .Some(entry) = remote_pty_take(mut remote, pty_id) else {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_SESSION, "unknown pty $pty_id", .None)
-            return
-        }
-        if remote_check_stale_owner(client.conn_gen, explicit_gen, entry.owner_conn_gen) is .Some((cg, og)) {
-            remote.ptys.push(move entry)
-            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
-            return
-        }
-        let payload_bytes: Result<std.bytes.Bytes, ServerError> = if acp_json_opt_str(params, "b64") is .Some(b64) {
-            try { .Ok(pty_serve_b64_decode(b64)?) } catch { err => .Err(err) }
-        } else if acp_json_opt_str(params, "data") is .Some(data) {
-            let b = std.bytes.Bytes.with_capacity(data.len())
-            b.push_str(data)
-            .Ok(b)
-        } else {
-            .Err(ServerError.InvalidArg { detail: "pty.write requires 'b64' or 'data'" })
-        }
-        match move payload_bytes {
-            .Err(err) => {
-                remote.ptys.push(move entry)
-                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, err.format(), .None)
-            },
-            .Ok(raw) => {
-                let n = raw.len()
-                let write_err: Option<ServerError> = try {
-                    entry.pty.write_bytes(raw.view_of())?
-                    .None
-                } catch {
-                    err => .Some(err),
-                }
-                remote.ptys.push(move entry)
-                match write_err {
-                    .None => {
-                        let w = std.json.Writer.with_capacity(64)
-                        w.begin_object()
-                        w.field_bool("ok", true)
-                        w.field_u64("bytesWritten", n)
-                        w.end_object()
-                        remote_send_result(mut state, mut client, req_id, w.finish())
-                    },
-                    .Some(err) => {
-                        remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err.format(), .None)
-                    },
-                }
-            },
-        }
-        return
-    }
-
-    if method == "pty.resize" {
-        if remote_check_stale_min_gen(client.conn_gen, explicit_gen, state.conn_gen) is .Some((cg, og)) {
-            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
-            return
-        }
-        let .Some(cols) = remote_parse_dim_required(params, "cols") else {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid cols", .None)
-            return
-        }
-        let .Some(rows) = remote_parse_dim_required(params, "rows") else {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid rows", .None)
-            return
-        }
-        let .Some(entry) = remote_pty_take(mut remote, pty_id) else {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_SESSION, "unknown pty $pty_id", .None)
-            return
-        }
-        if remote_check_stale_owner(client.conn_gen, explicit_gen, entry.owner_conn_gen) is .Some((cg, og)) {
-            remote.ptys.push(move entry)
-            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
-            return
-        }
-        let rz_err: Option<ServerError> = try {
-            entry.pty.resize(cols, rows)?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        if rz_err.is_none() {
-            entry.cols = cols
-            entry.rows = rows
-        }
-        remote.ptys.push(move entry)
-        match rz_err {
-            .None => {
-                let w = std.json.Writer.with_capacity(64)
-                w.begin_object()
-                w.field_bool("ok", true)
-                w.field_u64("cols", cols.to_u64())
-                w.field_u64("rows", rows.to_u64())
-                w.end_object()
-                remote_send_result(mut state, mut client, req_id, w.finish())
-            },
-            .Some(err) => {
-                remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err.format(), .None)
-            },
-        }
-        return
-    }
-
-    if method == "pty.close" {
-        if remote_check_stale_min_gen(client.conn_gen, explicit_gen, state.conn_gen) is .Some((cg, og)) {
-            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
-            return
-        }
-        let .Some(entry) = remote_pty_take(mut remote, pty_id) else {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_SESSION, "unknown pty $pty_id", .None)
-            return
-        }
-        if remote_check_stale_owner(client.conn_gen, explicit_gen, entry.owner_conn_gen) is .Some((cg, og)) {
-            remote.ptys.push(move entry)
-            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
-            return
-        }
-        let RemotePtyEntry {
-            pty_id: closed_id,
-            pty,
-            owner_conn_gen: _,
-            cols: _,
-            rows: _,
-            next_seq: _,
-            chunks: _,
-            retained_bytes: _,
-            exited: _,
-            exit_code: _,
-            exit_notified: _,
-        } = move entry
-        let report = pty.cancel_and_close()
-        let w = std.json.Writer.with_capacity(128)
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_str("ptyId", closed_id)
-        w.field_bool("reaped", report.reaped)
-        w.field_u64("membersSignaled", report.members_signaled)
-        w.end_object()
-        remote_send_result(mut state, mut client, req_id, w.finish())
-        return
-    }
-
-    remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "no method $method", .None)
-}
-
-// ---------------------------------------------------------------- JSON-RPC dispatch
 
 priv fn remote_dispatch_json_frame(
     mut state: BrokerState,
@@ -2334,34 +455,34 @@ priv fn remote_flush_client(
     keep_for_pending: bool,
 ) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
     let fd = client.fd
-    let sent: RemoteIoStep = loop (at: u64 = 0) {
+    let sent: HostFdIoStep = loop (at: u64 = 0) {
         if at == client.outbox.len() {
-            break .Moved { n: at }
+            break .Done { n: at }
         }
-        match remote_write_fd(fd, client.outbox, at) {
-            .Moved { n } => continue(at + n),
-            .Blocked => break .Moved { n: at },
-            _ => break .Failed,
+        match host_fd_write(fd, client.outbox, at) {
+            .Done { n } => continue(at + n),
+            .WouldBlock => break .Done { n: at },
+            _ => break .Err { msg: "io" },
         }
     }
     match sent {
-        .Moved { n } => {
+        .Done { n } => {
             if n > 0 {
                 client.outbox.consume(n)
                 if client.outbox.len() < BROKER_CLIENT_WRITE_HIGH_WATER {
                     broker_pump_client(mut state, mut client)
-                    let sent2: RemoteIoStep = loop (at2: u64 = 0) {
+                    let sent2: HostFdIoStep = loop (at2: u64 = 0) {
                         if at2 == client.outbox.len() {
-                            break .Moved { n: at2 }
+                            break .Done { n: at2 }
                         }
-                        match remote_write_fd(fd, client.outbox, at2) {
-                            .Moved { n: m } => continue(at2 + m),
-                            .Blocked => break .Moved { n: at2 },
-                            _ => break .Failed,
+                        match host_fd_write(fd, client.outbox, at2) {
+                            .Done { n: m } => continue(at2 + m),
+                            .WouldBlock => break .Done { n: at2 },
+                            _ => break .Err { msg: "io" },
                         }
                     }
                     match sent2 {
-                        .Moved { n: n2 } => client.outbox.consume(n2),
+                        .Done { n: n2 } => client.outbox.consume(n2),
                         _ => return false,
                     }
                 }
@@ -2454,7 +575,7 @@ priv fn remote_flush_all_clients(
                     let disconnected_id = cli.id
                     let disconnected_gen = cli.conn_gen
                     std.sys.Poll.deregister(mut poll, fd) ?? ()
-                    remote_close_fd(fd)
+                    host_fd_close(fd)
                     broker_on_client_disconnected(mut state, disconnected_id, disconnected_gen)
                     remote_reset_idle_timers(mut state)
                 }
@@ -2596,20 +717,20 @@ priv fn remote_run_server(
     let st = match try std.sys.Fs.lstat(paths.socket_path) {
         .Ok(st) => st,
         .Err(err) => {
-            remote_close_fd(listener_raw)
+            host_fd_close(listener_raw)
             broker_remove_pid_if_matches(paths.pid_file, pid_text)
             lock.release()
             fail io_err("remote_daemon.lstat", err)
         },
     }
     let .Some(socket_id) = broker_socket_id(st) else {
-        remote_close_fd(listener_raw)
+        host_fd_close(listener_raw)
         broker_remove_pid_if_matches(paths.pid_file, pid_text)
         lock.release()
         fail ServerError.Assertion { detail: "remote daemon socket identity unavailable" }
     }
     if (st.mode & 511u16) != BROKER_FILE_MODE.to_u16() {
-        remote_close_fd(listener_raw)
+        host_fd_close(listener_raw)
         broker_take_away(paths, pid_text, socket_id)
         lock.release()
         fail ServerError.Assertion { detail: "expected private remote daemon socket (0600)" }
@@ -2627,7 +748,7 @@ priv fn remote_run_server(
         e
     }
     if nb_err is .Some(err) {
-        remote_close_fd(listener_raw)
+        host_fd_close(listener_raw)
         broker_take_away(paths, pid_text, socket_id)
         lock.release()
         fail err
@@ -2641,14 +762,14 @@ priv fn remote_run_server(
     let poll = match try std.sys.Poll.open() {
         .Ok(p) => p,
         .Err(err) => {
-            remote_close_fd(listener_raw)
+            host_fd_close(listener_raw)
             broker_take_away(paths, pid_text, socket_id)
             fail io_err("remote_daemon.poll_open", err)
         },
     }
     if !remote_watch(mut poll, listener_raw, REMOTE_TOKEN_LISTENER, std.sys.Interest.of(.Readable)) {
         std.sys.Poll.close(mut poll) ?? ()
-        remote_close_fd(listener_raw)
+        host_fd_close(listener_raw)
         broker_take_away(paths, pid_text, socket_id)
         fail ServerError.Io { context: "remote_daemon.poll_register", detail: "failed to watch listener" }
     }
@@ -2783,7 +904,7 @@ priv fn remote_run_server(
                                 state.clients.insert(cfd, move cli)
                                 remote_reset_idle_timers(mut state)
                             } else {
-                                remote_close_fd(cfd)
+                                host_fd_close(cfd)
                             }
                             continue
                         },
@@ -2796,14 +917,14 @@ priv fn remote_run_server(
                         broker_on_client_disconnected(mut state, dead_cli.id, dead_cli.conn_gen)
                     }
                     std.sys.Poll.deregister(mut poll, cfd) ?? ()
-                    remote_close_fd(cfd)
+                    host_fd_close(cfd)
                     remote_reset_idle_timers(mut state)
                 } else if state.clients.remove(cfd) is .Some(cli) {
                     let keep_open = true
                     if ev.readable || (ev.hangup && !cli.peer_eof) {
                         loop {
-                            match remote_read_fd(cfd, mut cli.inbox) {
-                                .Moved { n } => {
+                            match host_fd_read(cfd, mut cli.inbox) {
+                                .Done { n } => {
                                     cli.bytes_in += n
                                     if !remote_process_client_frames(mut state, mut drivers, mut remote, mut cli) {
                                         keep_open = false
@@ -2811,12 +932,12 @@ priv fn remote_run_server(
                                     }
                                     continue
                                 },
-                                .Blocked => break,
-                                .Ended => {
+                                .WouldBlock => break,
+                                .Eof => {
                                     cli.peer_eof = true
                                     break
                                 },
-                                .Failed => {
+                                .Err { .. } => {
                                     keep_open = false
                                     break
                                 },
@@ -2840,7 +961,7 @@ priv fn remote_run_server(
                         let disconnected_id = cli.id
                         let disconnected_gen = cli.conn_gen
                         std.sys.Poll.deregister(mut poll, cfd) ?? ()
-                        remote_close_fd(cfd)
+                        host_fd_close(cfd)
                         broker_on_client_disconnected(mut state, disconnected_id, disconnected_gen)
                         remote_reset_idle_timers(mut state)
                     }
@@ -2903,13 +1024,13 @@ priv fn remote_run_server(
                 if at == cli.outbox.len() {
                     break at
                 }
-                match remote_write_fd(fd, cli.outbox, at) {
-                    .Moved { n } => continue(at + n),
+                match host_fd_write(fd, cli.outbox, at) {
+                    .Done { n } => continue(at + n),
                     _ => break at,
                 }
             }
             std.sys.Poll.deregister(mut poll, fd) ?? ()
-            remote_close_fd(fd)
+            host_fd_close(fd)
         }
     }
 
@@ -2927,7 +1048,7 @@ priv fn remote_run_server(
         .None => (),
     }
     std.sys.Poll.close(mut poll) ?? ()
-    remote_close_fd(listener_raw)
+    host_fd_close(listener_raw)
     broker_take_away(state.paths, pid_text, socket_id)
     0u8
 }
@@ -2989,13 +1110,13 @@ priv fn remote_run_stdio_bridge(
     }
     let uds_raw = std.os.into_raw(move uds_fd)
     if !nb_ok {
-        remote_close_fd(uds_raw)
+        host_fd_close(uds_raw)
         return 1u8
     }
 
     if !raw_mode {
         if !remote_write_stdout_str(REMOTE_SENTINEL_READY) {
-            remote_close_fd(uds_raw)
+            host_fd_close(uds_raw)
             return 0u8
         }
     }
@@ -3003,7 +1124,7 @@ priv fn remote_run_stdio_bridge(
     let poll = match try std.sys.Poll.open() {
         .Ok(p) => p,
         .Err(_) => {
-            remote_close_fd(uds_raw)
+            host_fd_close(uds_raw)
             return 1u8
         },
     }
@@ -3014,7 +1135,7 @@ priv fn remote_run_stdio_bridge(
     let uds_watched = remote_watch(mut poll, uds_raw, REMOTE_BRIDGE_TOKEN_UDS, std.sys.Interest.of(.Readable))
     if !uds_watched {
         std.sys.Poll.close(mut poll) ?? ()
-        remote_close_fd(uds_raw)
+        host_fd_close(uds_raw)
         return 1u8
     }
 
@@ -3052,18 +1173,18 @@ priv fn remote_run_stdio_bridge(
 
         // Flush any queued bytes to the UDS daemon before considering half-close.
         if to_uds.len() > 0 {
-            let sent: RemoteIoStep = loop (at: u64 = 0) {
+            let sent: HostFdIoStep = loop (at: u64 = 0) {
                 if at == to_uds.len() {
-                    break .Moved { n: at }
+                    break .Done { n: at }
                 }
-                match remote_write_fd(uds_raw, to_uds, at) {
-                    .Moved { n } => continue(at + n),
-                    .Blocked => break .Moved { n: at },
-                    _ => break .Failed,
+                match host_fd_write(uds_raw, to_uds, at) {
+                    .Done { n } => continue(at + n),
+                    .WouldBlock => break .Done { n: at },
+                    _ => break .Err { msg: "io" },
                 }
             }
             match sent {
-                .Moved { n } => {
+                .Done { n } => {
                     if n > 0 {
                         to_uds.consume(n)
                     }
@@ -3150,20 +1271,20 @@ priv fn remote_run_stdio_bridge(
                     let uds_ended = false
                     loop {
                         from_uds.clear()
-                        match remote_read_fd(uds_raw, mut from_uds) {
-                            .Moved { n } if n > 0 => {
+                        match host_fd_read(uds_raw, mut from_uds) {
+                            .Done { n } if n > 0 => {
                                 if !remote_write_stdout(from_uds.view_of()) {
                                     stop_now = true
                                     break
                                 }
                                 continue
                             },
-                            .Moved { .. } | .Blocked => break,
-                            .Ended => {
+                            .Done { .. } | .WouldBlock => break,
+                            .Eof => {
                                 uds_ended = true
                                 break
                             },
-                            .Failed => {
+                            .Err { .. } => {
                                 exit_code = 1u8
                                 uds_ended = true
                                 break
@@ -3193,7 +1314,7 @@ priv fn remote_run_stdio_bridge(
         .None => (),
     }
     std.sys.Poll.close(mut poll) ?? ()
-    remote_close_fd(uds_raw)
+    host_fd_close(uds_raw)
     exit_code
 }
 

@@ -318,8 +318,8 @@ test "W13-01 single-flight dedup, single-waiter cancel, interrupted download, di
 
         let .Some(conn1) = mcli_test_server_accept(srv) else { assert false; return }
         let split_at = body_v1.len() / 2u64
-        let part1 = mcli_slice(body_v1, 0, split_at)
-        let part2 = mcli_slice(body_v1, split_at, body_v1.len())
+        let part1 = host_str_slice(body_v1, 0, split_at)
+        let part2 = host_str_slice(body_v1, split_at, body_v1.len())
         mcli_test_server_send_raw(conn1, "HTTP/1.1 200 OK\r\nContent-Length: ${body_v1.len()}\r\nConnection: close\r\n\r\n$part1")
 
         // Settings status MUST report `state: "installing"` while download is active!
@@ -373,6 +373,10 @@ test "W13-01 single-flight dedup, single-waiter cancel, interrupted download, di
         assert mcli_test_parse_field_str(poll_done, "state") == .Some("ready")
         assert mcli_test_parse_field_str(poll_done, "sha256") == .Some(sha_v1.clone())
         let .Some(bin_v1) = mcli_test_parse_field_str(poll_done, "binaryPath") else { assert false; return }
+        // Verify 0085 normalized tables hold config & job state and `setting` holds zero structured keys.
+        assert db.query_i64("SELECT COUNT(*) FROM managed_cli_config WHERE machine_id = 'primary' AND runtime = 'codex';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM managed_cli_job WHERE machine_id = 'primary' AND runtime = 'codex' AND state = 'ready';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'managedCli.%' OR key LIKE 'runtimeProfile.%';")? == 0
 
         // Acquire running-session lease on v1.0.0 so upgrades cannot delete it.
         let .Some(.Ok { result_json: lease_json, .. }) = domain_runtime_profiles_dispatch(
@@ -616,6 +620,10 @@ exit 1
         assert mcli_test_parse_field_str(qq_b, "accountHint") == .Some("acct-beta")
         assert std.sys.Fs.read_text(std.path.join(p2_cache, "probe.tag"))? == "acct-beta"
         assert std.sys.Fs.read_text(std.path.join(p1_cache, "probe.tag"))? == "acct-alpha"
+        // Verify 0085 normalized tables hold selected profile + probe rows and `setting` has zero legacy keys.
+        assert db.query_i64("SELECT COUNT(*) FROM managed_cli_config WHERE machine_id = 'primary' AND runtime = 'codex' AND selected_profile_id = '${p2_id}';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM runtime_profile_probe WHERE machine_id = 'primary' AND runtime = 'codex' AND state = 'ready';")? == 2
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'managedCli.%' OR key LIKE 'runtimeProfile.%';")? == 0
     }
 }
 
@@ -792,11 +800,11 @@ exit 1
         // Oversized-file cap regression (#798 item 3): reject before reading into memory.
         assert mcli_read_file_bytes_capped(sibling_bin, 4u64) is .Err(("download_too_large", _))
         assert mcli_read_file_bytes_capped(sibling_bin, 1024u64) is .Ok(_)
-        let norm_managed = mcli_trim_trailing_slash(mcli_root_dir(tmp.path()))
+        let norm_managed = host_trim_trailing_slash(mcli_root_dir(tmp.path()))
         let managed_slash = "$norm_managed/"
-        let norm_sib = mcli_trim_trailing_slash(sibling_dir)
+        let norm_sib = host_trim_trailing_slash(sibling_dir)
         assert !(norm_sib == norm_managed || norm_sib.starts_with(managed_slash))
-        let norm_inside = mcli_trim_trailing_slash(std.path.join(mcli_root_dir(tmp.path()), "codex"))
+        let norm_inside = host_trim_trailing_slash(std.path.join(mcli_root_dir(tmp.path()), "codex"))
         assert norm_inside == norm_managed || norm_inside.starts_with(managed_slash)
     }
 }

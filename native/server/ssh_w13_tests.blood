@@ -136,7 +136,7 @@ test "W13-07 ssh_conn_gen fencing rejects stale callbacks (PM 083) and preserves
             now,
         )
         let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
-        let add_b = dssh_str_bytes(add_json)
+        let add_b = host_str_bytes(add_json)
         let add_c = std.json.Cursor.new(add_b.view_of())
         let .Some(add_doc) = add_c.next_doc()? else { assert false; return }
         let .Some(host_obj) = acp_json_opt_field(add_doc, "host") else { assert false; return }
@@ -247,6 +247,8 @@ test "W13-07 ssh_conn_gen fencing rejects stale callbacks (PM 083) and preserves
         let det_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "details", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 35i64)
         let .Some(.Ok { result_json: det_json, .. }) = det_res else { assert false; return }
         assert det_json.contains("stale ssh_conn_gen=1 ignored (current=3)")
+        assert db.query_i64("SELECT conn_gen FROM ssh_host_runtime WHERE host_id = '${host_id}';")? == 3
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'ssh.%';")? == 0
     }
 }
 
@@ -297,7 +299,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
 
         // Helper to dispatch one JSON-RPC request and decode the latest response payload from cli.outbox.
         let req_hello = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}"
-        let b1 = dssh_str_bytes(req_hello)
+        let b1 = host_str_bytes(req_hello)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b1.view_of())
         let dec1 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f1, consumed: c1 } = move dec1 else { assert false; return }
@@ -308,7 +310,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
 
         // Older remote passthrough via `remoteCapabilities` lacking `session.queryDispatch` -> MUST return `Unknown`!
         let req_old = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-old\",\"runToken\":\"rt-old\",\"hostOwner\":\"mac-1\",\"remoteCapabilities\":[\"hello\",\"session.start\"]}}"
-        let b2 = dssh_str_bytes(req_old)
+        let b2 = host_str_bytes(req_old)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b2.view_of())
         let dec2 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f2, consumed: c2 } = move dec2 else { assert false; return }
@@ -320,7 +322,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
 
         // Missing `hostOwner` -> MUST return `unknown`, NEVER `not_accepted`!
         let req_no_owner = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-no-own\",\"runToken\":\"rt-no-own\"}}"
-        let b3 = dssh_str_bytes(req_no_owner)
+        let b3 = host_str_bytes(req_no_owner)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b3.view_of())
         let dec3 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f3, consumed: c3 } = move dec3 else { assert false; return }
@@ -331,7 +333,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
 
         // A cold daemon has no proof of prior delivery, even with an owner.
         let req_na = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-seal\",\"runToken\":\"rt-seal-1\",\"hostOwner\":\"mac-1\"}}"
-        let b4 = dssh_str_bytes(req_na)
+        let b4 = host_str_bytes(req_na)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b4.view_of())
         let dec4 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f4, consumed: c4 } = move dec4 else { assert false; return }
@@ -343,7 +345,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         // Late `session.start` reusing the sealed `runToken` MUST be rejected (`sealed_run_token`)
         // even when `dispatchKey` is omitted OR changed to a different `dispatchKey`!
         let req_late = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-sealed\",\"runtimeId\":\"blood-echo\",\"dispatchKey\":\"dk-seal\",\"runToken\":\"rt-seal-1\",\"hostOwner\":\"mac-1\"}}"
-        let b5 = dssh_str_bytes(req_late)
+        let b5 = host_str_bytes(req_late)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b5.view_of())
         let dec5 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f5, consumed: c5 } = move dec5 else { assert false; return }
@@ -351,7 +353,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         assert f5.payload.into_str_lossy().contains("sealed_run_token")
 
         let req_late_nodk = "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-sealed-nodk\",\"runtimeId\":\"blood-echo\",\"runToken\":\"rt-seal-1\"}}"
-        let b51 = dssh_str_bytes(req_late_nodk)
+        let b51 = host_str_bytes(req_late_nodk)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b51.view_of())
         let dec51 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f51, consumed: c51 } = move dec51 else { assert false; return }
@@ -359,7 +361,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         assert f51.payload.into_str_lossy().contains("sealed_run_token")
 
         let req_late_otherdk = "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-sealed-otherdk\",\"runtimeId\":\"blood-echo\",\"dispatchKey\":\"dk-different\",\"runToken\":\"rt-seal-1\"}}"
-        let b52 = dssh_str_bytes(req_late_otherdk)
+        let b52 = host_str_bytes(req_late_otherdk)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b52.view_of())
         let dec52 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f52, consumed: c52 } = move dec52 else { assert false; return }
@@ -368,12 +370,12 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
 
         // Opening a session ONLY (`session.start` without input delivery) MUST NOT return `Running`!
         let req_open = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-open-only\",\"runtimeId\":\"blood-echo\",\"dispatchKey\":\"dk-open\",\"runToken\":\"rt-open-1\",\"hostOwner\":\"mac-1\"}}"
-        let b6 = dssh_str_bytes(req_open)
+        let b6 = host_str_bytes(req_open)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b6.view_of())
         cli1.outbox.clear()
 
         let req_q_open = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-open\",\"runToken\":\"rt-open-1\",\"hostOwner\":\"mac-1\"}}"
-        let b7 = dssh_str_bytes(req_q_open)
+        let b7 = host_str_bytes(req_q_open)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b7.view_of())
         let dec7 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f7, consumed: c7 } = move dec7 else { assert false; return }
@@ -387,13 +389,13 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         assert sids.len() == 1u64
         let sid = sids[0].clone()
         let req_prompt = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"prompt\",\"dispatchKey\":\"dk-live\",\"runToken\":\"rt-live-1\",\"hostOwner\":\"mac-1\",\"args\":{\"input\":\"hello remote\"}}}"
-        let b8 = dssh_str_bytes(req_prompt)
+        let b8 = host_str_bytes(req_prompt)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b8.view_of())
         cli1.outbox.clear()
 
         // Wrong `hostOwner` MUST return `unknown` (`ownership_mismatch`), NEVER `not_accepted`!
         let req_wrong_owner = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-live\",\"runToken\":\"rt-live-1\",\"hostOwner\":\"rogue-host\"}}"
-        let b9 = dssh_str_bytes(req_wrong_owner)
+        let b9 = host_str_bytes(req_wrong_owner)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b9.view_of())
         let dec9 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f9, consumed: c9 } = move dec9 else { assert false; return }
@@ -404,7 +406,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
 
         // Matching `hostOwner` returns verified `running` or `finished` with sessionId + seq bounds!
         let req_good_owner = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-live\",\"runToken\":\"rt-live-1\",\"hostOwner\":\"mac-1\"}}"
-        let b10 = dssh_str_bytes(req_good_owner)
+        let b10 = host_str_bytes(req_good_owner)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b10.view_of())
         let dec10 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f10, consumed: c10 } = move dec10 else { assert false; return }
@@ -416,7 +418,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
 
         // Late `session.control` carrying the sealed `runToken` WITHOUT `dispatchKey` MUST also be rejected!
         let req_ctrl_sealed = "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"prompt\",\"runToken\":\"rt-seal-1\",\"args\":{\"input\":\"bypass\"}}}"
-        let b101 = dssh_str_bytes(req_ctrl_sealed)
+        let b101 = host_str_bytes(req_ctrl_sealed)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b101.view_of())
         let dec101 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f101, consumed: c101 } = move dec101 else { assert false; return }
@@ -425,11 +427,11 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
 
         // Ambiguous/non-advancing input delivery on a live session MUST mark `delivery_uncertain` -> `unknown`, NEVER `not_accepted`!
         let req_unc = "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"prompt\",\"dispatchKey\":\"dk-uncertain\",\"runToken\":\"rt-unc-1\",\"hostOwner\":\"mac-1\",\"args\":{}}}"
-        let b102 = dssh_str_bytes(req_unc)
+        let b102 = host_str_bytes(req_unc)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b102.view_of())
         cli1.outbox.clear()
         let req_q_unc = "{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-uncertain\",\"runToken\":\"rt-unc-1\",\"hostOwner\":\"mac-1\"}}"
-        let b103 = dssh_str_bytes(req_q_unc)
+        let b103 = host_str_bytes(req_q_unc)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b103.view_of())
         let dec103 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f103, consumed: c103 } = move dec103 else { assert false; return }
@@ -442,7 +444,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         // Failed turn (`pending_final_end = Failed`) MUST report `runStatus: "failed"` (NOT "completed"),
         // even after `session.commitAck` clears `pending_final_end` AND even while a Turn 2 is running!
         let req_t1 = "{\"jsonrpc\":\"2.0\",\"id\":104,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"prompt\",\"dispatchKey\":\"dk-fail-t1\",\"runToken\":\"rt-fail-t1\",\"hostOwner\":\"mac-1\",\"args\":{\"input\":\"turn 1\"}}}"
-        let b104 = dssh_str_bytes(req_t1)
+        let b104 = host_str_bytes(req_t1)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b104.view_of())
         cli1.outbox.clear()
         // Simulate a failed Turn 1 end (e.g. from ACP driver error) still active on `sid`.
@@ -460,7 +462,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         }
         // `session.commitAck` snapshots `pending_final_end` BEFORE broker clears it!
         let req_ack = "{\"jsonrpc\":\"2.0\",\"id\":105,\"method\":\"session.commitAck\",\"params\":{\"sessionId\":\"h-open-only\",\"nativeId\":${std.json.encode<str>(sid)},\"turnId\":\"t1\",\"batchSeq\":1,\"connGen\":1,\"committedRemoteSeq\":1,\"committedEntrySeq\":1,\"ok\":true}}"
-        let b105 = dssh_str_bytes(req_ack)
+        let b105 = host_str_bytes(req_ack)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b105.view_of())
         cli1.outbox.clear()
         // Now simulate Turn 2 actively running on the SAME session (`s.running = true`)!
@@ -470,7 +472,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
             state.sessions.insert(sid.clone(), move s_mod2)
         }
         let req_q_t1 = "{\"jsonrpc\":\"2.0\",\"id\":106,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-fail-t1\",\"runToken\":\"rt-fail-t1\",\"hostOwner\":\"mac-1\"}}"
-        let b106 = dssh_str_bytes(req_q_t1)
+        let b106 = host_str_bytes(req_q_t1)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b106.view_of())
         let dec106 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f106, consumed: c106 } = move dec106 else { assert false; return }
@@ -483,7 +485,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         assert !q_t1_reply.contains("\"runStatus\":\"completed\"")
         // Cross-track contract verification: W13-00 `dispatch_query_result_from_json` decodes `finished`/`failed`!
         {
-            let t1_b = dssh_str_bytes(q_t1_reply)
+            let t1_b = host_str_bytes(q_t1_reply)
             let t1_c = std.json.Cursor.new(t1_b.view_of())
             let .Some(t1_doc) = t1_c.next_doc()? else { assert false; return }
             let .Some(t1_res_c) = acp_json_opt_field(t1_doc, "result") else { assert false; return }
@@ -502,7 +504,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
             state.sessions.insert(sid.clone(), move s_mod3)
         }
         let req_t2 = "{\"jsonrpc\":\"2.0\",\"id\":107,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"prompt\",\"dispatchKey\":\"dk-abort-t2\",\"runToken\":\"rt-abort-t2\",\"hostOwner\":\"mac-1\",\"args\":{\"input\":\"turn 2\"}}}"
-        let b107 = dssh_str_bytes(req_t2)
+        let b107 = host_str_bytes(req_t2)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b107.view_of())
         cli1.outbox.clear()
         for di in 0..remote.dispatches.len() {
@@ -512,11 +514,11 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
             }
         }
         let req_ab = "{\"jsonrpc\":\"2.0\",\"id\":108,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"abort\",\"args\":{}}}"
-        let b108 = dssh_str_bytes(req_ab)
+        let b108 = host_str_bytes(req_ab)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b108.view_of())
         cli1.outbox.clear()
         let req_q_t2 = "{\"jsonrpc\":\"2.0\",\"id\":109,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-abort-t2\",\"runToken\":\"rt-abort-t2\",\"hostOwner\":\"mac-1\"}}"
-        let b109 = dssh_str_bytes(req_q_t2)
+        let b109 = host_str_bytes(req_q_t2)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b109.view_of())
         let dec109 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f109, consumed: c109 } = move dec109 else { assert false; return }
@@ -528,11 +530,11 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
 
         // Newer bridge handshakes (`connGen=2`) -> older bridge (`connGen=1`) is IMMEDIATELY fenced out (`stale_owner`)!
         let cli2 = BrokerClient.new(2u64, 11i32, now_ms)
-        let b11 = dssh_str_bytes(req_hello)
+        let b11 = host_str_bytes(req_hello)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli2, b11.view_of())
         assert cli2.conn_gen == 2u64
         let req_stale_q = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-live\",\"runToken\":\"rt-live-1\",\"hostOwner\":\"mac-1\"}}"
-        let b12 = dssh_str_bytes(req_stale_q)
+        let b12 = host_str_bytes(req_stale_q)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b12.view_of())
         let dec12 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
         let .Ready { frame: f12, consumed: c12 } = move dec12 else { assert false; return }
@@ -574,7 +576,7 @@ test "W13-07 remote SSH terminal launch refuses offline hosts (never falls back 
             now,
         )
         let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
-        let add_b = dssh_str_bytes(add_json)
+        let add_b = host_str_bytes(add_json)
         let add_c = std.json.Cursor.new(add_b.view_of())
         let .Some(add_doc) = add_c.next_doc()? else { assert false; return }
         let .Some(host_obj) = acp_json_opt_field(add_doc, "host") else { assert false; return }
@@ -697,7 +699,7 @@ test "W13-07 remote SSH terminal launch refuses offline hosts (never falls back 
                 joined.push_str(args[i])
             }
             let s = joined.into_str_lossy()
-            assert s.contains("|-tt|") || dssh_starts_with(s, "-tt|")
+            assert s.contains("|-tt|") || host_starts_with(s, "-tt|")
             assert !s.contains("BatchMode=yes")
             assert s.contains("StrictHostKeyChecking=yes")
             assert s.contains("ClearAllForwardings=yes")
@@ -708,5 +710,406 @@ test "W13-07 remote SSH terminal launch refuses offline hosts (never falls back 
             assert s.contains("|--|devbox.internal|")
             assert s.contains("cd '/remote/my project/app' && exec ")
         }
+    }
+}
+
+// ============================================================================
+// Unit Tests (`D05 SSH` — all 11 P1 ops, `sshHosts` target, delete-refusal guards)
+// ============================================================================
+
+test "D05 domain_ssh_ops exports exact 11 canonical P1 ops (omitting dead sessions/stopSession)" {
+    let ops = domain_ssh_ops()
+    assert ops.len() == 11u64
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..ops.len() {
+        assert ops[i].target == "sshHosts"
+        assert ops[i].name == "sshHosts.${ops[i].action}"
+        assert seen.lookup(ops[i].name).is_none()
+        seen.insert(ops[i].name.clone(), true)
+    }
+    assert seen.lookup("sshHosts.add").is_some()
+    assert seen.lookup("sshHosts.update").is_some()
+    assert seen.lookup("sshHosts.remove").is_some()
+    assert seen.lookup("sshHosts.connect").is_some()
+    assert seen.lookup("sshHosts.disconnect").is_some()
+    assert seen.lookup("sshHosts.submit").is_some()
+    assert seen.lookup("sshHosts.details").is_some()
+    assert seen.lookup("sshHosts.test").is_some()
+    assert seen.lookup("sshHosts.configHosts").is_some()
+    assert seen.lookup("sshHosts.resolveConfigHost").is_some()
+    assert seen.lookup("sshHosts.importConfig").is_some()
+    assert seen.lookup("sshHosts.sessions").is_none()
+    assert seen.lookup("sshHosts.stopSession").is_none()
+}
+
+test "D05 domain_ssh: all 11 P1 ops, sshHosts state target, delete-refusal guards, and config import" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d05-ssh")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        // Empty DB state projection: exact sections { list, prompt }.
+        let .Some(empty_snap) = domain_ssh_project_state(db, rt, "sshHosts", false, now) else {
+            assert false
+            return
+        }
+        assert empty_snap.sections.len() == 2u64
+        assert empty_snap.sections[0].name == "list"
+        assert empty_snap.sections[0].json == "[]"
+        assert empty_snap.sections[1].name == "prompt"
+        assert empty_snap.sections[1].json == "null"
+
+        // Synthetic local ssh config dir (never touches ~/.ssh or ~/.yuki).
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        std.sys.Fs.create_dir(cfg_dir)?
+        let key_file = std.path.join(tmp.path(), "dummy_id")
+        std.sys.write_text(key_file, "NOT-A-REAL-KEY")?
+        let cfg_text = "Host buildbox\n  HostName 10.20.30.40\n  Port 2222\n  User builder\n  IdentityFile $key_file\nHost *.wildcard\n  User ignored\nHost staging\n  HostName 10.20.30.41\n  User deploy\n"
+        std.sys.write_text(std.path.join(cfg_dir, "config"), cfg_text)?
+
+        // 1. Validation rejections on add: blank host, option-like host, invalid port, both proxy+jump, missing identity.
+        let bad_blank = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"\"}", caller, cfg_dir, now)
+        assert bad_blank is .Some(.Err { problem_code: .Some("host_required"), .. })
+        let bad_opt = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"-oProxyCommand=id\"}", caller, cfg_dir, now)
+        assert bad_opt is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let bad_port = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"port\":70000}", caller, cfg_dir, now)
+        assert bad_port is .Some(.Err { problem_code: .Some("port_invalid"), .. })
+        let bad_way = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"proxyCommand\":\"nc %h %p\",\"jumpHost\":\"bastion\"}", caller, cfg_dir, now)
+        assert bad_way is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let bad_id = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"identityFile\":\"${tmp.path()}/nope_key\"}", caller, cfg_dir, now)
+        assert bad_id is .Some(.Err { problem_code: .Some("identity_missing"), .. })
+
+        // 2. sshHosts.add (parses user@host:port, creates backing machine row in same tx).
+        let add_res = dssh_dispatch_with_config_dir(
+            db,
+            rt,
+            "sshHosts",
+            "add",
+            "{\"name\":\"Dev GPU\",\"host\":\"alice@gpu.internal:2200\",\"identityFile\":${std.json.encode<str>(key_file)}}",
+            caller,
+            cfg_dir,
+            now,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else {
+            assert false
+            return
+        }
+        assert add_json.contains("\"existed\":false")
+        assert add_json.contains("\"name\":\"Dev GPU\"")
+        assert add_json.contains("\"host\":\"gpu.internal\"")
+        assert add_json.contains("\"port\":2200")
+        assert add_json.contains("\"username\":\"alice\"")
+        let add_b = host_str_bytes(add_json)
+        let add_c = std.json.Cursor.new(add_b.view_of())
+        let .Some(add_doc) = add_c.next_doc()? else { assert false; return }
+        let .Some(host_obj) = acp_json_opt_field(add_doc, "host") else { assert false; return }
+        let .Some(host_id) = acp_json_opt_str(host_obj, "id") else { assert false; return }
+        let .Some(machine_id) = acp_json_opt_str(host_obj, "machineId") else { assert false; return }
+
+        // Duplicate endpoint add returns existed: true.
+        let dup_res = dssh_dispatch_with_config_dir(
+            db,
+            rt,
+            "sshHosts",
+            "add",
+            "{\"host\":\"GPU.INTERNAL\",\"port\":2200,\"username\":\"ALICE\"}",
+            caller,
+            cfg_dir,
+            now + 10i64,
+        )
+        let .Some(.Ok { result_json: dup_json, .. }) = dup_res else { assert false; return }
+        assert dup_json.contains("\"existed\":true")
+
+        // 3. sshHosts.update (label & port change).
+        let upd_res = dssh_dispatch_mut_with_config_dir(
+            db,
+            mut rt,
+            "sshHosts",
+            "update",
+            "{\"hostId\":${std.json.encode<str>(host_id)},\"name\":\"GPU Box 2\",\"port\":2202}",
+            caller,
+            cfg_dir,
+            now + 20i64,
+        )
+        let .Some(.Ok { result_json: upd_json, .. }) = upd_res else { assert false; return }
+        assert upd_json.contains("\"name\":\"GPU Box 2\"")
+        assert upd_json.contains("\"port\":2202")
+
+        // 4. sshHosts.connect & sshHosts.details (failed one-shot probe settles with an error + log).
+        let conn_res = provide { std.sys.Env.Empty } {
+            dssh_dispatch_mut_with_config_dir(db, mut rt, "sshHosts", "connect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, cfg_dir, now + 30i64)
+        }
+        let .Some(.Ok { result_json: conn_json, .. }) = conn_res else { assert false; return }
+        assert conn_json.contains("\"status\":\"error\"")
+
+        // Earlier hosts persisted "reconnecting" after the probe had already failed.
+        db.with_transaction() {
+            dssh_upsert_connection_tx(db, host_id, "reconnecting", .None, .Some(dssh_failure_for_kind(.Refused)), 1, now + 32, true)?
+        }?
+        let det_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "details", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 35i64)
+        let .Some(.Ok { result_json: det_json, .. }) = det_res else { assert false; return }
+        assert det_json.contains("\"status\":\"error\"")
+        assert det_json.contains("\"kind\":\"refused\"")
+        assert det_json.contains("connecting to gpu.internal:2202")
+
+        // 5. sshHosts.submit (unknown prompt rejected; seeded prompt declined -> auth-failed & cleared).
+        let bad_sub = domain_ssh_dispatch(db, mut rt, "sshHosts", "submit", "{\"promptId\":\"nope\",\"value\":null}", caller, now + 40i64)
+        assert bad_sub is .Some(.Err { problem_code: .Some("unknown_prompt"), .. })
+        db.with_transaction() {
+            let ps = db.prepare(
+                "INSERT INTO ssh_credential_prompt (id, host_id, kind, detail, expires_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+            )?
+            defer ps.finalize_quiet()
+            ps.bind_text(1, "pr-1")?
+            ps.bind_text(2, host_id)?
+            ps.bind_text(3, "passphrase")?
+            ps.bind_text(4, "id_ed25519")?
+            ps.bind_i64(5, now + 60_000i64)?
+            ps.bind_i64(6, now + 41i64)?
+            let _ = ps.step()?
+        }?
+        assert db.query_i64("SELECT COUNT(*) FROM ssh_credential_prompt WHERE id = 'pr-1';")? == 1
+        let .Some(prompt_snap) = domain_ssh_project_state(db, rt, "sshHosts", false, now + 42i64) else { assert false; return }
+        assert prompt_snap.sections[1].json.contains("\"id\":\"pr-1\"")
+        let sub_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "submit", "{\"promptId\":\"pr-1\",\"value\":null}", caller, now + 43i64)
+        assert sub_res is .Some(.Ok { result_json: "{}", .. })
+        let .Some(after_sub_snap) = domain_ssh_project_state(db, rt, "sshHosts", false, now + 44i64) else { assert false; return }
+        assert after_sub_snap.sections[1].json == "null"
+        assert after_sub_snap.sections[0].json.contains("\"status\":\"auth-failed\"")
+        assert db.query_i64("SELECT COUNT(*) FROM ssh_credential_prompt;")? == 0
+        assert db.query_i64("SELECT COUNT(*) FROM ssh_host_runtime WHERE host_id = '${host_id}' AND log_text LIKE '%credential prompt declined%';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'ssh.%';")? == 0
+
+        // 6. sshHosts.disconnect (leaves remote tasks untouched).
+        let disc_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "disconnect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 50i64)
+        let .Some(.Ok { result_json: disc_json, .. }) = disc_res else { assert false; return }
+        assert disc_json.contains("\"status\":\"disconnected\"")
+
+        // 7. sshHosts.test (against loopback port 1 -> fast local refusal, zero external network).
+        let loc_add = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"127.0.0.1\",\"port\":1}", caller, cfg_dir, now + 55i64)
+        let .Some(.Ok { result_json: loc_json, .. }) = loc_add else { assert false; return }
+        let loc_b = host_str_bytes(loc_json)
+        let loc_c = std.json.Cursor.new(loc_b.view_of())
+        let .Some(loc_doc) = loc_c.next_doc()? else { assert false; return }
+        let .Some(loc_host_obj) = acp_json_opt_field(loc_doc, "host") else { assert false; return }
+        let .Some(loc_host_id) = acp_json_opt_str(loc_host_obj, "id") else { assert false; return }
+        let test_res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "test", "{\"hostId\":${std.json.encode<str>(loc_host_id)}}", caller, cfg_dir, now + 60i64)
+        let .Some(.Ok { result_json: test_json, .. }) = test_res else { assert false; return }
+        assert test_json.contains("\"lastTest\":{")
+        assert test_json.contains("\"ok\":false")
+
+        // 8. Delete-refusal guards: active project, active agent, remote schedule MUST refuse `remove`!
+        {
+            let ins_p = db.prepare(
+                "INSERT INTO project (id, project_mode, machine_id, name, kind, archived, description, created_at, updated_at)
+                 VALUES ('p-ref', 'local', ?1, 'RemoteProj', 'project', 0, '', ?2, ?2);",
+            )?
+            defer ins_p.finalize_quiet()
+            ins_p.bind_text(1, machine_id)?
+            ins_p.bind_i64(2, now)?
+            let _ = ins_p.step()?
+        }
+        let ref_proj = domain_ssh_dispatch(db, mut rt, "sshHosts", "remove", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 70i64)
+        assert ref_proj is .Some(.Err { problem_code: .Some("host_in_use"), .. })
+        // Archive project, add active agent -> still refused!
+        {
+            let s = db.prepare("UPDATE project SET archived = 1 WHERE id = 'p-ref';")?
+            defer s.finalize_quiet()
+            let _ = s.step()?
+            let ins_a = db.prepare(
+                "INSERT INTO agent (id, name, instructions, persona, runtime, machine_id, created_at, updated_at)
+                 VALUES ('a-ref', 'RemoteAgent', '', '', 'codex', ?1, ?2, ?2);",
+            )?
+            defer ins_a.finalize_quiet()
+            ins_a.bind_text(1, machine_id)?
+            ins_a.bind_i64(2, now)?
+            let _ = ins_a.step()?
+        }
+        let ref_agent = domain_ssh_dispatch(db, mut rt, "sshHosts", "remove", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 75i64)
+        assert ref_agent is .Some(.Err { problem_code: .Some("host_in_use"), .. })
+        // Soft-delete agent, add remote schedule -> still refused!
+        {
+            let s = db.prepare("UPDATE agent SET deleted_at = ?1 WHERE id = 'a-ref';")?
+            defer s.finalize_quiet()
+            s.bind_i64(1, now)?
+            let _ = s.step()?
+            let ins_sc = db.prepare(
+                "INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, cron, timezone, status, created_at, updated_at)
+                 VALUES ('sc-ref', 'Nightly', 'hi', 'p-ref', 'd-1', ?1, '0 0 * * *', 'UTC', 'active', ?2, ?2);",
+            )?
+            defer ins_sc.finalize_quiet()
+            ins_sc.bind_text(1, machine_id)?
+            ins_sc.bind_i64(2, now)?
+            let _ = ins_sc.step()?
+        }
+        let ref_sched = domain_ssh_dispatch(db, mut rt, "sshHosts", "remove", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 80i64)
+        assert ref_sched is .Some(.Err { problem_code: .Some("host_in_use"), .. })
+        // Clear schedule -> remove now succeeds!
+        {
+            let s = db.prepare("DELETE FROM schedule WHERE id = 'sc-ref';")?
+            defer s.finalize_quiet()
+            let _ = s.step()?
+        }
+        let rem_ok = domain_ssh_dispatch(db, mut rt, "sshHosts", "remove", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 85i64)
+        let .Some(.Ok { result_json: rem_json, .. }) = rem_ok else { assert false; return }
+        assert rem_json.contains("\"hostId\":${std.json.encode<str>(host_id)}")
+        assert rem_json.contains("\"machineId\":${std.json.encode<str>(machine_id)}")
+
+        // 9. sshHosts.configHosts, resolveConfigHost, importConfig (all-or-none + dedup).
+        let cfg_res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "configHosts", "{}", caller, cfg_dir, now + 90i64)
+        let .Some(.Ok { result_json: cfg_json, .. }) = cfg_res else { assert false; return }
+        assert cfg_json.contains("\"alias\":\"buildbox\"")
+        assert cfg_json.contains("\"alias\":\"staging\"")
+        assert !cfg_json.contains("wildcard")
+
+        let rsv_res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "resolveConfigHost", "{\"alias\":\"buildbox\"}", caller, cfg_dir, now + 95i64)
+        let .Some(.Ok { result_json: rsv_json, .. }) = rsv_res else { assert false; return }
+        assert rsv_json.contains("\"alias\":\"buildbox\"")
+        assert rsv_json.contains("\"hostname\":\"10.20.30.40\"")
+        assert rsv_json.contains("\"port\":2222")
+        assert rsv_json.contains("\"username\":\"builder\"")
+
+        // All-or-none refusal on unknown alias.
+        let bad_imp = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "importConfig", "{\"aliases\":[\"buildbox\",\"missing-alias\"]}", caller, cfg_dir, now + 100i64)
+        assert bad_imp is .Some(.Err { problem_code: .Some("unknown_alias"), .. })
+
+        let imp_res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "importConfig", "{\"aliases\":[\"buildbox\",\"staging\"]}", caller, cfg_dir, now + 105i64)
+        let .Some(.Ok { result_json: imp_json, .. }) = imp_res else { assert false; return }
+        assert imp_json.contains("\"added\":2")
+        assert imp_json.contains("\"existed\":0")
+
+        // Second import reports existed: 2, added: 0.
+        let imp2 = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "importConfig", "{\"aliases\":[\"buildbox\",\"staging\"]}", caller, cfg_dir, now + 110i64)
+        let .Some(.Ok { result_json: imp2_json, .. }) = imp2 else { assert false; return }
+        assert imp2_json.contains("\"added\":0")
+        assert imp2_json.contains("\"existed\":2")
+
+        // State projection reflects imported hosts with 16-hex revisions.
+        let .Some(final_snap) = domain_ssh_project_state(db, rt, "sshHosts", false, now + 115i64) else { assert false; return }
+        assert final_snap.sections[0].json.contains("\"host\":\"buildbox\"")
+        assert final_snap.sections[0].json.contains("\"host\":\"staging\"")
+        assert final_snap.sections[0].revision.len() == 16u64
+        assert final_snap.sections[1].revision.len() == 16u64
+    }
+}
+
+test "D05 domain_ssh security & atomicity: importConfig all-or-none, confined Include, option-injection, test args" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d05-sec")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        let conf_d = std.path.join(cfg_dir, "conf.d")
+        std.sys.Fs.create_dir(cfg_dir)?
+        std.sys.Fs.create_dir(conf_d)?
+
+        // Outside files that MUST NOT be readable via Include traversal, absolute path, or symlink.
+        let outside_conf = std.path.join(tmp.path(), "outside.conf")
+        std.sys.write_text(outside_conf, "Host leaked-outside\n  HostName 1.2.3.4\n")?
+        let sym_target = std.path.join(tmp.path(), "sym-secret.conf")
+        std.sys.write_text(sym_target, "Host leaked-symlink\n  HostName 1.2.3.5\n")?
+        std.sys.Fs.symlink(sym_target, std.path.join(conf_d, "00-sym.conf"))?
+
+        // Valid included file inside conf.d/.
+        std.sys.write_text(std.path.join(conf_d, "10-valid.conf"), "Host included-ok\n  HostName 10.0.0.5\n  User okuser\n")?
+
+        // Oversized (> 1 MiB) included file MUST be ignored before reading.
+        let huge = std.bytes.Bytes.with_capacity(1_050_000)
+        huge.push_str("Host leaked-huge\n  HostName 1.2.3.6\n# ")
+        for _ in 0..1_049_000 {
+            huge.push_byte('x')
+        }
+        std.sys.write_text(std.path.join(conf_d, "99-huge.conf"), huge.into_str_lossy())?
+
+        let cfg_text = "Include /etc/passwd\nInclude ../outside.conf\nInclude ~/outside.conf\nInclude conf.d/*.conf\nHost good1\n  HostName 10.0.0.1\n  User alice\nHost bad-jump\n  HostName 10.0.0.2\n  ProxyJump bastion,-oProxyCommand=id\n"
+        std.sys.write_text(std.path.join(cfg_dir, "config"), cfg_text)?
+
+        // 1. Confined Include: valid conf.d/10-valid.conf loaded; traversal, absolute, symlink, and >1 MiB ignored.
+        let cfg_res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "configHosts", "{}", caller, cfg_dir, now)
+        let .Some(.Ok { result_json: cfg_json, .. }) = cfg_res else { assert false; return }
+        assert cfg_json.contains("\"alias\":\"included-ok\"")
+        assert cfg_json.contains("\"alias\":\"good1\"")
+        assert !cfg_json.contains("leaked-outside")
+        assert !cfg_json.contains("leaked-symlink")
+        assert !cfg_json.contains("leaked-huge")
+
+        // 2. importConfig atomicity: mid-batch validation error (`bad-jump`) MUST commit 0 rows (`good1` absent!).
+        let bad_batch = dssh_dispatch_with_config_dir(
+            db,
+            rt,
+            "sshHosts",
+            "importConfig",
+            "{\"aliases\":[\"good1\",\"bad-jump\"]}",
+            caller,
+            cfg_dir,
+            now + 5i64,
+        )
+        assert bad_batch is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let .Some(after_fail_snap) = domain_ssh_project_state(db, rt, "sshHosts", false, now + 6i64) else {
+            assert false
+            return
+        }
+        assert after_fail_snap.sections[0].json == "[]"
+
+        // 3. Option injection & control-char validation on add.
+        let bad_user = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"username\":\"-oProxyCommand=id\"}", caller, cfg_dir, now + 10i64)
+        assert bad_user is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let bad_jump1 = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"jumpHost\":\"-oProxyCommand=id\"}", caller, cfg_dir, now + 11i64)
+        assert bad_jump1 is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let bad_jump2 = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"jumpHost\":\"bastion,-oProxyCommand=id\"}", caller, cfg_dir, now + 12i64)
+        assert bad_jump2 is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let bad_jump3 = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"jumpHost\":\"alice@-evil\"}", caller, cfg_dir, now + 13i64)
+        assert bad_jump3 is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let bad_id_ctrl = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"identityFile\":\"/tmp/key\\nevil\"}", caller, cfg_dir, now + 14i64)
+        assert bad_id_ctrl is .Some(.Err { problem_code: .Some("identity_invalid"), .. })
+
+        // 4. OpenSSH test hardening args include -T, -S none, and all forwarding/local-command/host-key protections.
+        let dummy_row = DsshHostRow {
+            id: "sh_1",
+            machine_id: "m_1",
+            label: "box",
+            host: "box.local",
+            port: 22u16,
+            username: "alice",
+            identity_file: "",
+            proxy_command: "",
+            jump_host: "",
+            config_host: .None,
+            source: "manual",
+            created_at: now,
+            updated_at: now,
+            last_test: .None,
+            removed_at: .None,
+            machine_home: .None,
+            machine_os: .None,
+        }
+        let test_args = dssh_build_test_args(dummy_row, .None)
+        let joined = std.bytes.Bytes.with_capacity(256)
+        for i in 0..test_args.len() {
+            if i > 0u64 { joined.push_byte('|') }
+            joined.push_str(test_args[i])
+        }
+        let args_str = joined.into_str_lossy()
+        assert args_str.contains("-T|-S|none")
+        assert args_str.contains("ClearAllForwardings=yes")
+        assert args_str.contains("ForwardAgent=no")
+        assert args_str.contains("ForwardX11=no")
+        assert args_str.contains("PermitLocalCommand=no")
+        assert args_str.contains("UpdateHostKeys=no")
+        assert args_str.contains("|--|box.local|")
     }
 }
