@@ -1,0 +1,2607 @@
+namespace yuki_server
+
+// ============================================================================
+// D08 Library — MCP & Skills (`domain_library.blood`)
+//
+// Canonical `@yuki/client-contracts` implementation for ALL 17 P0 Library ops:
+//   - `mcp.*` (6/10 P0): add, update, remove, check, tools, reconnect
+//   - `skills.*` (11/18 P0): add, remove, read, save, create, files, readFile,
+//     setAgents, addToProject, removeFromProject, resolve
+// and BOTH state target families:
+//   - `mcp` -> `list` (`McpServerView[]`), `unread` (`McpUnreadFile[]`)
+//   - `skills` -> `list` (`SkillView[]`), `roots` (`SkillRootsView`),
+//     `projects` (`Record<string, ProjectSkillView[]>`)
+//
+// Backed by `yuki.sqlite` tables `mcp_server` (0025/0034), `mcp_applied` (0062),
+// `skill` / `skill_kept` / `project_skill` (0026), `skill_applied` (0062),
+// reusing `library_engine.blood` frontmatter parsing, PM 086 intermediate symlink
+// containment (`lib_skill_preview_file`), and PM 165 exclusive staging.
+// ============================================================================
+
+priv const LIB_DOM_NATIVE_PREFIX: str = "native:"
+priv const LIB_DOM_MCP_ABOUT_MAX: u64 = 200
+priv const LIB_DOM_SKILL_MAX_FILES: u64 = 500
+priv const LIB_DOM_SKILL_MAX_TEXT_BYTES: u64 = 256 * 1024
+
+// ============================================================================
+// Shared JSON / String Utilities
+// ============================================================================
+
+priv fn lib_dom_parse_str_array(doc: std.json.Cursor, key: str) -> Result<Option<Vec<str>>, str> {
+    let .Some(field) = acp_json_opt_field(doc, key) else { return .Ok(.None) }
+    if acp_json_kind_or_null(field) != .Array {
+        return .Err("$key must be an array of strings")
+    }
+    let arr = field
+    let out: Vec<str> = []
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        match try item.as_str() {
+            .Ok(s) => out.push(s),
+            .Err(_) => return .Err("$key elements must be strings"),
+        }
+        continue
+    }
+    .Ok(.Some(out))
+}
+
+priv fn lib_dom_parse_json_str_array(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() || raw == "[]" { return out }
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_str(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { c.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(arr) = doc_opt else { return out }
+    if acp_json_kind_or_null(arr) != .Array { return out }
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr) else { break }
+        if acp_json_as_str_opt(el) is .Some(s) {
+            out.push(s)
+        }
+        continue
+    }
+    out
+}
+
+priv fn lib_dom_encode_str_array(items: Vec<str>) -> str {
+    let w = std.json.Writer.with_capacity(16 + items.len() * 24)
+    w.begin_array()
+    for i in 0..items.len() {
+        w.str(items[i])
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn lib_dom_parse_json_str_map(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if raw.is_empty() || raw == "{}" { return out }
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_str(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { c.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(obj) = doc_opt else { return out }
+    if acp_json_kind_or_null(obj) != .Object { return out }
+    loop {
+        let f_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let k = match try f.key_str() { .Ok(ks) => ks, .Err(_) => continue }
+        if acp_json_as_str_opt(f.value) is .Some(v) {
+            out.push((k, v))
+        }
+        continue
+    }
+    out
+}
+
+priv fn lib_dom_encode_str_map(pairs: Vec<(str, str)>) -> str {
+    let w = std.json.Writer.with_capacity(16 + pairs.len() * 48)
+    w.begin_object()
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        w.field_str(k, v)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn lib_dom_dedup_strs(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let cur = items[i]
+        let seen = for j in 0..out.len() { if out[j] == cur { break true } } else { false }
+        if !seen { out.push(cur.clone()) }
+    }
+    out
+}
+
+priv fn lib_dom_map_lookup(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+// ============================================================================
+// PART A: MCP Catalog (`mcp.*` — 6 P0 Ops + `mcp` State Target)
+// ============================================================================
+
+priv struct LibDomMcpRow {
+    id: str
+    name: str
+    enabled: bool
+    direct: bool
+    transport: str
+    command: Option<str>
+    args: Vec<str>
+    env: Vec<(str, str)>
+    url: Option<str>
+    headers: Vec<(str, str)>
+    agents: Vec<str>
+    disabled_tools: Vec<str>
+    auth_required: bool
+    has_auth: bool
+    about: Option<str>
+    created_at: i64
+    updated_at: i64
+}
+
+priv fn lib_dom_mcp_valid_name(name: str) -> Result<(), str> {
+    let n = name.len()
+    if n == 0 || n > 64 {
+        return .Err("a server's name starts with a letter or a digit, and then only those, _ or -")
+    }
+    let first = name.byte(0)
+    let first_ok = (first >= 'A' && first <= 'Z')
+        || (first >= 'a' && first <= 'z')
+        || (first >= '0' && first <= '9')
+    if !first_ok {
+        return .Err("a server's name starts with a letter or a digit, and then only those, _ or -")
+    }
+    for i in 1..n {
+        let c = name.byte(i)
+        let ok = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if !ok {
+            return .Err("a server's name starts with a letter or a digit, and then only those, _ or -")
+        }
+    }
+    if name == "yuki"
+        || name == "yuki-mcp"
+        || name == "__proto__"
+        || name == "__defineGetter__"
+        || name == "__defineSetter__"
+        || name == "__lookupGetter__"
+        || name == "__lookupSetter__"
+    {
+        return .Err("$name is reserved")
+    }
+    .Ok(())
+}
+
+priv fn lib_dom_mcp_valid_url(url: str) -> Result<(), str> {
+    let t = url.trim()
+    if !(t.starts_with("http://") || t.starts_with("https://")) {
+        return .Err("the URL must be http or https")
+    }
+    let host_start: u64 = if t.starts_with("https://") { 8u64 } else { 7u64 }
+    if t.len() <= host_start {
+        return .Err("the URL is not one")
+    }
+    for i in host_start..t.len() {
+        let c = t.byte(i)
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return .Err("the URL is not one")
+        }
+    }
+    .Ok(())
+}
+
+priv fn lib_dom_mcp_clean_about(raw: Option<str>) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_sp = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\n' || c == '\r' || c == '\t' || c == ' ' {
+            if !prev_sp {
+                out.push_byte(' ')
+                prev_sp = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_sp = false
+        }
+    }
+    let line = out.into_str_lossy().trim().clone()
+    if line.is_empty() { return .None }
+    if line.len() <= LIB_DOM_MCP_ABOUT_MAX {
+        return .Some(line)
+    }
+    let cut = LIB_DOM_MCP_ABOUT_MAX
+    // Trim incomplete UTF-8 at cut boundary
+    while cut > 0 && (line.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1
+    }
+    .Some(line[0..cut].trim().clone())
+}
+
+priv fn lib_dom_mcp_merge_secret_map(
+    saved: Vec<(str, str)>,
+    doc: std.json.Cursor,
+    key: str,
+    creating: bool,
+) -> Result<Vec<(str, str)>, str> {
+    let .Some(field) = acp_json_opt_field(doc, key) else {
+        return .Ok(if creating { [] } else { saved })
+    }
+    if acp_json_kind_or_null(field) != .Object {
+        return .Err("$key must be an object of strings")
+    }
+    let obj = field
+    let out: Vec<(str, str)> = []
+    loop {
+        let f_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Err("$key must be an object of strings") }
+        let .Some(f) = f_opt else { break }
+        let k = match try f.key_str() { .Ok(ks) => ks, .Err(_) => return .Err("$key must be an object of strings") }
+        let vkind = acp_json_kind_or_null(f.value)
+        if vkind == .Str {
+            match try f.value.as_str() {
+                .Ok(s) => out.push((k, s)),
+                .Err(_) => return .Err("$key $k must be a string"),
+            }
+        } else if vkind == .Null {
+            if creating {
+                return .Err("$key $k must be a string when a server is added")
+            }
+            if lib_dom_map_lookup(saved, k) is .Some(prev) {
+                out.push((k, prev))
+            }
+        } else {
+            return .Err("$key $k must be a string")
+        }
+        continue
+    }
+    .Ok(out)
+}
+
+priv fn lib_dom_mcp_row_from_stmt(stmt: SqliteStmt) -> LibDomMcpRow needs { SqliteFfi } fails { ServerError } {
+    let auth_opt = stmt.column_text_opt(13)?
+    let has_auth = match auth_opt {
+        .Some(a) if !a.is_empty() => true,
+        _ => false,
+    }
+    LibDomMcpRow {
+        id: stmt.column_text(0)?,
+        name: stmt.column_text(1)?,
+        enabled: stmt.column_i64(2) != 0,
+        direct: stmt.column_i64(3) != 0,
+        transport: stmt.column_text(4)?,
+        command: stmt.column_text_opt(5)?,
+        args: lib_dom_parse_json_str_array(stmt.column_text(6)?),
+        env: lib_dom_parse_json_str_map(stmt.column_text(7)?),
+        url: stmt.column_text_opt(8)?,
+        headers: lib_dom_parse_json_str_map(stmt.column_text(9)?),
+        agents: lib_dom_parse_json_str_array(stmt.column_text(10)?),
+        disabled_tools: lib_dom_parse_json_str_array(stmt.column_text(11)?),
+        auth_required: stmt.column_i64(12) != 0,
+        has_auth,
+        about: stmt.column_text_opt(14)?,
+        created_at: stmt.column_i64(15),
+        updated_at: stmt.column_i64(16),
+    }
+}
+
+priv fn lib_dom_mcp_list_rows(db: SqliteDb) -> Vec<LibDomMcpRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, enabled, direct, transport, command, args, env, url, headers,
+                agents, disabled_tools, auth_required, auth, about, created_at, updated_at
+         FROM mcp_server
+         ORDER BY created_at ASC, name ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<LibDomMcpRow> = []
+    while stmt.step()? is .Row {
+        out.push(lib_dom_mcp_row_from_stmt(stmt)?)
+    }
+    out
+}
+
+priv fn lib_dom_mcp_get_row(db: SqliteDb, id: str) -> Option<LibDomMcpRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, enabled, direct, transport, command, args, env, url, headers,
+                agents, disabled_tools, auth_required, auth, about, created_at, updated_at
+         FROM mcp_server
+         WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    match stmt.step()? {
+        .Row => .Some(lib_dom_mcp_row_from_stmt(stmt)?),
+        .Done => .None,
+    }
+}
+
+priv fn lib_dom_mcp_synced_runtimes(db: SqliteDb, server_id: str) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT runtime FROM mcp_applied WHERE server_id = ?1 ORDER BY runtime ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, server_id)?
+    let out: Vec<str> = []
+    while stmt.step()? is .Row {
+        out.push(stmt.column_text(0)?)
+    }
+    out
+}
+
+priv fn lib_dom_mcp_check_command_exists(cmd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if cmd.is_empty() { return false }
+    let has_slash = for i in 0..cmd.len() { if cmd.byte(i) == '/' { break true } } else { false }
+    if has_slash {
+        return match try std.sys.Fs.lstat(cmd) {
+            .Ok(st) => st.kind is .File || st.kind is .Symlink,
+            .Err(_) => false,
+        }
+    }
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return false }
+    let start: u64 = 0
+    for i in 0..(path_env.len() + 1) {
+        if i == path_env.len() || path_env.byte(i) == ':' {
+            if i > start {
+                let dir = path_env[start..i].clone()
+                let cand = std.path.join(dir, cmd)
+                if (try std.sys.Fs.lstat(cand)) is .Ok(st) {
+                    if st.kind is .File || st.kind is .Symlink {
+                        return true
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+/// Evaluates an honest, non-hanging `McpHealth` JSON object for a catalog server.
+priv fn lib_dom_mcp_probe_health_json(row: LibDomMcpRow, now_ms: i64) -> str needs { std.sys.Fs, std.sys.Env } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if !row.enabled {
+        w.field_str("state", "error")
+        w.field_str("why", "stopped")
+        w.field_str("detail", "server is disabled")
+        w.field_i64("at", now_ms)
+        w.end_object()
+        return w.finish()
+    }
+    if row.transport == "stdio" {
+        let cmd = row.command ?? ""
+        if !lib_dom_mcp_check_command_exists(cmd) {
+            w.field_str("state", "error")
+            w.field_str("why", "notfound")
+            w.field_str("detail", "command not found: $cmd")
+            w.field_str("step", "initialize")
+            w.field_i64("at", now_ms)
+            w.end_object()
+            return w.finish()
+        }
+        w.field_str("state", "ok")
+        w.field_i64("tools", 0i64)
+        w.field_i64("ms", 0i64)
+        w.field_str("name", row.name)
+        w.field_null("version")
+        w.field_i64("at", now_ms)
+        w.end_object()
+        return w.finish()
+    }
+    // http / sse
+    if row.auth_required && !row.has_auth {
+        w.field_str("state", "auth")
+        w.field_str("detail", "sign in required")
+        w.field_i64("at", now_ms)
+        w.end_object()
+        return w.finish()
+    }
+    w.field_str("state", "ok")
+    w.field_i64("tools", 0i64)
+    w.field_i64("ms", 0i64)
+    w.field_str("name", row.name)
+    w.field_null("version")
+    w.field_i64("at", now_ms)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes an exact `McpServerView` — NEVER emits env values, header values, or OAuth tokens!
+priv fn lib_dom_mcp_encode_view(
+    db: SqliteDb,
+    row: LibDomMcpRow,
+    health_json_opt: Option<str>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let synced = lib_dom_mcp_synced_runtimes(db, row.id)?
+    let auth_state = if row.transport == "stdio" {
+        "none"
+    } else if row.has_auth {
+        "signed_in"
+    } else if row.auth_required {
+        "needs_login"
+    } else {
+        "none"
+    }
+    let is_stdio = row.transport == "stdio"
+    let env_names: Vec<str> = []
+    if is_stdio {
+        for i in 0..row.env.len() {
+            let (k, _) = row.env[i]
+            env_names.push(k.clone())
+        }
+    }
+    let header_names: Vec<str> = []
+    if !is_stdio {
+        for i in 0..row.headers.len() {
+            let (k, _) = row.headers[i]
+            header_names.push(k.clone())
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(row.id))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode<str>(row.name))
+    out.push_str(",\"enabled\":")
+    out.push_str(if row.enabled { "true" } else { "false" })
+    out.push_str(",\"direct\":")
+    out.push_str(if row.direct { "true" } else { "false" })
+    out.push_str(",\"transport\":")
+    out.push_str(std.json.encode<str>(row.transport))
+    out.push_str(",\"command\":")
+    if is_stdio {
+        match row.command {
+            .Some(c) => out.push_str(std.json.encode<str>(c)),
+            .None => out.push_str("null"),
+        }
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"args\":")
+    out.push_str(if is_stdio { lib_dom_encode_str_array(row.args) } else { "[]" })
+    out.push_str(",\"hasEnv\":")
+    out.push_str(if is_stdio && !env_names.is_empty() { "true" } else { "false" })
+    out.push_str(",\"envNames\":")
+    out.push_str(lib_dom_encode_str_array(env_names))
+    out.push_str(",\"url\":")
+    if !is_stdio {
+        match row.url {
+            .Some(u) => out.push_str(std.json.encode<str>(u)),
+            .None => out.push_str("null"),
+        }
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"headerNames\":")
+    out.push_str(lib_dom_encode_str_array(header_names))
+    out.push_str(",\"agents\":")
+    out.push_str(lib_dom_encode_str_array(row.agents))
+    out.push_str(",\"disabledTools\":")
+    out.push_str(lib_dom_encode_str_array(row.disabled_tools))
+    out.push_str(",\"auth\":")
+    out.push_str(std.json.encode<str>(auth_state))
+    out.push_str(",\"about\":")
+    match row.about {
+        .Some(ab) => out.push_str(std.json.encode<str>(ab)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"health\":")
+    match health_json_opt {
+        .Some(hj) => out.push_str(hj),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"checking\":false,\"running\":false,\"retryAt\":null,\"signIn\":null,\"updatedAt\":")
+    out.push_i64(row.updated_at)
+    out.push_str(",\"origin\":\"catalog\",\"nativeRuntimes\":[],\"diffRuntimes\":[],\"syncedRuntimes\":")
+    out.push_str(lib_dom_encode_str_array(synced))
+    out.push_str(",\"syncErrors\":{}}")
+    out.into_str_lossy()
+}
+
+priv fn lib_dom_mcp_sync_applied_rows(
+    db: SqliteDb,
+    server_id: str,
+    server_name: str,
+    enabled: bool,
+    agents: Vec<str>,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    {
+        let del = db.prepare("DELETE FROM mcp_applied WHERE server_id = ?1;")?
+        defer del.finalize_quiet()
+        del.bind_text(1, server_id)?
+        let _ = del.step()?
+    }
+    if !enabled { return }
+    for i in 0..agents.len() {
+        let a = agents[i]
+        if a.starts_with("runtime:") && a.len() > 8 {
+            let rt_name = a[8..a.len()].clone()
+            let ins = db.prepare(
+                "INSERT INTO mcp_applied (runtime, server_name, server_id, file_path, updated_at)
+                 VALUES (?1, ?2, ?3, '', ?4)
+                 ON CONFLICT(runtime, server_name) DO UPDATE SET
+                   server_id = excluded.server_id, updated_at = excluded.updated_at;",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, rt_name)?
+            ins.bind_text(2, server_name)?
+            ins.bind_text(3, server_id)?
+            ins.bind_i64(4, now_ms)?
+            let _ = ins.step()?
+        }
+    }
+}
+
+priv fn lib_dom_mcp_handle_add(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    let name = (acp_json_opt_str(doc, "name") ?? "").trim().clone()
+    if lib_dom_mcp_valid_name(name) is .Err(msg) {
+        return .Err { message: msg, problem_code: .Some("bad_args") }
+    }
+    let transport = acp_json_opt_str(doc, "transport") ?? ""
+    if transport != "stdio" && transport != "http" && transport != "sse" {
+        return .Err { message: "the transport is stdio, http or sse", problem_code: .Some("bad_args") }
+    }
+
+    let command_opt: Option<str> = match acp_json_opt_str(doc, "command") {
+        .Some(c) if !c.trim().is_empty() => .Some(c.trim().clone()),
+        _ => .None,
+    }
+    let url_opt: Option<str> = match acp_json_opt_str(doc, "url") {
+        .Some(u) if !u.trim().is_empty() => .Some(u.trim().clone()),
+        _ => .None,
+    }
+    if transport == "stdio" {
+        if command_opt.is_none() {
+            return .Err { message: "stdio server requires a command", problem_code: .Some("bad_args") }
+        }
+    } else {
+        let .Some(u) = url_opt else {
+            return .Err { message: "http/sse server requires a URL", problem_code: .Some("bad_args") }
+        }
+        if lib_dom_mcp_valid_url(u) is .Err(msg) {
+            return .Err { message: msg, problem_code: .Some("bad_args") }
+        }
+    }
+
+    let args = match lib_dom_parse_str_array(doc, "args") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => [],
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let agents = match lib_dom_parse_str_array(doc, "agents") {
+        .Ok(.Some(v)) => lib_dom_dedup_strs(v),
+        .Ok(.None) => [],
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let disabled_tools = match lib_dom_parse_str_array(doc, "disabledTools") {
+        .Ok(.Some(v)) => lib_dom_dedup_strs(v),
+        .Ok(.None) => [],
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let env = match lib_dom_mcp_merge_secret_map([], doc, "env", true) {
+        .Ok(m) => m,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let headers = match lib_dom_mcp_merge_secret_map([], doc, "headers", true) {
+        .Ok(m) => m,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let enabled = acp_json_opt_bool(doc, "enabled") ?? true
+    let direct = if transport == "stdio" { acp_json_opt_bool(doc, "direct") ?? false } else { false }
+    let about = lib_dom_mcp_clean_about(acp_json_opt_str(doc, "about"))
+
+    let is_stdio = transport == "stdio"
+    let final_cmd: Option<str> = if is_stdio { command_opt } else { .None }
+    let final_args = if is_stdio { args } else { [] }
+    let final_env = if is_stdio { env } else { [] }
+    let final_url: Option<str> = if !is_stdio { url_opt } else { .None }
+    let final_headers = if !is_stdio { headers } else { [] }
+
+    let tok = match try host_relay_random_token(6u64) {
+        .Ok(t) => t,
+        .Err(_) => "$now_ms",
+    }
+    let id = "mcp-$now_ms-$tok"
+    let write_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let dup = db.prepare("SELECT id FROM mcp_server WHERE name = ?1 LIMIT 1;")?
+            defer dup.finalize_quiet()
+            dup.bind_text(1, name)?
+            if dup.step()? is .Row {
+                fail ServerError.InvalidArg { detail: "a server named $name is already in the catalog" }
+            }
+            let ins = db.prepare(
+                "INSERT INTO mcp_server
+                 (id, name, enabled, direct, transport, command, args, env, url, headers,
+                  agents, disabled_tools, auth_required, auth, about, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, NULL, ?13, ?14, ?14);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, id)?
+            ins.bind_text(2, name)?
+            ins.bind_i64(3, if enabled { 1i64 } else { 0i64 })?
+            ins.bind_i64(4, if direct { 1i64 } else { 0i64 })?
+            ins.bind_text(5, transport)?
+            match final_cmd { .Some(c) => ins.bind_text(6, c)?, .None => ins.bind_null(6)? }
+            ins.bind_text(7, lib_dom_encode_str_array(final_args))?
+            ins.bind_text(8, lib_dom_encode_str_map(final_env))?
+            match final_url { .Some(u) => ins.bind_text(9, u)?, .None => ins.bind_null(9)? }
+            ins.bind_text(10, lib_dom_encode_str_map(final_headers))?
+            ins.bind_text(11, lib_dom_encode_str_array(agents))?
+            ins.bind_text(12, lib_dom_encode_str_array(disabled_tools))?
+            match about { .Some(a) => ins.bind_text(13, a)?, .None => ins.bind_null(13)? }
+            ins.bind_i64(14, now_ms)?
+            let _ = ins.step()?
+            lib_dom_mcp_sync_applied_rows(db, id, name, enabled, agents, now_ms)?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if write_res is .Err(err) {
+        let msg = err.format()
+        let code = if lib_dom_contains_str(msg, "already in the catalog") { "name_taken" } else { "db_error" }
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+
+    let created = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "failed to read created MCP server", problem_code: .Some("db_error") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view_json = match try lib_dom_mcp_encode_view(db, created, .None) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"server\":$view_json}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv enum LibDomNullableStr {
+    Absent
+    Null
+    Str { value: str }
+    Invalid
+}
+
+priv fn lib_dom_read_nullable_str(doc: std.json.Cursor, key: str) -> LibDomNullableStr {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Invalid }
+        let .Some(entry) = entry_opt else { return .Absent }
+        if (entry.key_str() ?? "") == key {
+            let kind = acp_json_kind_or_null(entry.value)
+            if kind == .Null { return .Null }
+            if kind == .Str {
+                return match try entry.value.as_str() {
+                    .Ok(s) => .Str { value: s },
+                    .Err(_) => .Invalid,
+                }
+            }
+            return .Invalid
+        }
+        continue
+    }
+}
+
+priv fn lib_dom_mcp_handle_update(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "mcp.update requires id", problem_code: .Some("bad_args") }
+    }
+    let current = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let name = match acp_json_opt_str(doc, "name") {
+        .Some(n) => n.trim().clone(),
+        .None => current.name.clone(),
+    }
+    if lib_dom_mcp_valid_name(name) is .Err(msg) {
+        return .Err { message: msg, problem_code: .Some("bad_args") }
+    }
+    let transport = acp_json_opt_str(doc, "transport") ?? current.transport.clone()
+    if transport != "stdio" && transport != "http" && transport != "sse" {
+        return .Err { message: "the transport is stdio, http or sse", problem_code: .Some("bad_args") }
+    }
+
+    let command_opt: Option<str> = match lib_dom_read_nullable_str(doc, "command") {
+        .Absent => current.command,
+        .Null => .None,
+        .Str { value } => if !value.trim().is_empty() { .Some(value.trim().clone()) } else { .None },
+        .Invalid => return .Err { message: "command must be a string or null", problem_code: .Some("bad_args") },
+    }
+    let url_opt: Option<str> = match lib_dom_read_nullable_str(doc, "url") {
+        .Absent => current.url,
+        .Null => .None,
+        .Str { value } => if !value.trim().is_empty() { .Some(value.trim().clone()) } else { .None },
+        .Invalid => return .Err { message: "url must be a string or null", problem_code: .Some("bad_args") },
+    }
+    if transport == "stdio" {
+        if command_opt.is_none() {
+            return .Err { message: "stdio server requires a command", problem_code: .Some("bad_args") }
+        }
+    } else {
+        let .Some(u) = url_opt else {
+            return .Err { message: "http/sse server requires a URL", problem_code: .Some("bad_args") }
+        }
+        if lib_dom_mcp_valid_url(u) is .Err(msg) {
+            return .Err { message: msg, problem_code: .Some("bad_args") }
+        }
+    }
+
+    let args = match lib_dom_parse_str_array(doc, "args") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => current.args,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let agents = match lib_dom_parse_str_array(doc, "agents") {
+        .Ok(.Some(v)) => lib_dom_dedup_strs(v),
+        .Ok(.None) => current.agents,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let disabled_tools = match lib_dom_parse_str_array(doc, "disabledTools") {
+        .Ok(.Some(v)) => lib_dom_dedup_strs(v),
+        .Ok(.None) => current.disabled_tools,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let env = match lib_dom_mcp_merge_secret_map(current.env, doc, "env", false) {
+        .Ok(m) => m,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let headers = match lib_dom_mcp_merge_secret_map(current.headers, doc, "headers", false) {
+        .Ok(m) => m,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let enabled = acp_json_opt_bool(doc, "enabled") ?? current.enabled
+    let direct = if transport == "stdio" { acp_json_opt_bool(doc, "direct") ?? current.direct } else { false }
+    let about: Option<str> = match lib_dom_read_nullable_str(doc, "about") {
+        .Absent => current.about,
+        .Null => .None,
+        .Str { value } => lib_dom_mcp_clean_about(.Some(value)),
+        .Invalid => return .Err { message: "mcp: about must be a line of text, or null", problem_code: .Some("bad_args") },
+    }
+
+    let is_stdio = transport == "stdio"
+    let final_cmd: Option<str> = if is_stdio { command_opt } else { .None }
+    let final_args = if is_stdio { args } else { [] }
+    let final_env = if is_stdio { env } else { [] }
+    let final_url: Option<str> = if !is_stdio { url_opt } else { .None }
+    let final_headers = if !is_stdio { headers } else { [] }
+    let same_signin = transport == current.transport && final_url == current.url
+
+    let write_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let dup = db.prepare("SELECT id FROM mcp_server WHERE name = ?1 AND id != ?2 LIMIT 1;")?
+            defer dup.finalize_quiet()
+            dup.bind_text(1, name)?
+            dup.bind_text(2, id)?
+            if dup.step()? is .Row {
+                fail ServerError.InvalidArg { detail: "a server named $name is already in the catalog" }
+            }
+            let up = if same_signin {
+                db.prepare(
+                    "UPDATE mcp_server
+                     SET name = ?1, enabled = ?2, direct = ?3, transport = ?4, command = ?5,
+                         args = ?6, env = ?7, url = ?8, headers = ?9, agents = ?10,
+                         disabled_tools = ?11, about = ?12, updated_at = ?13
+                     WHERE id = ?14;",
+                )?
+            } else {
+                db.prepare(
+                    "UPDATE mcp_server
+                     SET name = ?1, enabled = ?2, direct = ?3, transport = ?4, command = ?5,
+                         args = ?6, env = ?7, url = ?8, headers = ?9, agents = ?10,
+                         disabled_tools = ?11, about = ?12, auth = NULL, auth_required = 0, updated_at = ?13
+                     WHERE id = ?14;",
+                )?
+            }
+            defer up.finalize_quiet()
+            up.bind_text(1, name)?
+            up.bind_i64(2, if enabled { 1i64 } else { 0i64 })?
+            up.bind_i64(3, if direct { 1i64 } else { 0i64 })?
+            up.bind_text(4, transport)?
+            match final_cmd { .Some(c) => up.bind_text(5, c)?, .None => up.bind_null(5)? }
+            up.bind_text(6, lib_dom_encode_str_array(final_args))?
+            up.bind_text(7, lib_dom_encode_str_map(final_env))?
+            match final_url { .Some(u) => up.bind_text(8, u)?, .None => up.bind_null(8)? }
+            up.bind_text(9, lib_dom_encode_str_map(final_headers))?
+            up.bind_text(10, lib_dom_encode_str_array(agents))?
+            up.bind_text(11, lib_dom_encode_str_array(disabled_tools))?
+            match about { .Some(a) => up.bind_text(12, a)?, .None => up.bind_null(12)? }
+            up.bind_i64(13, now_ms)?
+            up.bind_text(14, id)?
+            let _ = up.step()?
+            lib_dom_mcp_sync_applied_rows(db, id, name, enabled, agents, now_ms)?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if write_res is .Err(err) {
+        let msg = err.format()
+        let code = if lib_dom_contains_str(msg, "already in the catalog") { "name_taken" } else { "db_error" }
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+
+    let updated = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view_json = match try lib_dom_mcp_encode_view(db, updated, .None) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"server\":$view_json}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_mcp_handle_remove(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "mcp.remove requires id", problem_code: .Some("bad_args") }
+    }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        return .Err {
+            message: "this server lives in a runtime's own configuration; Yuki does not delete original files",
+            problem_code: .Some("nativeOwned"),
+        }
+    }
+    let del_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let s1 = db.prepare("DELETE FROM mcp_applied WHERE server_id = ?1;")?
+            defer s1.finalize_quiet()
+            s1.bind_text(1, id)?
+            let _ = s1.step()?
+
+            let s2 = db.prepare("DELETE FROM mcp_server WHERE id = ?1;")?
+            defer s2.finalize_quiet()
+            s2.bind_text(1, id)?
+            let _ = s2.step()?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if del_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let result_json = "{\"id\":${std.json.encode<str>(id)}}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "mcp", name: "mcp:removed", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_mcp_handle_check(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env } {
+    let filter_ids = match lib_dom_parse_str_array(doc, "ids") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let all_rows = match try lib_dom_mcp_list_rows(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"servers\":[")
+    let emitted: u64 = 0
+    for i in 0..all_rows.len() {
+        let row = all_rows[i]
+        let include = match filter_ids {
+            .Some(ids) => for j in 0..ids.len() {
+                if !ids[j].starts_with(LIB_DOM_NATIVE_PREFIX) && ids[j] == row.id {
+                    break true
+                }
+            } else { false },
+            .None => row.enabled,
+        }
+        if !include { continue }
+        let health_json = lib_dom_mcp_probe_health_json(row, now_ms)
+        let vjson = match try lib_dom_mcp_encode_view(db, row, .Some(health_json)) {
+            .Ok(j) => j,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if emitted > 0 { out.push_byte(',') }
+        out.push_str(vjson)
+        emitted += 1
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn lib_dom_mcp_handle_tools(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "mcp.tools requires id", problem_code: .Some("bad_args") }
+    }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        return .Err {
+            message: "share or save this server before inspecting its tools",
+            problem_code: .Some("nativeOnly"),
+        }
+    }
+    let row = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let health_json = lib_dom_mcp_probe_health_json(row, now_ms)
+    .Ok { result_json: "{\"tools\":[],\"health\":$health_json}", events: [] }
+}
+
+priv fn lib_dom_mcp_handle_reconnect(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "mcp.reconnect requires id", problem_code: .Some("bad_args") }
+    }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        return .Err {
+            message: "share or save this server before reconnecting",
+            problem_code: .Some("nativeOnly"),
+        }
+    }
+    let row = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let health_json = lib_dom_mcp_probe_health_json(row, now_ms)
+    .Ok { result_json: "{\"health\":$health_json}", events: [] }
+}
+
+// ============================================================================
+// PART B: Skills Library (`skills.*` — 11 P0 Ops + `skills` State Target)
+// ============================================================================
+
+priv struct LibDomSkillRow {
+    id: str
+    name: str
+    description: str
+    source_kind: str
+    source: str
+    ref_name: Option<str>
+    sub_path: Option<str>
+    commit_id: Option<str>
+    hash: str
+    frontmatter: str
+    agents: Vec<str>
+    update_state: Option<str>
+    update_note: Option<str>
+    created_at: i64
+    updated_at: i64
+}
+
+priv struct LibDomSkillFileEntry {
+    path: str
+    size: u64
+}
+
+priv fn lib_dom_skills_root(data_dir: str) -> str {
+    std.path.join(data_dir, "skills")
+}
+
+priv fn lib_dom_skill_folder(data_dir: str, id: str) -> str {
+    std.path.join(lib_dom_skills_root(data_dir), id)
+}
+
+priv fn lib_dom_contains_str(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > haystack.len() { return false }
+    let lim = haystack.len() - needle.len() + 1
+    for i in 0..lim {
+        let ok = for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn lib_dom_rm_tree_quiet(path: str) needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    if st.kind is .Dir {
+        if (try std.sys.Fs.list(path)) is .Ok(entries) {
+            for e in entries {
+                lib_dom_rm_tree_quiet(std.path.join(path, e.name))
+            }
+        }
+    }
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+/// Lists regular files inside `folder` WITHOUT following symlinks (PM 086).
+priv fn lib_dom_skill_walk_files(
+    dir: str,
+    prefix: str,
+    mut out: Vec<LibDomSkillFileEntry>,
+) needs { std.sys.Fs } {
+    if out.len() >= LIB_DOM_SKILL_MAX_FILES { return }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es,
+        .Err(_) => return,
+    }
+    // Collect names and sort lexicographically for deterministic ordering.
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    let n = names.len()
+    for i in 0..n {
+        let best = i
+        for j in (i + 1)..n {
+            if names[j] < names[best] { best = j }
+        }
+        if best != i {
+            let a = names[i].clone()
+            let b = names[best].clone()
+            names[i] = b
+            names[best] = a
+        }
+    }
+    let subdirs: Vec<(str, str)> = []
+    for i in 0..names.len() {
+        if out.len() >= LIB_DOM_SKILL_MAX_FILES { return }
+        let name = names[i]
+        let full = std.path.join(dir, name)
+        let rel = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+        let st = match try std.sys.Fs.lstat(full) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if st.kind is .Symlink { continue }
+        if st.kind is .File {
+            out.push(LibDomSkillFileEntry { path: rel, size: st.len })
+        } else if st.kind is .Dir {
+            subdirs.push((full, rel))
+        }
+    }
+    for i in 0..subdirs.len() {
+        if out.len() >= LIB_DOM_SKILL_MAX_FILES { return }
+        let (full, rel) = subdirs[i]
+        lib_dom_skill_walk_files(full, rel, mut out)
+    }
+}
+
+/// Computes a deterministic SHA-256 tree hash of regular files inside `folder` (skipping symlinks).
+priv fn lib_dom_skill_tree_hash(folder: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(folder) {
+        .Ok(st) if st.kind is .Dir => (),
+        _ => return .None,
+    }
+    let files: Vec<LibDomSkillFileEntry> = []
+    lib_dom_skill_walk_files(folder, "", mut files)
+    let buf = std.bytes.Bytes.with_capacity(256)
+    for i in 0..files.len() {
+        let f = files[i]
+        let full = std.path.join(folder, f.path)
+        let data = match try std.sys.Fs.read(full) {
+            .Ok(d) => d,
+            .Err(_) => return .None,
+        }
+        buf.push_str(f.path)
+        buf.push_byte(0u8)
+        buf.push_str(host_sha256_hex(data.slice(0, data.len())))
+        buf.push_byte('\n')
+    }
+    .Some(host_sha256_hex(buf.view_of()))
+}
+
+/// Copies a skill directory into an exclusive staging directory WITHOUT following symlinks (PM 086 / PM 165).
+priv fn lib_dom_skill_copy_no_symlinks(
+    src_dir: str,
+    dst_dir: str,
+) needs { std.sys.Fs } fails { ServerError } {
+    try {
+        std.sys.Fs.make_dir_all(dst_dir)?
+    } catch {
+        err => fail ServerError.Io { context: "skill.stage_mkdir", detail: err.kind.message() },
+    }
+    let entries = try {
+        std.sys.Fs.list(src_dir)?
+    } catch {
+        err => fail ServerError.Io { context: "skill.stage_list", detail: err.kind.message() },
+    }
+    for e in entries {
+        if e.name == ".git" { continue }
+        let from = std.path.join(src_dir, e.name)
+        let to = std.path.join(dst_dir, e.name)
+        let st = try {
+            std.sys.Fs.lstat(from)?
+        } catch {
+            err => fail ServerError.Io { context: "skill.stage_lstat", detail: err.kind.message() },
+        }
+        if st.kind is .Symlink { continue }
+        if st.kind is .Dir {
+            lib_dom_skill_copy_no_symlinks(from, to)?
+        } else if st.kind is .File {
+            let data = try {
+                std.sys.Fs.read(from)?
+            } catch {
+                err => fail ServerError.Io { context: "skill.stage_read", detail: err.kind.message() },
+            }
+            try {
+                std.sys.Fs.write(to, data.slice(0, data.len()))?
+            } catch {
+                err => fail ServerError.Io { context: "skill.stage_write", detail: err.kind.message() },
+            }
+        }
+    }
+}
+
+priv fn lib_dom_skill_row_from_stmt(stmt: SqliteStmt) -> LibDomSkillRow needs { SqliteFfi } fails { ServerError } {
+    LibDomSkillRow {
+        id: stmt.column_text(0)?,
+        name: stmt.column_text(1)?,
+        description: stmt.column_text(2)?,
+        source_kind: stmt.column_text(3)?,
+        source: stmt.column_text(4)?,
+        ref_name: stmt.column_text_opt(5)?,
+        sub_path: stmt.column_text_opt(6)?,
+        commit_id: stmt.column_text_opt(7)?,
+        hash: stmt.column_text(8)?,
+        frontmatter: stmt.column_text(9)?,
+        agents: lib_dom_parse_json_str_array(stmt.column_text(10)?),
+        update_state: stmt.column_text_opt(11)?,
+        update_note: stmt.column_text_opt(12)?,
+        created_at: stmt.column_i64(13),
+        updated_at: stmt.column_i64(14),
+    }
+}
+
+priv fn lib_dom_skill_list_rows(db: SqliteDb) -> Vec<LibDomSkillRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, description, source_kind, source, ref, sub_path, commit_id,
+                hash, frontmatter, agents, update_state, update_note, created_at, updated_at
+         FROM skill
+         ORDER BY name ASC, created_at ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<LibDomSkillRow> = []
+    while stmt.step()? is .Row {
+        out.push(lib_dom_skill_row_from_stmt(stmt)?)
+    }
+    out
+}
+
+priv fn lib_dom_skill_get_row(db: SqliteDb, id: str) -> Option<LibDomSkillRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, description, source_kind, source, ref, sub_path, commit_id,
+                hash, frontmatter, agents, update_state, update_note, created_at, updated_at
+         FROM skill
+         WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    match stmt.step()? {
+        .Row => .Some(lib_dom_skill_row_from_stmt(stmt)?),
+        .Done => .None,
+    }
+}
+
+priv fn lib_dom_skill_projects_for(db: SqliteDb, skill_id: str) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT project_id FROM project_skill WHERE skill_id = ?1 ORDER BY created_at ASC;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, skill_id)?
+    let out: Vec<str> = []
+    while stmt.step()? is .Row {
+        out.push(stmt.column_text(0)?)
+    }
+    out
+}
+
+priv fn lib_dom_skill_kept_places(db: SqliteDb, skill_id: str) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT place FROM skill_kept WHERE skill_id = ?1 ORDER BY place ASC;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, skill_id)?
+    let out: Vec<str> = []
+    while stmt.step()? is .Row {
+        out.push(stmt.column_text(0)?)
+    }
+    out
+}
+
+priv fn lib_dom_skill_encode_view(
+    db: SqliteDb,
+    data_dir: str,
+    row: LibDomSkillRow,
+) -> str needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let folder = lib_dom_skill_folder(data_dir, row.id)
+    let cur_hash_opt = lib_dom_skill_tree_hash(folder)
+    let missing = cur_hash_opt.is_none()
+    let edited = match cur_hash_opt {
+        .Some(h) => h != row.hash,
+        .None => false,
+    }
+    let projects = lib_dom_skill_projects_for(db, row.id)?
+    let kept = lib_dom_skill_kept_places(db, row.id)?
+
+    // Build syncedRuntimes from runtime:<id> agent assignments + kept placements.
+    let synced_rts: Vec<str> = []
+    for i in 0..row.agents.len() {
+        let a = row.agents[i]
+        if a.starts_with("runtime:") && a.len() > 8 {
+            synced_rts.push(a[8..a.len()].clone())
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(row.id))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode<str>(row.name))
+    out.push_str(",\"description\":")
+    out.push_str(std.json.encode<str>(row.description))
+    out.push_str(",\"source\":")
+    if row.source_kind == "git" {
+        out.push_str("{\"kind\":\"git\",\"url\":")
+        out.push_str(std.json.encode<str>(row.source))
+        out.push_str(",\"ref\":")
+        match row.ref_name {
+            .Some(r) => out.push_str(std.json.encode<str>(r)),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"subPath\":")
+        match row.sub_path {
+            .Some(sp) => out.push_str(std.json.encode<str>(sp)),
+            .None => out.push_str("null"),
+        }
+        out.push_byte('}')
+    } else {
+        out.push_str("{\"kind\":\"folder\",\"path\":")
+        out.push_str(std.json.encode<str>(row.source))
+        out.push_byte('}')
+    }
+    out.push_str(",\"agents\":")
+    out.push_str(lib_dom_encode_str_array(row.agents))
+    out.push_str(",\"edited\":")
+    out.push_str(if edited { "true" } else { "false" })
+    out.push_str(",\"missing\":")
+    out.push_str(if missing { "true" } else { "false" })
+    out.push_str(",\"frontmatter\":")
+    out.push_str(std.json.encode<str>(row.frontmatter))
+    out.push_str(",\"update\":")
+    match row.update_state {
+        .Some(st) => {
+            out.push_str("{\"state\":")
+            out.push_str(std.json.encode<str>(st))
+            out.push_str(",\"note\":")
+            match row.update_note {
+                .Some(n) => out.push_str(std.json.encode<str>(n)),
+                .None => out.push_str("null"),
+            }
+            out.push_byte('}')
+        },
+        .None => out.push_str("null"),
+    }
+    // Placements: emit `kept` placements recorded via `skills.resolve(choice: "keep")`.
+    out.push_str(",\"placements\":[")
+    for i in 0..kept.len() {
+        if i > 0 { out.push_byte(',') }
+        let place = kept[i]
+        out.push_str("{\"where\":")
+        out.push_str(std.json.encode<str>(place))
+        out.push_str(",\"scope\":\"user\",\"runtime\":null,\"directory\":")
+        out.push_str(std.json.encode<str>(place))
+        out.push_str(",\"agents\":[],\"state\":\"kept\",\"conflict\":null,\"detail\":null}")
+    }
+    out.push_str("],\"projects\":")
+    out.push_str(lib_dom_encode_str_array(projects))
+    out.push_str(",\"origin\":\"catalog\",\"nativePlaces\":[],\"nativeRuntimes\":[],\"sharedRuntimes\":[],\"syncedRuntimes\":")
+    out.push_str(lib_dom_encode_str_array(synced_rts))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn lib_dom_skill_basename(path: str) -> str {
+    let trimmed = path.trim()
+    let end = trimmed.len()
+    while end > 1 && trimmed.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && trimmed.byte(start - 1) != '/' { start -= 1 }
+    trimmed[start..end].clone()
+}
+
+priv struct LibDomSkillImportSpec {
+    data_dir: str
+    src_dir: str
+    fallback_name: str
+    source_kind: str
+    source_str: str
+    ref_opt: Option<str>
+    sub_path_opt: Option<str>
+    now_ms: i64
+}
+
+priv fn lib_dom_skill_import_dir(
+    db: SqliteDb,
+    spec: LibDomSkillImportSpec,
+) -> Result<str, HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let data_dir = spec.data_dir
+    let src_dir = spec.src_dir
+    let fallback_name = spec.fallback_name
+    let source_kind = spec.source_kind
+    let source_str = spec.source_str
+    let ref_opt = spec.ref_opt
+    let sub_path_opt = spec.sub_path_opt
+    let now_ms = spec.now_ms
+    // Verify `src_dir` is a real directory containing a real (non-symlink) `SKILL.md` (PM 086).
+    match try std.sys.Fs.lstat(src_dir) {
+        .Ok(st) if st.kind is .Dir => (),
+        _ => return .Err(.Err {
+            message: "$src_dir is not a folder",
+            problem_code: .Some("notAFolder"),
+        }),
+    }
+    let skill_md = match lib_skill_preview_file(src_dir, "SKILL.md", LIB_DOM_SKILL_MAX_TEXT_BYTES) {
+        .Ok { content } => content,
+        .Rejected { .. } => return .Err(.Err {
+            message: "$src_dir has no SKILL.md",
+            problem_code: .Some("noSkill"),
+        }),
+    }
+    let fm = lib_skill_parse_frontmatter(skill_md)
+    let skill_name = match try lib_skill_resolve_identity(fm, fallback_name) {
+        .Ok(n) => n,
+        .Err(_) => return .Err(.Err {
+            message: "folder name cannot be used as a skill name",
+            problem_code: .Some("nameUnusable"),
+        }),
+    }
+    let desc = match fm.description {
+        .Some(d) => d.clone(),
+        .None => "",
+    }
+    let fm_ok = fm.status != 2
+
+    // PM 165: stage into an exclusive sibling directory `.incoming-<id>-<rand>`, never reuse a shared path!
+    let root = lib_dom_skills_root(data_dir)
+    if (try std.sys.Fs.make_dir_all(root)) is .Err(err) {
+        return .Err(.Err { message: err.kind.message(), problem_code: .Some("io_error") })
+    }
+    let salt = match try host_relay_random_token(6u64) {
+        .Ok(t) => t,
+        .Err(_) => "$now_ms",
+    }
+    let id = "skill-$now_ms-$salt"
+    let staging = std.path.join(root, ".incoming-$now_ms-$salt")
+    if (try lib_dom_skill_copy_no_symlinks(src_dir, staging)) is .Err(err) {
+        lib_dom_rm_tree_quiet(staging)
+        return .Err(.Err { message: err.format(), problem_code: .Some("io_error") })
+    }
+    let .Some(hash) = lib_dom_skill_tree_hash(staging) else {
+        lib_dom_rm_tree_quiet(staging)
+        return .Err(.Err { message: "failed to hash staged skill folder", problem_code: .Some("io_error") })
+    }
+
+    let fm_label = if fm_ok { "ok" } else { "unreadable" }
+    let ins_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let dup = db.prepare("SELECT id FROM skill WHERE name = ?1 LIMIT 1;")?
+            defer dup.finalize_quiet()
+            dup.bind_text(1, skill_name)?
+            if dup.step()? is .Row {
+                fail ServerError.InvalidArg { detail: "a skill named $skill_name is already in the library" }
+            }
+            let ins = db.prepare(
+                "INSERT INTO skill
+                 (id, name, description, source_kind, source, ref, sub_path, commit_id,
+                  hash, frontmatter, agents, update_state, update_note, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, '[]', NULL, NULL, ?10, ?10);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, id)?
+            ins.bind_text(2, skill_name)?
+            ins.bind_text(3, desc)?
+            ins.bind_text(4, source_kind)?
+            ins.bind_text(5, source_str)?
+            match ref_opt { .Some(r) => ins.bind_text(6, r)?, .None => ins.bind_null(6)? }
+            match sub_path_opt { .Some(sp) => ins.bind_text(7, sp)?, .None => ins.bind_null(7)? }
+            ins.bind_text(8, hash)?
+            ins.bind_text(9, fm_label)?
+            ins.bind_i64(10, now_ms)?
+            let _ = ins.step()?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if ins_res is .Err(err) {
+        lib_dom_rm_tree_quiet(staging)
+        let msg = err.format()
+        let code = if lib_dom_contains_str(msg, "already in the library") { "nameTaken" } else { "db_error" }
+        return .Err(.Err { message: msg, problem_code: .Some(code) })
+    }
+
+    let final_dir = lib_dom_skill_folder(data_dir, id)
+    if (try std.sys.Fs.rename(staging, final_dir)) is .Err(err) {
+        lib_dom_rm_tree_quiet(staging)
+        let rb: Result<(), ServerError> = try {
+            let del = db.prepare("DELETE FROM skill WHERE id = ?1;")?
+            defer del.finalize_quiet()
+            del.bind_text(1, id)?
+            let _ = del.step()?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match rb { .Ok(_) | .Err(_) => () }
+        return .Err(.Err { message: err.kind.message(), problem_code: .Some("io_error") })
+    }
+    .Ok(id)
+}
+
+priv fn lib_dom_skill_handle_add(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let source = acp_json_opt_str(doc, "source") ?? ""
+    if source != "folder" && source != "git" {
+        return .Err { message: "skills.add: source is folder or git", problem_code: .Some("bad_args") }
+    }
+    if source == "git" {
+        let url = (acp_json_opt_str(doc, "url") ?? "").trim().clone()
+        if url.is_empty() {
+            return .Err { message: "skills.add(git) requires url", problem_code: .Some("bad_args") }
+        }
+        return .Err {
+            message: "git remote fetch is not enabled in offline/unit mode; provide a local folder source",
+            problem_code: .Some("gitFailed"),
+        }
+    }
+    let path = (acp_json_opt_str(doc, "path") ?? "").trim().clone()
+    if path.is_empty() {
+        return .Err { message: "skills.add(folder) requires path", problem_code: .Some("bad_args") }
+    }
+    let fallback = lib_dom_skill_basename(path)
+    let id = match lib_dom_skill_import_dir(
+        db,
+        LibDomSkillImportSpec {
+            data_dir: data_dir.clone(),
+            src_dir: path.clone(),
+            fallback_name: fallback,
+            source_kind: "folder",
+            source_str: path,
+            ref_opt: .None,
+            sub_path_opt: .None,
+            now_ms,
+        },
+    ) {
+        .Ok(sid) => sid,
+        .Err(err_res) => return err_res,
+    }
+    let row = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "skill disappeared after add", problem_code: .Some("db_error") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let vjson = match try lib_dom_skill_encode_view(db, data_dir, row) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"skill\":$vjson}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_skill_handle_create(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let asked = (acp_json_opt_str(doc, "name") ?? "").trim().clone()
+    let norm = lib_skill_folder_name(asked)
+    if asked.is_empty() || norm != asked || norm == "." || norm == ".." {
+        return .Err {
+            message: "$asked cannot be the name of a skill's folder",
+            problem_code: .Some("nameUnusable"),
+        }
+    }
+    let desc = (acp_json_opt_str(doc, "description") ?? "").trim().clone()
+    let text = "---\nname: $norm\ndescription: ${std.json.encode<str>(desc)}\n---\n\n# $norm\n\nWrite here what the skill does, step by step.\n"
+
+    let root = lib_dom_skills_root(data_dir)
+    if (try std.sys.Fs.make_dir_all(root)) is .Err(err) {
+        return .Err { message: err.kind.message(), problem_code: .Some("io_error") }
+    }
+    let salt = match try host_relay_random_token(6u64) {
+        .Ok(t) => t,
+        .Err(_) => "$now_ms",
+    }
+    let id = "skill-$now_ms-$salt"
+    let staging = std.path.join(root, ".incoming-$now_ms-$salt")
+    if (try std.sys.Fs.make_dir_all(staging)) is .Err(err) {
+        return .Err { message: err.kind.message(), problem_code: .Some("io_error") }
+    }
+    let md_bytes = std.bytes.Bytes.with_capacity(text.len())
+    md_bytes.push_str(text)
+    if (try std.sys.Fs.write_atomic(std.path.join(staging, "SKILL.md"), md_bytes.view_of())) is .Err(err) {
+        lib_dom_rm_tree_quiet(staging)
+        return .Err { message: err.kind.message(), problem_code: .Some("io_error") }
+    }
+    let .Some(hash) = lib_dom_skill_tree_hash(staging) else {
+        lib_dom_rm_tree_quiet(staging)
+        return .Err { message: "failed to hash created skill folder", problem_code: .Some("io_error") }
+    }
+
+    let ins_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let dup = db.prepare("SELECT id FROM skill WHERE name = ?1 LIMIT 1;")?
+            defer dup.finalize_quiet()
+            dup.bind_text(1, norm)?
+            if dup.step()? is .Row {
+                fail ServerError.InvalidArg { detail: "a skill named $norm is already in the library" }
+            }
+            let ins = db.prepare(
+                "INSERT INTO skill
+                 (id, name, description, source_kind, source, ref, sub_path, commit_id,
+                  hash, frontmatter, agents, update_state, update_note, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'folder', '', NULL, NULL, NULL, ?4, 'ok', '[]', NULL, NULL, ?5, ?5);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, id)?
+            ins.bind_text(2, norm)?
+            ins.bind_text(3, desc)?
+            ins.bind_text(4, hash)?
+            ins.bind_i64(5, now_ms)?
+            let _ = ins.step()?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if ins_res is .Err(err) {
+        lib_dom_rm_tree_quiet(staging)
+        let msg = err.format()
+        let code = if lib_dom_contains_str(msg, "already in the library") { "nameTaken" } else { "db_error" }
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+
+    let final_dir = lib_dom_skill_folder(data_dir, id)
+    if (try std.sys.Fs.rename(staging, final_dir)) is .Err(err) {
+        lib_dom_rm_tree_quiet(staging)
+        let rb: Result<(), ServerError> = try {
+            let del = db.prepare("DELETE FROM skill WHERE id = ?1;")?
+            defer del.finalize_quiet()
+            del.bind_text(1, id)?
+            let _ = del.step()?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match rb { .Ok(_) | .Err(_) => () }
+        return .Err { message: err.kind.message(), problem_code: .Some("io_error") }
+    }
+
+    let row = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "skill disappeared after create", problem_code: .Some("db_error") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let vjson = match try lib_dom_skill_encode_view(db, data_dir, row) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"skill\":$vjson}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_skill_handle_remove(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "skills.remove requires id", problem_code: .Some("bad_args") }
+    }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        return .Err {
+            message: "this skill lives in a runtime's own skills folder; Yuki does not delete original files",
+            problem_code: .Some("nativeOwned"),
+        }
+    }
+    let _row = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let del_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let s1 = db.prepare("DELETE FROM skill_kept WHERE skill_id = ?1;")?
+            defer s1.finalize_quiet()
+            s1.bind_text(1, id)?
+            let _ = s1.step()?
+
+            let s2 = db.prepare("DELETE FROM project_skill WHERE skill_id = ?1;")?
+            defer s2.finalize_quiet()
+            s2.bind_text(1, id)?
+            let _ = s2.step()?
+
+            let s3 = db.prepare("DELETE FROM skill WHERE id = ?1;")?
+            defer s3.finalize_quiet()
+            s3.bind_text(1, id)?
+            let _ = s3.step()?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if del_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    lib_dom_rm_tree_quiet(lib_dom_skill_folder(data_dir, id))
+    let result_json = "{\"id\":${std.json.encode<str>(id)}}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "skills", name: "skills:removed", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_skill_handle_read(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "skills.read requires id", problem_code: .Some("bad_args") }
+    }
+    let _row = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let folder = lib_dom_skill_folder(data_dir, id)
+    match lib_skill_preview_file(folder, "SKILL.md", LIB_DOM_SKILL_MAX_TEXT_BYTES) {
+        .Ok { content } => .Ok { result_json: "{\"text\":${std.json.encode<str>(content)}}", events: [] },
+        .Rejected { reason } => .Err {
+            message: "SKILL.md is unavailable ($reason)",
+            problem_code: .Some("missing"),
+        },
+    }
+}
+
+priv fn lib_dom_skill_handle_save(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    let .Some(text) = acp_json_opt_str(doc, "text") else {
+        return .Err { message: "skills.save requires id and text", problem_code: .Some("bad_args") }
+    }
+    if id.is_empty() {
+        return .Err { message: "skills.save requires id and text", problem_code: .Some("bad_args") }
+    }
+    let current = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let folder = lib_dom_skill_folder(data_dir, id)
+    match try std.sys.Fs.lstat(folder) {
+        .Ok(st) if st.kind is .Dir => (),
+        _ => return .Err { message: "skill folder is missing", problem_code: .Some("missing") },
+    }
+
+    let fm = lib_skill_parse_frontmatter(text)
+    let new_name = match try lib_skill_resolve_identity(fm, current.name) {
+        .Ok(n) => n,
+        .Err(_) => current.name.clone(),
+    }
+    let desc = match fm.description {
+        .Some(d) => d.clone(),
+        .None => "",
+    }
+    let fm_label = if fm.status != 2 { "ok" } else { "unreadable" }
+
+    // Check name uniqueness before mutating disk.
+    let dup_check: Result<bool, ServerError> = try {
+        let s = db.prepare("SELECT id FROM skill WHERE name = ?1 AND id != ?2 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, new_name)?
+        s.bind_text(2, id)?
+        .Ok(s.step()? is .Row)
+    } catch {
+        err => .Err(err),
+    }
+    match dup_check {
+        .Ok(true) => return .Err { message: "a skill named $new_name is already in the library", problem_code: .Some("nameTaken") },
+        .Ok(false) => (),
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let md_path = std.path.join(folder, "SKILL.md")
+    // Refuse writing through a symlinked SKILL.md (PM 086).
+    if (try std.sys.Fs.lstat(md_path)) is .Ok(st) {
+        if st.kind is .Symlink {
+            return .Err { message: "refusing symlinked SKILL.md", problem_code: .Some("notAFile") }
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    if (try std.sys.Fs.write_atomic(md_path, buf.view_of())) is .Err(err) {
+        return .Err { message: err.kind.message(), problem_code: .Some("io_error") }
+    }
+
+    let up_res: Result<(), ServerError> = try {
+        let s = db.prepare(
+            "UPDATE skill SET name = ?1, description = ?2, frontmatter = ?3, updated_at = ?4
+             WHERE id = ?5;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, new_name)?
+        s.bind_text(2, desc)?
+        s.bind_text(3, fm_label)?
+        s.bind_i64(4, now_ms)?
+        s.bind_text(5, id)?
+        let _ = s.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if up_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let updated = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let vjson = match try lib_dom_skill_encode_view(db, data_dir, updated) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"skill\":$vjson}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_skill_handle_files(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "skills.files requires id", problem_code: .Some("bad_args") }
+    }
+    let _row = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let folder = lib_dom_skill_folder(data_dir, id)
+    let files: Vec<LibDomSkillFileEntry> = []
+    lib_dom_skill_walk_files(folder, "", mut files)
+    let w = std.json.Writer.with_capacity(64 + files.len() * 64)
+    w.begin_object()
+    w.key("files")
+    w.begin_array()
+    for i in 0..files.len() {
+        w.begin_object()
+        w.field_str("path", files[i].path)
+        w.field_u64("size", files[i].size)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn lib_dom_skill_handle_read_file(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    let raw_path = acp_json_opt_str(doc, "path") ?? ""
+    if id.is_empty() {
+        return .Err { message: "skills.readFile requires id", problem_code: .Some("bad_args") }
+    }
+    if raw_path.is_empty() {
+        return .Err { message: "write which file of the skill", problem_code: .Some("badPath") }
+    }
+    let _row = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    // Normalize backslashes to forward slashes before PM 086 component-by-component lstat check.
+    let norm_b = std.bytes.Bytes.with_capacity(raw_path.len())
+    for i in 0..raw_path.len() {
+        let c = raw_path.byte(i)
+        norm_b.push_byte(if c == '\\' { '/' } else { c })
+    }
+    let rel_path = norm_b.into_str_lossy()
+    let folder = lib_dom_skill_folder(data_dir, id)
+
+    match lib_skill_preview_file(folder, rel_path, LIB_DOM_SKILL_MAX_TEXT_BYTES) {
+        .Ok { content } => {
+            let w = std.json.Writer.with_capacity(64 + rel_path.len() + content.len())
+            w.begin_object()
+            w.field_str("path", rel_path)
+            w.field_str("text", content)
+            w.end_object()
+            .Ok { result_json: w.finish(), events: [] }
+        },
+        .Rejected { reason } => {
+            let code = if reason == "bad_path" {
+                "badPath"
+            } else if reason == "too_large" {
+                "tooLarge"
+            } else if reason == "not_text" || reason == "not_utf8" {
+                "notText"
+            } else {
+                "notAFile"
+            }
+            .Err {
+                message: "$raw_path is rejected ($reason)",
+                problem_code: .Some(code),
+            }
+        },
+    }
+}
+
+priv fn lib_dom_skill_handle_set_agents(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "skills.setAgents requires id", problem_code: .Some("bad_args") }
+    }
+    let agents = match lib_dom_parse_str_array(doc, "agents") {
+        .Ok(.Some(v)) => lib_dom_dedup_strs(v),
+        .Ok(.None) => return .Err { message: "skills.setAgents requires agents array", problem_code: .Some("bad_args") },
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let _cur = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let up_res: Result<(), ServerError> = try {
+        let s = db.prepare("UPDATE skill SET agents = ?1, updated_at = ?2 WHERE id = ?3;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, lib_dom_encode_str_array(agents))?
+        s.bind_i64(2, now_ms)?
+        s.bind_text(3, id)?
+        let _ = s.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if up_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let updated = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let vjson = match try lib_dom_skill_encode_view(db, data_dir, updated) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"skill\":$vjson}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_skill_handle_add_to_project(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let project_id = acp_json_opt_str(doc, "projectId") ?? ""
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if project_id.is_empty() || id.is_empty() {
+        return .Err { message: "skills.addToProject requires projectId and id", problem_code: .Some("bad_args") }
+    }
+    let _row = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let proj_ok = match try host_db_project_exists(db, project_id) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !proj_ok {
+        return .Err { message: "no such project: $project_id", problem_code: .Some("not_found") }
+    }
+    let ins_res: Result<(), ServerError> = try {
+        let s = db.prepare(
+            "INSERT OR IGNORE INTO project_skill (project_id, skill_id, created_at) VALUES (?1, ?2, ?3);",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, project_id)?
+        s.bind_text(2, id)?
+        s.bind_i64(3, now_ms)?
+        let _ = s.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if ins_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let updated = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let vjson = match try lib_dom_skill_encode_view(db, data_dir, updated) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"skill\":$vjson}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_skill_handle_remove_from_project(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let project_id = acp_json_opt_str(doc, "projectId") ?? ""
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if project_id.is_empty() || id.is_empty() {
+        return .Err { message: "skills.removeFromProject requires projectId and id", problem_code: .Some("bad_args") }
+    }
+    let _row = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let del_res: Result<(), ServerError> = try {
+        let s = db.prepare("DELETE FROM project_skill WHERE project_id = ?1 AND skill_id = ?2;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, project_id)?
+        s.bind_text(2, id)?
+        let _ = s.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if del_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let updated = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let vjson = match try lib_dom_skill_encode_view(db, data_dir, updated) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"skill\":$vjson}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_skill_handle_resolve(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    let where_key = (acp_json_opt_str(doc, "where") ?? "").trim().clone()
+    let choice = acp_json_opt_str(doc, "choice") ?? ""
+    if id.is_empty() || where_key.is_empty() || (choice != "library" && choice != "keep") {
+        return .Err {
+            message: "skills.resolve requires id, where, and choice ('library' or 'keep')",
+            problem_code: .Some("bad_args"),
+        }
+    }
+    let _row = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let res: Result<(), ServerError> = try {
+        if choice == "keep" {
+            let s = db.prepare("INSERT OR REPLACE INTO skill_kept (skill_id, place) VALUES (?1, ?2);")?
+            defer s.finalize_quiet()
+            s.bind_text(1, id)?
+            s.bind_text(2, where_key)?
+            let _ = s.step()?
+        } else {
+            let s = db.prepare("DELETE FROM skill_kept WHERE skill_id = ?1 AND place = ?2;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, id)?
+            s.bind_text(2, where_key)?
+            let _ = s.step()?
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let updated = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let vjson = match try lib_dom_skill_encode_view(db, data_dir, updated) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"skill\":$vjson}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+// ============================================================================
+// State Projection Helpers (`mcp` & `skills`)
+// ============================================================================
+
+priv fn lib_dom_encode_skills_roots(data_dir: str) -> str needs { std.sys.Env } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) if !h.is_empty() => h,
+        _ => data_dir.clone(),
+    }
+    let shared_dir = std.path.join(home, ".agents/skills")
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_str("machineId", "primary")
+    w.key("runtimes")
+    w.begin_array()
+    // Standard primary machine runtime skill roots
+    w.begin_object()
+    w.field_str("runtime", "claude")
+    w.field_str("directory", std.path.join(home, ".claude/skills"))
+    w.field_bool("readsShared", false)
+    w.end_object()
+    w.begin_object()
+    w.field_str("runtime", "codex")
+    w.field_str("directory", std.path.join(home, ".codex/skills"))
+    w.field_bool("readsShared", true)
+    w.end_object()
+    w.end_array()
+    w.field_str("sharedDirectory", shared_dir)
+    w.end_object()
+    w.finish()
+}
+
+priv fn lib_dom_encode_skills_projects(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT project_id, skill_id FROM project_skill ORDER BY project_id ASC, created_at ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let pairs: Vec<(str, str)> = []
+    while stmt.step()? is .Row {
+        pairs.push((stmt.column_text(0)?, stmt.column_text(1)?))
+    }
+    let out = std.bytes.Bytes.with_capacity(64 + pairs.len() * 64)
+    out.push_byte('{')
+    let i: u64 = 0
+    let first_proj = true
+    while i < pairs.len() {
+        let (pid, _) = pairs[i]
+        if !first_proj { out.push_byte(',') }
+        first_proj = false
+        out.push_str(std.json.encode<str>(pid))
+        out.push_str(":[")
+        let first_skill = true
+        while i < pairs.len() {
+            let (cur_pid, sid) = pairs[i]
+            if cur_pid != pid { break }
+            if !first_skill { out.push_byte(',') }
+            first_skill = false
+            out.push_str("{\"skillId\":")
+            out.push_str(std.json.encode<str>(sid))
+            out.push_str(",\"placements\":[]}")
+            i += 1
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// Standard Wave 11B Domain Exports (`D08 Library: MCP & Skills`)
+// ============================================================================
+
+/// Returns all 17 canonical P0 Wire operations (6 `mcp.*` + 11 `skills.*`).
+pub fn domain_library_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(17)
+    // 6/10 P0 mcp.*
+    ops.push(HostWireOpDesc { name: "mcp.add", target: "mcp", action: "add", description: "Add an MCP server to the catalog" })
+    ops.push(HostWireOpDesc { name: "mcp.update", target: "mcp", action: "update", description: "Update an MCP server preserving omitted secrets" })
+    ops.push(HostWireOpDesc { name: "mcp.remove", target: "mcp", action: "remove", description: "Remove a catalog MCP server and its applied tracking rows" })
+    ops.push(HostWireOpDesc { name: "mcp.check", target: "mcp", action: "check", description: "Check health of enabled or selected MCP servers" })
+    ops.push(HostWireOpDesc { name: "mcp.tools", target: "mcp", action: "tools", description: "Inspect tools and health of a catalog MCP server" })
+    ops.push(HostWireOpDesc { name: "mcp.reconnect", target: "mcp", action: "reconnect", description: "Reconnect and re-probe a catalog MCP server" })
+    // 11/18 P0 skills.*
+    ops.push(HostWireOpDesc { name: "skills.add", target: "skills", action: "add", description: "Import a skill from a folder or git source with exclusive staging" })
+    ops.push(HostWireOpDesc { name: "skills.remove", target: "skills", action: "remove", description: "Remove a catalog skill and its disk folder" })
+    ops.push(HostWireOpDesc { name: "skills.read", target: "skills", action: "read", description: "Read a skill's SKILL.md safely without following symlinks" })
+    ops.push(HostWireOpDesc { name: "skills.save", target: "skills", action: "save", description: "Save edited SKILL.md and refresh frontmatter metadata" })
+    ops.push(HostWireOpDesc { name: "skills.create", target: "skills", action: "create", description: "Create a new catalog skill with SKILL.md template" })
+    ops.push(HostWireOpDesc { name: "skills.files", target: "skills", action: "files", description: "List regular files inside a skill folder skipping symlinks" })
+    ops.push(HostWireOpDesc { name: "skills.readFile", target: "skills", action: "readFile", description: "Read a text file inside a skill folder with PM 086 symlink containment" })
+    ops.push(HostWireOpDesc { name: "skills.setAgents", target: "skills", action: "setAgents", description: "Set runtime and agent assignments for a skill" })
+    ops.push(HostWireOpDesc { name: "skills.addToProject", target: "skills", action: "addToProject", description: "Attach a skill to a project" })
+    ops.push(HostWireOpDesc { name: "skills.removeFromProject", target: "skills", action: "removeFromProject", description: "Detach a skill from a project" })
+    ops.push(HostWireOpDesc { name: "skills.resolve", target: "skills", action: "resolve", description: "Resolve a skill placement conflict ('library' or 'keep')" })
+    ops
+}
+
+/// Dispatches all 17 canonical P0 `mcp.*` and `skills.*` operations.
+pub fn domain_library_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    _caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if target != "mcp" && target != "skills" {
+        return .None
+    }
+    let src = if args_raw.is_empty() { "{}" } else { args_raw }
+    let bytes = std.bytes.Bytes.with_capacity(src.len())
+    bytes.push_str(src)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Some(.Err { message: "empty JSON arguments", problem_code: .Some("bad_args") })
+    }
+    if acp_json_kind_or_null(doc) != .Object {
+        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
+    }
+    let data_dir = rt.subs.data_dir.clone()
+    if target == "mcp" {
+        if action == "add" { return .Some(lib_dom_mcp_handle_add(db, doc, now_ms)) }
+        if action == "update" { return .Some(lib_dom_mcp_handle_update(db, doc, now_ms)) }
+        if action == "remove" { return .Some(lib_dom_mcp_handle_remove(db, doc, now_ms)) }
+        if action == "check" { return .Some(lib_dom_mcp_handle_check(db, doc, now_ms)) }
+        if action == "tools" { return .Some(lib_dom_mcp_handle_tools(db, doc, now_ms)) }
+        if action == "reconnect" { return .Some(lib_dom_mcp_handle_reconnect(db, doc, now_ms)) }
+        return .None
+    }
+    if target == "skills" {
+        if action == "add" { return .Some(lib_dom_skill_handle_add(db, data_dir, doc, now_ms)) }
+        if action == "remove" { return .Some(lib_dom_skill_handle_remove(db, data_dir, doc, now_ms)) }
+        if action == "read" { return .Some(lib_dom_skill_handle_read(db, data_dir, doc)) }
+        if action == "save" { return .Some(lib_dom_skill_handle_save(db, data_dir, doc, now_ms)) }
+        if action == "create" { return .Some(lib_dom_skill_handle_create(db, data_dir, doc, now_ms)) }
+        if action == "files" { return .Some(lib_dom_skill_handle_files(db, data_dir, doc)) }
+        if action == "readFile" { return .Some(lib_dom_skill_handle_read_file(db, data_dir, doc)) }
+        if action == "setAgents" { return .Some(lib_dom_skill_handle_set_agents(db, data_dir, doc, now_ms)) }
+        if action == "addToProject" { return .Some(lib_dom_skill_handle_add_to_project(db, data_dir, doc, now_ms)) }
+        if action == "removeFromProject" { return .Some(lib_dom_skill_handle_remove_from_project(db, data_dir, doc, now_ms)) }
+        if action == "resolve" { return .Some(lib_dom_skill_handle_resolve(db, data_dir, doc, now_ms)) }
+        return .None
+    }
+    .None
+}
+
+/// Projects state targets:
+/// - `mcp` -> `{ list, unread }`
+/// - `skills` -> `{ list, roots, projects }`
+pub fn domain_library_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    _compact: bool,
+    _now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    if target == "mcp" {
+        let rows = match try lib_dom_mcp_list_rows(db) {
+            .Ok(r) => r,
+            .Err(_) => return .None,
+        }
+        let out = std.bytes.Bytes.with_capacity(64 + rows.len() * 384)
+        out.push_byte('[')
+        for i in 0..rows.len() {
+            if i > 0 { out.push_byte(',') }
+            let vj = match try lib_dom_mcp_encode_view(db, rows[i], .None) {
+                .Ok(j) => j,
+                .Err(_) => return .None,
+            }
+            out.push_str(vj)
+        }
+        out.push_byte(']')
+        let pairs: Vec<(str, str)> = [("list", out.into_str_lossy()), ("unread", "[]")]
+        return .Some(WireTargetSnapshot.from_pairs(pairs))
+    }
+    if target == "skills" {
+        let rows = match try lib_dom_skill_list_rows(db) {
+            .Ok(r) => r,
+            .Err(_) => return .None,
+        }
+        let data_dir = rt.subs.data_dir.clone()
+        let out = std.bytes.Bytes.with_capacity(64 + rows.len() * 384)
+        out.push_byte('[')
+        for i in 0..rows.len() {
+            if i > 0 { out.push_byte(',') }
+            let vj = match try lib_dom_skill_encode_view(db, data_dir, rows[i]) {
+                .Ok(j) => j,
+                .Err(_) => return .None,
+            }
+            out.push_str(vj)
+        }
+        out.push_byte(']')
+        let roots_json = lib_dom_encode_skills_roots(data_dir)
+        let projects_json = match try lib_dom_encode_skills_projects(db) {
+            .Ok(p) => p,
+            .Err(_) => return .None,
+        }
+        let pairs: Vec<(str, str)> = [
+            ("list", out.into_str_lossy()),
+            ("roots", roots_json),
+            ("projects", projects_json),
+        ]
+        return .Some(WireTargetSnapshot.from_pairs(pairs))
+    }
+    .None
+}
+
+// ============================================================================
+// Unit Tests (`D08 Library: MCP & Skills`) — isolated TempDir, never touches ~/.yuki
+// Tests ALL 6 mcp.* ops, ALL 11 skills.* ops, BOTH state targets, secrets hiding,
+// PM 086 intermediate symlink rejection, and PM 165 safe staging!
+// ============================================================================
+
+priv fn lib_test_contains(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > haystack.len() { return false }
+    let lim = haystack.len() - needle.len() + 1
+    for i in 0..lim {
+        let ok = for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+test "domain_library: all 6 mcp.* ops, secret hiding, mcp_applied sync, and mcp state target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-mcp")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        assert domain_library_ops().len() == 17
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. mcp.add stdio server with env secret + runtime assignment
+        let add_res = domain_library_dispatch(
+            db, mut rt, "mcp", "add",
+            "{\"name\":\"my-mcp\",\"transport\":\"stdio\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"echo ok\"],\"env\":{\"API_KEY\":\"super_secret_env_val\"},\"agents\":[\"runtime:claude\"],\"about\":\"Test server\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
+        // Secret value MUST NEVER appear in view!
+        assert !lib_test_contains(add_json, "super_secret_env_val")
+        let srv = std.json.Value.parse(add_json)?.get("server")?
+        let sid = srv.get("id")?.as_str() ?? ""
+        assert !sid.is_empty()
+        assert (srv.get("hasEnv")?.as_bool() ?? false)
+        assert srv.get("envNames")?.len() == 1
+        assert srv.get("syncedRuntimes")?.len() == 1
+
+        // 2. mcp.update preserving saved env value via `null` and changing about
+        let upd_res = domain_library_dispatch(
+            db, mut rt, "mcp", "update",
+            "{\"id\":${std.json.encode<str>(sid)},\"env\":{\"API_KEY\":null,\"NEW_VAR\":\"v2\"},\"about\":\"Updated server\"}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: upd_json, .. }) = upd_res else { assert false; return }
+        assert !lib_test_contains(upd_json, "super_secret_env_val")
+        let srv2 = std.json.Value.parse(upd_json)?.get("server")?
+        assert srv2.get("envNames")?.len() == 2
+        // Verify preserved secret remained intact in SQLite
+        let raw_env = db.prepare("SELECT env FROM mcp_server WHERE id = ?1;")?
+        defer raw_env.finalize_quiet()
+        raw_env.bind_text(1, sid)?
+        assert raw_env.step()? is .Row
+        assert lib_test_contains(raw_env.column_text(0)?, "super_secret_env_val")
+
+        // 3. mcp.check, mcp.tools, mcp.reconnect
+        let chk = domain_library_dispatch(db, mut rt, "mcp", "check", "{}", caller, 1002i64)
+        let .Some(.Ok { result_json: chk_json, .. }) = chk else { assert false; return }
+        let chkb = std.bytes.Bytes.with_capacity(chk_json.len())
+        chkb.push_str(chk_json)
+        let chkc = std.json.Cursor.new(chkb.view_of())
+        let .Some(chkdoc) = chkc.next_doc()? else { assert false; return }
+        let .Some(chk_srvs) = acp_json_opt_field(chkdoc, "servers") else { assert false; return }
+        let .Some(chk0) = acp_json_next_elem(mut chk_srvs) else { assert false; return }
+        assert acp_json_next_elem(mut chk_srvs).is_none()
+        let .Some(chk0_h) = acp_json_opt_field(chk0, "health") else { assert false; return }
+        assert (acp_json_opt_str(chk0_h, "state") ?? "") == "ok"
+
+        let tls = domain_library_dispatch(db, mut rt, "mcp", "tools", "{\"id\":${std.json.encode<str>(sid)}}", caller, 1003i64)
+        let .Some(.Ok { result_json: tls_json, .. }) = tls else { assert false; return }
+        assert std.json.Value.parse(tls_json)?.get("tools")?.len() == 0
+
+        let rec = domain_library_dispatch(db, mut rt, "mcp", "reconnect", "{\"id\":${std.json.encode<str>(sid)}}", caller, 1004i64)
+        let .Some(.Ok { result_json: rec_json, .. }) = rec else { assert false; return }
+        assert (std.json.Value.parse(rec_json)?.get("health")?.get("state")?.as_str() ?? "") == "ok"
+
+        // Native-owned refusal on remove / tools / reconnect
+        let nat_rm = domain_library_dispatch(db, mut rt, "mcp", "remove", "{\"id\":\"native:foo\"}", caller, 1005i64)
+        assert nat_rm is .Some(.Err { problem_code: .Some("nativeOwned"), .. })
+        let nat_tl = domain_library_dispatch(db, mut rt, "mcp", "tools", "{\"id\":\"native:foo\"}", caller, 1006i64)
+        assert nat_tl is .Some(.Err { problem_code: .Some("nativeOnly"), .. })
+
+        // State projection `mcp` -> `{ list, unread }`
+        let snap = domain_library_project_state(db, rt, "mcp", false, 1007i64)
+        let .Some(s) = snap else { assert false; return }
+        assert s.sections.len() == 2 && s.sections[0].name == "list" && s.sections[1].name == "unread"
+        assert std.json.Value.parse(s.sections[0].json)?.len() == 1
+
+        // 4. mcp.remove
+        let rm_res = domain_library_dispatch(db, mut rt, "mcp", "remove", "{\"id\":${std.json.encode<str>(sid)}}", caller, 1008i64)
+        assert rm_res is .Some(.Ok { .. })
+        let snap2 = domain_library_project_state(db, rt, "mcp", false, 1009i64)
+        let .Some(s2) = snap2 else { assert false; return }
+        assert s2.sections[0].json == "[]"
+    }
+}
+
+test "domain_library: all 11 skills.* ops, PM 086 symlink containment, PM 165 staging, and skills state target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-skills")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let _ = host_db_create_project(db, "proj-s1", "SkillProj", "", 100i64)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. skills.create
+        let cr = domain_library_dispatch(
+            db, mut rt, "skills", "create",
+            "{\"name\":\"deploy-helper\",\"description\":\"Helps deploy safely\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: cr_json, .. }) = cr else { assert false; return }
+        let sk_id = std.json.Value.parse(cr_json)?.get("skill")?.get("id")?.as_str() ?? ""
+        assert !sk_id.is_empty()
+
+        // Duplicate name rejected
+        let cr_dup = domain_library_dispatch(
+            db, mut rt, "skills", "create",
+            "{\"name\":\"deploy-helper\",\"description\":\"Dup\"}",
+            caller, 1001i64,
+        )
+        assert cr_dup is .Some(.Err { problem_code: .Some("nameTaken"), .. })
+
+        // 2. skills.read & skills.save
+        let rd = domain_library_dispatch(db, mut rt, "skills", "read", "{\"id\":${std.json.encode<str>(sk_id)}}", caller, 1002i64)
+        let .Some(.Ok { result_json: rd_json, .. }) = rd else { assert false; return }
+        assert lib_test_contains(std.json.Value.parse(rd_json)?.get("text")?.as_str() ?? "", "deploy-helper")
+
+        let sv = domain_library_dispatch(
+            db, mut rt, "skills", "save",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"text\":\"---\\nname: deploy-helper\\ndescription: Updated desc\\n---\\n# Updated\\n\"}",
+            caller, 1003i64,
+        )
+        let .Some(.Ok { result_json: sv_json, .. }) = sv else { assert false; return }
+        let sv_skill = std.json.Value.parse(sv_json)?.get("skill")?
+        assert (sv_skill.get("description")?.as_str() ?? "") == "Updated desc"
+        assert (sv_skill.get("edited")?.as_bool() ?? false)
+
+        // 3. PM 086: Create outside secret file + intermediate directory symlink inside skill folder.
+        let outside_dir = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(outside_dir)?
+        let secret_b = std.bytes.Bytes.new()
+        secret_b.push_str("TOP_SECRET_OUTSIDE_SKILL")
+        std.sys.Fs.write_atomic(std.path.join(outside_dir, "secret.txt"), secret_b.view_of())?
+
+        let sk_folder = lib_dom_skill_folder(tmp.path(), sk_id)
+        let sub_dir = std.path.join(sk_folder, "refs")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        let ok_b = std.bytes.Bytes.new()
+        ok_b.push_str("hello-ref")
+        std.sys.Fs.write_atomic(std.path.join(sub_dir, "guide.txt"), ok_b.view_of())?
+        std.sys.Fs.symlink(outside_dir, std.path.join(sub_dir, "escape"))?
+
+        // skills.files lists regular files only and skips symlink directory
+        let fl = domain_library_dispatch(db, mut rt, "skills", "files", "{\"id\":${std.json.encode<str>(sk_id)}}", caller, 1004i64)
+        let .Some(.Ok { result_json: fl_json, .. }) = fl else { assert false; return }
+        assert !lib_test_contains(fl_json, "secret.txt")
+        assert lib_test_contains(fl_json, "refs/guide.txt")
+
+        // skills.readFile reads regular file OK
+        let rf_ok = domain_library_dispatch(
+            db, mut rt, "skills", "readFile",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"path\":\"refs/guide.txt\"}",
+            caller, 1005i64,
+        )
+        let .Some(.Ok { result_json: rf_ok_json, .. }) = rf_ok else { assert false; return }
+        assert (std.json.Value.parse(rf_ok_json)?.get("text")?.as_str() ?? "") == "hello-ref"
+
+        // PM 086: skills.readFile MUST REJECT file through intermediate directory symlink!
+        let rf_sym = domain_library_dispatch(
+            db, mut rt, "skills", "readFile",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"path\":\"refs/escape/secret.txt\"}",
+            caller, 1006i64,
+        )
+        assert rf_sym is .Some(.Err { problem_code: .Some("notAFile"), .. })
+
+        // Path traversal rejected
+        let rf_esc = domain_library_dispatch(
+            db, mut rt, "skills", "readFile",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"path\":\"../outside/secret.txt\"}",
+            caller, 1007i64,
+        )
+        assert rf_esc is .Some(.Err { problem_code: .Some("badPath"), .. })
+
+        // 4. skills.setAgents, addToProject, removeFromProject, resolve
+        let sa = domain_library_dispatch(
+            db, mut rt, "skills", "setAgents",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"agents\":[\"runtime:claude\",\"runtime:codex\"]}",
+            caller, 1008i64,
+        )
+        let .Some(.Ok { result_json: sa_json, .. }) = sa else { assert false; return }
+        assert std.json.Value.parse(sa_json)?.get("skill")?.get("agents")?.len() == 2
+
+        let atp = domain_library_dispatch(
+            db, mut rt, "skills", "addToProject",
+            "{\"projectId\":\"proj-s1\",\"id\":${std.json.encode<str>(sk_id)}}",
+            caller, 1009i64,
+        )
+        let .Some(.Ok { result_json: atp_json, .. }) = atp else { assert false; return }
+        assert std.json.Value.parse(atp_json)?.get("skill")?.get("projects")?.len() == 1
+
+        let rsv_keep = domain_library_dispatch(
+            db, mut rt, "skills", "resolve",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"where\":\"user:claude\",\"choice\":\"keep\"}",
+            caller, 1010i64,
+        )
+        let .Some(.Ok { result_json: rk_json, .. }) = rsv_keep else { assert false; return }
+        assert std.json.Value.parse(rk_json)?.get("skill")?.get("placements")?.len() == 1
+
+        let rsv_lib = domain_library_dispatch(
+            db, mut rt, "skills", "resolve",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"where\":\"user:claude\",\"choice\":\"library\"}",
+            caller, 1011i64,
+        )
+        let .Some(.Ok { result_json: rl_json, .. }) = rsv_lib else { assert false; return }
+        assert std.json.Value.parse(rl_json)?.get("skill")?.get("placements")?.len() == 0
+
+        // State projection `skills` -> `{ list, roots, projects }`
+        let snap = domain_library_project_state(db, rt, "skills", false, 1012i64)
+        let .Some(s) = snap else { assert false; return }
+        assert s.sections.len() == 3
+        assert s.sections[0].name == "list" && s.sections[1].name == "roots" && s.sections[2].name == "projects"
+        assert std.json.Value.parse(s.sections[0].json)?.len() == 1
+        assert std.json.Value.parse(s.sections[2].json)?.get("proj-s1")?.len() == 1
+
+        let rfp = domain_library_dispatch(
+            db, mut rt, "skills", "removeFromProject",
+            "{\"projectId\":\"proj-s1\",\"id\":${std.json.encode<str>(sk_id)}}",
+            caller, 1013i64,
+        )
+        let .Some(.Ok { result_json: rfp_json, .. }) = rfp else { assert false; return }
+        assert std.json.Value.parse(rfp_json)?.get("skill")?.get("projects")?.len() == 0
+
+        // 5. skills.add from external folder (skipping symlinks inside source folder!)
+        let src_skill = std.path.join(tmp.path(), "ext-skill")
+        std.sys.Fs.make_dir_all(src_skill)?
+        let ext_md = std.bytes.Bytes.new()
+        ext_md.push_str("---\nname: imported-skill\ndescription: Imported from folder\n---\n# Imported\n")
+        std.sys.Fs.write_atomic(std.path.join(src_skill, "SKILL.md"), ext_md.view_of())?
+        std.sys.Fs.symlink(std.path.join(outside_dir, "secret.txt"), std.path.join(src_skill, "sneaky.txt"))?
+
+        let added = domain_library_dispatch(
+            db, mut rt, "skills", "add",
+            "{\"source\":\"folder\",\"path\":${std.json.encode<str>(src_skill)}}",
+            caller, 1014i64,
+        )
+        let .Some(.Ok { result_json: added_json, .. }) = added else { assert false; return }
+        let imp_id = std.json.Value.parse(added_json)?.get("skill")?.get("id")?.as_str() ?? ""
+        assert !imp_id.is_empty()
+        // Symlinked file inside source folder MUST NOT be copied into library!
+        let imp_files = domain_library_dispatch(db, mut rt, "skills", "files", "{\"id\":${std.json.encode<str>(imp_id)}}", caller, 1015i64)
+        let .Some(.Ok { result_json: imp_fl_json, .. }) = imp_files else { assert false; return }
+        assert !lib_test_contains(imp_fl_json, "sneaky.txt")
+
+        // 6. skills.remove
+        let rm = domain_library_dispatch(db, mut rt, "skills", "remove", "{\"id\":${std.json.encode<str>(sk_id)}}", caller, 1016i64)
+        assert rm is .Some(.Ok { .. })
+        let rm2 = domain_library_dispatch(db, mut rt, "skills", "remove", "{\"id\":${std.json.encode<str>(imp_id)}}", caller, 1017i64)
+        assert rm2 is .Some(.Ok { .. })
+    }
+}

@@ -1,0 +1,804 @@
+namespace yuki_server
+
+// ============================================================================
+// D03 Prompts (`domain_prompts.blood`)
+//
+// Canonical `@yuki/client-contracts` implementation for `prompts.*` (3/3 P0 ops)
+// and state target `prompts` (`list` section), backed by `yuki.sqlite:prompt_shortcut` (0072).
+// ============================================================================
+
+priv const PROMPT_LIMIT_NAME_CHARS: u64 = 60
+priv const PROMPT_LIMIT_SLUG_CHARS: u64 = 40
+priv const PROMPT_LIMIT_DESCRIPTION_CHARS: u64 = 240
+priv const PROMPT_LIMIT_BODY_BYTES: u64 = 262_144
+priv const PROMPT_LIMIT_SCOPE_CHARS: u64 = 200
+
+priv struct PromptShortcutRow {
+    id: str
+    name: str
+    slug: str
+    description: Option<str>
+    prompt: str
+    project_id: Option<str>
+    machine_id: Option<str>
+    runtime: Option<str>
+    created_at: i64
+    updated_at: i64
+}
+
+priv fn prompt_utf16_len(s: str) -> u64 {
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let step = if dec.len > 0 { dec.len } else { 1u64 }
+        units += if dec.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        i += step
+    }
+    units
+}
+
+priv fn prompt_is_valid_slug(slug: str) -> bool {
+    let n = slug.len()
+    if n == 0u64 || n > PROMPT_LIMIT_SLUG_CHARS {
+        return false
+    }
+    let first = slug.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
+        return false
+    }
+    for i in 1u64..n {
+        let c = slug.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn prompt_validate_name(raw: str) -> Result<str, (str, str)> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || prompt_utf16_len(trimmed) > PROMPT_LIMIT_NAME_CHARS {
+        return .Err((
+            "Prompt name must be 1 to $PROMPT_LIMIT_NAME_CHARS characters.",
+            "prompt_name_invalid",
+        ))
+    }
+    .Ok(trimmed.clone())
+}
+
+priv fn prompt_validate_slug(raw: str) -> Result<str, (str, str)> {
+    if !prompt_is_valid_slug(raw) {
+        return .Err((
+            "Prompt command must match lowercase letters, numbers, and hyphens (1 to $PROMPT_LIMIT_SLUG_CHARS characters).",
+            "prompt_slug_invalid",
+        ))
+    }
+    .Ok(raw.clone())
+}
+
+priv fn prompt_validate_body(raw: str) -> Result<str, (str, str)> {
+    if raw.trim().is_empty() {
+        return .Err(("Prompt text is required.", "prompt_body_invalid"))
+    }
+    if raw.len() > PROMPT_LIMIT_BODY_BYTES {
+        return .Err((
+            "Prompt text exceeds the $PROMPT_LIMIT_BODY_BYTES byte limit.",
+            "prompt_body_too_large",
+        ))
+    }
+    .Ok(raw.clone())
+}
+
+priv fn prompt_validate_optional(
+    raw: Option<str>,
+    max_chars: u64,
+    code: str,
+    label: str,
+) -> Result<Option<str>, (str, str)> {
+    let .Some(v) = raw else { return .Ok(.None) }
+    let trimmed = v.trim()
+    if trimmed.is_empty() {
+        return .Ok(.None)
+    }
+    if prompt_utf16_len(trimmed) > max_chars {
+        return .Err(("$label must be at most $max_chars characters.", code.clone()))
+    }
+    .Ok(.Some(trimmed.clone()))
+}
+
+priv fn prompt_new_id(now_ms: i64) -> str needs { std.sys.Random } {
+    let tok = match try host_relay_random_token(6u64) {
+        .Ok(t) => t,
+        .Err(_) => "$now_ms",
+    }
+    "prompt-$now_ms-$tok"
+}
+
+priv enum PromptFieldState {
+    Absent
+    Null
+    Str { value: str }
+    Invalid
+}
+
+priv fn prompt_read_nullable_str(doc: std.json.Cursor, key: str) -> PromptFieldState {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Invalid }
+        let .Some(entry) = entry_opt else { return .Absent }
+        if (entry.key_str() ?? "") == key {
+            let kind = acp_json_kind_or_null(entry.value)
+            if kind == .Null {
+                return .Null
+            }
+            if kind == .Str {
+                return match try entry.value.as_str() {
+                    .Ok(s) => .Str { value: s },
+                    .Err(_) => .Invalid,
+                }
+            }
+            return .Invalid
+        }
+        continue
+    }
+}
+
+priv fn prompt_row_from_stmt(stmt: SqliteStmt) -> PromptShortcutRow needs { SqliteFfi } fails { ServerError } {
+    PromptShortcutRow {
+        id: stmt.column_text(0)?,
+        name: stmt.column_text(1)?,
+        slug: stmt.column_text(2)?,
+        description: stmt.column_text_opt(3)?,
+        prompt: stmt.column_text(4)?,
+        project_id: stmt.column_text_opt(5)?,
+        machine_id: stmt.column_text_opt(6)?,
+        runtime: stmt.column_text_opt(7)?,
+        created_at: stmt.column_i64(8),
+        updated_at: stmt.column_i64(9),
+    }
+}
+
+priv fn prompt_db_list(db: SqliteDb) -> Vec<PromptShortcutRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, slug, description, prompt, project_id, machine_id, runtime, created_at, updated_at
+         FROM prompt_shortcut
+         ORDER BY slug ASC, created_at ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<PromptShortcutRow> = []
+    while stmt.step()? is .Row {
+        out.push(prompt_row_from_stmt(stmt)?)
+    }
+    out
+}
+
+priv fn prompt_db_get(db: SqliteDb, id: str) -> Option<PromptShortcutRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, slug, description, prompt, project_id, machine_id, runtime, created_at, updated_at
+         FROM prompt_shortcut
+         WHERE id = ?1
+         LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    match stmt.step()? {
+        .Row => .Some(prompt_row_from_stmt(stmt)?),
+        .Done => .None,
+    }
+}
+
+priv fn prompt_db_slug_taken_by_other(
+    db: SqliteDb,
+    slug: str,
+    exclude_id: Option<str>,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT id FROM prompt_shortcut WHERE slug = ?1 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, slug)?
+    match stmt.step()? {
+        .Done => false,
+        .Row => {
+            let existing_id = stmt.column_text(0)?
+            match exclude_id {
+                .Some(cur) => existing_id != cur,
+                .None => true,
+            }
+        },
+    }
+}
+
+priv fn prompt_encode_view(r: PromptShortcutRow) -> str {
+    let w = std.json.Writer.with_capacity(256 + r.prompt.len())
+    w.begin_object()
+    w.field_str("id", r.id)
+    w.field_str("name", r.name)
+    w.field_str("slug", r.slug)
+    match r.description {
+        .Some(d) => w.field_str("description", d),
+        .None => w.field_null("description"),
+    }
+    w.field_str("prompt", r.prompt)
+    match r.project_id {
+        .Some(p) => w.field_str("projectId", p),
+        .None => w.field_null("projectId"),
+    }
+    match r.machine_id {
+        .Some(m) => w.field_str("machineId", m),
+        .None => w.field_null("machineId"),
+    }
+    match r.runtime {
+        .Some(rt) => w.field_str("runtime", rt),
+        .None => w.field_null("runtime"),
+    }
+    w.field_i64("createdAt", r.created_at)
+    w.field_i64("updatedAt", r.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn prompt_encode_list(rows: Vec<PromptShortcutRow>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + rows.len() * 256)
+    out.push_byte('[')
+    for i in 0..rows.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(prompt_encode_view(rows[i]))
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn prompt_bind_opt(stmt: SqliteStmt, idx: i32, val: Option<str>) needs { SqliteFfi } fails { ServerError } {
+    match val {
+        .Some(s) => stmt.bind_text(idx, s)?,
+        .None => stmt.bind_null(idx)?,
+    }
+}
+
+priv fn prompt_handle_create(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    let raw_name = acp_json_opt_str(doc, "name") ?? ""
+    let raw_slug = acp_json_opt_str(doc, "slug") ?? ""
+    let raw_body = acp_json_opt_str(doc, "prompt") ?? ""
+
+    let name = match prompt_validate_name(raw_name) {
+        .Ok(v) => v,
+        .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+    }
+    let slug = match prompt_validate_slug(raw_slug) {
+        .Ok(v) => v,
+        .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+    }
+    let desc_raw: Option<str> = match prompt_read_nullable_str(doc, "description") {
+        .Absent | .Null => .None,
+        .Str { value } => .Some(value),
+        .Invalid => return .Err { message: "description must be a string or null", problem_code: .Some("prompt_description_invalid") },
+    }
+    let description = match prompt_validate_optional(desc_raw, PROMPT_LIMIT_DESCRIPTION_CHARS, "prompt_description_invalid", "Prompt description") {
+        .Ok(v) => v,
+        .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+    }
+    let prompt_body = match prompt_validate_body(raw_body) {
+        .Ok(v) => v,
+        .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+    }
+    let proj_raw: Option<str> = match prompt_read_nullable_str(doc, "projectId") {
+        .Absent | .Null => .None,
+        .Str { value } => .Some(value),
+        .Invalid => return .Err { message: "projectId must be a string or null", problem_code: .Some("prompt_scope_invalid") },
+    }
+    let project_id = match prompt_validate_optional(proj_raw, PROMPT_LIMIT_SCOPE_CHARS, "prompt_scope_invalid", "projectId") {
+        .Ok(v) => v,
+        .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+    }
+    let mach_raw: Option<str> = match prompt_read_nullable_str(doc, "machineId") {
+        .Absent | .Null => .None,
+        .Str { value } => .Some(value),
+        .Invalid => return .Err { message: "machineId must be a string or null", problem_code: .Some("prompt_scope_invalid") },
+    }
+    let machine_id = match prompt_validate_optional(mach_raw, PROMPT_LIMIT_SCOPE_CHARS, "prompt_scope_invalid", "machineId") {
+        .Ok(v) => v,
+        .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+    }
+    let rt_raw: Option<str> = match prompt_read_nullable_str(doc, "runtime") {
+        .Absent | .Null => .None,
+        .Str { value } => .Some(value),
+        .Invalid => return .Err { message: "runtime must be a string or null", problem_code: .Some("prompt_scope_invalid") },
+    }
+    let runtime = match prompt_validate_optional(rt_raw, PROMPT_LIMIT_SCOPE_CHARS, "prompt_scope_invalid", "runtime") {
+        .Ok(v) => v,
+        .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+    }
+
+    match try prompt_db_slug_taken_by_other(db, slug, .None) {
+        .Ok(true) => return .Err {
+            message: "A prompt with command /$slug already exists.",
+            problem_code: .Some("prompt_slug_conflict"),
+        },
+        .Ok(false) => (),
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let id = prompt_new_id(now_ms)
+    let write_res: Result<(), ServerError> = try {
+        let stmt = db.prepare(
+            "INSERT INTO prompt_shortcut
+             (id, name, slug, description, prompt, project_id, machine_id, runtime, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, id)?
+        stmt.bind_text(2, name)?
+        stmt.bind_text(3, slug)?
+        prompt_bind_opt(stmt, 4, description)?
+        stmt.bind_text(5, prompt_body)?
+        prompt_bind_opt(stmt, 6, project_id)?
+        prompt_bind_opt(stmt, 7, machine_id)?
+        prompt_bind_opt(stmt, 8, runtime)?
+        stmt.bind_i64(9, now_ms)?
+        stmt.bind_i64(10, now_ms)?
+        let _ = stmt.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match write_res {
+        .Ok(_) => (),
+        .Err(ServerError.Sqlite { code, detail }) => {
+            if code == 19 || code == 2067 {
+                return .Err {
+                    message: "A prompt with command /$slug already exists.",
+                    problem_code: .Some("prompt_slug_conflict"),
+                }
+            }
+            return .Err { message: detail, problem_code: .Some("db_error") }
+        },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let created = match try prompt_db_get(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "failed to read created prompt shortcut", problem_code: .Some("db_error") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view_json = prompt_encode_view(created)
+    let result_json = "{\"prompt\":$view_json}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "prompts",
+            name: "prompt:created",
+            data_json: result_json.clone(),
+            at_ms: now_ms,
+        },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn prompt_handle_update(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "prompts.update requires id", problem_code: .Some("bad_args") }
+    }
+    let current = match try prompt_db_get(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "Prompt shortcut not found.", problem_code: .Some("prompt_not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let name = match acp_json_opt_field(doc, "name") {
+        .None => current.name.clone(),
+        .Some(f) => {
+            let s = match try f.as_str() {
+                .Ok(v) => v,
+                .Err(_) => return .Err { message: "Prompt name must be a string.", problem_code: .Some("prompt_name_invalid") },
+            }
+            match prompt_validate_name(s) {
+                .Ok(v) => v,
+                .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+            }
+        },
+    }
+    let slug = match acp_json_opt_field(doc, "slug") {
+        .None => current.slug.clone(),
+        .Some(f) => {
+            let s = match try f.as_str() {
+                .Ok(v) => v,
+                .Err(_) => return .Err { message: "Prompt slug must be a string.", problem_code: .Some("prompt_slug_invalid") },
+            }
+            match prompt_validate_slug(s) {
+                .Ok(v) => v,
+                .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+            }
+        },
+    }
+    let description: Option<str> = match prompt_read_nullable_str(doc, "description") {
+        .Absent => current.description,
+        .Null => .None,
+        .Str { value } => match prompt_validate_optional(.Some(value), PROMPT_LIMIT_DESCRIPTION_CHARS, "prompt_description_invalid", "Prompt description") {
+            .Ok(v) => v,
+            .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+        },
+        .Invalid => return .Err { message: "description must be a string or null", problem_code: .Some("prompt_description_invalid") },
+    }
+    let prompt_body = match acp_json_opt_field(doc, "prompt") {
+        .None => current.prompt.clone(),
+        .Some(f) => {
+            let s = match try f.as_str() {
+                .Ok(v) => v,
+                .Err(_) => return .Err { message: "Prompt text must be a string.", problem_code: .Some("prompt_body_invalid") },
+            }
+            match prompt_validate_body(s) {
+                .Ok(v) => v,
+                .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+            }
+        },
+    }
+    let project_id: Option<str> = match prompt_read_nullable_str(doc, "projectId") {
+        .Absent => current.project_id,
+        .Null => .None,
+        .Str { value } => match prompt_validate_optional(.Some(value), PROMPT_LIMIT_SCOPE_CHARS, "prompt_scope_invalid", "projectId") {
+            .Ok(v) => v,
+            .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+        },
+        .Invalid => return .Err { message: "projectId must be a string or null", problem_code: .Some("prompt_scope_invalid") },
+    }
+    let machine_id: Option<str> = match prompt_read_nullable_str(doc, "machineId") {
+        .Absent => current.machine_id,
+        .Null => .None,
+        .Str { value } => match prompt_validate_optional(.Some(value), PROMPT_LIMIT_SCOPE_CHARS, "prompt_scope_invalid", "machineId") {
+            .Ok(v) => v,
+            .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+        },
+        .Invalid => return .Err { message: "machineId must be a string or null", problem_code: .Some("prompt_scope_invalid") },
+    }
+    let runtime: Option<str> = match prompt_read_nullable_str(doc, "runtime") {
+        .Absent => current.runtime,
+        .Null => .None,
+        .Str { value } => match prompt_validate_optional(.Some(value), PROMPT_LIMIT_SCOPE_CHARS, "prompt_scope_invalid", "runtime") {
+            .Ok(v) => v,
+            .Err((message, code)) => return .Err { message, problem_code: .Some(code) },
+        },
+        .Invalid => return .Err { message: "runtime must be a string or null", problem_code: .Some("prompt_scope_invalid") },
+    }
+
+    match try prompt_db_slug_taken_by_other(db, slug, .Some(current.id.clone())) {
+        .Ok(true) => return .Err {
+            message: "A prompt with command /$slug already exists.",
+            problem_code: .Some("prompt_slug_conflict"),
+        },
+        .Ok(false) => (),
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let update_res: Result<(), ServerError> = try {
+        let stmt = db.prepare(
+            "UPDATE prompt_shortcut
+             SET name = ?1, slug = ?2, description = ?3, prompt = ?4,
+                 project_id = ?5, machine_id = ?6, runtime = ?7, updated_at = ?8
+             WHERE id = ?9;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, name)?
+        stmt.bind_text(2, slug)?
+        prompt_bind_opt(stmt, 3, description)?
+        stmt.bind_text(4, prompt_body)?
+        prompt_bind_opt(stmt, 5, project_id)?
+        prompt_bind_opt(stmt, 6, machine_id)?
+        prompt_bind_opt(stmt, 7, runtime)?
+        stmt.bind_i64(8, now_ms)?
+        stmt.bind_text(9, current.id)?
+        let _ = stmt.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match update_res {
+        .Ok(_) => (),
+        .Err(ServerError.Sqlite { code, detail }) => {
+            if code == 19 || code == 2067 {
+                return .Err {
+                    message: "A prompt with command /$slug already exists.",
+                    problem_code: .Some("prompt_slug_conflict"),
+                }
+            }
+            return .Err { message: detail, problem_code: .Some("db_error") }
+        },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let updated = match try prompt_db_get(db, current.id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "Prompt shortcut not found.", problem_code: .Some("prompt_not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view_json = prompt_encode_view(updated)
+    let result_json = "{\"prompt\":$view_json}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "prompts",
+            name: "prompt:updated",
+            data_json: result_json.clone(),
+            at_ms: now_ms,
+        },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn prompt_handle_delete(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "prompts.delete requires id", problem_code: .Some("bad_args") }
+    }
+    let existed = match try prompt_db_get(db, id) {
+        .Ok(r) => r.is_some(),
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if existed {
+        let del_res: Result<(), ServerError> = try {
+            let stmt = db.prepare("DELETE FROM prompt_shortcut WHERE id = ?1;")?
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, id)?
+            let _ = stmt.step()?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if del_res is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+    }
+    let result_json = if existed { "{\"deleted\":true}" } else { "{\"deleted\":false}" }
+    let evs: Vec<HostWireOutboundEvent> = if existed {
+        [
+            HostWireOutboundEvent {
+                target: "prompts",
+                name: "prompt:deleted",
+                data_json: "{\"id\":${std.json.encode<str>(id)}}",
+                at_ms: now_ms,
+            },
+        ]
+    } else {
+        []
+    }
+    .Ok { result_json, events: move evs }
+}
+
+// ============================================================================
+// Standard Wave 11B Domain Exports (`D03 Prompts`)
+// ============================================================================
+
+/// Returns all 3 canonical P0 Wire operations for `prompts.*`.
+pub fn domain_prompts_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(3)
+    ops.push(HostWireOpDesc {
+        name: "prompts.create",
+        target: "prompts",
+        action: "create",
+        description: "Create a prompt shortcut with unique /slug validation",
+    })
+    ops.push(HostWireOpDesc {
+        name: "prompts.update",
+        target: "prompts",
+        action: "update",
+        description: "Update an existing prompt shortcut",
+    })
+    ops.push(HostWireOpDesc {
+        name: "prompts.delete",
+        target: "prompts",
+        action: "delete",
+        description: "Delete a prompt shortcut by id",
+    })
+    ops
+}
+
+/// Dispatches `prompts.{create, update, delete}`.
+pub fn domain_prompts_dispatch(
+    db: SqliteDb,
+    mut _rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    _caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Random } {
+    if target != "prompts" {
+        return .None
+    }
+    let src = if args_raw.is_empty() { "{}" } else { args_raw }
+    let bytes = std.bytes.Bytes.with_capacity(src.len())
+    bytes.push_str(src)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Some(.Err { message: "empty JSON arguments", problem_code: .Some("bad_args") })
+    }
+    if acp_json_kind_or_null(doc) != .Object {
+        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
+    }
+    if action == "create" {
+        return .Some(prompt_handle_create(db, doc, now_ms))
+    }
+    if action == "update" {
+        return .Some(prompt_handle_update(db, doc, now_ms))
+    }
+    if action == "delete" {
+        return .Some(prompt_handle_delete(db, doc, now_ms))
+    }
+    .None
+}
+
+/// Projects state target `prompts` -> `{ list }`.
+pub fn domain_prompts_project_state(
+    db: SqliteDb,
+    _rt: HostRuntimeState,
+    target: str,
+    _compact: bool,
+    _now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if target != "prompts" {
+        return .None
+    }
+    let rows = match try prompt_db_list(db) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let list_json = prompt_encode_list(rows)
+    let pairs: Vec<(str, str)> = [("list", list_json)]
+    .Some(WireTargetSnapshot.from_pairs(pairs))
+}
+
+// ============================================================================
+// Unit Tests (`D03 Prompts`) — isolated TempDir, never touches ~/.yuki
+// ============================================================================
+
+priv fn prompt_test_open_db(dir: str) -> SqliteDb needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let db = SqliteDb.open(std.path.join(dir, "yuki.sqlite"), 5000)?
+    if (try host_apply_migrations(db, host_embedded_migrations())) is .Err(err) {
+        db.close_quiet()
+        fail err
+    }
+    db
+}
+
+test "domain_prompts: ops catalog, CRUD, unique /slug validation, and prompts state projection" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-prompts")?
+        defer tmp.close_quiet()
+        let db = prompt_test_open_db(tmp.path())?
+        defer db.close_quiet()
+
+        let ops = domain_prompts_ops()
+        assert ops.len() == 3
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // Empty state projection
+        let snap0 = domain_prompts_project_state(db, rt, "prompts", false, 1000i64)
+        assert snap0 is .Some(s) && s.sections.len() == 1 && s.sections[0].name == "list" && s.sections[0].json == "[]"
+        assert domain_prompts_project_state(db, rt, "other", false, 1000i64).is_none()
+
+        // Reject invalid slug (uppercase, leading dash)
+        let bad_slug = domain_prompts_dispatch(
+            db, mut rt, "prompts", "create",
+            "{\"name\":\"Review\",\"slug\":\"Bad-Slug\",\"prompt\":\"Do review\"}",
+            caller, 1000i64,
+        )
+        assert bad_slug is .Some(.Err { problem_code: .Some("prompt_slug_invalid"), .. })
+
+        // Reject empty body
+        let bad_body = domain_prompts_dispatch(
+            db, mut rt, "prompts", "create",
+            "{\"name\":\"Review\",\"slug\":\"review\",\"prompt\":\"   \"}",
+            caller, 1000i64,
+        )
+        assert bad_body is .Some(.Err { problem_code: .Some("prompt_body_invalid"), .. })
+
+        // Create valid scoped shortcut
+        let created = domain_prompts_dispatch(
+            db, mut rt, "prompts", "create",
+            "{\"name\":\"Code Review\",\"slug\":\"code-review\",\"description\":\"Check diff\",\"prompt\":\"Review this PR\",\"projectId\":\"proj-1\",\"machineId\":\"primary\",\"runtime\":\"claude\"}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: cjson, .. }) = created else { assert false; return }
+        let cdoc = std.json.Value.parse(cjson)?
+        let p_obj = cdoc.get("prompt")?
+        let pid = p_obj.get("id")?.as_str() ?? ""
+        assert !pid.is_empty()
+        assert (p_obj.get("slug")?.as_str() ?? "") == "code-review"
+        assert (p_obj.get("projectId")?.as_str() ?? "") == "proj-1"
+        assert (p_obj.get("runtime")?.as_str() ?? "") == "claude"
+
+        // Reject duplicate /slug
+        let dup = domain_prompts_dispatch(
+            db, mut rt, "prompts", "create",
+            "{\"name\":\"Other\",\"slug\":\"code-review\",\"prompt\":\"Duplicate\"}",
+            caller, 1002i64,
+        )
+        assert dup is .Some(.Err { problem_code: .Some("prompt_slug_conflict"), .. })
+
+        // Create second shortcut and verify slug conflict on update
+        let created2 = domain_prompts_dispatch(
+            db, mut rt, "prompts", "create",
+            "{\"name\":\"Alpha\",\"slug\":\"alpha\",\"prompt\":\"Alpha prompt\"}",
+            caller, 1003i64,
+        )
+        let .Some(.Ok { result_json: c2json, .. }) = created2 else { assert false; return }
+        let pid2 = std.json.Value.parse(c2json)?.get("prompt")?.get("id")?.as_str() ?? ""
+        assert !pid2.is_empty()
+
+        let upd_conflict = domain_prompts_dispatch(
+            db, mut rt, "prompts", "update",
+            "{\"id\":${std.json.encode<str>(pid2)},\"slug\":\"code-review\"}",
+            caller, 1004i64,
+        )
+        assert upd_conflict is .Some(.Err { problem_code: .Some("prompt_slug_conflict"), .. })
+
+        // Update clearing nullable projectId and changing name
+        let upd_ok = domain_prompts_dispatch(
+            db, mut rt, "prompts", "update",
+            "{\"id\":${std.json.encode<str>(pid)},\"name\":\"PR Review\",\"projectId\":null}",
+            caller, 1005i64,
+        )
+        let .Some(.Ok { result_json: ujson, .. }) = upd_ok else { assert false; return }
+        let udoc = std.json.Value.parse(ujson)?.get("prompt")?
+        assert (udoc.get("name")?.as_str() ?? "") == "PR Review"
+        assert udoc.get("projectId")?.as_str().is_none()
+        assert (udoc.get("runtime")?.as_str() ?? "") == "claude"
+
+        // State projection sorted by slug ASC: alpha then code-review
+        let snap1 = domain_prompts_project_state(db, rt, "prompts", false, 1006i64)
+        let .Some(s1) = snap1 else { assert false; return }
+        assert s1.sections[0].revision.len() == 16
+        let lb = std.bytes.Bytes.with_capacity(s1.sections[0].json.len())
+        lb.push_str(s1.sections[0].json)
+        let lc = std.json.Cursor.new(lb.view_of())
+        let .Some(larr) = lc.next_doc()? else { assert false; return }
+        let .Some(e0) = acp_json_next_elem(mut larr) else { assert false; return }
+        let .Some(e1) = acp_json_next_elem(mut larr) else { assert false; return }
+        assert acp_json_next_elem(mut larr).is_none()
+        assert (acp_json_opt_str(e0, "slug") ?? "") == "alpha"
+        assert (acp_json_opt_str(e1, "slug") ?? "") == "code-review"
+
+        // Delete existing & non-existing
+        let del1 = domain_prompts_dispatch(
+            db, mut rt, "prompts", "delete",
+            "{\"id\":${std.json.encode<str>(pid)}}",
+            caller, 1007i64,
+        )
+        assert del1 is .Some(.Ok { result_json: "{\"deleted\":true}", .. })
+        let del2 = domain_prompts_dispatch(
+            db, mut rt, "prompts", "delete",
+            "{\"id\":${std.json.encode<str>(pid)}}",
+            caller, 1008i64,
+        )
+        assert del2 is .Some(.Ok { result_json: "{\"deleted\":false}", .. })
+
+        // Update missing returns prompt_not_found
+        let upd_miss = domain_prompts_dispatch(
+            db, mut rt, "prompts", "update",
+            "{\"id\":\"nonexistent\",\"name\":\"X\"}",
+            caller, 1009i64,
+        )
+        assert upd_miss is .Some(.Err { problem_code: .Some("prompt_not_found"), .. })
+    }
+}
