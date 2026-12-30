@@ -51,7 +51,7 @@ pub fn host_client_runtime_catalog_static() -> Vec<HostRuntimeDescriptor> {
     out.push(HostRuntimeDescriptor { id: "codebuddy", name: "CodeBuddy Code", command: "codebuddy", transport: "blood-acp", steer: false, images: false, stop_task: false, bundled: false })
     out.push(HostRuntimeDescriptor { id: "muse", name: "Muse Code", command: "muse", transport: "blood-acp", steer: true, images: true, stop_task: true, bundled: false })
     out.push(HostRuntimeDescriptor { id: "bottega", name: "Bottega", command: "bottega", transport: "blood-acp", steer: true, images: false, stop_task: false, bundled: false })
-    out.push(HostRuntimeDescriptor { id: "pi", name: "Pi", command: "pi", transport: "blood-acp", steer: true, images: true, stop_task: false, bundled: true })
+    out.push(HostRuntimeDescriptor { id: "pi", name: "Pi", command: "pi", transport: "blood-acp", steer: true, images: true, stop_task: false, bundled: false })
     out
 }
 
@@ -229,14 +229,23 @@ priv fn cops_slice(text: str, start: u64, end: u64) -> str {
     b.into_str_lossy()
 }
 
-/// Probes `PATH` for `command` without invoking any subprocess.
+priv fn cops_is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    // Regular file (`S_IFREG` = 0x8000) with at least one execute bit (`0o111` = 0x0049).
+    (st.mode & 0xf000u16) == 0x8000u16 && (st.mode & 0x0049u16) != 0u16
+}
+
+/// Probes `PATH` for an executable regular file matching `command` without invoking any subprocess.
 priv fn cops_find_in_path(command: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if command.is_empty() { return .None }
     // Absolute or relative path supplied directly.
     for i in 0..command.len() {
         if command.byte(i) == '/' {
-            let exists = try { std.sys.Fs.exists(command)? } catch { std.sys.IoError { .. } => false }
-            return if exists { .Some(command.clone()) } else { .None }
+            return if cops_is_executable_file(command) { .Some(command.clone()) } else { .None }
         }
     }
     let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
@@ -248,8 +257,7 @@ priv fn cops_find_in_path(command: str) -> Option<str> needs { std.sys.Env, std.
         let dir = cops_slice(path_env, pos, end)
         if !dir.is_empty() {
             let cand = std.path.join(dir, command)
-            let exists = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
-            if exists {
+            if cops_is_executable_file(cand) {
                 return .Some(cand)
             }
         }
@@ -921,10 +929,10 @@ priv fn cops_handle_agents_update(
 
 priv fn cops_handle_agents_delete(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let agent_id = match cops_opt_str_checked(doc, "agentId") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => match cops_opt_str_checked(doc, "id") {
@@ -958,6 +966,12 @@ priv fn cops_handle_agents_delete(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         _ => (),
     }
+    if host_api_has_pending_commit_for_agent(rt, agent_id) {
+        return .Err {
+            message: "agent '$agent_id' has a pending turn commit",
+            problem_code: .Some("commit_pending"),
+        }
+    }
     if host_api_has_active_turn_for_agent(rt, agent_id) {
         return .Err {
             message: "agent '$agent_id' is currently working on a live session",
@@ -974,6 +988,8 @@ priv fn cops_handle_agents_delete(
         .Ok(false) => return .Err { message: "agent '$agent_id' not found", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    // Release any idle live ACP sessions owned by the deleted agent (`releaseAgent` parity).
+    let _ = host_api_reap_sessions_for_agent(mut rt, agent_id, "agent_deleted")
     let w = std.json.Writer.with_capacity(96)
     w.begin_object()
     w.field_str("agentId", agent_id)
@@ -1162,6 +1178,12 @@ priv fn cops_handle_projects_delete(
                 problem_code: .Some("not_your_home"),
             }
         }
+        if host_api_has_pending_commit_for_project(db, rt, pid) {
+            return .Err {
+                message: "project '$pid' has a pending turn commit",
+                problem_code: .Some("commit_pending"),
+            }
+        }
         if host_api_has_active_turn_for_project(db, rt, pid) {
             return .Err {
                 message: "project '$pid' has an active live session; stop it before deleting",
@@ -1202,6 +1224,7 @@ priv fn cops_handle_projects_delete(
 
 priv fn cops_handle_conversations_update(
     db: SqliteDb,
+    rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
@@ -1285,6 +1308,20 @@ priv fn cops_handle_conversations_update(
         .Some(.None) => .None,
         .None => existing.model_override,
     }
+    if archived_opt is .Some(true) {
+        if host_api_has_pending_commit_for_conversation(rt, cid) {
+            return .Err {
+                message: "conversation '$cid' has a pending turn commit",
+                problem_code: .Some("commit_pending"),
+            }
+        }
+        if host_api_has_active_turn_for_conversation(rt, cid) {
+            return .Err {
+                message: "conversation '$cid' has an active turn; cancel it before archiving",
+                problem_code: .Some("conversation_busy"),
+            }
+        }
+    }
     let next_archived = archived_opt ?? existing.archived
     let next_archived_at: Option<i64> = match archived_opt {
         .Some(true) => .Some(existing.archived_at ?? now_ms),
@@ -1337,10 +1374,18 @@ priv fn cops_handle_conversations_archive(
     if cid.is_empty() {
         return .Err { message: "conversationId is required", problem_code: .Some("invalid_args") }
     }
-    if archived && host_api_has_active_turn_for_conversation(rt, cid) {
-        return .Err {
-            message: "conversation '$cid' has an active turn; cancel it before archiving",
-            problem_code: .Some("conversation_busy"),
+    if archived {
+        if host_api_has_pending_commit_for_conversation(rt, cid) {
+            return .Err {
+                message: "conversation '$cid' has a pending turn commit",
+                problem_code: .Some("commit_pending"),
+            }
+        }
+        if host_api_has_active_turn_for_conversation(rt, cid) {
+            return .Err {
+                message: "conversation '$cid' has an active turn; cancel it before archiving",
+                problem_code: .Some("conversation_busy"),
+            }
         }
     }
     let updated = match try host_db_set_conversation_archived(db, cid, archived, now_ms) {
@@ -1374,6 +1419,12 @@ priv fn cops_handle_conversations_delete(
     }
     if cid.is_empty() {
         return .Err { message: "conversations.delete requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    if host_api_has_pending_commit_for_conversation(rt, cid) {
+        return .Err {
+            message: "conversation '$cid' has a pending turn commit",
+            problem_code: .Some("commit_pending"),
+        }
     }
     if host_api_has_active_turn_for_conversation(rt, cid) {
         return .Err {
@@ -1546,10 +1597,10 @@ priv fn cops_handle_tasks_update(
 
 priv fn cops_handle_tasks_delete(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let tid = match cops_opt_str_checked(doc, "taskId") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => match cops_opt_str_checked(doc, "id") {
@@ -1570,6 +1621,9 @@ priv fn cops_handle_tasks_delete(
     if rt.subs.cleanup_lock.is_taking(tid) {
         return .Err { message: "task '$tid' is currently locked for cleanup", problem_code: .Some("cleanup_locked") }
     }
+    if host_api_has_pending_commit_for_task(rt, tid) {
+        return .Err { message: "task '$tid' has a pending turn commit", problem_code: .Some("commit_pending") }
+    }
     if host_api_has_active_turn_for_task(rt, tid) {
         return .Err { message: "task '$tid' has an active live session; cancel it first", problem_code: .Some("task_busy") }
     }
@@ -1583,6 +1637,8 @@ priv fn cops_handle_tasks_delete(
         .Ok(false) => return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    // Reap any idle live ACP sessions owned by the deleted task so no orphaned child remains.
+    let _ = host_api_reap_sessions_for_task(mut rt, tid, "task_deleted")
     let json = "{\"taskId\":${std.json.encode<str>(tid)},\"deleted\":true}"
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "tasks", name: "task:deleted", data_json: json.clone(), at_ms: now_ms },
@@ -1672,72 +1728,15 @@ priv fn cops_handle_tasks_dep_add(
         .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
     }
 
-    let nodes = match try host_db_list_task_graph_nodes(db) {
-        .Ok(n) => n,
+    match try host_db_add_task_dependency_checked(db, tid, dep_id, require_done, now_ms) {
+        .Ok(.Added) => (),
+        .Ok(.TaskNotFound) => return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") },
+        .Ok(.DepNotFound) => return .Err { message: "dependency task '$dep_id' not found", problem_code: .Some("not_found") },
+        .Ok(.SelfDep) => return .Err { message: "task cannot depend on itself", problem_code: .Some("self_dependency") },
+        .Ok(.Cycle) => return .Err { message: "dependency would introduce a cycle", problem_code: .Some("dependency_cycle") },
+        .Ok(.Hierarchy) => return .Err { message: "task cannot depend on an ancestor or descendant", problem_code: .Some("invalid_dependency") },
+        .Ok(.Invalid) => return .Err { message: "invalid task dependency edge", problem_code: .Some("invalid_dependency") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    let idx_by_id: Map<str, u32> = Map.new()
-    for i in 0..nodes.len() {
-        idx_by_id.insert(nodes[i].id.clone(), i.to_u32())
-    }
-    let .Some(subject_idx) = idx_by_id.lookup(tid) else {
-        return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") }
-    }
-    let .Some(target_idx) = idx_by_id.lookup(dep_id) else {
-        return .Err { message: "dependency task '$dep_id' not found", problem_code: .Some("not_found") }
-    }
-
-    let n = nodes.len()
-    let parents: Vec<u32> = Vec.with_capacity(n)
-    let runs_with_children: Vec<u32> = Vec.with_capacity(n)
-    for i in 0..n {
-        let p_idx = match nodes[i].parent_id {
-            .Some(pid) => idx_by_id.lookup(pid) ?? TASK_NO_PARENT,
-            .None => TASK_NO_PARENT,
-        }
-        parents.push(p_idx)
-        runs_with_children.push(if nodes[i].runs_with_children { 1u32 } else { 0u32 })
-    }
-    let existing_deps = match try host_db_list_task_dependencies(db) {
-        .Ok(d) => d,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    let graph_edges: Vec<u32> = []
-    for i in 0..existing_deps.len() {
-        if idx_by_id.lookup(existing_deps[i].task_id) is .Some(si) {
-            if idx_by_id.lookup(existing_deps[i].depends_on_id) is .Some(ti) {
-                graph_edges.push(si)
-                graph_edges.push(ti)
-            }
-        }
-    }
-    let out_cycle: Vec<u32> = Vec.with_capacity(n + 2)
-    for _ in 0..(n + 2) { out_cycle.push(0u32) }
-    let out_len: Vec<u32> = [0u32]
-    let mut_rc = task_graph_check_edge(
-        parents.slice(0, parents.len()),
-        runs_with_children.slice(0, runs_with_children.len()),
-        graph_edges.slice(0, graph_edges.len()),
-        subject_idx,
-        target_idx,
-        mut out_cycle.slice_mut(0, out_cycle.len()),
-        mut out_len.slice_mut(0, 1),
-    )
-    if mut_rc != TASK_MUT_OK && mut_rc != TASK_MUT_ALREADY {
-        let (code, msg) = if mut_rc == TASK_MUT_CYCLE {
-            ("dependency_cycle", "dependency would introduce a cycle")
-        } else if mut_rc == TASK_MUT_SELF {
-            ("self_dependency", "task cannot depend on itself")
-        } else if mut_rc == TASK_MUT_ANCESTOR || mut_rc == TASK_MUT_DESCENDANT {
-            ("invalid_dependency", "task cannot depend on an ancestor or descendant")
-        } else {
-            ("invalid_dependency", "invalid task dependency edge")
-        }
-        return .Err { message: msg, problem_code: .Some(code) }
-    }
-
-    if (try host_db_add_task_dependency(db, tid, dep_id, require_done, now_ms)) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
     let task_row = match try host_db_get_task(db, tid) {
         .Ok(.Some(t)) => t,
@@ -2267,7 +2266,7 @@ pub fn host_client_ops_try_dispatch(
         return .Some(cops_handle_agents_update(db, rt, doc, now_ms))
     }
     if target == "agents" && action == "delete" {
-        return .Some(cops_handle_agents_delete(db, rt, doc, now_ms))
+        return .Some(cops_handle_agents_delete(db, mut rt, doc, now_ms))
     }
     if target == "agents" && action == "setDefault" {
         return .Some(cops_handle_agents_set_default(db, doc, now_ms))
@@ -2279,7 +2278,7 @@ pub fn host_client_ops_try_dispatch(
         return .Some(cops_handle_projects_delete(db, mut rt, doc, now_ms))
     }
     if target == "conversations" && action == "update" {
-        return .Some(cops_handle_conversations_update(db, doc, now_ms))
+        return .Some(cops_handle_conversations_update(db, rt, doc, now_ms))
     }
     if target == "conversations" && action == "archive" {
         return .Some(cops_handle_conversations_archive(db, rt, doc, true, now_ms))
@@ -2294,7 +2293,7 @@ pub fn host_client_ops_try_dispatch(
         return .Some(cops_handle_tasks_update(db, doc, now_ms))
     }
     if target == "tasks" && action == "delete" {
-        return .Some(cops_handle_tasks_delete(db, rt, doc, now_ms))
+        return .Some(cops_handle_tasks_delete(db, mut rt, doc, now_ms))
     }
     if target == "tasks" && action == "cancel" {
         return .Some(cops_handle_tasks_cancel(db, mut rt, doc, now_ms))

@@ -1178,6 +1178,46 @@ test "wave 10 client lifecycle CRUD, usage, machines, runtimes, settings, and ea
                 },
                 _ => assert false,
             }
+            // Filtered usage.summary MUST also filter turnCount (Finding 4).
+            match host_api_dispatch_call(db, mut rt, "usage", "summary", "{\"provider\":\"nonexistent-provider\"}") {
+                .Ok { result_json, .. } => {
+                    assert result_json.contains("\"requestCount\":0") && result_json.contains("\"turnCount\":0")
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "usage", "summary", "{\"agentId\":\"no-such-agent\"}") {
+                .Ok { result_json, .. } => {
+                    assert result_json.contains("\"requestCount\":0") && result_json.contains("\"turnCount\":0")
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "usage", "summary", "{\"provider\":\"openai\"}") {
+                .Ok { result_json, .. } => {
+                    assert result_json.contains("\"requestCount\":1") && result_json.contains("\"turnCount\":1")
+                },
+                _ => assert false,
+            }
+
+            // Running schedule_run MUST block agents.delete (Finding 2).
+            assert host_api_dispatch_call(db, mut rt, "agents", "create", "{\"id\":\"ag-sched\",\"name\":\"SchedAgent\",\"runtime\":\"codex\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "schedules", "create", "{\"id\":\"sch-block\",\"name\":\"Block\",\"prompt\":\"hi\",\"cron\":\"0 * * * *\",\"projectId\":\"p1\"}") is .Ok { .. }
+            let _ = host_db_create_schedule_run(
+                db,
+                HostCreateScheduleRunInput {
+                    run_id: "srun-agent-block",
+                    schedule_id: "sch-block",
+                    trigger: "manual",
+                    scheduled_for: 1000,
+                    agent_id: .Some("ag-sched"),
+                    runtime_id: .Some("codex"),
+                    cwd: .None,
+                    at: 1000,
+                },
+            )?
+            assert host_api_dispatch_call(db, mut rt, "agents", "delete", "{\"agentId\":\"ag-sched\"}") is .Err { problem_code: .Some("agent_in_use"), .. }
+            host_db_fail_schedule_run(db, "srun-agent-block", "done", 2000)?
+            assert host_api_dispatch_call(db, mut rt, "agents", "delete", "{\"agentId\":\"ag-sched\"}") is .Ok { .. }
+
             // Pagination & filter bounds checks.
             assert host_api_dispatch_call(db, mut rt, "usage", "requests", "{\"limit\":0}") is .Err { problem_code: .Some("invalid_args"), .. }
             assert host_api_dispatch_call(db, mut rt, "usage", "requests", "{\"limit\":501}") is .Err { problem_code: .Some("invalid_args"), .. }

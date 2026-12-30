@@ -4636,6 +4636,14 @@ pub fn host_db_agent_blocking_ref(
             return .Some("agent is bound to an active schedule")
         }
     }
+    {
+        let s = db.prepare("SELECT 1 FROM schedule_run WHERE agent_id = ?1 AND status = 'running' LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, agent_id)?
+        if s.step()? is .Row {
+            return .Some("agent is currently executing a running schedule")
+        }
+    }
     .None
 }
 
@@ -5087,6 +5095,82 @@ pub fn host_db_list_task_graph_nodes(db: SqliteDb) -> Vec<HostTaskGraphNode> nee
     out
 }
 
+/// Atomic cycle-checked dependency edge insertion outcome.
+@derive(Copy, Eq)
+pub enum HostDepAddOutcome {
+    Added
+    TaskNotFound
+    DepNotFound
+    SelfDep
+    Cycle
+    Hierarchy
+    Invalid
+}
+
+/// Validates and inserts a `task_dependency` edge atomically inside a single `BEGIN IMMEDIATE` transaction.
+pub fn host_db_add_task_dependency_checked(
+    db: SqliteDb,
+    task_id: str,
+    depends_on_id: str,
+    require_done: bool,
+    at: i64,
+) -> HostDepAddOutcome needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let nodes = host_db_list_task_graph_nodes(db)?
+        let idx_by_id: Map<str, u32> = Map.new()
+        for i in 0..nodes.len() {
+            idx_by_id.insert(nodes[i].id.clone(), i.to_u32())
+        }
+        let .Some(subject_idx) = idx_by_id.lookup(task_id) else {
+            return .TaskNotFound
+        }
+        let .Some(target_idx) = idx_by_id.lookup(depends_on_id) else {
+            return .DepNotFound
+        }
+        let n = nodes.len()
+        let parents: Vec<u32> = Vec.with_capacity(n)
+        let runs_with_children: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n {
+            let p_idx = match nodes[i].parent_id {
+                .Some(pid) => idx_by_id.lookup(pid) ?? TASK_NO_PARENT,
+                .None => TASK_NO_PARENT,
+            }
+            parents.push(p_idx)
+            runs_with_children.push(if nodes[i].runs_with_children { 1u32 } else { 0u32 })
+        }
+        let existing_deps = host_db_list_task_dependencies(db)?
+        let graph_edges: Vec<u32> = []
+        for i in 0..existing_deps.len() {
+            if idx_by_id.lookup(existing_deps[i].task_id) is .Some(si) {
+                if idx_by_id.lookup(existing_deps[i].depends_on_id) is .Some(ti) {
+                    graph_edges.push(si)
+                    graph_edges.push(ti)
+                }
+            }
+        }
+        let out_cycle: Vec<u32> = Vec.with_capacity(n + 2)
+        for _ in 0..(n + 2) { out_cycle.push(0u32) }
+        let out_len: Vec<u32> = [0u32]
+        let mut_rc = task_graph_check_edge(
+            parents.slice(0, parents.len()),
+            runs_with_children.slice(0, runs_with_children.len()),
+            graph_edges.slice(0, graph_edges.len()),
+            subject_idx,
+            target_idx,
+            mut out_cycle.slice_mut(0, out_cycle.len()),
+            mut out_len.slice_mut(0, 1),
+        )
+        if mut_rc != TASK_MUT_OK && mut_rc != TASK_MUT_ALREADY {
+            if mut_rc == TASK_MUT_CYCLE { return .Cycle }
+            if mut_rc == TASK_MUT_SELF { return .SelfDep }
+            if mut_rc == TASK_MUT_ANCESTOR || mut_rc == TASK_MUT_DESCENDANT { return .Hierarchy }
+            return .Invalid
+        }
+        host_db_add_task_dependency(db, task_id, depends_on_id, require_done, at)?
+        .Added
+    }?
+}
+
 /// Lists direct dependency edges for one specific `task_id`.
 pub fn host_db_list_task_deps_for(
     db: SqliteDb,
@@ -5281,14 +5365,33 @@ pub fn host_db_usage_summary(
         }
     }
 
-    let turn_count: i64 = match f.session_id {
-        .Some(sid) if !sid.is_empty() => {
-            let s = db.prepare("SELECT COUNT(*) FROM usage_turn WHERE session_id = ?1;")?
-            defer s.finalize_quiet()
-            s.bind_text(1, sid)?
-            if s.step()? is .Row { s.column_i64(0) } else { 0 }
-        },
-        _ => db.query_i64("SELECT COUNT(*) FROM usage_turn;")?,
+    let turn_count: i64 = {
+        let s = db.prepare(
+            "SELECT COUNT(*)
+             FROM usage_turn ut
+             WHERE (?3 IS NULL OR ut.session_id = ?3)
+               AND (
+                 (?1 IS NULL AND ?2 IS NULL AND ?4 IS NULL AND ?5 IS NULL AND ?6 IS NULL AND ?7 IS NULL AND ?8 IS NULL AND ?9 IS NULL)
+                 OR EXISTS (
+                   SELECT 1 FROM usage u
+                   WHERE u.session_id = ut.session_id
+                     AND u.turn_id = ut.turn_id
+                     AND (u.thread_id IS NULL OR u.thread_id = ut.thread_id)
+                     AND (?1 IS NULL OR u.at >= ?1)
+                     AND (?2 IS NULL OR u.at <= ?2)
+                     AND (?3 IS NULL OR u.session_id = ?3)
+                     AND (?4 IS NULL OR u.agent_id = ?4)
+                     AND (?5 IS NULL OR u.conversation_id = ?5)
+                     AND (?6 IS NULL OR u.task_id = ?6)
+                     AND (?7 IS NULL OR u.provider = ?7)
+                     AND (?8 IS NULL OR u.model = ?8)
+                     AND (?9 IS NULL OR u.status = ?9)
+                 )
+               );",
+        )?
+        defer s.finalize_quiet()
+        host_db_bind_usage_filter(s, f)?
+        if s.step()? is .Row { s.column_i64(0) } else { 0 }
     }
 
     let by_provider: Vec<HostUsageProviderRow> = []

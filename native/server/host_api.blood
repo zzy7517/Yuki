@@ -212,6 +212,70 @@ pub fn host_api_has_active_turn_for_project(
     false
 }
 
+pub fn host_api_has_pending_commit_for_agent(rt: HostRuntimeState, agent_id: str) -> bool {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.agent_id == agent_id && s.pending_commit.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn host_api_has_pending_commit_for_conversation(rt: HostRuntimeState, conversation_id: str) -> bool {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.pending_commit.is_some() {
+            if s.conversation_id is .Some(cid) && cid == conversation_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn host_api_has_pending_commit_for_project(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    project_id: str,
+) -> bool needs { SqliteFfi } {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.pending_commit.is_some() {
+            match try host_db_get_session(db, s.session_id) {
+                .Ok(.Some(row)) => {
+                    if row.project_id is .Some(pid) && pid == project_id {
+                        return true
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+pub fn host_api_reap_sessions_for_agent(
+    mut rt: HostRuntimeState,
+    agent_id: str,
+    reason: str,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let reaped: u64 = 0
+    let prev = std.mem.replace(mut rt.sessions, [])
+    for sess in move prev {
+        if sess.agent_id == agent_id && sess.pending_commit.is_none() {
+            let sid = sess.session_id.clone()
+            let HostLiveSession { client, .. } = move sess
+            let _ = client.cancel_and_reap(mut rt.driver_registry, reason, 200u64)
+            let _ = rt.driver_registry.release(sid)
+            reaped += 1
+        } else {
+            rt.sessions.push(move sess)
+        }
+    }
+    reaped
+}
+
 pub fn host_api_reap_sessions_for_task(
     mut rt: HostRuntimeState,
     task_id: str,
@@ -220,7 +284,7 @@ pub fn host_api_reap_sessions_for_task(
     let reaped: u64 = 0
     let prev = std.mem.replace(mut rt.sessions, [])
     for sess in move prev {
-        let matches = match sess.task_id {
+        let matches = sess.pending_commit.is_none() && match sess.task_id {
             .Some(tid) => tid == task_id,
             .None => false,
         }
@@ -246,7 +310,7 @@ pub fn host_api_reap_sessions_for_conversation(
     let reaped: u64 = 0
     let prev = std.mem.replace(mut rt.sessions, [])
     for sess in move prev {
-        let matches = match sess.conversation_id {
+        let matches = sess.pending_commit.is_none() && match sess.conversation_id {
             .Some(cid) => cid == conversation_id,
             .None => false,
         }
@@ -272,7 +336,7 @@ pub fn host_api_reap_sessions_for_project(
     let reaped: u64 = 0
     let prev = std.mem.replace(mut rt.sessions, [])
     for sess in move prev {
-        let matches = match try host_db_get_session(db, sess.session_id) {
+        let matches = sess.pending_commit.is_none() && match try host_db_get_session(db, sess.session_id) {
             .Ok(.Some(row)) => match row.project_id {
                 .Some(pid) => pid == project_id,
                 .None => false,
@@ -316,9 +380,8 @@ pub fn host_api_cancel_session_live(
     let _ = rt.driver_registry.release(session_id)
     if task_id_opt is .Some(tid) {
         if !tid.is_empty() {
-            let _ = match try host_db_complete_task(db, tid, "cancelled", task_run_id_opt, now_ms) {
-                .Ok(_) => true,
-                .Err(_) => false,
+            if (try host_db_complete_task(db, tid, "cancelled", task_run_id_opt, now_ms)) is .Err(err) {
+                return .SettlementFailed { message: err.format() }
             }
         }
     }

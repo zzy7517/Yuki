@@ -17,7 +17,15 @@
  */
 import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
@@ -350,6 +358,7 @@ async function spawnStandaloneHost(opts: {
   dataDir: string;
   readyFile: string;
   token: string;
+  extraEnv?: NodeJS.ProcessEnv;
 }): Promise<RunningHost> {
   const stderrChunks: string[] = [];
   const proc = spawn(
@@ -374,7 +383,7 @@ async function spawnStandaloneHost(opts: {
       "--load-session",
     ],
     {
-      env: bloodEnv(),
+      env: { ...bloodEnv(), ...opts.extraEnv },
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
@@ -1194,5 +1203,338 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
 
     await client2.close();
     expect(await host2.stop()).toBe(0);
+  }, 60_000);
+
+  it("enforces verifier-3 regressions: idle ACP reaping on tasks.delete/agents.delete, pending_commit guards, filtered usage turnCount, busy conversations.update archive guard, and executable-only runtimes.list", async () => {
+    expect(existsSync(bloodServerBin)).toBe(true);
+    const tmpDir = mkdtempSync(`${tempBaseDir}/yuki-w10-reg-`);
+    cleanups.push(() => {
+      rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    // Controlled PATH directory for Finding 5 (runtimes.list):
+    // - `claude` is a directory (must NOT be installed)
+    // - `codex` is a 0644 non-executable regular file (must NOT be installed)
+    // - `qwen` is a 0755 executable regular file (MUST be installed)
+    // - `pi` is absent (must NOT be forced installed:true in standalone Blood Host)
+    const fakeBinDir = `${tmpDir}/fake-bin`;
+    mkdirSync(`${fakeBinDir}/claude`, { recursive: true });
+    writeFileSync(`${fakeBinDir}/codex`, "#!/bin/sh\necho hi\n", {
+      mode: 0o644,
+    });
+    chmodSync(`${fakeBinDir}/codex`, 0o644);
+    writeFileSync(`${fakeBinDir}/qwen`, "#!/bin/sh\necho hi\n", {
+      mode: 0o755,
+    });
+    chmodSync(`${fakeBinDir}/qwen`, 0o755);
+
+    const dataDir = `${tmpDir}/data`;
+    const readyFile = `${tmpDir}/ready.json`;
+    const token = "wave10-regression-secret-token-2026-abcdef";
+
+    const host = await spawnStandaloneHost({
+      dataDir,
+      readyFile,
+      token,
+      extraEnv: { PATH: fakeBinDir },
+    });
+    cleanups.push(async () => {
+      await host.stop();
+    });
+
+    const client = await ParityWireClient.connect(host.wsUrl, token);
+    cleanups.push(async () => {
+      await client.close();
+    });
+    await client.hello();
+
+    // Finding 5: runtimes.list must reject directories, 0644 files, and unbundled pi.
+    const rtRes = await client.callOk("runtimes", "list", {});
+    const rtById = new Map<string, Record<string, unknown>>();
+    for (const item of arrayField(rtRes, "runtimes")) {
+      if (isRecord(item)) {
+        rtById.set(stringField(item, "id"), item);
+      }
+    }
+    expect(rtById.get("claude")?.installed).toBe(false);
+    expect(rtById.get("codex")?.installed).toBe(false);
+    expect(rtById.get("pi")?.installed).toBe(false);
+    expect(rtById.get("qwen")?.installed).toBe(true);
+    expect(rtById.get("qwen")?.commandPath).toBe(`${fakeBinDir}/qwen`);
+
+    // Setup entities.
+    await client.callOk("projects", "create", {
+      id: "p-reg",
+      name: "Regression Project",
+    });
+    await client.callOk("agents", "create", {
+      id: "ag-reap",
+      name: "ReapAgent",
+      runtime: "codex",
+    });
+    await client.callOk("conversations", "create", {
+      id: "c-reap",
+      projectId: "p-reg",
+      name: "Reap Chat",
+    });
+    await client.callOk("tasks", "create", {
+      id: "t-reap",
+      projectId: "p-reg",
+      title: "Reap Task",
+      assigneeAgent: "ag-reap",
+    });
+
+    // Finding 1: idle live ACP child from completed tasks.run MUST be reaped on tasks.delete!
+    client.subscribe("tasks.t-reap");
+    await delayMs(30);
+    let evStart = client.frames.length;
+    const taskRunRes = await client.callOk("tasks", "run", {
+      taskId: "t-reap",
+      prompt: "hello task reap",
+      cwd: tmpDir,
+    });
+    const taskPid = numberField(taskRunRes, "childPid");
+    await client.waitForFrame(
+      (f) =>
+        f.type === "event" &&
+        f.name === "chat:turn_ended" &&
+        f.target === "tasks.t-reap",
+      10_000,
+      evStart,
+    );
+    expect(isPidAlive(taskPid)).toBe(true);
+    const msBeforeTaskDel = await client.callOk("machines", "status", {});
+    expect(numberField(msBeforeTaskDel, "liveSessions")).toBe(1);
+
+    await client.callOk("tasks", "delete", { taskId: "t-reap" });
+    await delayMs(150);
+    expect(isPidAlive(taskPid)).toBe(false);
+    const msAfterTaskDel = await client.callOk("machines", "status", {});
+    expect(numberField(msAfterTaskDel, "liveSessions")).toBe(0);
+
+    // Finding 4: usage.summary MUST filter turnCount by active query filters!
+    const sumMissProvider = await client.callOk("usage", "summary", {
+      provider: "nonexistent-provider",
+    });
+    expect(numberField(sumMissProvider, "requestCount")).toBe(0);
+    expect(numberField(sumMissProvider, "turnCount")).toBe(0);
+    const sumMissAgent = await client.callOk("usage", "summary", {
+      agentId: "no-such-agent",
+    });
+    expect(numberField(sumMissAgent, "requestCount")).toBe(0);
+    expect(numberField(sumMissAgent, "turnCount")).toBe(0);
+
+    // Finding 2: idle live ACP child from completed chat.send MUST be reaped on agents.delete!
+    client.subscribe("conversations.c-reap");
+    await delayMs(30);
+    evStart = client.frames.length;
+    const chatRes = await client.callOk("chat", "send", {
+      conversationId: "c-reap",
+      agentId: "ag-reap",
+      runtime: "codex",
+      model: "gpt-5",
+      cwd: tmpDir,
+      text: "hello agent reap",
+    });
+    const chatPid = numberField(chatRes, "childPid");
+    await client.waitForFrame(
+      (f) =>
+        f.type === "event" &&
+        f.name === "chat:turn_ended" &&
+        f.target === "conversations.c-reap",
+      10_000,
+      evStart,
+    );
+    expect(isPidAlive(chatPid)).toBe(true);
+
+    await client.callOk("agents", "delete", { agentId: "ag-reap" });
+    await delayMs(150);
+    expect(isPidAlive(chatPid)).toBe(false);
+    const msAfterAgentDel = await client.callOk("machines", "status", {});
+    expect(numberField(msAfterAgentDel, "liveSessions")).toBe(0);
+
+    // Finding 6: conversations.update({ archived: true }) MUST enforce busy-turn guard just like conversations.archive!
+    await client.callOk("agents", "create", {
+      id: "ag-busy",
+      name: "BusyAgent",
+      runtime: "codex",
+    });
+    await client.callOk("conversations", "create", {
+      id: "c-busy",
+      projectId: "p-reg",
+      name: "Busy Chat",
+    });
+    const busyChat = await client.callOk("chat", "send", {
+      conversationId: "c-busy",
+      agentId: "ag-busy",
+      runtime: "codex",
+      model: "gpt-5",
+      cwd: tmpDir,
+      text: "delayed-turn:15000",
+    });
+    const busySid = stringField(busyChat, "sessionId");
+    const busyPid = numberField(busyChat, "childPid");
+    expect(isPidAlive(busyPid)).toBe(true);
+
+    await client.callErr(
+      "conversations",
+      "archive",
+      { conversationId: "c-busy" },
+      "conversation_busy",
+    );
+    await client.callErr(
+      "conversations",
+      "update",
+      { conversationId: "c-busy", archived: true },
+      "conversation_busy",
+    );
+
+    await client.callOk("sessions", "cancel", { sessionId: busySid });
+    await delayMs(150);
+    expect(isPidAlive(busyPid)).toBe(false);
+    // After cancel, archiving via conversations.update succeeds cleanly.
+    const archivedAfterCancel = await client.callOk("conversations", "update", {
+      conversationId: "c-busy",
+      archived: true,
+    });
+    expect(recordField(archivedAfterCancel, "conversation").archived).toBe(
+      true,
+    );
+
+    await client.close();
+    expect(await host.stop()).toBe(0);
+
+    // Finding 1/2/3/6: REAL pending_commit guard across projects.delete, conversations.delete,
+    // conversations.archive, conversations.update({ archived: true }), agents.delete, and tasks.delete!
+    // Inject a temporary SQLite BEFORE INSERT trigger on `usage` so live turn commit fails once
+    // and leaves `sess.pending_commit = .Some(...)` in the running standalone Blood Host.
+    const pcDbPath = `${dataDir}/yuki.sqlite`;
+    const pcDb = openDatabase(pcDbPath);
+    try {
+      pcDb
+        .prepare(
+          "CREATE TRIGGER fail_usage_commit BEFORE INSERT ON usage BEGIN SELECT RAISE(ABORT, 'simulated_commit_fail'); END",
+        )
+        .run();
+    } finally {
+      pcDb.close();
+    }
+
+    const hostPc = await spawnStandaloneHost({
+      dataDir,
+      readyFile: `${tmpDir}/ready-pc.json`,
+      token,
+    });
+    cleanups.push(async () => {
+      await hostPc.stop();
+    });
+    const clientPc = await ParityWireClient.connect(hostPc.wsUrl, token);
+    cleanups.push(async () => {
+      await clientPc.close();
+    });
+    await clientPc.hello();
+
+    await clientPc.callOk("projects", "create", {
+      id: "p-pc",
+      name: "Pending Commit Project",
+    });
+    await clientPc.callOk("agents", "create", {
+      id: "ag-pc",
+      name: "PendingAgent",
+      runtime: "codex",
+    });
+    await clientPc.callOk("conversations", "create", {
+      id: "c-pc",
+      projectId: "p-pc",
+      name: "Pending Chat",
+    });
+    await clientPc.callOk("tasks", "create", {
+      id: "t-pc",
+      projectId: "p-pc",
+      title: "Pending Task",
+      assigneeAgent: "ag-pc",
+    });
+
+    clientPc.subscribe("conversations.c-pc");
+    clientPc.subscribe("tasks.t-pc");
+    await delayMs(30);
+
+    // Chat turn ends with committed: false -> leaves pending_commit on c-pc / p-pc / ag-pc.
+    const pcChatStart = clientPc.frames.length;
+    await clientPc.callOk("chat", "send", {
+      conversationId: "c-pc",
+      agentId: "ag-pc",
+      runtime: "codex",
+      model: "gpt-5",
+      cwd: tmpDir,
+      text: "trigger pending commit chat",
+    });
+    const pcChatEnd = await clientPc.waitForFrame(
+      (f) =>
+        f.type === "event" &&
+        f.name === "chat:turn_ended" &&
+        f.target === "conversations.c-pc",
+      10_000,
+      pcChatStart,
+    );
+    expect(recordField(pcChatEnd, "data").committed).toBe(false);
+
+    // Task turn ends with committed: false -> leaves pending_commit on t-pc.
+    const pcTaskStart = clientPc.frames.length;
+    await clientPc.callOk("tasks", "run", {
+      taskId: "t-pc",
+      prompt: "trigger pending commit task",
+      cwd: tmpDir,
+    });
+    const pcTaskEnd = await clientPc.waitForFrame(
+      (f) =>
+        f.type === "event" &&
+        f.name === "chat:turn_ended" &&
+        f.target === "tasks.t-pc",
+      10_000,
+      pcTaskStart,
+    );
+    expect(recordField(pcTaskEnd, "data").committed).toBe(false);
+
+    // EVERY destructive/archive op touching a pending_commit session MUST refuse with `commit_pending`!
+    await clientPc.callErr(
+      "projects",
+      "delete",
+      { projectId: "p-pc" },
+      "commit_pending",
+    );
+    await clientPc.callErr(
+      "conversations",
+      "delete",
+      { conversationId: "c-pc" },
+      "commit_pending",
+    );
+    await clientPc.callErr(
+      "conversations",
+      "archive",
+      { conversationId: "c-pc" },
+      "commit_pending",
+    );
+    await clientPc.callErr(
+      "conversations",
+      "update",
+      { conversationId: "c-pc", archived: true },
+      "commit_pending",
+    );
+    await clientPc.callErr(
+      "agents",
+      "delete",
+      { agentId: "ag-pc" },
+      "commit_pending",
+    );
+    await clientPc.callErr(
+      "tasks",
+      "delete",
+      { taskId: "t-pc" },
+      "commit_pending",
+    );
+
+    await clientPc.close();
+    await hostPc.stop();
   }, 60_000);
 });
