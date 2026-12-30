@@ -1,11 +1,173 @@
 // Full MessageChannel integration against Blood Host over Wire WS.
 // The fixture replaces only the outer native shell transport (`window.nsh`).
 const assert = require("node:assert/strict");
-const { existsSync, mkdtempSync, rmSync } = require("node:fs");
+const { createHash, randomUUID } = require("node:crypto");
+const {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} = require("node:fs");
 const { tmpdir } = require("node:os");
-const { delimiter, join } = require("node:path");
+const { delimiter, dirname, join } = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
 const { test } = require("node:test");
 const { chromium } = require("playwright-core");
+
+function sha256Hex(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function contentTypeForPath(filePath) {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+    return "text/html; charset=utf-8";
+  }
+  if (lower.endsWith(".tsx") || lower.endsWith(".ts")) {
+    return "text/typescript; charset=utf-8";
+  }
+  if (
+    lower.endsWith(".mjs") ||
+    lower.endsWith(".js") ||
+    lower.endsWith(".jsx")
+  ) {
+    return "text/javascript; charset=utf-8";
+  }
+  if (lower.endsWith(".css")) {
+    return "text/css; charset=utf-8";
+  }
+  if (lower.endsWith(".json")) {
+    return "application/json; charset=utf-8";
+  }
+  return "application/octet-stream";
+}
+
+function wrapReactComponentHtml(componentPath) {
+  const script = componentPath
+    .split("/")
+    .map((part) => encodeURIComponent(part))
+    .join("/");
+  return `<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>React</title>
+<link rel="stylesheet" href="/artifacts/_libs/fonts.css">
+<script src="/artifacts/_libs/tailwind.js"></script>
+<script src="/artifacts/_libs/react.js"></script>
+<script src="/artifacts/_libs/react-dom.js"></script>
+<script src="/artifacts/_libs/lucide.js"></script>
+<script src="/artifacts/_libs/jsx.js"></script>
+<style>body{margin:0;font-family:Inter,system-ui,sans-serif}</style>
+</head><body>
+<div id="artifact-app"></div>
+<script src="${script}"></script>
+<script>
+(() => {
+  const App = window.__yukiArtifactModule?.default ?? window.__yukiArtifactModule?.App ?? window.__yukiArtifactApp;
+  const root = document.getElementById("artifact-app");
+  if (!App) {
+    root.textContent = "Export a default component or define App.";
+    return;
+  }
+  class ErrorBoundary extends React.Component {
+    static getDerivedStateFromError(error) { return { message: String(error) }; }
+    render() {
+      return this.state?.message
+        ? React.createElement("pre", { style: { whiteSpace: "pre-wrap" } }, this.state.message)
+        : this.props.children;
+    }
+  }
+  ReactDOM.createRoot(root).render(React.createElement(ErrorBoundary, null, React.createElement(App)));
+})();
+</script>
+</body></html>`;
+}
+
+/**
+ * Seed a multi-file and/or capability-granted HTML artifact version directly into
+ * `<dataDir>/yuki.sqlite` (`artifact` + `artifact_version` matching migrations 0063 & 0074)
+ * and `<dataDir>/artifacts/<id>/v<version>/` on disk, avoiding `artifacts.create` wire args
+ * that do not carry `files` or `capabilities`.
+ */
+function seedArtifactVersion(
+  dataDir,
+  {
+    artifactId = `art_${randomUUID().replaceAll("-", "").slice(0, 16)}`,
+    version = 1,
+    title = "Untitled",
+    filename = "index.html",
+    entryContent,
+    files = [],
+    capabilities = [],
+  },
+) {
+  const now = Date.now();
+  const versionDir = join(dataDir, "artifacts", artifactId, `v${version}`);
+  mkdirSync(versionDir, { recursive: true });
+
+  const entryBytes = Buffer.from(entryContent, "utf8");
+  writeFileSync(join(versionDir, filename), entryBytes);
+
+  const manifest = [];
+  for (const file of files) {
+    const fileBytes = Buffer.from(file.content, "utf8");
+    const targetPath = join(versionDir, file.path);
+    mkdirSync(dirname(targetPath), { recursive: true });
+    writeFileSync(targetPath, fileBytes);
+    manifest.push({
+      path: file.path,
+      contentType: contentTypeForPath(file.path),
+      size: fileBytes.length,
+      sha256: sha256Hex(fileBytes),
+    });
+  }
+
+  const db = new DatabaseSync(join(dataDir, "yuki.sqlite"));
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("BEGIN IMMEDIATE;");
+    if (version === 1) {
+      db.prepare(
+        `INSERT INTO artifact (
+          id, title, kind, current_version, created_by_kind, pinned, kv_bytes, created_at, updated_at
+        ) VALUES (?, ?, 'html', 1, 'user', 0, 0, ?, ?)`,
+      ).run(artifactId, title, now, now);
+    } else {
+      db.prepare(
+        "UPDATE artifact SET current_version = ?, updated_at = ? WHERE id = ?",
+      ).run(version, now, artifactId);
+    }
+    db.prepare(
+      `INSERT INTO artifact_version (
+        artifact_id, version, filename, content_type, size, sha256, summary,
+        created_by_kind, created_at, files, capabilities
+      ) VALUES (?, ?, ?, ?, ?, ?, '', 'user', ?, ?, ?)`,
+    ).run(
+      artifactId,
+      version,
+      filename,
+      contentTypeForPath(filename),
+      entryBytes.length,
+      sha256Hex(entryBytes),
+      now,
+      JSON.stringify(manifest),
+      JSON.stringify(capabilities),
+    );
+    db.exec("COMMIT;");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // Ignore rollback errors if transaction was not active.
+    }
+    throw error;
+  } finally {
+    db.close();
+  }
+  return { id: artifactId, version };
+}
 
 test("renders TSX and resources offline in the opaque viewer and hands off state", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "yuki-viewer-"));
@@ -43,15 +205,17 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
   await client.greeted;
 
   const reactSource = `import {count} from './count';export default function App(){return <button className="p-4" onClick={()=>window.yuki.sendPrompt("review")}>{count}</button>}`;
-  const {
-    artifact: { id },
-  } = await client.call("artifacts", "create", {
-    kind: "html",
+  const reactWrapperHtml = wrapReactComponentHtml("Panel.tsx");
+  const { id } = seedArtifactVersion(root, {
+    version: 1,
     title: "React",
-    filename: "Panel.tsx",
+    filename: "index.html",
+    entryContent: reactWrapperHtml,
     capabilities: ["db", "assets"],
-    files: [{ path: "count.ts", content: "export const count: number = 42;" }],
-    content: reactSource,
+    files: [
+      { path: "Panel.tsx", content: reactSource },
+      { path: "count.ts", content: "export const count: number = 42;" },
+    ],
   });
   const errors = [];
   const drafts = [];
@@ -196,11 +360,17 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
   await first.page.waitForFunction(() => window.saved);
   assert.deepEqual(drafts, ["review"]);
   await first.page.close();
-  await client.call("artifacts", "create", {
+  seedArtifactVersion(root, {
     artifactId: id,
-    expectedVersion: 1,
-    content: reactSource,
-    files: [{ path: "count.ts", content: "export const count: number = 43;" }],
+    version: 2,
+    title: "React",
+    filename: "index.html",
+    entryContent: reactWrapperHtml,
+    capabilities: ["db", "assets"],
+    files: [
+      { path: "Panel.tsx", content: reactSource },
+      { path: "count.ts", content: "export const count: number = 43;" },
+    ],
   });
   const second = await render(2);
   assert.equal(await second.frame.textContent("button"), "43");
@@ -245,10 +415,11 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
   assert.deepEqual(errors, []);
   await libs.page.close();
 
-  const { artifact: scripts } = await client.call("artifacts", "create", {
+  const scripts = seedArtifactVersion(root, {
+    version: 1,
     title: "Package scripts",
-    kind: "html",
-    content:
+    filename: "index.html",
+    entryContent:
       '<script src="classic.js"></script><script type="module" src="src/main.js"></script>',
     files: [
       { path: "classic.js", content: "var initial = 7;" },
