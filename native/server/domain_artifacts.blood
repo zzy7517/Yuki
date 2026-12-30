@@ -813,6 +813,24 @@ priv fn art_dom_bind_opt_text(stmt: SqliteStmt, idx: i32, val: Option<str>) need
     }
 }
 
+priv fn art_dom_ensure_real_dir(path: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) if st.kind is .Dir => .Ok(()),
+        .Ok(_) => .Err(("invalid artifact directory", "bad_path")),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            match try std.sys.Fs.create_dir_mode(path, HOST_DIR_MODE) {
+                .Ok(_) => .Ok(()),
+                .Err(std.sys.IoError { kind: .Exists, .. }) => match try std.sys.Fs.lstat(path) {
+                    .Ok(st2) if st2.kind is .Dir => .Ok(()),
+                    _ => .Err(("invalid artifact directory", "bad_path")),
+                },
+                .Err(err) => .Err(("mkdir failed: ${err.kind.message()}", "io_error")),
+            }
+        },
+        .Err(err) => .Err(("lstat failed: ${err.kind.message()}", "io_error")),
+    }
+}
+
 priv fn art_dom_write(
     db: SqliteDb,
     data_dir: str,
@@ -821,14 +839,19 @@ priv fn art_dom_write(
 ) -> Result<(ArtDomRow, Vec<ArtDomVersionRow>, ArtDomVersionRow, bool), HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
     let existing_opt: Option<ArtDomRow> = match spec.artifact_id {
         .Some(aid) => {
-            if !art_dom_is_safe_id(aid) {
+            let trimmed_aid = aid.trim().clone()
+            if !art_dom_is_safe_id(trimmed_aid) {
                 return .Err(.Err {
                     message: "artifactId must match [A-Za-z0-9_-]{1,64}",
                     problem_code: .Some("bad_args"),
                 })
             }
-            match try art_dom_db_get(db, aid, false) {
-                .Ok(r) => r,
+            match try art_dom_db_get(db, trimmed_aid, false) {
+                .Ok(.Some(r)) => .Some(r),
+                .Ok(.None) => return .Err(.Err {
+                    message: "no such artifact: $trimmed_aid",
+                    problem_code: .Some("not_found"),
+                }),
                 .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
             }
         },
@@ -844,6 +867,12 @@ priv fn art_dom_write(
     }
 
     if existing_opt is .Some(a) {
+        if spec.kind is .Some(k) && k != a.kind {
+            return .Err(.Err {
+                message: "cannot change artifact kind from ${a.kind} to $k; create a new artifact instead",
+                problem_code: .Some("kind_immutable"),
+            })
+        }
         if spec.expected_version is .Some(ev) && ev != a.current_version {
             return .Err(.Err {
                 message: "version_conflict: expected $ev, current ${a.current_version}",
@@ -941,10 +970,14 @@ priv fn art_dom_write(
         .FileAsFolder => return .Err(.Err { message: "a file cannot be a folder", problem_code: .Some("bad_path") }),
     }
 
-    // Unchanged short-circuit when updating existing artifact with identical entry & manifest.
+    // Unchanged short-circuit when updating existing artifact with identical entry, metadata, & manifest.
     if existing_opt is .Some(a) && spec.copy_companions_from.is_none() {
         if prev_ver_opt is .Some(pv) {
-            if pv.filename == filename && pv.sha256 == sha256 && pv.content_type == content_type {
+            if pv.filename == filename
+                && pv.sha256 == sha256
+                && pv.content_type == content_type
+                && a.title == title
+            {
                 let aid_copy = a.id.clone()
                 let ver_num = pv.version
                 let row_fresh = match try art_dom_db_get(db, aid_copy, false) {
@@ -966,8 +999,8 @@ priv fn art_dom_write(
         }
     }
 
-    let artifact_id = match spec.artifact_id {
-        .Some(id) => id.clone(),
+    let artifact_id = match existing_opt {
+        .Some(a) => a.id.clone(),
         .None => {
             let tok = match try host_relay_random_token(6u64) {
                 .Ok(t) => t,
@@ -981,22 +1014,42 @@ priv fn art_dom_write(
         .None => 1i64,
     }
 
-    // Write immutable `artifacts/<id>/v<next>/` on disk first; roll back dir if DB fails!
-    let ver_rel_dir = "artifacts/$artifact_id/v$next_version"
-    let ver_abs_dir = std.path.join(data_dir, ver_rel_dir)
-    if (try std.sys.Fs.lstat(ver_abs_dir)) is .Ok(_) {
-        return .Err(.Err {
-            message: "version_conflict: version directory already exists",
-            problem_code: .Some("version_conflict"),
-        })
+    // PM 153: Assemble into an EXCLUSIVE staging directory under `<dataDir>/artifacts/.staging/`
+    // (created strictly via `create_dir_mode`, NEVER writing directly into `v<next>`), then
+    // atomically rename `stage_abs -> ver_abs_dir` inside the SQLite write lock. On ANY error,
+    // remove ONLY `stage_abs` — NEVER wipe a committed `v<N>` directory!
+    let arts_root = std.path.join(data_dir, "artifacts")
+    if art_dom_ensure_real_dir(arts_root) is .Err((msg, code)) {
+        return .Err(.Err { message: msg, problem_code: .Some(code) })
     }
-
-    if art_dom_write_new_file(data_dir, "$ver_rel_dir/$filename", spec.bytes.view_of()) is .Err((msg, code)) {
-        art_dom_rm_tree_quiet(ver_abs_dir)
+    let staging_parent = std.path.join(arts_root, ".staging")
+    if art_dom_ensure_real_dir(staging_parent) is .Err((msg, code)) {
+        return .Err(.Err { message: msg, problem_code: .Some(code) })
+    }
+    let art_root = std.path.join(arts_root, artifact_id)
+    if art_dom_ensure_real_dir(art_root) is .Err((msg, code)) {
         return .Err(.Err { message: msg, problem_code: .Some(code) })
     }
 
-    // Copy companion files immutably into `v<next>/` so old version directory is never modified (PM 153).
+    let stage_salt = match try host_relay_random_token(8u64) {
+        .Ok(t) => t,
+        .Err(_) => "$now_ms",
+    }
+    let stage_abs = std.path.join(staging_parent, "$artifact_id-v$next_version-$now_ms-$stage_salt.part")
+    if (try std.sys.Fs.create_dir_mode(stage_abs, HOST_DIR_MODE)) is .Err(err) {
+        return .Err(.Err {
+            message: "exclusive artifact staging failed: ${err.kind.message()}",
+            problem_code: .Some("io_error"),
+        })
+    }
+
+    // From this point on, `stage_abs` is exclusively ours; clean ONLY `stage_abs` on any error.
+    if art_dom_write_new_file(stage_abs, filename, spec.bytes.view_of()) is .Err((msg, code)) {
+        art_dom_rm_tree_quiet(stage_abs)
+        return .Err(.Err { message: msg, problem_code: .Some(code) })
+    }
+
+    // Copy companion files immutably into `stage_abs` so historical versions are never mutated (PM 153).
     if companion_src_ver is .Some(sv) {
         for i in 0..companions.len() {
             let c = companions[i]
@@ -1004,22 +1057,23 @@ priv fn art_dom_write(
             let cbytes = match art_dom_read_safe_file(data_dir, src_rel, ART_DOM_MAX_BINARY_BYTES) {
                 .Ok(b) => move b,
                 .Err((msg, code)) => {
-                    art_dom_rm_tree_quiet(ver_abs_dir)
+                    art_dom_rm_tree_quiet(stage_abs)
                     return .Err(.Err { message: msg, problem_code: .Some(code) })
                 },
             }
-            if art_dom_write_new_file(data_dir, "$ver_rel_dir/${c.path}", cbytes.view_of()) is .Err((msg, code)) {
-                art_dom_rm_tree_quiet(ver_abs_dir)
+            if art_dom_write_new_file(stage_abs, c.path, cbytes.view_of()) is .Err((msg, code)) {
+                art_dom_rm_tree_quiet(stage_abs)
                 return .Err(.Err { message: msg, problem_code: .Some(code) })
             }
         }
     }
 
-    // Commit SQLite rows atomically inside a transaction.
+    let ver_abs_dir = std.path.join(art_root, "v$next_version")
+
+    // Commit SQLite rows and atomically publish `stage_abs -> ver_abs_dir` inside the write lock.
     let db_res: Result<(), ServerError> = try {
         db.with_transaction() {
             if existing_opt is .Some(a) {
-                // Re-verify expected_version inside transaction to close race windows.
                 let cur_stmt = db.prepare("SELECT current_version FROM artifact WHERE id = ?1 AND deleted_at IS NULL;")?
                 defer cur_stmt.finalize_quiet()
                 cur_stmt.bind_text(1, artifact_id)?
@@ -1081,6 +1135,15 @@ priv fn art_dom_write(
             vins.bind_text(11, files_json)?
             vins.bind_text(12, capabilities_json)?
             let _ = vins.step()?
+
+            // Refuse to overwrite or collide with any already-present `v<next>` directory.
+            match try std.sys.Fs.lstat(ver_abs_dir) {
+                .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+                _ => fail ServerError.InvalidArg { detail: "version_conflict: version directory already exists" },
+            }
+            if (try std.sys.Fs.rename(stage_abs, ver_abs_dir)) is .Err(err) {
+                fail ServerError.InvalidArg { detail: "version_conflict: publish rename failed (${err.kind.message()})" }
+            }
         }?
         .Ok(())
     } catch {
@@ -1088,9 +1151,16 @@ priv fn art_dom_write(
     }
 
     if db_res is .Err(err) {
-        art_dom_rm_tree_quiet(ver_abs_dir)
+        // NEVER touch `ver_abs_dir`! Clean ONLY our exclusive `stage_abs`.
+        art_dom_rm_tree_quiet(stage_abs)
         let msg = err.format()
-        let code = if msg.starts_with("version_conflict") { "version_conflict" } else { "db_error" }
+        let code = if art_dom_str_contains_ci(msg, "version_conflict") {
+            "version_conflict"
+        } else if art_dom_str_contains_ci(msg, "not_found") {
+            "not_found"
+        } else {
+            "db_error"
+        }
         return .Err(.Err { message: msg, problem_code: .Some(code) })
     }
 
@@ -1692,10 +1762,57 @@ priv fn art_dom_resolve_workspace_root(
     conversation_id: Option<str>,
     directory_id: Option<str>,
 ) -> Option<str> needs { SqliteFfi } fails { ServerError } {
-    if task_id is .Some(tid) {
-        // 1. Prefer bound task_workspace worktree path (matching directory_id if provided).
-        {
-            let stmt = if directory_id.is_some() {
+    // Redirect task execution / task-workspace chats (`conversation.task_id` or `workspace_task_id`)
+    // to the linked task's `task_workspace` worktree (aligned with `apps/host/src/artifacts/wire.ts:1035-1044`).
+    let eff_task_id: Option<str> = match task_id {
+        .Some(t) => .Some(t.clone()),
+        .None => .None,
+    }
+    let eff_dir_id: Option<str> = match directory_id {
+        .Some(d) => .Some(d.clone()),
+        .None => .None,
+    }
+    if eff_task_id.is_none() {
+        if conversation_id is .Some(cid) {
+            let s = db.prepare(
+                "SELECT task_id, workspace_task_id, workspace_directory_id
+                 FROM conversation WHERE id = ?1 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, cid)?
+            if s.step()? is .Row {
+                let c_tid = s.column_text_opt(0)?
+                let c_wtid = s.column_text_opt(1)?
+                let c_wdir = s.column_text_opt(2)?
+                let linked: Option<str> = match c_tid {
+                    .Some(t) if !t.is_empty() => .Some(t),
+                    _ => match c_wtid {
+                        .Some(wt) if !wt.is_empty() => .Some(wt),
+                        _ => .None,
+                    },
+                }
+                if linked is .Some(ltid) {
+                    eff_task_id = .Some(ltid)
+                    if eff_dir_id.is_none() {
+                        if c_wdir is .Some(wd) && !wd.is_empty() {
+                            eff_dir_id = .Some(wd)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if eff_task_id is .Some(tid) {
+        // 1. Check `task_workspace` (strictly matching `eff_dir_id` when supplied).
+        let has_tw = {
+            let cnt = db.prepare("SELECT 1 FROM task_workspace WHERE task_id = ?1 LIMIT 1;")?
+            defer cnt.finalize_quiet()
+            cnt.bind_text(1, tid)?
+            cnt.step()? is .Row
+        }
+        if has_tw {
+            let stmt = if eff_dir_id.is_some() {
                 db.prepare(
                     "SELECT COALESCE(tw.path, d.path) FROM task_workspace tw
                      LEFT JOIN directory d ON d.id = tw.directory_id
@@ -1712,24 +1829,37 @@ priv fn art_dom_resolve_workspace_root(
             }
             defer stmt.finalize_quiet()
             stmt.bind_text(1, tid)?
-            if directory_id is .Some(did) { stmt.bind_text(2, did)? }
+            if eff_dir_id is .Some(did) { stmt.bind_text(2, did)? }
             if stmt.step()? is .Row {
                 if stmt.column_text_opt(0)? is .Some(p) && !p.is_empty() {
                     return .Some(p)
                 }
             }
+            // Task has explicit `task_workspace` rows and explicit `directoryId` was NOT among them -> fail closed!
+            return .None
         }
-        // 2. Fallback to task's project primary directory.
+        // 2. Fallback to task's `project_directory` ONLY honoring explicit `eff_dir_id` when given.
         {
-            let stmt = db.prepare(
-                "SELECT d.path FROM task t
-                 JOIN project_directory pd ON pd.project_id = t.project_id
-                 JOIN directory d ON d.id = pd.directory_id
-                 WHERE t.id = ?1
-                 ORDER BY pd.position ASC LIMIT 1;",
-            )?
+            let stmt = if eff_dir_id.is_some() {
+                db.prepare(
+                    "SELECT d.path FROM task t
+                     JOIN project_directory pd ON pd.project_id = t.project_id
+                     JOIN directory d ON d.id = pd.directory_id
+                     WHERE t.id = ?1 AND pd.directory_id = ?2
+                     LIMIT 1;",
+                )?
+            } else {
+                db.prepare(
+                    "SELECT d.path FROM task t
+                     JOIN project_directory pd ON pd.project_id = t.project_id
+                     JOIN directory d ON d.id = pd.directory_id
+                     WHERE t.id = ?1
+                     ORDER BY pd.position ASC LIMIT 1;",
+                )?
+            }
             defer stmt.finalize_quiet()
             stmt.bind_text(1, tid)?
+            if eff_dir_id is .Some(did) { stmt.bind_text(2, did)? }
             if stmt.step()? is .Row {
                 if stmt.column_text_opt(0)? is .Some(p) && !p.is_empty() {
                     return .Some(p)
@@ -1740,9 +1870,14 @@ priv fn art_dom_resolve_workspace_root(
     }
 
     if conversation_id is .Some(cid) {
-        // 1. Check conversation_directory (matching directory_id if given).
-        {
-            let stmt = if directory_id.is_some() {
+        let has_cd = {
+            let cnt = db.prepare("SELECT 1 FROM conversation_directory WHERE conversation_id = ?1 LIMIT 1;")?
+            defer cnt.finalize_quiet()
+            cnt.bind_text(1, cid)?
+            cnt.step()? is .Row
+        }
+        if has_cd {
+            let stmt = if eff_dir_id.is_some() {
                 db.prepare(
                     "SELECT d.path FROM conversation_directory cd
                      JOIN directory d ON d.id = cd.directory_id
@@ -1759,24 +1894,36 @@ priv fn art_dom_resolve_workspace_root(
             }
             defer stmt.finalize_quiet()
             stmt.bind_text(1, cid)?
-            if directory_id is .Some(did) { stmt.bind_text(2, did)? }
+            if eff_dir_id is .Some(did) { stmt.bind_text(2, did)? }
             if stmt.step()? is .Row {
                 if stmt.column_text_opt(0)? is .Some(p) && !p.is_empty() {
                     return .Some(p)
                 }
             }
+            return .None
         }
-        // 2. Fallback to conversation's project primary directory.
+        // Fallback to conversation's `project_directory`, strictly honoring explicit `eff_dir_id`!
         {
-            let stmt = db.prepare(
-                "SELECT d.path FROM conversation c
-                 JOIN project_directory pd ON pd.project_id = c.project_id
-                 JOIN directory d ON d.id = pd.directory_id
-                 WHERE c.id = ?1
-                 ORDER BY pd.position ASC LIMIT 1;",
-            )?
+            let stmt = if eff_dir_id.is_some() {
+                db.prepare(
+                    "SELECT d.path FROM conversation c
+                     JOIN project_directory pd ON pd.project_id = c.project_id
+                     JOIN directory d ON d.id = pd.directory_id
+                     WHERE c.id = ?1 AND pd.directory_id = ?2
+                     LIMIT 1;",
+                )?
+            } else {
+                db.prepare(
+                    "SELECT d.path FROM conversation c
+                     JOIN project_directory pd ON pd.project_id = c.project_id
+                     JOIN directory d ON d.id = pd.directory_id
+                     WHERE c.id = ?1
+                     ORDER BY pd.position ASC LIMIT 1;",
+                )?
+            }
             defer stmt.finalize_quiet()
             stmt.bind_text(1, cid)?
+            if eff_dir_id is .Some(did) { stmt.bind_text(2, did)? }
             if stmt.step()? is .Row {
                 if stmt.column_text_opt(0)? is .Some(p) && !p.is_empty() {
                     return .Some(p)
@@ -2694,20 +2841,34 @@ priv fn art_dom_handle_export_to_workspace(
         .Ok(p) => p,
         .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    match try std.sys.Fs.lstat(dest_full) {
-        .Ok(st) => {
-            if st.kind is .Symlink || st.kind is .Dir {
+    if !overwrite {
+        // Atomic O_CREAT|O_EXCL publish via `host_publish_new`: zero TOCTOU overwrite window!
+        match try std.sys.Fs.lstat(dest_full) {
+            .Ok(st) if st.kind is .Symlink || st.kind is .Dir => {
                 return .Err { message: "refusing symlink or directory destination", problem_code: .Some("bad_path") }
-            }
-            if !overwrite {
+            },
+            .Ok(_) => {
                 return .Err { message: "destination file already exists: $rel_path", problem_code: .Some("already_exists") }
-            }
-        },
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
-        .Err(err) => return .Err { message: err.kind.message(), problem_code: .Some("io_error") },
-    }
-    if (try std.sys.Fs.write_atomic(dest_full, bytes.view_of())) is .Err(err) {
-        return .Err { message: err.kind.message(), problem_code: .Some("io_error") }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+            .Err(err) => return .Err { message: err.kind.message(), problem_code: .Some("io_error") },
+        }
+        if (try host_publish_new(dest_full, bytes.view_of())) is .Err(err) {
+            let msg = err.format()
+            let code = if art_dom_str_contains_ci(msg, "exist") { "already_exists" } else { "io_error" }
+            return .Err { message: msg, problem_code: .Some(code) }
+        }
+    } else {
+        match try std.sys.Fs.lstat(dest_full) {
+            .Ok(st) if st.kind is .Symlink || st.kind is .Dir => {
+                return .Err { message: "refusing symlink or directory destination", problem_code: .Some("bad_path") }
+            },
+            .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+            .Err(err) => return .Err { message: err.kind.message(), problem_code: .Some("io_error") },
+        }
+        if (try std.sys.Fs.write_atomic(dest_full, bytes.view_of())) is .Err(err) {
+            return .Err { message: err.kind.message(), problem_code: .Some("io_error") }
+        }
     }
 
     let w = std.json.Writer.with_capacity(128)
@@ -3084,5 +3245,84 @@ test "domain_artifacts: all 14 ops, state targets, PM 153 immutability, NFD & pa
         )
         let .Some(.Ok { result_json: rst_json, .. }) = rst else { assert false; return }
         assert (std.json.Value.parse(rst_json)?.get("artifact")?.get("id")?.as_str() ?? "") == aid
+
+        // --- Regression tests for Verifier #684 Findings 1, 2, 3 ---
+
+        // Finding 2a: nonexistent artifactId MUST return not_found (never create ghost or bypass expectedVersion)
+        let ghost = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":\"ghost-id\",\"expectedVersion\":5,\"content\":\"hi\"}",
+            caller, 1031i64,
+        )
+        assert ghost is .Some(.Err { problem_code: .Some("not_found"), .. })
+        assert (art_dom_db_get(db, "ghost-id", true)?).is_none()
+
+        // Finding 2b: kind change on existing artifact MUST fail with kind_immutable
+        let bad_kind = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"kind\":\"html\",\"content\":\"<h1>x</h1>\"}",
+            caller, 1032i64,
+        )
+        assert bad_kind is .Some(.Err { problem_code: .Some("kind_immutable"), .. })
+
+        // Finding 2c: title-only update with unchanged content MUST persist new title (NOT silently dropped!)
+        let title_only = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":3,\"title\":\"Title Changed Only\",\"content\":\"line1\\nline2\\nline3\"}",
+            caller, 1033i64,
+        )
+        let .Some(.Ok { result_json: to_json, .. }) = title_only else { assert false; return }
+        let to_doc = std.json.Value.parse(to_json)?
+        assert (to_doc.get("artifact")?.get("title")?.as_str() ?? "") == "Title Changed Only"
+        assert (to_doc.get("version")?.get("version")?.as_i64() ?? 0) == 4
+
+        // Finding 2d: soft-deleted artifactId MUST return not_found (NOT version_conflict)
+        let _ = domain_artifacts_dispatch(db, mut rt, "artifacts", "delete", "{\"artifactId\":${std.json.encode<str>(aid)}}", caller, 1034i64)
+        let del_upd = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"content\":\"after delete\"}",
+            caller, 1035i64,
+        )
+        assert del_upd is .Some(.Err { problem_code: .Some("not_found"), .. })
+        let _ = domain_artifacts_dispatch(db, mut rt, "artifacts", "restore", "{\"artifactId\":${std.json.encode<str>(aid)}}", caller, 1036i64)
+
+        // Finding 1 (PM 153): Pre-existing committed v5 dir on disk MUST NOT be wiped on version_conflict!
+        let v5_dir = std.path.join(std.path.join(std.path.join(tmp.path(), "artifacts"), aid), "v5")
+        std.sys.Fs.create_dir_mode(v5_dir, HOST_DIR_MODE)?
+        let v5_keep = std.path.join(v5_dir, "winner.md")
+        let wb = std.bytes.Bytes.new()
+        wb.push_str("COMMITTED_WINNER_BYTES")
+        host_publish_new(v5_keep, wb.view_of())?
+        let loser = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":4,\"content\":\"loser_write\"}",
+            caller, 1037i64,
+        )
+        assert loser is .Some(.Err { problem_code: .Some("version_conflict"), .. })
+        assert std.sys.Fs.read_text(v5_keep)? == "COMMITTED_WINNER_BYTES"
+
+        // Finding 3a: explicit unattached directoryId MUST return not_found (never fall back to primary dir)
+        let exp_unattached = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "exportToWorkspace",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"target\":{\"conversationId\":\"conv-1\",\"directoryId\":\"dir-unattached\"},\"path\":\"bad.md\"}",
+            caller, 1038i64,
+        )
+        assert exp_unattached is .Some(.Err { problem_code: .Some("not_found"), .. })
+        assert (try std.sys.Fs.lstat(std.path.join(ws_dir, "bad.md"))).is_err()
+
+        // Finding 3b: task execution chat (`conversation.task_id`) MUST redirect to task_workspace worktree!
+        let wt_dir = std.path.join(tmp.path(), "worktree-t1")
+        std.sys.Fs.make_dir_all(wt_dir)?
+        let _ = host_db_create_task(db, "task-exp-1", "ExpTask", "desc", .Some("proj-1"), .None, 100i64)?
+        db.exec("INSERT INTO task_workspace (task_id, directory_id, position, path, branch) VALUES ('task-exp-1', 'dir-1', 0, '${wt_dir}', 'feat/exp');")?
+        db.exec("INSERT INTO conversation (id, project_id, kind, name, task_id, created_at, updated_at) VALUES ('conv-task-1', 'proj-1', 'group', 'TaskChat', 'task-exp-1', 100, 100);")?
+        let exp_wt = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "exportToWorkspace",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"target\":{\"conversationId\":\"conv-task-1\"},\"path\":\"wt-only.md\"}",
+            caller, 1039i64,
+        )
+        assert exp_wt is .Some(.Ok { .. })
+        assert std.sys.Fs.read_text(std.path.join(wt_dir, "wt-only.md"))? == "line1\nline2\nline3"
+        assert (try std.sys.Fs.lstat(std.path.join(ws_dir, "wt-only.md"))).is_err()
     }
 }

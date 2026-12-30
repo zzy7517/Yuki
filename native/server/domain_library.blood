@@ -1138,16 +1138,31 @@ priv fn lib_dom_skill_tree_hash(folder: str) -> Option<str> needs { std.sys.Fs }
     .Some(host_sha256_hex(buf.view_of()))
 }
 
-/// Copies a skill directory into an exclusive staging directory WITHOUT following symlinks (PM 086 / PM 165).
+/// Creates an exclusive staging directory strictly via `create_dir_mode` (PM 165).
+/// NEVER calls `make_dir_all` on `staging` and NEVER deletes a pre-existing directory/symlink on error!
+priv fn lib_dom_create_exclusive_staging(
+    root: str,
+    staging: str,
+) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(root)) is .Err(err) {
+        return .Err((err.kind.message(), "io_error"))
+    }
+    match try std.sys.Fs.lstat(root) {
+        .Ok(st) if st.kind is .Dir => (),
+        _ => return .Err(("skills root is not a regular directory", "bad_path")),
+    }
+    match try std.sys.Fs.create_dir_mode(staging, HOST_DIR_MODE) {
+        .Ok(_) => .Ok(()),
+        .Err(std.sys.IoError { kind: .Exists, .. }) => .Err(("staging directory already exists", "staging_exists")),
+        .Err(err) => .Err((err.kind.message(), "io_error")),
+    }
+}
+
+/// Copies a skill directory into an ALREADY EXCLUSIVELY CREATED `dst_dir` WITHOUT following symlinks (PM 086 / PM 165).
 priv fn lib_dom_skill_copy_no_symlinks(
     src_dir: str,
     dst_dir: str,
 ) needs { std.sys.Fs } fails { ServerError } {
-    try {
-        std.sys.Fs.make_dir_all(dst_dir)?
-    } catch {
-        err => fail ServerError.Io { context: "skill.stage_mkdir", detail: err.kind.message() },
-    }
     let entries = try {
         std.sys.Fs.list(src_dir)?
     } catch {
@@ -1164,6 +1179,11 @@ priv fn lib_dom_skill_copy_no_symlinks(
         }
         if st.kind is .Symlink { continue }
         if st.kind is .Dir {
+            try {
+                std.sys.Fs.create_dir_mode(to, HOST_DIR_MODE)?
+            } catch {
+                err => fail ServerError.Io { context: "skill.stage_mkdir", detail: err.kind.message() },
+            }
             lib_dom_skill_copy_no_symlinks(from, to)?
         } else if st.kind is .File {
             let data = try {
@@ -1405,17 +1425,18 @@ priv fn lib_dom_skill_import_dir(
     }
     let fm_ok = fm.status != 2
 
-    // PM 165: stage into an exclusive sibling directory `.incoming-<id>-<rand>`, never reuse a shared path!
+    // PM 165: stage into an EXCLUSIVE sibling directory via `create_dir_mode` (never `make_dir_all`),
+    // cleaning up `staging` ONLY after exclusive creation succeeded!
     let root = lib_dom_skills_root(data_dir)
-    if (try std.sys.Fs.make_dir_all(root)) is .Err(err) {
-        return .Err(.Err { message: err.kind.message(), problem_code: .Some("io_error") })
-    }
     let salt = match try host_relay_random_token(6u64) {
         .Ok(t) => t,
         .Err(_) => "$now_ms",
     }
     let id = "skill-$now_ms-$salt"
     let staging = std.path.join(root, ".incoming-$now_ms-$salt")
+    if lib_dom_create_exclusive_staging(root, staging) is .Err((msg, code)) {
+        return .Err(.Err { message: msg, problem_code: .Some(code) })
+    }
     if (try lib_dom_skill_copy_no_symlinks(src_dir, staging)) is .Err(err) {
         lib_dom_rm_tree_quiet(staging)
         return .Err(.Err { message: err.format(), problem_code: .Some("io_error") })
@@ -1557,17 +1578,14 @@ priv fn lib_dom_skill_handle_create(
     let text = "---\nname: $norm\ndescription: ${std.json.encode<str>(desc)}\n---\n\n# $norm\n\nWrite here what the skill does, step by step.\n"
 
     let root = lib_dom_skills_root(data_dir)
-    if (try std.sys.Fs.make_dir_all(root)) is .Err(err) {
-        return .Err { message: err.kind.message(), problem_code: .Some("io_error") }
-    }
     let salt = match try host_relay_random_token(6u64) {
         .Ok(t) => t,
         .Err(_) => "$now_ms",
     }
     let id = "skill-$now_ms-$salt"
     let staging = std.path.join(root, ".incoming-$now_ms-$salt")
-    if (try std.sys.Fs.make_dir_all(staging)) is .Err(err) {
-        return .Err { message: err.kind.message(), problem_code: .Some("io_error") }
+    if lib_dom_create_exclusive_staging(root, staging) is .Err((msg, code)) {
+        return .Err { message: msg, problem_code: .Some(code) }
     }
     let md_bytes = std.bytes.Bytes.with_capacity(text.len())
     md_bytes.push_str(text)
@@ -2597,6 +2615,18 @@ test "domain_library: all 11 skills.* ops, PM 086 symlink containment, PM 165 st
         let imp_files = domain_library_dispatch(db, mut rt, "skills", "files", "{\"id\":${std.json.encode<str>(imp_id)}}", caller, 1015i64)
         let .Some(.Ok { result_json: imp_fl_json, .. }) = imp_files else { assert false; return }
         assert !lib_test_contains(imp_fl_json, "sneaky.txt")
+
+        // PM 165 regression: exclusive staging MUST refuse a pre-existing directory/symlink without deleting it!
+        let skills_root = lib_dom_skills_root(tmp.path())
+        let existing_stage = std.path.join(skills_root, ".incoming-collision")
+        std.sys.Fs.create_dir_mode(existing_stage, HOST_DIR_MODE)?
+        let keep_file = std.path.join(existing_stage, "precious.txt")
+        let kb = std.bytes.Bytes.new()
+        kb.push_str("USER_DATA_PRESERVED")
+        std.sys.Fs.write_atomic(keep_file, kb.view_of())?
+        let col_res = lib_dom_create_exclusive_staging(skills_root, existing_stage)
+        assert col_res is .Err((_, "staging_exists"))
+        assert std.sys.Fs.read_text(keep_file)? == "USER_DATA_PRESERVED"
 
         // 6. skills.remove
         let rm = domain_library_dispatch(db, mut rt, "skills", "remove", "{\"id\":${std.json.encode<str>(sk_id)}}", caller, 1016i64)
