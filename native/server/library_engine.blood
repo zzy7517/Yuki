@@ -91,7 +91,14 @@ pub fn lib_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
             placement_key TEXT NOT NULL,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (machine_id, skill_id, placement_key)
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS mcp_tool_idempotency (
+            key TEXT PRIMARY KEY,
+            response TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_mcp_tool_idempotency_created_at
+            ON mcp_tool_idempotency (created_at);",
     )?
 }
 
@@ -414,7 +421,7 @@ priv fn lib_mcp_clone_str_vec(xs: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn lib_mcp_clone_def(d: LibMcpDef) -> LibMcpDef {
+pub fn lib_mcp_clone_def(d: LibMcpDef) -> LibMcpDef {
     LibMcpDef {
         transport: d.transport,
         command: match d.command {
@@ -1827,11 +1834,44 @@ priv fn lib_mcp_format_toml_entry(name: str, def: LibMcpDef) -> str {
     out.into_str_lossy()
 }
 
-priv fn lib_mcp_mutate_json_file(
+/// Rejects mutating a native config file when the file itself or its immediate parent is a symlink
+/// (prevents symlink escape races overwriting arbitrary files outside the config root).
+pub fn lib_mcp_reject_symlink_path(file_path: str) needs { std.sys.Fs } fails { ServerError } {
+    if (try std.path.parent(file_path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            match try std.sys.Fs.lstat(parent) {
+                .Ok(pst) => {
+                    if pst.kind is .Symlink {
+                        fail ServerError.InvalidArg { detail: "symlink_blocked: parent directory is a symlink ($parent)" }
+                    }
+                    if !(pst.kind is .Dir) {
+                        fail ServerError.InvalidArg { detail: "not_a_dir: parent path is not a directory ($parent)" }
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+    }
+    match try std.sys.Fs.lstat(file_path) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail ServerError.InvalidArg { detail: "symlink_blocked: refusing to write through symlink ($file_path)" }
+            }
+            if !(st.kind is .File) {
+                fail ServerError.InvalidArg { detail: "not_a_file: refusing to overwrite non-file ($file_path)" }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Err(err) => fail io_err("lib_mcp.lstat_target", err),
+    }
+}
+
+pub fn lib_mcp_mutate_json_file(
     file_path: str,
     server_name: str,
     new_def: Option<LibMcpDef>,
 ) needs { std.sys.Fs } fails { ServerError } {
+    lib_mcp_reject_symlink_path(file_path)?
     let existing_raw = try {
         std.sys.Fs.read_text(file_path)?
     } catch {
@@ -1851,12 +1891,18 @@ priv fn lib_mcp_mutate_json_file(
     let found_server = false
 
     let parse_ok: bool = try {
-        let _ = std.json.Value.parse(base_text)?
+        let parsed = std.json.Value.parse(base_text)?
+        if !parsed.is_object() {
+            fail ServerError.InvalidArg { detail: "unreadable_config: refusing to overwrite non-object $file_path" }
+        }
         loop {
             match root.next_field()? {
                 .Some(f) => {
                     let k = f.key_str()?
                     if k == "mcpServers" {
+                        if f.value.kind()? != .Object {
+                            fail ServerError.InvalidArg { detail: "unreadable_config: mcpServers is not an object in $file_path" }
+                        }
                         had_mcp_key = true
                         let tbl = f.value
                         loop {
@@ -1941,8 +1987,9 @@ priv fn lib_mcp_mutate_json_file(
         },
         .Err(_) => (),
     }
+    lib_mcp_reject_symlink_path(file_path)?
     try {
-        std.sys.Fs.write(file_path, std.bytes.of_str(out.into_str_lossy()))?
+        std.sys.Fs.write_atomic(file_path, out.view_of())?
     } catch {
         err => fail io_err("lib_mcp.write_json", err),
     }
@@ -1966,12 +2013,13 @@ priv fn lib_read_optional_text(path: str, context: str) -> Option<str> needs { s
     .Some(text)
 }
 
-priv fn lib_mcp_mutate_toml_file(
+pub fn lib_mcp_mutate_toml_file(
     runtime: str,
     file_path: str,
     server_name: str,
     new_def: Option<LibMcpDef>,
 ) needs { std.sys.Fs } fails { ServerError } {
+    lib_mcp_reject_symlink_path(file_path)?
     let existing = match lib_read_optional_text(file_path, "lib_mcp.read_toml")? {
         .Some(t) => t,
         .None => "",
@@ -2004,8 +2052,9 @@ priv fn lib_mcp_mutate_toml_file(
         },
         .Err(_) => (),
     }
+    lib_mcp_reject_symlink_path(file_path)?
     try {
-        std.sys.Fs.write(file_path, std.bytes.of_str(out.into_str_lossy()))?
+        std.sys.Fs.write_atomic(file_path, out.view_of())?
     } catch {
         err => fail io_err("lib_mcp.write_toml", err),
     }
@@ -2289,6 +2338,1088 @@ pub fn lib_mcp_effective_tools(
     }
     lib_sort_str_vec(mut tools_out)
     tools_out
+}
+
+// ============================================================================
+// Part 2B: W13-10 Target-Machine MCP Lifecycle — Idempotency, Stdio JSON-RPC
+//          Tool Execution, Session Launch Injection & Authorization Gate
+// ============================================================================
+
+/// Default TTL (24 hours) for SQLite `mcp_tool_idempotency` cache entries.
+pub const LIB_MCP_IDEM_DEFAULT_TTL_MS: i64 = 86_400_000
+priv const LIB_MCP_STDIO_MAX_FRAME_BYTES: u64 = 4_194_304
+priv const LIB_MCP_STDIO_DEFAULT_TIMEOUT_MS: u64 = 5_000
+
+/// Scrubs any non-empty secret values from error/diagnostic text.
+pub fn lib_mcp_scrub_secrets(text: str, secrets: Vec<str>) -> str {
+    let cur = text.clone()
+    for sec in secrets {
+        if sec.is_empty() {
+            continue
+        }
+        let n = cur.len()
+        let m = sec.len()
+        if m > n {
+            continue
+        }
+        let out = std.bytes.Bytes.with_capacity(n)
+        let i: u64 = 0
+        while i < n {
+            let matched = if i + m <= n {
+                for j in 0..m {
+                    if cur.byte(i + j) != sec.byte(j) { break false }
+                } else { true }
+            } else { false }
+            if matched {
+                out.push_str("[REDACTED]")
+                i += m
+            } else {
+                out.push_byte(cur.byte(i))
+                i += 1
+            }
+        }
+        cur = out.into_str_lossy()
+    }
+    cur
+}
+
+priv fn lib_mcp_canonicalize_cursor(cur: std.json.Cursor, mut out: std.bytes.Bytes) -> bool {
+    let kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    match kind {
+        .Object => {
+            let obj = cur
+            let pairs: Vec<(str, str)> = []
+            loop {
+                let nf: Option<std.json.Field> = try {
+                    obj.next_field()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                let .Some(f) = nf else { break }
+                let k = match try f.key_str() {
+                    .Ok(ks) => ks,
+                    .Err(_) => return false,
+                }
+                let vbuf = std.bytes.Bytes.with_capacity(32)
+                if !lib_mcp_canonicalize_cursor(f.value, mut vbuf) {
+                    return false
+                }
+                pairs.push((k, vbuf.into_str_lossy()))
+            }
+            // Insertion sort by key lexicographically (UTF-8 / ASCII order matching JS toSorted for ASCII keys).
+            let n = pairs.len()
+            let i: u64 = 1
+            while i < n {
+                let kp = (pairs[i].0.clone(), pairs[i].1.clone())
+                let j = i
+                while j > 0 && pairs[j - 1].0 > kp.0 {
+                    pairs[j] = (pairs[j - 1].0.clone(), pairs[j - 1].1.clone())
+                    j -= 1
+                }
+                pairs[j] = kp
+                i += 1
+            }
+            out.push_byte('{')
+            for idx in 0..pairs.len() {
+                if idx > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode<str>(pairs[idx].0))
+                out.push_byte(':')
+                out.push_str(pairs[idx].1)
+            }
+            out.push_byte('}')
+            true
+        },
+        .Array => {
+            let arr = cur
+            out.push_byte('[')
+            let first = true
+            loop {
+                let next = try {
+                    arr.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                let .Some(el) = next else { break }
+                if !first { out.push_byte(',') }
+                first = false
+                if !lib_mcp_canonicalize_cursor(el, mut out) {
+                    return false
+                }
+            }
+            out.push_byte(']')
+            true
+        },
+        .Str => {
+            match try cur.as_str() {
+                .Ok(s) => {
+                    out.push_str(std.json.encode<str>(s))
+                    true
+                },
+                .Err(_) => false,
+            }
+        },
+        _ => {
+            match try cur.raw() {
+                .Ok(r) => {
+                    out.push_bytes(r)
+                    true
+                },
+                .Err(_) => false,
+            }
+        },
+    }
+}
+
+/// Canonicalizes a JSON string with recursively sorted object keys (parity with `mcp-bridge.ts`).
+pub fn lib_mcp_canonical_json(raw: str) -> str {
+    let trimmed = lib_trim_str(raw)
+    if trimmed.is_empty() {
+        return "null"
+    }
+    let bytes = lib_str_bytes(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return trimmed,
+    }
+    let .Some(doc) = doc_opt else { return trimmed }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 16)
+    if lib_mcp_canonicalize_cursor(doc, mut out) {
+        out.into_str_lossy()
+    } else {
+        trimmed
+    }
+}
+
+/// Inputs for computing a canonical `mcp_tool_idempotency` SQLite key.
+pub struct LibMcpIdemKeyReq {
+    pub bridge_id: str
+    pub shim_epoch: i64
+    pub rpc_id_kind: str
+    pub rpc_id: str
+    pub tool_name: str
+    pub arguments_json: str
+}
+
+/// Builds the canonical SQLite `mcp_tool_idempotency` key:
+/// `<bridge_id>:<shim_epoch>:<n|s>:<rpc_id>:<sha256_32hex>`
+/// matching `native/core/mcp_bridge.blood` and `apps/host/src/ssh/mcp-bridge.ts`.
+pub fn lib_mcp_idempotency_key(req: LibMcpIdemKeyReq) -> str fails { ServerError } {
+    if req.bridge_id.is_empty() || req.rpc_id.is_empty() || req.tool_name.is_empty() {
+        fail ServerError.InvalidArg { detail: "idempotency key requires non-empty bridge_id, rpc_id, and tool_name" }
+    }
+    let tag = if req.rpc_id_kind == "n" || req.rpc_id_kind == "number" {
+        "n"
+    } else if req.rpc_id_kind == "s" || req.rpc_id_kind == "string" {
+        "s"
+    } else {
+        fail ServerError.InvalidArg { detail: "invalid rpc_id_kind '${req.rpc_id_kind}' (expected 'n' or 's')" }
+    }
+    let canon_args = lib_mcp_canonical_json(if req.arguments_json.is_empty() { "{}" } else { req.arguments_json })
+    let payload = "{\"arguments\":$canon_args,\"name\":${std.json.encode<str>(req.tool_name)}}"
+    let hex = host_sha256_str(payload)
+    let digest = if hex.len() >= 32 { hex[0..32].clone() } else { hex }
+    "${req.bridge_id}:${req.shim_epoch}:$tag:${req.rpc_id}:$digest"
+}
+
+/// Reads a non-expired cached response from SQLite `mcp_tool_idempotency`.
+pub fn lib_mcp_idem_get(
+    db: SqliteDb,
+    key: str,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let eff_ttl = if ttl_ms < 0 { 0i64 } else { ttl_ms }
+    let cutoff = now_ms - eff_ttl
+    let stmt = db.prepare(
+        "SELECT response FROM mcp_tool_idempotency WHERE key = ?1 AND created_at >= ?2 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, key)?
+    stmt.bind_i64(2, cutoff)?
+    match stmt.step()? {
+        .Row => .Some(stmt.column_text(0)?),
+        .Done => .None,
+    }
+}
+
+/// Persists a successful single-line MCP `tools/call` response into SQLite `mcp_tool_idempotency`.
+pub fn lib_mcp_idem_set(
+    db: SqliteDb,
+    key: str,
+    response: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT OR REPLACE INTO mcp_tool_idempotency (key, response, created_at) VALUES (?1, ?2, ?3);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, key)?
+    stmt.bind_text(2, response)?
+    stmt.bind_i64(3, now_ms)?
+    let _ = stmt.step()?
+}
+
+/// Sweeps expired rows from SQLite `mcp_tool_idempotency` and returns the deleted row count.
+pub fn lib_mcp_idem_sweep(
+    db: SqliteDb,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let eff_ttl = if ttl_ms < 0 { 0i64 } else { ttl_ms }
+    let cutoff = now_ms - eff_ttl
+    let stmt = db.prepare("DELETE FROM mcp_tool_idempotency WHERE created_at < ?1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, cutoff)?
+    let _ = stmt.step()?
+    db.query_i64("SELECT changes();")?
+}
+
+/// Discovered MCP remote tool metadata returned by `tools/list`.
+pub struct LibMcpRemoteTool {
+    pub name: str
+    pub description: str
+    pub input_schema_json: str
+}
+
+/// Result of probing a stdio MCP server (`initialize` + `tools/list`).
+pub struct LibMcpProbeOutcome {
+    pub ok: bool
+    pub why: str
+    pub detail: str
+    pub step: str
+    pub server_name: Option<str>
+    pub server_version: Option<str>
+    pub elapsed_ms: i64
+    pub tools: Vec<LibMcpRemoteTool>
+    pub silent_clean_exit: bool
+}
+
+priv fn lib_mcp_build_child_env(extra: Vec<LibMcpKv>) -> Vec<str> needs { std.sys.Env } {
+    let entries = std.sys.Env.vars_bytes()
+    let env: Vec<str> = Vec.with_capacity(entries.len() + extra.len())
+    for i in 0..entries.len() {
+        let kb = std.bytes.Bytes.with_capacity(entries[i].key.len())
+        kb.push_bytes(entries[i].key.view_of())
+        let k = kb.into_str_lossy()
+        let overridden = for kv in extra {
+            if kv.key == k { break true }
+        } else { false }
+        if overridden { continue }
+        let vb = std.bytes.Bytes.with_capacity(entries[i].value.len())
+        vb.push_bytes(entries[i].value.view_of())
+        let v = vb.into_str_lossy()
+        env.push("$k=$v")
+    }
+    for kv in extra {
+        env.push("${kv.key}=${kv.value}")
+    }
+    domain_upgrade_strip_supervisor_env(env)
+}
+
+priv fn lib_mcp_collect_secret_values(env: Vec<LibMcpKv>) -> Vec<str> {
+    let out: Vec<str> = []
+    for kv in env {
+        if !kv.value.is_empty() {
+            out.push(kv.value.clone())
+        }
+    }
+    out
+}
+
+priv fn lib_mcp_parse_content_length(header_text: str) -> Option<u64> {
+    let lines = lib_split_lines(header_text)
+    for line in lines {
+        let colon: Option<u64> = for i in 0..line.len() {
+            if line.byte(i) == ':' { break .Some(i) }
+        } else { .None }
+        let .Some(c) = colon else { continue }
+        let k = lib_ascii_lower_str(lib_trim_str(line[0..c]))
+        if k == "content-length" {
+            let v = lib_trim_str(line[(c + 1)..line.len()])
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(v)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+priv fn lib_mcp_find_header_sep(buf: std.bytes.Bytes) -> Option<(u64, u64)> {
+    let n = buf.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 3 < n && buf.byte(i) == 13 && buf.byte(i + 1) == 10 && buf.byte(i + 2) == 13 && buf.byte(i + 3) == 10 {
+            return .Some((i, 4u64))
+        }
+        if i + 1 < n && buf.byte(i) == 10 && buf.byte(i + 1) == 10 {
+            return .Some((i, 2u64))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Attempts to decode one complete MCP JSON-RPC frame from `buf` (supports both NDJSON and
+/// `Content-Length: N\r\n\r\n` framing). Returns `.Some(frame_str)` when ready.
+priv fn lib_mcp_try_pop_frame(mut buf: std.bytes.Bytes) -> Result<Option<str>, str> {
+    loop {
+        if buf.len() == 0 {
+            return .Ok(.None)
+        }
+        // Skip leading blank CR/LF lines between frames.
+        let b0 = buf.byte(0)
+        if b0 == 10 || b0 == 13 {
+            buf.consume(1)
+            continue
+        }
+        // Detect Content-Length header framing (`C` or `c` starting `content-length:`).
+        let maybe_hdr = b0 == 'C' || b0 == 'c'
+        if maybe_hdr && buf.len() >= 15 {
+            let pref = std.bytes.Bytes.with_capacity(15)
+            for k in 0..15 { pref.push_byte(buf.byte(k)) }
+            if lib_ascii_lower_str(pref.into_str_lossy()) == "content-length:" {
+                let .Some((sep_at, sep_len)) = lib_mcp_find_header_sep(buf) else {
+                    if buf.len() > 8192 {
+                        return .Err("oversized Content-Length header")
+                    }
+                    return .Ok(.None)
+                }
+                let hb = std.bytes.Bytes.with_capacity(sep_at)
+                for k in 0..sep_at { hb.push_byte(buf.byte(k)) }
+                let .Some(body_len) = lib_mcp_parse_content_length(hb.into_str_lossy()) else {
+                    return .Err("invalid Content-Length header")
+                }
+                if body_len > LIB_MCP_STDIO_MAX_FRAME_BYTES {
+                    return .Err("MCP frame exceeds 4 MiB cap")
+                }
+                let total = sep_at + sep_len + body_len
+                if buf.len() < total {
+                    return .Ok(.None)
+                }
+                let body = std.bytes.Bytes.with_capacity(body_len)
+                for k in 0..body_len { body.push_byte(buf.byte(sep_at + sep_len + k)) }
+                buf.consume(total)
+                return .Ok(.Some(body.into_str_lossy()))
+            }
+        }
+        // Otherwise NDJSON line framing.
+        match try decode_line_frame(buf, LIB_MCP_STDIO_MAX_FRAME_BYTES) {
+            .Ok(.Ready { line, consumed }) => {
+                buf.consume(consumed)
+                let t = lib_trim_str(line)
+                if t.is_empty() { continue }
+                return .Ok(.Some(t))
+            },
+            .Ok(.Incomplete) => return .Ok(.None),
+            .Err(err) => return .Err(err.format()),
+        }
+    }
+}
+
+priv fn lib_mcp_read_rpc_reply(
+    mut child: std.sys.IoChild,
+    mut stdout_buf: std.bytes.Bytes,
+    mut stderr_buf: BoundedStderr,
+    expected_id_raw: str,
+    deadline_ns: u64,
+) -> Result<str, (str, str)> needs { std.sys.Clock } {
+    let saw_non_json = false
+    loop {
+        match lib_mcp_try_pop_frame(mut stdout_buf) {
+            .Ok(.Some(frame)) => {
+                let fb = lib_str_bytes(frame)
+                let cur = std.json.Cursor.new(fb.view_of())
+                let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+                let .Some(doc) = doc_opt else {
+                    saw_non_json = true
+                    continue
+                }
+                if acp_json_kind_or_null(doc) != .Object {
+                    saw_non_json = true
+                    continue
+                }
+                // Ignore server notifications (no `id` field) while waiting for our RPC reply.
+                let .Some(id_f) = acp_json_opt_field(doc, "id") else { continue }
+                let got_id_raw = match try id_f.raw() {
+                    .Ok(r) => {
+                        let ib = std.bytes.Bytes.with_capacity(r.len)
+                        ib.push_bytes(r)
+                        ib.into_str_lossy()
+                    },
+                    .Err(_) => "",
+                }
+                if got_id_raw == expected_id_raw {
+                    return .Ok(frame)
+                }
+                continue
+            },
+            .Ok(.None) => (),
+            .Err(msg) => return .Err(("protocol", msg)),
+        }
+        drain_stderr_nonblocking(mut child, mut stderr_buf)
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .Err(("timeout", "timed out waiting for MCP server response"))
+        }
+        let rem = deadline_ns - now
+        let step = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
+        let got: i64 = try {
+            child.read_stdout_within(mut stdout_buf, step)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+            err => return .Err(("exited", err.kind.message())),
+        }
+        if got == 0i64 {
+            drain_stderr_nonblocking(mut child, mut stderr_buf)
+            let tail_copy = std.bytes.Bytes.with_capacity(stderr_buf.retained.len())
+            tail_copy.push_bytes(stderr_buf.retained.view_of())
+            let tail = lib_trim_str(tail_copy.into_str_lossy())
+            let detail = if !tail.is_empty() {
+                tail
+            } else if saw_non_json {
+                "non_json_eof"
+            } else {
+                "unexpected EOF from MCP server"
+            }
+            return .Err(("eof", detail))
+        }
+        continue
+    }
+}
+
+priv fn lib_mcp_write_rpc(mut child: std.sys.IoChild, json_line: str) -> Result<(), str> {
+    let wire = std.bytes.Bytes.with_capacity(json_line.len() + 1)
+    wire.push_str(json_line)
+    wire.push_byte('\n')
+    match try child.write_all(wire.view_of()) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(err.kind.message()),
+    }
+}
+
+priv fn lib_mcp_reap_child(move child: std.sys.IoChild) -> Option<u8> needs { std.sys.Process } {
+    child.close_stdin()
+    let waited = try child.wait_within(150_000_000u64)
+    match waited {
+        .Ok(.Some(.Code { code })) => {
+            child.abort()
+            .Some(code)
+        },
+        .Ok(.Some(_)) => {
+            child.abort()
+            .None
+        },
+        .Ok(.None) | .Err(_) => {
+            child.abort()
+            .None
+        },
+    }
+}
+
+priv fn lib_mcp_spawn_stdio_child(
+    cmd_bin: str,
+    args: Vec<str>,
+    env: Vec<LibMcpKv>,
+    cwd: Option<str>,
+) -> Result<std.sys.IoChild, (str, str)> needs { std.sys.Env, std.sys.Process } {
+    if cmd_bin.is_empty() {
+        return .Err(("notfound", "empty MCP server command"))
+    }
+    let c = std.sys.command(cmd_bin)
+    for a in args {
+        std.sys.arg(mut c, a)
+    }
+    if cwd is .Some(d) && !d.is_empty() {
+        std.sys.in_dir(mut c, d)
+    }
+    c.env = .Some(lib_mcp_build_child_env(env))
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    match try std.sys.spawn_io(c, opts) {
+        .Ok(ch) => .Ok(move ch),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Err(("notfound", "command not found: $cmd_bin")),
+        .Err(err) => .Err(("exited", err.kind.message())),
+    }
+}
+
+priv fn lib_mcp_extract_rpc_error(frame: str) -> Option<str> {
+    let fb = lib_str_bytes(frame)
+    let cur = std.json.Cursor.new(fb.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let .Some(err_f) = acp_json_opt_field(doc, "error") else { return .None }
+    let msg = acp_json_opt_str(err_f, "message") ?? "MCP JSON-RPC error"
+    .Some(msg)
+}
+
+/// Probes a real stdio MCP server (`initialize` -> `notifications/initialized` -> `tools/list`),
+/// scrubbing secret env values from errors and cleanly reaping the child process group.
+pub fn lib_mcp_stdio_probe_and_list(
+    cmd_bin: str,
+    args: Vec<str>,
+    env: Vec<LibMcpKv>,
+    cwd: Option<str>,
+    timeout_ms: u64,
+) -> LibMcpProbeOutcome needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let secrets = lib_mcp_collect_secret_values(env)
+    let eff_timeout = if timeout_ms == 0 { LIB_MCP_STDIO_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let deadline_ns = start_ns + eff_timeout * 1_000_000u64
+
+    let child = match lib_mcp_spawn_stdio_child(cmd_bin, args, env, cwd) {
+        .Ok(ch) => move ch,
+        .Err((why, detail)) => {
+            let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+            return LibMcpProbeOutcome {
+                ok: false,
+                why,
+                detail: lib_mcp_scrub_secrets(detail, secrets),
+                step: "initialize",
+                server_name: .None,
+                server_version: .None,
+                elapsed_ms: elapsed,
+                tools: [],
+                silent_clean_exit: false,
+            }
+        },
+    }
+
+    let stdout_buf = std.bytes.Bytes.with_capacity(4096)
+    let stderr_buf = BoundedStderr.new(2048)
+
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"yuki\",\"version\":${std.json.encode<str>(SERVER_VERSION)}}}}"
+    if lib_mcp_write_rpc(mut child, init_req) is .Err(msg) {
+        let _ = lib_mcp_reap_child(move child)
+        let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+        return LibMcpProbeOutcome {
+            ok: false, why: "exited", detail: lib_mcp_scrub_secrets(msg, secrets),
+            step: "initialize", server_name: .None, server_version: .None,
+            elapsed_ms: elapsed, tools: [], silent_clean_exit: false,
+        }
+    }
+
+    let init_reply = match lib_mcp_read_rpc_reply(mut child, mut stdout_buf, mut stderr_buf, "1", deadline_ns) {
+        .Ok(r) => r,
+        .Err((why, detail)) => {
+            let exit_code = lib_mcp_reap_child(move child)
+            let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+            let clean_eof = why == "eof" && exit_code == .Some(0u8) && (detail == "non_json_eof" || detail == "unexpected EOF from MCP server")
+            let mapped_why = if why == "eof" { "exited" } else { why }
+            return LibMcpProbeOutcome {
+                ok: false, why: mapped_why, detail: lib_mcp_scrub_secrets(detail, secrets),
+                step: "initialize", server_name: .None, server_version: .None,
+                elapsed_ms: elapsed, tools: [], silent_clean_exit: clean_eof,
+            }
+        },
+    }
+    if lib_mcp_extract_rpc_error(init_reply) is .Some(emsg) {
+        let _ = lib_mcp_reap_child(move child)
+        let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+        return LibMcpProbeOutcome {
+            ok: false, why: "protocol", detail: lib_mcp_scrub_secrets(emsg, secrets),
+            step: "initialize", server_name: .None, server_version: .None,
+            elapsed_ms: elapsed, tools: [], silent_clean_exit: false,
+        }
+    }
+
+    let server_name: Option<str> = .None
+    let server_version: Option<str> = .None
+    {
+        let ib = lib_str_bytes(init_reply)
+        let ic = std.json.Cursor.new(ib.view_of())
+        if (try ic.next_doc()) is .Ok(.Some(idoc)) {
+            if acp_json_opt_field(idoc, "result") is .Some(res_c) {
+                if acp_json_opt_field(res_c, "serverInfo") is .Some(si) {
+                    server_name = acp_json_opt_str(si, "name")
+                    server_version = acp_json_opt_str(si, "version")
+                }
+            }
+        }
+    }
+
+    let _ = lib_mcp_write_rpc(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+
+    // Paginate `tools/list` up to 16 pages.
+    let tools: Vec<LibMcpRemoteTool> = []
+    let cursor_opt: Option<str> = .None
+    let req_num: u64 = 2
+    for _ in 0..16 {
+        let params_json = match cursor_opt {
+            .Some(c) => "{\"cursor\":${std.json.encode<str>(c)}}",
+            .None => "{}",
+        }
+        let list_req = "{\"jsonrpc\":\"2.0\",\"id\":$req_num,\"method\":\"tools/list\",\"params\":$params_json}"
+        if lib_mcp_write_rpc(mut child, list_req) is .Err(msg) {
+            let _ = lib_mcp_reap_child(move child)
+            let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+            return LibMcpProbeOutcome {
+                ok: false, why: "exited", detail: lib_mcp_scrub_secrets(msg, secrets),
+                step: "tools/list", server_name, server_version,
+                elapsed_ms: elapsed, tools: [], silent_clean_exit: false,
+            }
+        }
+        let list_reply = match lib_mcp_read_rpc_reply(mut child, mut stdout_buf, mut stderr_buf, "$req_num", deadline_ns) {
+            .Ok(r) => r,
+            .Err((why, detail)) => {
+                let _ = lib_mcp_reap_child(move child)
+                let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+                let mapped_why = if why == "eof" { "exited" } else { why }
+                return LibMcpProbeOutcome {
+                    ok: false, why: mapped_why, detail: lib_mcp_scrub_secrets(detail, secrets),
+                    step: "tools/list", server_name, server_version,
+                    elapsed_ms: elapsed, tools: [], silent_clean_exit: false,
+                }
+            },
+        }
+        if lib_mcp_extract_rpc_error(list_reply) is .Some(emsg) {
+            let _ = lib_mcp_reap_child(move child)
+            let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+            return LibMcpProbeOutcome {
+                ok: false, why: "protocol", detail: lib_mcp_scrub_secrets(emsg, secrets),
+                step: "tools/list", server_name, server_version,
+                elapsed_ms: elapsed, tools: [], silent_clean_exit: false,
+            }
+        }
+        let next_cursor: Option<str> = .None
+        {
+            let lb = lib_str_bytes(list_reply)
+            let lc = std.json.Cursor.new(lb.view_of())
+            if (try lc.next_doc()) is .Ok(.Some(ldoc)) {
+                if acp_json_opt_field(ldoc, "result") is .Some(res_c) {
+                    if acp_json_opt_field(res_c, "tools") is .Some(tarr_init) {
+                        let tarr = tarr_init
+                        loop {
+                            let .Some(te) = acp_json_next_elem(mut tarr) else { break }
+                            if acp_json_opt_str(te, "name") is .Some(tname) && !tname.is_empty() {
+                                let tdesc = acp_json_opt_str(te, "description") ?? ""
+                                let tschema = match acp_json_opt_field(te, "inputSchema") {
+                                    .Some(sc) => match try sc.raw() {
+                                        .Ok(r) => {
+                                            let sb = std.bytes.Bytes.with_capacity(r.len)
+                                            sb.push_bytes(r)
+                                            sb.into_str_lossy()
+                                        },
+                                        .Err(_) => "{}",
+                                    },
+                                    .None => "{}",
+                                }
+                                tools.push(LibMcpRemoteTool {
+                                    name: tname,
+                                    description: tdesc,
+                                    input_schema_json: tschema,
+                                })
+                            }
+                            continue
+                        }
+                    }
+                    if acp_json_opt_str(res_c, "nextCursor") is .Some(nc) && !nc.is_empty() {
+                        next_cursor = .Some(nc)
+                    }
+                }
+            }
+        }
+        if next_cursor is .Some(nc) {
+            cursor_opt = .Some(nc)
+            req_num += 1
+        } else {
+            break
+        }
+    }
+
+    let _ = lib_mcp_reap_child(move child)
+    let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+    LibMcpProbeOutcome {
+        ok: true,
+        why: "",
+        detail: "",
+        step: "",
+        server_name,
+        server_version,
+        elapsed_ms: elapsed,
+        tools,
+        silent_clean_exit: false,
+    }
+}
+
+/// Executes a real stdio MCP JSON-RPC `tools/call` (`initialize` -> `notifications/initialized` -> `tools/call`)
+/// and returns the raw JSON-RPC response line, scrubbing secrets on error and cleanly reaping the child.
+pub fn lib_mcp_stdio_call_tool(
+    cmd_bin: str,
+    args: Vec<str>,
+    env: Vec<LibMcpKv>,
+    cwd: Option<str>,
+    tool_name: str,
+    arguments_json: str,
+    rpc_id_raw: str,
+    timeout_ms: u64,
+) -> Result<str, ServerError> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let secrets = lib_mcp_collect_secret_values(env)
+    let eff_timeout = if timeout_ms == 0 { LIB_MCP_STDIO_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let deadline_ns = std.sys.Clock.now() + eff_timeout * 1_000_000u64
+
+    let child = match lib_mcp_spawn_stdio_child(cmd_bin, args, env, cwd) {
+        .Ok(ch) => move ch,
+        .Err((why, detail)) => return .Err(ServerError.Process { detail: "$why: ${lib_mcp_scrub_secrets(detail, secrets)}" }),
+    }
+    let stdout_buf = std.bytes.Bytes.with_capacity(4096)
+    let stderr_buf = BoundedStderr.new(2048)
+
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":\"__yuki_init__\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"yuki\",\"version\":${std.json.encode<str>(SERVER_VERSION)}}}}"
+    if lib_mcp_write_rpc(mut child, init_req) is .Err(msg) {
+        let _ = lib_mcp_reap_child(move child)
+        return .Err(ServerError.Process { detail: lib_mcp_scrub_secrets(msg, secrets) })
+    }
+    match lib_mcp_read_rpc_reply(mut child, mut stdout_buf, mut stderr_buf, "\"__yuki_init__\"", deadline_ns) {
+        .Ok(init_frame) => {
+            if lib_mcp_extract_rpc_error(init_frame) is .Some(emsg) {
+                let _ = lib_mcp_reap_child(move child)
+                return .Err(ServerError.Process { detail: lib_mcp_scrub_secrets(emsg, secrets) })
+            }
+        },
+        .Err((why, detail)) => {
+            let _ = lib_mcp_reap_child(move child)
+            return .Err(ServerError.Process { detail: "$why: ${lib_mcp_scrub_secrets(detail, secrets)}" })
+        },
+    }
+    let _ = lib_mcp_write_rpc(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+
+    let args_val = if lib_trim_str(arguments_json).is_empty() { "{}" } else { lib_trim_str(arguments_json) }
+    let call_req = "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_raw,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode<str>(tool_name)},\"arguments\":$args_val}}"
+    if lib_mcp_write_rpc(mut child, call_req) is .Err(msg) {
+        let _ = lib_mcp_reap_child(move child)
+        return .Err(ServerError.Process { detail: lib_mcp_scrub_secrets(msg, secrets) })
+    }
+    let call_reply = match lib_mcp_read_rpc_reply(mut child, mut stdout_buf, mut stderr_buf, rpc_id_raw, deadline_ns) {
+        .Ok(r) => r,
+        .Err((why, detail)) => {
+            let _ = lib_mcp_reap_child(move child)
+            return .Err(ServerError.Process { detail: "$why: ${lib_mcp_scrub_secrets(detail, secrets)}" })
+        },
+    }
+    let _ = lib_mcp_reap_child(move child)
+    .Ok(call_reply)
+}
+
+/// Session-launch MCP injection snapshot produced by T09 for `(machine_id, runtime, agent_id, is_leader)`.
+pub struct LibMcpSessionLaunch {
+    pub open_options_json: str
+    pub mcp_servers_json: str
+    pub authorized_server_names: Vec<str>
+    pub authorized_tools: Vec<str>
+}
+
+priv fn lib_mcp_is_reserved_server_name(name: str) -> bool {
+    name == "yuki" || name == "yuki-mcp" || name == "yuki-browser"
+}
+
+priv fn lib_mcp_encode_acp_server_entry(name: str, def: LibMcpDef) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("name", name)
+    if def.transport == .Stdio {
+        w.field_str("command", def.command ?? "")
+        w.key("args")
+        w.begin_array()
+        for a in def.args { w.str(a) }
+        w.end_array()
+        w.key("env")
+        w.begin_array()
+        for kv in def.env {
+            w.begin_object()
+            w.field_str("name", kv.key)
+            w.field_str("value", kv.value)
+            w.end_object()
+        }
+        w.end_array()
+    } else {
+        w.field_str("type", lib_mcp_transport_to_str(def.transport))
+        w.field_str("url", def.url ?? "")
+        w.key("headers")
+        w.begin_array()
+        for kv in def.headers {
+            w.begin_object()
+            w.field_str("name", kv.key)
+            w.field_str("value", kv.value)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Resolves the exact authorized MCP servers and tools to inject into an ACP session launch
+/// (`DriverOpenRequest.open_options` -> `AcpSessionMachine.plan_open_request`).
+/// - Unauthorized, disabled, other-machine, and Leader-restricted catalog servers are COMPLETELY INVISIBLE.
+/// - Leader sessions (`is_leader == true`) receive ONLY `yuki_server_json_opt` (if provided) and ZERO catalog servers.
+pub fn lib_mcp_resolve_session_launch(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+    agent_id: str,
+    is_leader: bool,
+    yuki_server_json_opt: Option<str>,
+) -> LibMcpSessionLaunch needs { SqliteFfi } fails { ServerError } {
+    let arr = std.bytes.Bytes.with_capacity(512)
+    arr.push_byte('[')
+    let count: u64 = 0
+    let names: Vec<str> = []
+
+    if yuki_server_json_opt is .Some(yuki_json) {
+        let trimmed = lib_trim_str(yuki_json)
+        if !trimmed.is_empty() {
+            arr.push_str(trimmed)
+            count += 1
+            names.push("yuki")
+        }
+    }
+
+    let authorized_tools: Vec<str> = []
+    if !is_leader {
+        let servers = lib_mcp_list_servers(db, machine_id)?
+        let rt_target = "runtime:$runtime"
+        for srv in servers {
+            if !srv.enabled || lib_mcp_is_reserved_server_name(srv.name) {
+                continue
+            }
+            let assigned = lib_contains_str(srv.targets, rt_target)
+                || (!agent_id.is_empty() && lib_contains_str(srv.targets, agent_id))
+            if !assigned {
+                continue
+            }
+            if srv.def.transport == .Stdio && srv.def.command.is_none() {
+                continue
+            }
+            if srv.def.transport != .Stdio && srv.def.url.is_none() {
+                continue
+            }
+            if count > 0 { arr.push_byte(',') }
+            arr.push_str(lib_mcp_encode_acp_server_entry(srv.name, srv.def))
+            count += 1
+            names.push(srv.name.clone())
+        }
+        authorized_tools = lib_mcp_effective_tools(db, machine_id, runtime, agent_id)?
+    }
+
+    arr.push_byte(']')
+    let mcp_servers_json = arr.into_str_lossy()
+    let open_options_json = "{\"mcpServers\":$mcp_servers_json}"
+    LibMcpSessionLaunch {
+        open_options_json,
+        mcp_servers_json,
+        authorized_server_names: names,
+        authorized_tools,
+    }
+}
+
+/// Dynamically probes a stdio MCP server on `machine_id` and atomically refreshes `lib_mcp_tools`.
+pub fn lib_mcp_refresh_server_tools(
+    db: SqliteDb,
+    machine_id: str,
+    server_id: str,
+    cwd: Option<str>,
+    timeout_ms: u64,
+) -> LibMcpProbeOutcome needs { SqliteFfi, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let .Some(srv) = lib_mcp_find_server(db, machine_id, server_id)? else {
+        fail ServerError.InvalidArg { detail: "mcp_server_not_found: $machine_id/$server_id" }
+    }
+    if !srv.enabled {
+        return LibMcpProbeOutcome {
+            ok: false, why: "stopped", detail: "server is disabled", step: "initialize",
+            server_name: .None, server_version: .None, elapsed_ms: 0, tools: [], silent_clean_exit: false,
+        }
+    }
+    if srv.def.transport != .Stdio {
+        fail ServerError.InvalidArg { detail: "stdio refresh requires stdio transport" }
+    }
+    let cmd_bin = srv.def.command ?? ""
+    let outcome = lib_mcp_stdio_probe_and_list(cmd_bin, srv.def.args, srv.def.env, cwd, timeout_ms)
+    if outcome.ok {
+        let tnames: Vec<str> = []
+        for t in outcome.tools {
+            tnames.push(t.name.clone())
+        }
+        lib_mcp_set_server_tools(db, machine_id, server_id, tnames)?
+    }
+    outcome
+}
+
+/// Request for authorized + idempotent target-machine MCP tool invocation.
+pub struct LibMcpToolInvokeReq {
+    pub machine_id: str
+    pub runtime: str
+    pub agent_id: str
+    pub is_leader: bool
+    pub server_name: str
+    pub tool_name: str
+    pub arguments_json: str
+    pub bridge_id: str
+    pub shim_epoch: i64
+    pub rpc_id_kind: str
+    pub rpc_id: str
+    pub now_ms: i64
+    pub ttl_ms: i64
+    pub timeout_ms: u64
+    pub cwd: Option<str>
+}
+
+/// Result of authorized + idempotent target-machine MCP tool invocation.
+pub struct LibMcpToolInvokeResult {
+    pub ok: bool
+    pub authorized: bool
+    pub executed: bool
+    pub replayed: bool
+    pub key: str
+    pub response_json: str
+    pub error: Option<str>
+}
+
+/// Invokes a target-machine MCP tool with:
+/// 1. Fail-closed authorization gate (Leader filter, machine isolation, enabled, target assignment,
+///    disabled_tools & registered-tool check) — unauthorized/revoked tools are NEVER executed.
+/// 2. Durable SQLite `mcp_tool_idempotency` lookup — disconnect/replay NEVER double-executes!
+/// 3. Real stdio MCP JSON-RPC `tools/call` + durable commit on single-line success.
+pub fn lib_mcp_invoke_authorized_tool(
+    db: SqliteDb,
+    req: LibMcpToolInvokeReq,
+) -> LibMcpToolInvokeResult needs { SqliteFfi, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let key = lib_mcp_idempotency_key(LibMcpIdemKeyReq {
+        bridge_id: req.bridge_id.clone(),
+        shim_epoch: req.shim_epoch,
+        rpc_id_kind: req.rpc_id_kind.clone(),
+        rpc_id: req.rpc_id.clone(),
+        tool_name: "${req.server_name}/${req.tool_name}",
+        arguments_json: req.arguments_json.clone(),
+    })?
+
+    // 1. Fail-closed authorization check (re-evaluated live on every call for immediate revocation).
+    if req.is_leader {
+        return LibMcpToolInvokeResult {
+            ok: false, authorized: false, executed: false, replayed: false,
+            key, response_json: "", error: .Some("unauthorized_leader: catalog MCP tools are blocked for leader sessions"),
+        }
+    }
+    let servers = lib_mcp_list_servers(db, req.machine_id)?
+    let matched_opt: Option<LibMcpServerRec> = .None
+    for s in servers {
+        if s.name == req.server_name {
+            matched_opt = .Some(LibMcpServerRec {
+                machine_id: s.machine_id.clone(),
+                server_id: s.server_id.clone(),
+                name: s.name.clone(),
+                enabled: s.enabled,
+                def: lib_mcp_clone_def(s.def),
+                targets: lib_mcp_clone_str_vec(s.targets),
+                disabled_tools: lib_mcp_clone_str_vec(s.disabled_tools),
+            })
+            break
+        }
+    }
+    let .Some(srv) = matched_opt else {
+        return LibMcpToolInvokeResult {
+            ok: false, authorized: false, executed: false, replayed: false,
+            key, response_json: "", error: .Some("unauthorized_tool: server '${req.server_name}' is not visible on machine '${req.machine_id}'"),
+        }
+    }
+    let rt_target = "runtime:${req.runtime}"
+    let assigned = lib_contains_str(srv.targets, rt_target)
+        || (!req.agent_id.is_empty() && lib_contains_str(srv.targets, req.agent_id))
+    if !srv.enabled || !assigned || lib_contains_str(srv.disabled_tools, req.tool_name) {
+        return LibMcpToolInvokeResult {
+            ok: false, authorized: false, executed: false, replayed: false,
+            key, response_json: "", error: .Some("unauthorized_tool: '${req.server_name}/${req.tool_name}' is not authorized for this session"),
+        }
+    }
+    // If tools have been synced into `lib_mcp_tools` for this server, enforce allowlist visibility!
+    let registered_count = {
+        let cs = db.prepare("SELECT COUNT(*) FROM lib_mcp_tools WHERE machine_id = ?1 AND server_id = ?2;")?
+        defer cs.finalize_quiet()
+        cs.bind_text(1, req.machine_id)?
+        cs.bind_text(2, srv.server_id)?
+        if cs.step()? is .Row { cs.column_i64(0) } else { 0i64 }
+    }
+    if registered_count > 0 {
+        let allowed = {
+            let ts = db.prepare(
+                "SELECT 1 FROM lib_mcp_tools WHERE machine_id = ?1 AND server_id = ?2 AND tool_name = ?3 AND enabled = 1 LIMIT 1;",
+            )?
+            defer ts.finalize_quiet()
+            ts.bind_text(1, req.machine_id)?
+            ts.bind_text(2, srv.server_id)?
+            ts.bind_text(3, req.tool_name)?
+            ts.step()? is .Row
+        }
+        if !allowed {
+            return LibMcpToolInvokeResult {
+                ok: false, authorized: false, executed: false, replayed: false,
+                key, response_json: "", error: .Some("unauthorized_tool: '${req.server_name}/${req.tool_name}' is not in the server's authorized tool list"),
+            }
+        }
+    }
+
+    // 2. Durable idempotency lookup in `mcp_tool_idempotency` (disconnect/replay NEVER double-executes!).
+    if lib_mcp_idem_get(db, key, req.now_ms, req.ttl_ms)? is .Some(cached) {
+        return LibMcpToolInvokeResult {
+            ok: true, authorized: true, executed: false, replayed: true,
+            key, response_json: cached, error: .None,
+        }
+    }
+
+    // 3. Execute real stdio MCP `tools/call` and commit response durably on single-line success.
+    if srv.def.transport != .Stdio {
+        return LibMcpToolInvokeResult {
+            ok: false, authorized: true, executed: false, replayed: false,
+            key, response_json: "", error: .Some("unsupported_transport: stdio required for local tool invocation"),
+        }
+    }
+    let rpc_id_raw = if req.rpc_id_kind == "n" || req.rpc_id_kind == "number" {
+        req.rpc_id.clone()
+    } else {
+        std.json.encode<str>(req.rpc_id)
+    }
+    let cmd_bin = srv.def.command ?? ""
+    match lib_mcp_stdio_call_tool(
+        cmd_bin,
+        srv.def.args,
+        srv.def.env,
+        req.cwd,
+        req.tool_name,
+        req.arguments_json,
+        rpc_id_raw,
+        req.timeout_ms,
+    ) {
+        .Ok(reply_line) => {
+            // Cache ONLY single-line non-empty replies (matches `mcp_tool_cacheable`).
+            if !reply_line.is_empty() && !reply_line.contains("\n") {
+                lib_mcp_idem_set(db, key, reply_line, req.now_ms)?
+            }
+            LibMcpToolInvokeResult {
+                ok: true, authorized: true, executed: true, replayed: false,
+                key, response_json: reply_line, error: .None,
+            }
+        },
+        .Err(err) => LibMcpToolInvokeResult {
+            ok: false, authorized: true, executed: true, replayed: false,
+            key, response_json: "", error: .Some(err.format()),
+        },
+    }
 }
 
 // ============================================================================
@@ -3139,6 +4270,19 @@ pub fn lib_skill_preview_file(
         i += 1
     }
 
+    // Reject symlinked skill_root itself (PM 086 / symlink escape hardening).
+    match try std.sys.Fs.lstat(skill_root) {
+        .Ok(rst) => {
+            if rst.kind is .Symlink {
+                return .Rejected { reason: "symlink_blocked" }
+            }
+            if !(rst.kind is .Dir) {
+                return .Rejected { reason: "not_a_dir" }
+            }
+        },
+        .Err(_) => return .Rejected { reason: "not_a_dir" },
+    }
+
     let cur = skill_root.clone()
     for si in 0..segs.len() {
         cur = std.path.join(cur, segs[si])
@@ -3170,10 +4314,35 @@ pub fn lib_skill_preview_file(
         }
     }
 
+    // Verify canonical resolved path stays strictly within resolved skill_root (TOCTOU containment).
+    let root_real = match try std.sys.Fs.resolve(skill_root) {
+        .Ok(r) => r,
+        .Err(_) => return .Rejected { reason: "not_a_dir" },
+    }
+    let leaf_real = match try std.sys.Fs.resolve(cur) {
+        .Ok(r) => r,
+        .Err(_) => return .Rejected { reason: "not_a_file" },
+    }
+    if !lib_path_within(leaf_real, root_real) {
+        return .Rejected { reason: "symlink_blocked" }
+    }
+
     let raw_res: Result<Vec<u8>, std.sys.IoError> = try {
         .Ok(std.sys.Fs.read(cur)?)
     } catch {
         err => .Err(err),
+    }
+    // Re-check lstat after read to catch concurrent symlink swap races!
+    match try std.sys.Fs.lstat(cur) {
+        .Ok(post_st) => {
+            if post_st.kind is .Symlink {
+                return .Rejected { reason: "symlink_blocked" }
+            }
+            if !(post_st.kind is .File) {
+                return .Rejected { reason: "not_a_file" }
+            }
+        },
+        .Err(_) => return .Rejected { reason: "not_a_file" },
     }
     match raw_res {
         .Err(_) => .Rejected { reason: "read_failed" },
@@ -3515,6 +4684,20 @@ pub fn lib_skill_place(
     let parent = match try std.path.parent(req.target_path) {
         .Ok(p) => p,
         .Err(_) => fail ServerError.InvalidArg { detail: "target_path lacks parent: ${req.target_path}" },
+    }
+    if (try std.sys.Fs.lstat(parent)) is .Ok(pst) {
+        if pst.kind is .Symlink {
+            return LibSkillPlaceResult {
+                standing: .Error { detail: "symlink_blocked" },
+                backed_up_to: backed_up,
+            }
+        }
+        if !(pst.kind is .Dir) {
+            return LibSkillPlaceResult {
+                standing: .Error { detail: "parent_not_a_dir" },
+                backed_up_to: backed_up,
+            }
+        }
     }
     try {
         std.sys.Fs.make_dir_all(parent)?

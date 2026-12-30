@@ -327,6 +327,156 @@ priv fn lib_dom_mcp_get_row(db: SqliteDb, id: str) -> Option<LibDomMcpRow> needs
     }
 }
 
+priv struct LibDomMcpAppliedRow {
+    runtime: str
+    server_name: str
+    server_id: str
+    file_path: str
+    updated_at: i64
+}
+
+priv struct LibDomFileUndo {
+    file_path: str
+    existed: bool
+    content: std.bytes.Bytes
+}
+
+priv fn lib_dom_mcp_native_targets() -> Vec<LibMcpRuntimeTarget> needs { std.sys.Env } {
+    let out: Vec<LibMcpRuntimeTarget> = []
+    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(cdir) && !cdir.trim().is_empty() {
+        out.push(LibMcpRuntimeTarget {
+            runtime: "claude",
+            file_path: std.path.join(cdir.trim().clone(), ".claude.json"),
+            format: "json",
+            writable: true,
+        })
+    }
+    if std.sys.Env.var("CODEX_HOME") is .Some(xdir) && !xdir.trim().is_empty() {
+        out.push(LibMcpRuntimeTarget {
+            runtime: "codex",
+            file_path: std.path.join(xdir.trim().clone(), "config.toml"),
+            format: "toml",
+            writable: true,
+        })
+    }
+    out
+}
+
+priv fn lib_dom_mcp_find_native_target(
+    targets: Vec<LibMcpRuntimeTarget>,
+    runtime: str,
+) -> Option<LibMcpRuntimeTarget> {
+    for t in targets {
+        if t.runtime == runtime {
+            return .Some(LibMcpRuntimeTarget {
+                runtime: t.runtime.clone(),
+                file_path: t.file_path.clone(),
+                format: t.format.clone(),
+                writable: t.writable,
+            })
+        }
+    }
+    .None
+}
+
+priv fn lib_dom_mcp_list_applied_for_server(
+    db: SqliteDb,
+    server_id: str,
+) -> Vec<LibDomMcpAppliedRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT runtime, server_name, server_id, file_path, updated_at
+         FROM mcp_applied WHERE server_id = ?1 ORDER BY runtime ASC, server_name ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, server_id)?
+    let out: Vec<LibDomMcpAppliedRow> = []
+    while stmt.step()? is .Row {
+        out.push(LibDomMcpAppliedRow {
+            runtime: stmt.column_text(0)?,
+            server_name: stmt.column_text(1)?,
+            server_id: stmt.column_text(2)?,
+            file_path: stmt.column_text(3)?,
+            updated_at: stmt.column_i64(4),
+        })
+    }
+    out
+}
+
+priv fn lib_dom_mcp_snapshot_file(
+    file_path: str,
+    mut undos: Vec<LibDomFileUndo>,
+) needs { std.sys.Fs } fails { ServerError } {
+    for u in undos {
+        if u.file_path == file_path { return }
+    }
+    lib_mcp_reject_symlink_path(file_path)?
+    let read_res = try std.sys.Fs.read(file_path)
+    match read_res {
+        .Ok(bytes) => {
+            let copy = std.bytes.Bytes.with_capacity(bytes.len())
+            copy.push_bytes(bytes.slice(0, bytes.len()))
+            undos.push(LibDomFileUndo { file_path: file_path.clone(), existed: true, content: copy })
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            undos.push(LibDomFileUndo { file_path: file_path.clone(), existed: false, content: std.bytes.Bytes.new() })
+        },
+        .Err(err) => fail io_err("lib_dom_mcp.snapshot", err),
+    }
+}
+
+priv fn lib_dom_mcp_restore_undos(undos: Vec<LibDomFileUndo>) needs { std.sys.Fs } {
+    let i = undos.len()
+    while i > 0 {
+        i -= 1
+        let u = undos[i]
+        if u.existed {
+            match try std.sys.Fs.write_atomic(u.file_path, u.content.view_of()) {
+                .Ok(_) | .Err(_) => (),
+            }
+        } else {
+            match try std.sys.Fs.remove(u.file_path) {
+                .Ok(_) | .Err(_) => (),
+            }
+        }
+    }
+}
+
+priv fn lib_dom_mcp_pairs_to_kvs(pairs: Vec<(str, str)>) -> Vec<LibMcpKv> {
+    let out: Vec<LibMcpKv> = []
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        out.push(LibMcpKv { key: k.clone(), value: v.clone() })
+    }
+    out
+}
+
+priv fn lib_dom_mcp_build_def(
+    transport: str,
+    command: Option<str>,
+    args: Vec<str>,
+    env: Vec<(str, str)>,
+    url: Option<str>,
+    headers: Vec<(str, str)>,
+) -> LibMcpDef {
+    let tr = if transport == "http" {
+        LibMcpTransport.Http
+    } else if transport == "sse" {
+        LibMcpTransport.Sse
+    } else {
+        LibMcpTransport.Stdio
+    }
+    let a_copy: Vec<str> = []
+    for a in args { a_copy.push(a.clone()) }
+    LibMcpDef {
+        transport: tr,
+        command: match command { .Some(c) => .Some(c.clone()), .None => .None },
+        args: a_copy,
+        url: match url { .Some(u) => .Some(u.clone()), .None => .None },
+        env: lib_dom_mcp_pairs_to_kvs(env),
+        headers: lib_dom_mcp_pairs_to_kvs(headers),
+    }
+}
+
 priv fn lib_dom_mcp_synced_runtimes(db: SqliteDb, server_id: str) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
         "SELECT runtime FROM mcp_applied WHERE server_id = ?1 ORDER BY runtime ASC;",
@@ -368,8 +518,12 @@ priv fn lib_dom_mcp_check_command_exists(cmd: str) -> bool needs { std.sys.Fs, s
     false
 }
 
-/// Evaluates an honest, non-hanging `McpHealth` JSON object for a catalog server.
-priv fn lib_dom_mcp_probe_health_json(row: LibDomMcpRow, now_ms: i64) -> str needs { std.sys.Fs, std.sys.Env } {
+/// Evaluates real `McpHealth` + discovered `LibMcpRemoteTool[]` for a catalog server.
+/// For stdio servers, executes a real MCP `initialize` + `tools/list` probe via `library_engine`.
+priv fn lib_dom_mcp_probe_server(
+    row: LibDomMcpRow,
+    now_ms: i64,
+) -> (str, Vec<LibMcpRemoteTool>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     if !row.enabled {
@@ -378,7 +532,7 @@ priv fn lib_dom_mcp_probe_health_json(row: LibDomMcpRow, now_ms: i64) -> str nee
         w.field_str("detail", "server is disabled")
         w.field_i64("at", now_ms)
         w.end_object()
-        return w.finish()
+        return (w.finish(), [])
     }
     if row.transport == "stdio" {
         let cmd = row.command ?? ""
@@ -389,16 +543,50 @@ priv fn lib_dom_mcp_probe_health_json(row: LibDomMcpRow, now_ms: i64) -> str nee
             w.field_str("step", "initialize")
             w.field_i64("at", now_ms)
             w.end_object()
-            return w.finish()
+            return (w.finish(), [])
         }
-        w.field_str("state", "ok")
-        w.field_i64("tools", 0i64)
-        w.field_i64("ms", 0i64)
-        w.field_str("name", row.name)
-        w.field_null("version")
+        let probe = lib_mcp_stdio_probe_and_list(
+            cmd,
+            row.args,
+            lib_dom_mcp_pairs_to_kvs(row.env),
+            .None,
+            3_000u64,
+        )
+        if probe.ok {
+            w.field_str("state", "ok")
+            w.field_i64("tools", probe.tools.len().to_i64())
+            w.field_i64("ms", probe.elapsed_ms)
+            match probe.server_name {
+                .Some(sn) => w.field_str("name", sn),
+                .None => w.field_str("name", row.name),
+            }
+            match probe.server_version {
+                .Some(sv) => w.field_str("version", sv),
+                .None => w.field_null("version"),
+            }
+            w.field_i64("at", now_ms)
+            w.end_object()
+            return (w.finish(), probe.tools)
+        }
+        if probe.silent_clean_exit {
+            w.field_str("state", "ok")
+            w.field_i64("tools", 0i64)
+            w.field_i64("ms", probe.elapsed_ms)
+            w.field_str("name", row.name)
+            w.field_null("version")
+            w.field_i64("at", now_ms)
+            w.end_object()
+            return (w.finish(), [])
+        }
+        w.field_str("state", "error")
+        w.field_str("why", if probe.why.is_empty() { "exited" } else { probe.why })
+        w.field_str("detail", probe.detail)
+        if !probe.step.is_empty() {
+            w.field_str("step", probe.step)
+        }
         w.field_i64("at", now_ms)
         w.end_object()
-        return w.finish()
+        return (w.finish(), [])
     }
     // http / sse
     if row.auth_required && !row.has_auth {
@@ -406,7 +594,7 @@ priv fn lib_dom_mcp_probe_health_json(row: LibDomMcpRow, now_ms: i64) -> str nee
         w.field_str("detail", "sign in required")
         w.field_i64("at", now_ms)
         w.end_object()
-        return w.finish()
+        return (w.finish(), [])
     }
     w.field_str("state", "ok")
     w.field_i64("tools", 0i64)
@@ -415,14 +603,35 @@ priv fn lib_dom_mcp_probe_health_json(row: LibDomMcpRow, now_ms: i64) -> str nee
     w.field_null("version")
     w.field_i64("at", now_ms)
     w.end_object()
+    (w.finish(), [])
+}
+
+priv fn lib_dom_mcp_encode_tool_views(
+    tools: Vec<LibMcpRemoteTool>,
+    disabled_tools: Vec<str>,
+) -> str {
+    let w = std.json.Writer.with_capacity(64 + tools.len() * 96)
+    w.begin_array()
+    for t in tools {
+        let is_off = for d in disabled_tools {
+            if d == t.name { break true }
+        } else { false }
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("description", t.description)
+        w.field_bool("off", is_off)
+        w.end_object()
+    }
+    w.end_array()
     w.finish()
 }
 
 /// Encodes an exact `McpServerView` — NEVER emits env values, header values, or OAuth tokens!
-priv fn lib_dom_mcp_encode_view(
+priv fn lib_dom_mcp_encode_view_with_errors(
     db: SqliteDb,
     row: LibDomMcpRow,
     health_json_opt: Option<str>,
+    sync_errors: Vec<(str, str)>,
 ) -> str needs { SqliteFfi } fails { ServerError } {
     let synced = lib_dom_mcp_synced_runtimes(db, row.id)?
     let auth_state = if row.transport == "stdio" {
@@ -513,50 +722,204 @@ priv fn lib_dom_mcp_encode_view(
     out.push_i64(row.updated_at)
     out.push_str(",\"origin\":\"catalog\",\"nativeRuntimes\":[],\"diffRuntimes\":[],\"syncedRuntimes\":")
     out.push_str(lib_dom_encode_str_array(synced))
-    out.push_str(",\"syncErrors\":{}}")
+    out.push_str(",\"syncErrors\":")
+    out.push_str(lib_dom_encode_str_map(sync_errors))
+    out.push_byte('}')
     out.into_str_lossy()
 }
 
+priv fn lib_dom_mcp_encode_view_plain(
+    db: SqliteDb,
+    row: LibDomMcpRow,
+    health_json_opt: Option<str>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    lib_dom_mcp_encode_view_with_errors(db, row, health_json_opt, [])?
+}
+
+/// Syncs catalog MCP server `server_id` to any explicitly configured native runtime configs
+/// (`CLAUDE_CONFIG_DIR/.claude.json`, `CODEX_HOME/config.toml`), preserving user hand-edited
+/// entries/comments/top-level keys, blocking symlink escapes, retaining failed retracts (PM 075),
+/// and recording undo snapshots so any DB rollback cleanly restores native files.
 priv fn lib_dom_mcp_sync_applied_rows(
     db: SqliteDb,
     server_id: str,
     server_name: str,
     enabled: bool,
     agents: Vec<str>,
+    def: LibMcpDef,
     now_ms: i64,
-) needs { SqliteFfi } fails { ServerError } {
-    {
-        let del = db.prepare("DELETE FROM mcp_applied WHERE server_id = ?1;")?
-        defer del.finalize_quiet()
-        del.bind_text(1, server_id)?
-        let _ = del.step()?
-    }
-    if !enabled { return }
-    for i in 0..agents.len() {
-        let a = agents[i]
-        if a.starts_with("runtime:") && a.len() > 8 {
-            let rt_name = a[8..a.len()].clone()
-            let ins = db.prepare(
-                "INSERT INTO mcp_applied (runtime, server_name, server_id, file_path, updated_at)
-                 VALUES (?1, ?2, ?3, '', ?4)
-                 ON CONFLICT(runtime, server_name) DO UPDATE SET
-                   server_id = excluded.server_id, updated_at = excluded.updated_at;",
-            )?
-            defer ins.finalize_quiet()
-            ins.bind_text(1, rt_name)?
-            ins.bind_text(2, server_name)?
-            ins.bind_text(3, server_id)?
-            ins.bind_i64(4, now_ms)?
-            let _ = ins.step()?
+    mut undos: Vec<LibDomFileUndo>,
+) -> Vec<(str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
+    let native_targets = lib_dom_mcp_native_targets()
+    let sync_errors: Vec<(str, str)> = []
+    let existing_applied = lib_dom_mcp_list_applied_for_server(db, server_id)?
+
+    let wanted_rts: Vec<str> = []
+    if enabled {
+        for i in 0..agents.len() {
+            let a = agents[i]
+            if a.starts_with("runtime:") && a.len() > 8 {
+                let rt_name = a[8..a.len()].clone()
+                let seen = for w in wanted_rts { if w == rt_name { break true } } else { false }
+                if !seen { wanted_rts.push(rt_name) }
+            }
         }
     }
+
+    // Phase 1: Retract applied entries no longer wanted, disabled, or renamed.
+    for rec in existing_applied {
+        let still_wanted = enabled
+            && rec.server_name == server_name
+            && (for w in wanted_rts { if w == rec.runtime { break true } } else { false })
+        if still_wanted {
+            continue
+        }
+        if rec.file_path.is_empty() {
+            let del = db.prepare("DELETE FROM mcp_applied WHERE runtime = ?1 AND server_name = ?2;")?
+            defer del.finalize_quiet()
+            del.bind_text(1, rec.runtime)?
+            del.bind_text(2, rec.server_name)?
+            let _ = del.step()?
+            continue
+        }
+        let cur_target = lib_dom_mcp_find_native_target(native_targets, rec.runtime)
+        let applied_rec = LibMcpAppliedRec {
+            machine_id: "primary",
+            runtime: rec.runtime.clone(),
+            server_name: rec.server_name.clone(),
+            server_id: rec.server_id.clone(),
+            file_path: rec.file_path.clone(),
+            updated_at: rec.updated_at,
+        }
+        if !lib_mcp_owns_file(applied_rec, cur_target) {
+            // PM 075: config directory switched or unwritable -> RETAIN row for switchback retry!
+            sync_errors.push((rec.runtime.clone(), "location_changed"))
+            continue
+        }
+        if cur_target is .Some(t) {
+            let retract_err: Option<ServerError> = try {
+                lib_dom_mcp_snapshot_file(t.file_path, mut undos)?
+                if t.format == "toml" {
+                    lib_mcp_mutate_toml_file(t.runtime, t.file_path, rec.server_name, .None)?
+                } else {
+                    lib_mcp_mutate_json_file(t.file_path, rec.server_name, .None)?
+                }
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            if retract_err is .Some(err) {
+                sync_errors.push((rec.runtime.clone(), err.format()))
+                continue
+            }
+            let del = db.prepare("DELETE FROM mcp_applied WHERE runtime = ?1 AND server_name = ?2;")?
+            defer del.finalize_quiet()
+            del.bind_text(1, rec.runtime)?
+            del.bind_text(2, rec.server_name)?
+            let _ = del.step()?
+        }
+    }
+
+    if !enabled {
+        return sync_errors
+    }
+
+    // Phase 2: Sync wanted runtimes.
+    let fresh_applied = lib_dom_mcp_list_applied_for_server(db, server_id)?
+    for rt_name in wanted_rts {
+        let cur_target = lib_dom_mcp_find_native_target(native_targets, rt_name)
+        match cur_target {
+            .None => {
+                // No explicit native config env var set (e.g. unit tests without CLAUDE_CONFIG_DIR/CODEX_HOME):
+                // track runtime assignment in SQLite without touching live user home configs!
+                let ins = db.prepare(
+                    "INSERT INTO mcp_applied (runtime, server_name, server_id, file_path, updated_at)
+                     VALUES (?1, ?2, ?3, '', ?4)
+                     ON CONFLICT(runtime, server_name) DO UPDATE SET
+                       server_id = excluded.server_id, updated_at = excluded.updated_at;",
+                )?
+                defer ins.finalize_quiet()
+                ins.bind_text(1, rt_name)?
+                ins.bind_text(2, server_name)?
+                ins.bind_text(3, server_id)?
+                ins.bind_i64(4, now_ms)?
+                let _ = ins.step()?
+            },
+            .Some(t) => {
+                let owner_opt: Option<LibDomMcpAppliedRow> = for fa in fresh_applied {
+                    if fa.runtime == rt_name && fa.server_name == server_name {
+                        break .Some(LibDomMcpAppliedRow {
+                            runtime: fa.runtime.clone(),
+                            server_name: fa.server_name.clone(),
+                            server_id: fa.server_id.clone(),
+                            file_path: fa.file_path.clone(),
+                            updated_at: fa.updated_at,
+                        })
+                    }
+                } else { .None }
+                if owner_opt is .Some(own) && !own.file_path.is_empty() && own.file_path != t.file_path {
+                    // PM 075: never claim a new file after path switch!
+                    sync_errors.push((rt_name.clone(), "location_changed"))
+                    continue
+                }
+                if owner_opt.is_none() {
+                    let disk = lib_mcp_discover_file(t.runtime, t.file_path, t.format)
+                    if disk.refuse_overwrite {
+                        sync_errors.push((rt_name.clone(), "unreadable_config"))
+                        continue
+                    }
+                    let disk_match: Option<LibMcpDef> = for de in disk.entries {
+                        if de.name == server_name { break .Some(lib_mcp_clone_def(de.def)) }
+                    } else { .None }
+                    if disk_match is .Some(ddef) {
+                        if !lib_mcp_same_definition(def, ddef) {
+                            sync_errors.push((rt_name.clone(), "conflict"))
+                        }
+                        // Either identical (user-owned) or conflict: never overwrite or claim!
+                        continue
+                    }
+                }
+                let write_err: Option<ServerError> = try {
+                    lib_dom_mcp_snapshot_file(t.file_path, mut undos)?
+                    if t.format == "toml" {
+                        lib_mcp_mutate_toml_file(t.runtime, t.file_path, server_name, .Some(lib_mcp_clone_def(def)))?
+                    } else {
+                        lib_mcp_mutate_json_file(t.file_path, server_name, .Some(lib_mcp_clone_def(def)))?
+                    }
+                    .None
+                } catch {
+                    err => .Some(err),
+                }
+                if write_err is .Some(err) {
+                    sync_errors.push((rt_name.clone(), err.format()))
+                    continue
+                }
+                let ins = db.prepare(
+                    "INSERT INTO mcp_applied (runtime, server_name, server_id, file_path, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(runtime, server_name) DO UPDATE SET
+                       server_id = excluded.server_id,
+                       file_path = excluded.file_path,
+                       updated_at = excluded.updated_at;",
+                )?
+                defer ins.finalize_quiet()
+                ins.bind_text(1, rt_name)?
+                ins.bind_text(2, server_name)?
+                ins.bind_text(3, server_id)?
+                ins.bind_text(4, t.file_path)?
+                ins.bind_i64(5, now_ms)?
+                let _ = ins.step()?
+            },
+        }
+    }
+    sync_errors
 }
 
 priv fn lib_dom_mcp_handle_add(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
     let name = (acp_json_opt_str(doc, "name") ?? "").trim().clone()
     if lib_dom_mcp_valid_name(name) is .Err(msg) {
         return .Err { message: msg, problem_code: .Some("bad_args") }
@@ -626,6 +989,9 @@ priv fn lib_dom_mcp_handle_add(
         .Err(_) => "$now_ms",
     }
     let id = "mcp-$now_ms-$tok"
+    let def = lib_dom_mcp_build_def(transport, final_cmd, final_args, final_env, final_url, final_headers)
+    let undos: Vec<LibDomFileUndo> = []
+    let sync_errors: Vec<(str, str)> = []
     let write_res: Result<(), ServerError> = try {
         db.with_transaction() {
             let dup = db.prepare("SELECT id FROM mcp_server WHERE name = ?1 LIMIT 1;")?
@@ -656,13 +1022,14 @@ priv fn lib_dom_mcp_handle_add(
             match about { .Some(a) => ins.bind_text(13, a)?, .None => ins.bind_null(13)? }
             ins.bind_i64(14, now_ms)?
             let _ = ins.step()?
-            lib_dom_mcp_sync_applied_rows(db, id, name, enabled, agents, now_ms)?
+            sync_errors = lib_dom_mcp_sync_applied_rows(db, id, name, enabled, agents, def, now_ms, mut undos)?
         }?
         .Ok(())
     } catch {
         err => .Err(err),
     }
     if write_res is .Err(err) {
+        lib_dom_mcp_restore_undos(undos)
         let msg = err.format()
         let code = if lib_dom_contains_str(msg, "already in the catalog") { "name_taken" } else { "db_error" }
         return .Err { message: msg, problem_code: .Some(code) }
@@ -673,7 +1040,7 @@ priv fn lib_dom_mcp_handle_add(
         .Ok(.None) => return .Err { message: "failed to read created MCP server", problem_code: .Some("db_error") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let view_json = match try lib_dom_mcp_encode_view(db, created, .None) {
+    let view_json = match try lib_dom_mcp_encode_view_with_errors(db, created, .None, sync_errors) {
         .Ok(j) => j,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
@@ -715,7 +1082,7 @@ priv fn lib_dom_mcp_handle_update(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "mcp.update requires id", problem_code: .Some("bad_args") }
@@ -803,6 +1170,9 @@ priv fn lib_dom_mcp_handle_update(
     let final_headers = if !is_stdio { headers } else { [] }
     let same_signin = transport == current.transport && final_url == current.url
 
+    let def = lib_dom_mcp_build_def(transport, final_cmd, final_args, final_env, final_url, final_headers)
+    let undos: Vec<LibDomFileUndo> = []
+    let sync_errors: Vec<(str, str)> = []
     let write_res: Result<(), ServerError> = try {
         db.with_transaction() {
             let dup = db.prepare("SELECT id FROM mcp_server WHERE name = ?1 AND id != ?2 LIMIT 1;")?
@@ -845,13 +1215,14 @@ priv fn lib_dom_mcp_handle_update(
             up.bind_i64(13, now_ms)?
             up.bind_text(14, id)?
             let _ = up.step()?
-            lib_dom_mcp_sync_applied_rows(db, id, name, enabled, agents, now_ms)?
+            sync_errors = lib_dom_mcp_sync_applied_rows(db, id, name, enabled, agents, def, now_ms, mut undos)?
         }?
         .Ok(())
     } catch {
         err => .Err(err),
     }
     if write_res is .Err(err) {
+        lib_dom_mcp_restore_undos(undos)
         let msg = err.format()
         let code = if lib_dom_contains_str(msg, "already in the catalog") { "name_taken" } else { "db_error" }
         return .Err { message: msg, problem_code: .Some(code) }
@@ -862,7 +1233,7 @@ priv fn lib_dom_mcp_handle_update(
         .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let view_json = match try lib_dom_mcp_encode_view(db, updated, .None) {
+    let view_json = match try lib_dom_mcp_encode_view_with_errors(db, updated, .None, sync_errors) {
         .Ok(j) => j,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
@@ -877,7 +1248,7 @@ priv fn lib_dom_mcp_handle_remove(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "mcp.remove requires id", problem_code: .Some("bad_args") }
@@ -886,6 +1257,61 @@ priv fn lib_dom_mcp_handle_remove(
         return .Err {
             message: "this server lives in a runtime's own configuration; Yuki does not delete original files",
             problem_code: .Some("nativeOwned"),
+        }
+    }
+    let applied_rows = match try lib_dom_mcp_list_applied_for_server(db, id) {
+        .Ok(rs) => rs,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let native_targets = lib_dom_mcp_native_targets()
+    let undos: Vec<LibDomFileUndo> = []
+    let failed_retracts: Vec<str> = []
+    for rec in applied_rows {
+        if rec.file_path.is_empty() {
+            continue
+        }
+        let cur_target = lib_dom_mcp_find_native_target(native_targets, rec.runtime)
+        let applied_rec = LibMcpAppliedRec {
+            machine_id: "primary",
+            runtime: rec.runtime.clone(),
+            server_name: rec.server_name.clone(),
+            server_id: rec.server_id.clone(),
+            file_path: rec.file_path.clone(),
+            updated_at: rec.updated_at,
+        }
+        if !lib_mcp_owns_file(applied_rec, cur_target) {
+            failed_retracts.push("${rec.runtime}:location_changed")
+            continue
+        }
+        if cur_target is .Some(t) {
+            let r_err: Option<ServerError> = try {
+                lib_dom_mcp_snapshot_file(t.file_path, mut undos)?
+                if t.format == "toml" {
+                    lib_mcp_mutate_toml_file(t.runtime, t.file_path, rec.server_name, .None)?
+                } else {
+                    lib_mcp_mutate_json_file(t.file_path, rec.server_name, .None)?
+                }
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            if r_err is .Some(err) {
+                failed_retracts.push("${rec.runtime}:${err.format()}")
+            }
+        }
+    }
+    // Fail-closed revocation: if ANY tracked native config retraction failed, restore any partial
+    // mutations and RETAIN `mcp_applied` + `mcp_server` so switching back allows clean retry!
+    if !failed_retracts.is_empty() {
+        lib_dom_mcp_restore_undos(undos)
+        let joined = std.bytes.Bytes.with_capacity(64)
+        for i in 0..failed_retracts.len() {
+            if i > 0 { joined.push_str(", ") }
+            joined.push_str(failed_retracts[i])
+        }
+        return .Err {
+            message: "failed to retract MCP server from native config (${joined.into_str_lossy()}); ownership retained for retry",
+            problem_code: .Some("retract_failed"),
         }
     }
     let del_res: Result<(), ServerError> = try {
@@ -910,6 +1336,7 @@ priv fn lib_dom_mcp_handle_remove(
         err => .Err(err),
     }
     if del_res is .Err(err) {
+        lib_dom_mcp_restore_undos(undos)
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
     let result_json = "{\"id\":${std.json.encode<str>(id)}}"
@@ -923,7 +1350,7 @@ priv fn lib_dom_mcp_handle_check(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let filter_ids = match lib_dom_parse_str_array(doc, "ids") {
         .Ok(v) => v,
         .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
@@ -946,8 +1373,8 @@ priv fn lib_dom_mcp_handle_check(
             .None => row.enabled,
         }
         if !include { continue }
-        let health_json = lib_dom_mcp_probe_health_json(row, now_ms)
-        let vjson = match try lib_dom_mcp_encode_view(db, row, .Some(health_json)) {
+        let (health_json, _) = lib_dom_mcp_probe_server(row, now_ms)
+        let vjson = match try lib_dom_mcp_encode_view_plain(db, row, .Some(health_json)) {
             .Ok(j) => j,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         }
@@ -963,7 +1390,7 @@ priv fn lib_dom_mcp_handle_tools(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "mcp.tools requires id", problem_code: .Some("bad_args") }
@@ -979,15 +1406,17 @@ priv fn lib_dom_mcp_handle_tools(
         .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let health_json = lib_dom_mcp_probe_health_json(row, now_ms)
-    .Ok { result_json: "{\"tools\":[],\"health\":$health_json}", events: [] }
+    let disabled = row.disabled_tools
+    let (health_json, tools) = lib_dom_mcp_probe_server(row, now_ms)
+    let tools_json = lib_dom_mcp_encode_tool_views(tools, disabled)
+    .Ok { result_json: "{\"tools\":$tools_json,\"health\":$health_json}", events: [] }
 }
 
 priv fn lib_dom_mcp_handle_reconnect(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "mcp.reconnect requires id", problem_code: .Some("bad_args") }
@@ -1003,7 +1432,7 @@ priv fn lib_dom_mcp_handle_reconnect(
         .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let health_json = lib_dom_mcp_probe_health_json(row, now_ms)
+    let (health_json, _) = lib_dom_mcp_probe_server(row, now_ms)
     .Ok { result_json: "{\"health\":$health_json}", events: [] }
 }
 
@@ -4250,7 +4679,7 @@ pub fn domain_library_dispatch(
     args_raw: str,
     _caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if target != "mcp" && target != "skills" {
         return .None
     }
@@ -4326,14 +4755,27 @@ pub fn domain_library_project_state(
         out.push_byte('[')
         for i in 0..rows.len() {
             if i > 0 { out.push_byte(',') }
-            let vj = match try lib_dom_mcp_encode_view(db, rows[i], .None) {
+            let vj = match try lib_dom_mcp_encode_view_plain(db, rows[i], .None) {
                 .Ok(j) => j,
                 .Err(_) => return .None,
             }
             out.push_str(vj)
         }
         out.push_byte(']')
-        let pairs: Vec<(str, str)> = [("list", out.into_str_lossy()), ("unread", "[]")]
+        let unread_w = std.json.Writer.with_capacity(64)
+        unread_w.begin_array()
+        let native_targets = lib_dom_mcp_native_targets()
+        for t in native_targets {
+            let disc = lib_mcp_discover_file(t.runtime, t.file_path, t.format)
+            if disc.unread {
+                unread_w.begin_object()
+                unread_w.field_str("runtime", t.runtime)
+                unread_w.field_str("file", t.file_path)
+                unread_w.end_object()
+            }
+        }
+        unread_w.end_array()
+        let pairs: Vec<(str, str)> = [("list", out.into_str_lossy()), ("unread", unread_w.finish())]
         return .Some(WireTargetSnapshot.from_pairs(pairs))
     }
     if target == "skills" {

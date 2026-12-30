@@ -1239,6 +1239,231 @@ priv fn lib_catalog_dispatch(db: SqliteDb, method: str, params: Option<std.json.
     "{\"revision\":${revision + 1}}"
 }
 
+priv fn lib_serve_handle_mcp_session_launch(
+    db: SqliteDb,
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let .Some(p) = params_opt else {
+        fail ServerError.InvalidArg { detail: "mcp.sessionLaunch requires params object" }
+    }
+    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
+        fail ServerError.InvalidArg { detail: "mcp.sessionLaunch requires non-empty machineId" }
+    }
+    let .Some(runtime) = lib_serve_opt_nonempty_str(p, "runtime") else {
+        fail ServerError.InvalidArg { detail: "mcp.sessionLaunch requires non-empty runtime" }
+    }
+    let agent_id = lib_serve_opt_str(p, "agentId") ?? ""
+    let is_leader = lib_serve_opt_bool(p, "isLeader") ?? false
+    let yuki_server_opt: Option<str> = match lib_serve_opt_field(p, "yukiServer") {
+        .Some(ys) => match try ys.raw() {
+            .Ok(r) => {
+                let b = std.bytes.Bytes.with_capacity(r.len)
+                b.push_bytes(r)
+                let s = b.into_str_lossy()
+                if s == "null" || s.is_empty() { .None } else { .Some(s) }
+            },
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+
+    let launch = lib_mcp_resolve_session_launch(
+        db,
+        machine_id,
+        runtime,
+        agent_id,
+        is_leader,
+        yuki_server_opt,
+    )?
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"machineId\":")
+    out.push_str(std.json.encode<str>(machine_id))
+    out.push_str(",\"runtime\":")
+    out.push_str(std.json.encode<str>(runtime))
+    out.push_str(",\"agentId\":")
+    out.push_str(std.json.encode<str>(agent_id))
+    out.push_str(",\"isLeader\":")
+    out.push_str(if is_leader { "true" } else { "false" })
+    out.push_str(",\"openOptionsJson\":")
+    out.push_str(std.json.encode<str>(launch.open_options_json))
+    out.push_str(",\"mcpServers\":")
+    out.push_str(launch.mcp_servers_json)
+    out.push_str(",\"authorizedServerNames\":")
+    lib_serve_push_str_array(mut out, launch.authorized_server_names)
+    out.push_str(",\"authorizedTools\":")
+    lib_serve_push_str_array(mut out, launch.authorized_tools)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn lib_serve_handle_mcp_refresh_tools(
+    db: SqliteDb,
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let .Some(p) = params_opt else {
+        fail ServerError.InvalidArg { detail: "mcp.refreshTools requires params object" }
+    }
+    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
+        fail ServerError.InvalidArg { detail: "mcp.refreshTools requires non-empty machineId" }
+    }
+    let .Some(server_id) = lib_serve_opt_nonempty_str(p, "serverId") else {
+        fail ServerError.InvalidArg { detail: "mcp.refreshTools requires non-empty serverId" }
+    }
+    let cwd = lib_serve_opt_nonempty_str(p, "cwd")
+    let timeout_ms = lib_serve_opt_u64(p, "timeoutMs") ?? 5000u64
+
+    let probe = lib_mcp_refresh_server_tools(db, machine_id, server_id, cwd, timeout_ms)?
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"ok\":")
+    out.push_str(if probe.ok { "true" } else { "false" })
+    out.push_str(",\"why\":")
+    out.push_str(std.json.encode<str>(probe.why))
+    out.push_str(",\"detail\":")
+    out.push_str(std.json.encode<str>(probe.detail))
+    out.push_str(",\"step\":")
+    out.push_str(std.json.encode<str>(probe.step))
+    out.push_str(",\"elapsedMs\":${probe.elapsed_ms},\"serverName\":")
+    match probe.server_name {
+        .Some(sn) => out.push_str(std.json.encode<str>(sn)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"serverVersion\":")
+    match probe.server_version {
+        .Some(sv) => out.push_str(std.json.encode<str>(sv)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"tools\":[")
+    for i in 0..probe.tools.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        out.push_str(std.json.encode<str>(probe.tools[i].name))
+        out.push_str(",\"description\":")
+        out.push_str(std.json.encode<str>(probe.tools[i].description))
+        out.push_str(",\"inputSchema\":")
+        out.push_str(probe.tools[i].input_schema_json)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn lib_serve_handle_mcp_invoke_tool(
+    db: SqliteDb,
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let .Some(p) = params_opt else {
+        fail ServerError.InvalidArg { detail: "mcp.invokeTool requires params object" }
+    }
+    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
+        fail ServerError.InvalidArg { detail: "mcp.invokeTool requires non-empty machineId" }
+    }
+    let .Some(runtime) = lib_serve_opt_nonempty_str(p, "runtime") else {
+        fail ServerError.InvalidArg { detail: "mcp.invokeTool requires non-empty runtime" }
+    }
+    let .Some(server_name) = lib_serve_opt_nonempty_str(p, "serverName") else {
+        fail ServerError.InvalidArg { detail: "mcp.invokeTool requires non-empty serverName" }
+    }
+    let .Some(tool_name) = lib_serve_opt_nonempty_str(p, "toolName") else {
+        fail ServerError.InvalidArg { detail: "mcp.invokeTool requires non-empty toolName" }
+    }
+    let .Some(bridge_id) = lib_serve_opt_nonempty_str(p, "bridgeId") else {
+        fail ServerError.InvalidArg { detail: "mcp.invokeTool requires non-empty bridgeId" }
+    }
+    let agent_id = lib_serve_opt_str(p, "agentId") ?? ""
+    let is_leader = lib_serve_opt_bool(p, "isLeader") ?? false
+    let shim_epoch = lib_serve_opt_i64(p, "shimEpoch") ?? 0i64
+    let rpc_id_kind = lib_serve_opt_nonempty_str(p, "rpcIdKind") ?? "n"
+    let rpc_id = match lib_serve_opt_str(p, "rpcId") {
+        .Some(s) if !s.is_empty() => s,
+        _ => match lib_serve_opt_i64(p, "rpcId") {
+            .Some(n) => "$n",
+            .None => fail ServerError.InvalidArg { detail: "mcp.invokeTool requires rpcId" },
+        },
+    }
+    let arguments_json = match lib_serve_opt_field(p, "arguments") {
+        .Some(ac) => match try ac.raw() {
+            .Ok(r) => {
+                let b = std.bytes.Bytes.with_capacity(r.len)
+                b.push_bytes(r)
+                b.into_str_lossy()
+            },
+            .Err(_) => "{}",
+        },
+        .None => "{}",
+    }
+    let now_ms = match lib_serve_opt_i64(p, "nowMs") {
+        .Some(v) if v > 0 => v,
+        _ => lib_serve_now_ms(),
+    }
+    let ttl_ms = lib_serve_opt_i64(p, "ttlMs") ?? LIB_MCP_IDEM_DEFAULT_TTL_MS
+    let timeout_ms = lib_serve_opt_u64(p, "timeoutMs") ?? 5000u64
+    let cwd = lib_serve_opt_nonempty_str(p, "cwd")
+
+    let res = lib_mcp_invoke_authorized_tool(
+        db,
+        LibMcpToolInvokeReq {
+            machine_id,
+            runtime,
+            agent_id,
+            is_leader,
+            server_name,
+            tool_name,
+            arguments_json,
+            bridge_id,
+            shim_epoch,
+            rpc_id_kind,
+            rpc_id,
+            now_ms,
+            ttl_ms,
+            timeout_ms,
+            cwd,
+        },
+    )?
+    let out = std.bytes.Bytes.with_capacity(256 + res.response_json.len())
+    out.push_str("{\"ok\":")
+    out.push_str(if res.ok { "true" } else { "false" })
+    out.push_str(",\"authorized\":")
+    out.push_str(if res.authorized { "true" } else { "false" })
+    out.push_str(",\"executed\":")
+    out.push_str(if res.executed { "true" } else { "false" })
+    out.push_str(",\"replayed\":")
+    out.push_str(if res.replayed { "true" } else { "false" })
+    out.push_str(",\"key\":")
+    out.push_str(std.json.encode<str>(res.key))
+    out.push_str(",\"response\":")
+    if res.response_json.is_empty() {
+        out.push_str("null")
+    } else {
+        out.push_str(std.json.encode<str>(res.response_json))
+    }
+    out.push_str(",\"error\":")
+    match res.error {
+        .Some(e) => out.push_str(std.json.encode<str>(e)),
+        .None => out.push_str("null"),
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn lib_serve_handle_mcp_sweep_idempotency(
+    db: SqliteDb,
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let now_ms = match params_opt {
+        .Some(p) => match lib_serve_opt_i64(p, "nowMs") {
+            .Some(v) if v > 0 => v,
+            _ => lib_serve_now_ms(),
+        },
+        .None => lib_serve_now_ms(),
+    }
+    let ttl_ms = match params_opt {
+        .Some(p) => lib_serve_opt_i64(p, "ttlMs") ?? LIB_MCP_IDEM_DEFAULT_TTL_MS,
+        .None => LIB_MCP_IDEM_DEFAULT_TTL_MS,
+    }
+    let removed = lib_mcp_idem_sweep(db, now_ms, ttl_ms)?
+    "{\"removed\":$removed}"
+}
+
 priv fn lib_serve_handle_status(
     db: SqliteDb,
     db_path: str,
@@ -1262,7 +1487,7 @@ priv fn lib_serve_dispatch_line(
     db: SqliteDb,
     db_path: str,
     line: str,
-) -> LibServeDispatchOutcome needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+) -> LibServeDispatchOutcome needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let bytes = std.bytes.Bytes.with_capacity(line.len())
     bytes.push_str(line)
     let cur = std.json.Cursor.new(bytes.view_of())
@@ -1324,6 +1549,14 @@ priv fn lib_serve_dispatch_line(
         try lib_serve_handle_mcp_effective_tools(db, params_opt)
     } else if method == "mcp.list" {
         try lib_serve_handle_mcp_list(db, params_opt)
+    } else if method == "mcp.sessionLaunch" {
+        try lib_serve_handle_mcp_session_launch(db, params_opt)
+    } else if method == "mcp.refreshTools" {
+        try lib_serve_handle_mcp_refresh_tools(db, params_opt)
+    } else if method == "mcp.invokeTool" {
+        try lib_serve_handle_mcp_invoke_tool(db, params_opt)
+    } else if method == "mcp.sweepIdempotency" {
+        try lib_serve_handle_mcp_sweep_idempotency(db, params_opt)
     } else if method == "skills.scan" {
         try lib_serve_handle_skills_scan(params_opt)
     } else if method == "skills.upsert" {
@@ -1370,7 +1603,7 @@ priv fn lib_serve_drain_buffer(
     db_path: str,
     mut stdin_buf: std.bytes.Bytes,
     discard_in: bool,
-) -> LibServeDrainResult needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+) -> LibServeDrainResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let replies: Vec<str> = Vec.new()
     let discard_until_newline = discard_in
     let should_shutdown = false
@@ -1506,8 +1739,10 @@ priv fn lib_serve_check_signal(sw_opt: Option<std.sys.SignalWatcher>) -> bool ne
 
 priv fn lib_serve_run_loop(cfg: LibServeConfig) needs {
     SqliteFfi,
+    std.sys.Env,
     std.sys.Clock,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Poll,
     std.sys.Signals,
     std.sys.Stdio,
@@ -1648,8 +1883,10 @@ pub fn lib_serve_run_cli(
     args: Vec<str>,
 ) -> u8 needs {
     SqliteFfi,
+    std.sys.Env,
     std.sys.Clock,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Poll,
     std.sys.Signals,
     std.sys.Stdio,
