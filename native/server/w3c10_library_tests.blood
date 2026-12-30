@@ -585,6 +585,23 @@ server.listen(0, '127.0.0.1', () => {
         assert sse_ok_json.contains("\"state\":\"ok\"")
         assert sse_ok_json.contains("\"name\":\"sse_ping\"")
         assert !sse_ok_json.contains("sse-secret-tok")
+
+        // --- C. Streaming `curl -N` Legacy SSE path (used for HTTPS / non-loopback SSE servers) ---
+        let sse_curl_401 = lib_mcp_sse_probe_curl_stream("$origin/mcp-sse", [], .None, 5_000u64)
+        assert !sse_curl_401.ok && sse_curl_401.why == "auth"
+        let sse_curl_ok = lib_mcp_sse_probe_curl_stream("$origin/mcp-sse", [("Authorization", "Bearer sse-secret-tok")], .None, 5_000u64)
+        assert sse_curl_ok.ok
+        assert sse_curl_ok.server_name == .Some("mock-sse-mcp")
+        assert sse_curl_ok.tools.len() == 1
+        assert sse_curl_ok.tools[0].name == "sse_ping"
+
+        // --- D. CRLF / header-name injection rejected across TCP HTTP & SSE (both TCP and curl) ---
+        assert lib_http_request("GET", "$origin/mcp-http", [("X-Test", "ok\r\nX-Injected: 1")], .None, 2_000u64) is .Err(("protocol", _))
+        assert lib_http_request("GET", "$origin/mcp-http", [("Bad:Name", "val")], .None, 2_000u64) is .Err(("protocol", _))
+        let sse_crlf_tcp = lib_mcp_sse_probe_and_list("$origin/mcp-sse", [("X-Test", "ok\r\nX-Injected: 1")], .None, 2_000u64)
+        assert !sse_crlf_tcp.ok && sse_crlf_tcp.why == "protocol"
+        let sse_crlf_curl = lib_mcp_sse_probe_curl_stream("$origin/mcp-sse", [("X-Test", "ok\nX-Injected: 1")], .None, 2_000u64)
+        assert !sse_crlf_curl.ok && sse_crlf_curl.why == "protocol"
     }
 }
 
@@ -724,14 +741,42 @@ test "W3C-10 M-108: skills disk placement, retraction, conflict backup/resolve, 
         assert (std.sys.Fs.lstat(proj_claude_beta)?).kind is .Symlink
         assert std.sys.Fs.read_text(std.path.join(ag_beta, "SKILL.md"))?.contains("Beta Body V2")
 
-        // 5. Detach from project retracts project symlinks and cleans .git/info/exclude
+        // 5. Project marked-copy rewrite & retract backup sanitization (runtime_key contains '/' and ':'!)
+        // Replace proj_claude_beta symlink with a real Yuki-marked copy, save (rewrite), then detach (retract)
+        // and confirm BOTH backup cleanly under <dataDir>/skills/.backups/ with zero ENOENT!
+        std.sys.Fs.remove(proj_claude_beta)?
+        std.sys.Fs.make_dir_all(proj_claude_beta)?
+        std.sys.Fs.write(std.path.join(proj_claude_beta, "SKILL.md"), std.bytes.of_str("---\nname: beta-skill\n---\nOLD_COPY\n"))?
+        std.sys.Fs.write(std.path.join(proj_claude_beta, LIB_SKILL_MARKER), std.bytes.of_str("{\"id\":${std.json.encode<str>(sk_id)}}\n"))?
+
+        let sv_v3 = domain_library_dispatch(
+            db, mut rt, "skills", "save",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"text\":\"---\\nname: beta-skill\\ndescription: Beta V3\\n---\\n# Beta Body V3\\n\"}",
+            caller, 30_007i64 + 1i64,
+        )
+        assert sv_v3 is .Some(.Ok { .. })
+        assert std.sys.Fs.read_text(std.path.join(proj_claude_beta, "SKILL.md"))?.contains("Beta Body V3")
+        // Verify backup created cleanly with sanitized filename (no nested slash path ENOENT)
+        assert std.sys.Fs.exists(std.path.join(backups_dir, "project-$proj_id-.claude-skills-beta-skill-30008"))?
+
+        // Now turn it back into a marked copy and verify removeFromProject retracts & backs it up cleanly!
+        let st_before_rm = std.sys.Fs.lstat(proj_claude_beta)?
+        if st_before_rm.kind is .Symlink {
+            std.sys.Fs.remove(proj_claude_beta)?
+            std.sys.Fs.make_dir_all(proj_claude_beta)?
+            std.sys.Fs.write(std.path.join(proj_claude_beta, "SKILL.md"), std.bytes.of_str("---\nname: beta-skill\n---\nV3_COPY\n"))?
+            std.sys.Fs.write(std.path.join(proj_claude_beta, LIB_SKILL_MARKER), std.bytes.of_str("{\"id\":${std.json.encode<str>(sk_id)}}\n"))?
+        }
+
+        // Detach from project retracts project symlinks & marked copies and cleans .git/info/exclude
         let rp = domain_library_dispatch(
             db, mut rt, "skills", "removeFromProject",
             "{\"projectId\":${std.json.encode<str>(proj_id)},\"id\":${std.json.encode<str>(sk_id)}}",
-            caller, 30_008i64,
+            caller, 30_009i64,
         )
         assert rp is .Some(.Ok { .. })
         assert !std.sys.Fs.exists(proj_claude_beta)?
+        assert std.sys.Fs.exists(std.path.join(backups_dir, "project-$proj_id-.claude-skills-beta-skill-retract-30009"))?
         let exclude2 = std.sys.Fs.read_text(std.path.join(proj_dir, ".git/info/exclude"))?
         assert !exclude2.contains("beta-skill")
 
@@ -739,7 +784,7 @@ test "W3C-10 M-108: skills disk placement, retraction, conflict backup/resolve, 
         let rm = domain_library_dispatch(
             db, mut rt, "skills", "remove",
             "{\"id\":${std.json.encode<str>(sk_id)}}",
-            caller, 30_009i64,
+            caller, 30_010i64,
         )
         assert rm is .Some(.Ok { .. })
         assert !std.sys.Fs.exists(claude_beta)?
@@ -1059,6 +1104,16 @@ server.listen(0, '127.0.0.1', () => {
             .Err(_) => "",
         }
         assert c_sk2.contains("\"skillsSearchCount\":2")
+
+        // Verify ZERO structured market cache blobs were written into SQLite `setting`,
+        // and that atomic file caches exist under `<dataDir>/cache/market/`!
+        let mkt_setting_cnt = host_sql_query_opt_text_1(
+            db,
+            "SELECT CAST(COUNT(*) AS TEXT) FROM setting WHERE key LIKE ?1;",
+            "library.market.%",
+        )? ?? "99"
+        assert mkt_setting_cnt == "0"
+        assert std.sys.Fs.exists(std.path.join(data_dir, "cache/market"))?
 
         // 3. Offline / unreachable endpoint gracefully falls back to bundled catalog with error field!
         let _ = host_db_set_setting(db, "library.mcp.marketUrl", "http://127.0.0.1:1/unreachable-mcp", 800_000i64)?

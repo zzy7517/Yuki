@@ -1187,7 +1187,42 @@ priv fn lib_http_request_tcp(
     .Ok(LibHttpResponse { status, headers: resp_hdrs, body: final_body })
 }
 
-priv fn lib_http_curl_quote(s: str) -> str {
+/// Validates an HTTP/1.1 header name (RFC 9110 tchar) and value (no CR, LF, NUL, or control bytes),
+/// preventing HTTP request splitting / CRLF header injection across TCP and `curl -K -`.
+pub fn lib_http_validate_header(name: str, val: str) -> Result<(), str> {
+    if name.is_empty() {
+        return .Err("HTTP header name cannot be empty")
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '!' || c == '#' || c == '$' || c == '%' || c == '&'
+            || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.'
+            || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+        if !ok {
+            return .Err("invalid character in HTTP header name")
+        }
+    }
+    for i in 0..val.len() {
+        let c = val.byte(i)
+        if c == '\r' || c == '\n' || c == 0u8 || (c < 0x20u8 && c != '\t') || c == 0x7Fu8 {
+            return .Err("invalid control or CRLF byte in HTTP header value")
+        }
+    }
+    .Ok(())
+}
+
+pub fn lib_http_validate_headers(headers: Vec<(str, str)>) -> Result<(), str> {
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        lib_http_validate_header(k, v)?
+    }
+    .Ok(())
+}
+
+pub fn lib_http_curl_quote(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 4)
     out.push_byte('"')
     for i in 0..s.len() {
@@ -1304,7 +1339,7 @@ priv fn lib_http_request_curl(
             .Err(m) => return .Err(("protocol", m)),
         }
         out_buf.consume(sep_at + sep_len)
-        if st == 100u16 { continue }
+        if st >= 100u16 && st < 200u16 { continue }
         parsed_resp = .Some(LibHttpResponse { status: st, headers: hdrs, body: out_buf.into_str_lossy() })
         break
     }
@@ -1321,6 +1356,9 @@ pub fn lib_http_request(
     body: Option<str>,
     timeout_ms: u64,
 ) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    if lib_http_validate_headers(headers) is .Err(m) {
+        return .Err(("protocol", m))
+    }
     let parsed = match lib_http_parse_url(url) {
         .Ok(u) => u,
         .Err(m) => return .Err(("unreachable", m)),

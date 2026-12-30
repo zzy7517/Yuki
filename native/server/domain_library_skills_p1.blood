@@ -1333,6 +1333,7 @@ priv fn lib_skill_market_extract_embedded_html(html: str) -> Vec<LibDomSkillMark
 
 priv fn lib_skill_market_fetch_live(
     db: SqliteDb,
+    data_dir: str,
     q: str,
     now_ms: i64,
 ) -> Option<(Vec<LibDomSkillMarketItem>, Option<str>)> needs {
@@ -1343,9 +1344,15 @@ priv fn lib_skill_market_fetch_live(
     if !is_lo && lib_http_is_offline_env() {
         return .None
     }
-    let cache_key = "library.market.skills.cache.${host_str_slice(host_sha256_str("$base\n$q"), 0u64, 16u64)}"
-    if (try host_db_get_setting(db, cache_key)) is .Ok(.Some(cached_row)) {
-        let cb = host_str_bytes(cached_row.value)
+    let cache_dir = std.path.join(data_dir, "cache/market")
+    let cache_file = std.path.join(cache_dir, "skills-${host_str_slice(host_sha256_str("$base\n$q"), 0u64, 16u64)}.json")
+    let cached_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(cache_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if cached_opt is .Some(cached_val) {
+        let cb = host_str_bytes(cached_val)
         let cc = std.json.Cursor.new(cb.view_of())
         if (try cc.next_doc()) is .Ok(.Some(cdoc)) {
             let at_ms = match acp_json_opt_field(cdoc, "at") {
@@ -1395,8 +1402,13 @@ priv fn lib_skill_market_fetch_live(
     cw.field_i64("at", now_ms)
     cw.field_str("itemsJson", items_json)
     cw.end_object()
-    match try host_db_set_setting(db, cache_key, cw.finish(), now_ms) {
-        .Ok(_) | .Err(_) => (),
+    let payload_b = host_str_bytes(cw.finish())
+    match try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write_atomic(cache_file, payload_b.view_of())?
+        ()
+    } {
+        .Ok(()) | .Err(_) => (),
     }
     .Some((items, .None))
 }
@@ -1416,7 +1428,7 @@ priv fn lib_dom_skill_handle_market(
     let featured = q.is_empty()
     let items: Vec<LibDomSkillMarketItem> = []
     let market_err: Option<str> = .None
-    match lib_skill_market_fetch_live(db, q, now_ms) {
+    match lib_skill_market_fetch_live(db, data_dir, q, now_ms) {
         .Some((live_items, err_opt)) => {
             market_err = err_opt
             if !live_items.is_empty() {

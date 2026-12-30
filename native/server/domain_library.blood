@@ -1054,7 +1054,7 @@ pub fn domain_library_dispatch(
         if action == "login" { return .Some(lib_dom_mcp_handle_login(db, doc, now_ms)) }
         if action == "completeLogin" { return .Some(lib_dom_mcp_handle_complete_login(db, doc, now_ms)) }
         if action == "logout" { return .Some(lib_dom_mcp_handle_logout(db, doc, now_ms)) }
-        if action == "market" { return .Some(lib_dom_mcp_handle_market(db, doc, now_ms)) }
+        if action == "market" { return .Some(lib_dom_mcp_handle_market(db, data_dir, doc, now_ms)) }
         return .None
     }
     if target == "skills" {

@@ -1290,6 +1290,267 @@ priv fn lib_mcp_sse_read_until(
     }
 }
 
+/// Real streaming `curl -N --tlsv1.2 --include -K -` Legacy SSE MCP probe for HTTPS / DNS / remote servers.
+pub fn lib_mcp_sse_probe_curl_stream(
+    url: str,
+    custom_headers: Vec<(str, str)>,
+    bearer_opt: Option<str>,
+    timeout_ms: u64,
+) -> LibMcpProbeOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let secrets = lib_mcp_header_secrets(custom_headers, bearer_opt)
+    let eff_ms = if timeout_ms == 0 { LIB_MCP_HTTP_TIMEOUT_MS } else { timeout_ms }
+    let deadline_ns = start_ns + eff_ms * 1_000_000u64
+
+    if lib_http_validate_headers(custom_headers) is .Err(m) {
+        return lib_mcp_probe_fail("protocol", m, "connect", secrets, .None, .None, start_ns)
+    }
+    if bearer_opt is .Some(tok) && !tok.is_empty() {
+        if lib_http_validate_header("Authorization", "Bearer $tok") is .Err(m) {
+            return lib_mcp_probe_fail("protocol", m, "connect", secrets, .None, .None, start_ns)
+        }
+    }
+    let parsed = match lib_http_parse_url(url) {
+        .Ok(u) => u,
+        .Err(m) => return lib_mcp_probe_fail("unreachable", m, "connect", secrets, .None, .None, start_ns),
+    }
+    if !lib_http_is_loopback_host(parsed.host) && lib_http_is_offline_env() {
+        return lib_mcp_probe_fail("unreachable", "offline mode blocks non-loopback network request", "connect", secrets, .None, .None, start_ns)
+    }
+    let .Some(curl_bin) = places_find_in_path("curl") else {
+        return lib_mcp_probe_fail("unreachable", "curl is unavailable for HTTPS SSE request", "connect", secrets, .None, .None, start_ns)
+    }
+    let max_sec = ((eff_ms + 999u64) / 1000u64).to_i64()
+    let cmd = std.sys.command(curl_bin)
+    for arg in [
+        "-N", "-q", "--silent", "--show-error", "--tlsv1.2",
+        "--include", "--max-time", "$max_sec",
+        "-K", "-",
+    ] {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.env = .Some(domain_upgrade_sanitized_child_env())
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture,
+        own_group: true, reset_sigpipe: true, detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(err) => return lib_mcp_probe_fail("unreachable", err.kind.message(), "connect", secrets, .None, .None, start_ns),
+    }
+    let cfg = std.bytes.Bytes.with_capacity(256)
+    cfg.push_str("url = ${lib_http_curl_quote(url)}\n")
+    cfg.push_str("header = ${lib_http_curl_quote("Accept: text/event-stream")}\n")
+    let has_auth = false
+    for i in 0..custom_headers.len() {
+        let (k, v) = custom_headers[i]
+        if host_eq_ci(k, "authorization") { has_auth = true }
+        cfg.push_str("header = ${lib_http_curl_quote("$k: $v")}\n")
+    }
+    if !has_auth {
+        if bearer_opt is .Some(tok) && !tok.is_empty() {
+            cfg.push_str("header = ${lib_http_curl_quote("Authorization: Bearer $tok")}\n")
+        }
+    }
+    if (try child.write_all(cfg.view_of())) is .Err(err) {
+        child.abort()
+        return lib_mcp_probe_fail("unreachable", err.kind.message(), "connect", secrets, .None, .None, start_ns)
+    }
+    child.close_stdin()
+
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    let status: u16 = 0
+    loop {
+        if lib_http_find_hdr_sep(rx) is .Some((sep_at, sep_len)) {
+            let head_b = std.bytes.Bytes.with_capacity(sep_at)
+            for k in 0..sep_at { head_b.push_byte(rx.byte(k)) }
+            let (st, _) = match lib_http_parse_head_block(head_b.into_str_lossy()) {
+                .Ok(p) => p,
+                .Err(m) => {
+                    child.abort()
+                    return lib_mcp_probe_fail("protocol", m, "connect", secrets, .None, .None, start_ns)
+                },
+            }
+            rx.consume(sep_at + sep_len)
+            if st >= 100u16 && st < 200u16 { continue }
+            status = st
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            child.abort()
+            return lib_mcp_probe_fail("timeout", "the server did not answer in time", "connect", secrets, .None, .None, start_ns)
+        }
+        let rem = deadline_ns - now
+        let step = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
+        let got: i64 = try {
+            child.read_stdout_within(mut rx, step)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+            err => {
+                child.abort()
+                return lib_mcp_probe_fail("unreachable", err.kind.message(), "connect", secrets, .None, .None, start_ns)
+            },
+        }
+        if got == 0i64 { break }
+    }
+    if status == 0u16 {
+        child.abort()
+        return lib_mcp_probe_fail("protocol", "incomplete SSE HTTP response", "connect", secrets, .None, .None, start_ns)
+    }
+    if status == 401u16 {
+        child.abort()
+        return lib_mcp_probe_fail("auth", "the server asked for a sign-in", "connect", secrets, .None, .None, start_ns)
+    }
+    if status < 200u16 || status >= 300u16 {
+        child.abort()
+        return lib_mcp_probe_fail("http", "the server answered $status", "connect", secrets, .None, .None, start_ns)
+    }
+
+    let (init_evs, sse_buf) = lib_mcp_sse_take_events(rx.into_str_lossy())
+    let seen_events = init_evs
+    let raw_ep = match lib_mcp_sse_curl_read_until(mut child, mut sse_buf, mut seen_events, true, .None, deadline_ns) {
+        .Ok(ep) => ep,
+        .Err((why, detail)) => {
+            child.abort()
+            return lib_mcp_probe_fail(why, detail, "connect", secrets, .None, .None, start_ns)
+        },
+    }
+    let post_url = match lib_http_resolve_url(url, raw_ep) {
+        .Ok(u) => u,
+        .Err(m) => {
+            child.abort()
+            return lib_mcp_probe_fail("protocol", m, "connect", secrets, .None, .None, start_ns)
+        },
+    }
+
+    let post_hdrs = lib_mcp_build_http_headers(custom_headers, bearer_opt, LIB_MCP_PROTOCOL_VERSION, .None, true)
+    let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$LIB_MCP_PROTOCOL_VERSION\",\"capabilities\":{},\"clientInfo\":{\"name\":\"yuki\",\"version\":${std.json.encode<str>(SERVER_VERSION)}}}}"
+    match lib_http_request("POST", post_url, post_hdrs, .Some(init_body), eff_ms) {
+        .Ok(r) if r.status == 401u16 => {
+            child.abort()
+            return lib_mcp_probe_fail("auth", "the server asked for a sign-in", "initialize", secrets, .None, .None, start_ns)
+        },
+        .Ok(r) if r.status >= 200u16 && r.status < 300u16 => (),
+        .Ok(r) => {
+            child.abort()
+            return lib_mcp_probe_fail("http", "the server answered ${r.status}", "initialize", secrets, .None, .None, start_ns)
+        },
+        .Err((why, detail)) => {
+            child.abort()
+            return lib_mcp_probe_fail(why, detail, "initialize", secrets, .None, .None, start_ns)
+        },
+    }
+    let init_frame = match lib_mcp_sse_curl_read_until(mut child, mut sse_buf, mut seen_events, false, .Some(1u64), deadline_ns) {
+        .Ok(f) => f,
+        .Err((why, detail)) => {
+            child.abort()
+            return lib_mcp_probe_fail(why, detail, "initialize", secrets, .None, .None, start_ns)
+        },
+    }
+    let (_, server_name, server_version) = match lib_mcp_parse_init_reply(init_frame) {
+        .Ok(v) => v,
+        .Err(m) => {
+            child.abort()
+            return lib_mcp_probe_fail("protocol", m, "initialize", secrets, .None, .None, start_ns)
+        },
+    }
+    let _ = lib_http_request("POST", post_url, post_hdrs, .Some("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"), eff_ms)
+
+    let tools: Vec<LibMcpRemoteTool> = []
+    let cursor_opt: Option<str> = .None
+    let req_id: u64 = 2
+    for _ in 0..5 {
+        let params = match cursor_opt {
+            .Some(c) => "{\"cursor\":${std.json.encode<str>(c)}}",
+            .None => "{}",
+        }
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"method\":\"tools/list\",\"params\":$params}"
+        match lib_http_request("POST", post_url, post_hdrs, .Some(body), eff_ms) {
+            .Ok(r) if r.status >= 200u16 && r.status < 300u16 => (),
+            .Ok(r) => {
+                child.abort()
+                return lib_mcp_probe_fail(if r.status == 401u16 { "auth" } else { "http" }, "the server answered ${r.status}", "tools/list", secrets, server_name, server_version, start_ns)
+            },
+            .Err((why, detail)) => {
+                child.abort()
+                return lib_mcp_probe_fail(why, detail, "tools/list", secrets, server_name, server_version, start_ns)
+            },
+        }
+        let list_frame = match lib_mcp_sse_curl_read_until(mut child, mut sse_buf, mut seen_events, false, .Some(req_id), deadline_ns) {
+            .Ok(f) => f,
+            .Err((why, detail)) => {
+                child.abort()
+                return lib_mcp_probe_fail(why, detail, "tools/list", secrets, server_name, server_version, start_ns)
+            },
+        }
+        match lib_mcp_parse_tools_page(list_frame, mut tools) {
+            .Ok(.Some(nc)) => {
+                cursor_opt = .Some(nc)
+                req_id += 1
+            },
+            .Ok(.None) => break,
+            .Err(m) => {
+                child.abort()
+                return lib_mcp_probe_fail("protocol", m, "tools/list", secrets, server_name, server_version, start_ns)
+            },
+        }
+    }
+    child.abort()
+    let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+    LibMcpProbeOutcome {
+        ok: true, why: "", detail: "", step: "",
+        server_name, server_version, elapsed_ms: elapsed, tools, silent_clean_exit: false,
+    }
+}
+
+priv fn lib_mcp_sse_curl_read_until(
+    mut child: std.sys.IoChild,
+    mut sse_buf: str,
+    mut seen_events: Vec<LibSseEvent>,
+    want_endpoint: bool,
+    want_rpc_id: Option<u64>,
+    deadline_ns: u64,
+) -> Result<str, (str, str)> needs { std.sys.Clock } {
+    loop {
+        if want_endpoint {
+            for i in 0..seen_events.len() {
+                if seen_events[i].event == "endpoint" && !seen_events[i].data.is_empty() {
+                    return .Ok(seen_events[i].data.clone())
+                }
+            }
+        }
+        if want_rpc_id is .Some(rid) {
+            if lib_mcp_sse_match_rpc_id(seen_events, rid) is .Some(frame) {
+                return .Ok(frame)
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .Err(("timeout", "the server did not answer in time"))
+        }
+        let rem = deadline_ns - now
+        let step = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let got: i64 = try {
+            child.read_stdout_within(mut chunk, step)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+            err => return .Err(("unreachable", err.kind.message())),
+        }
+        if got == 0i64 {
+            return .Err(("exited", "the server closed the SSE connection"))
+        }
+        if got > 0i64 {
+            let appended = "$sse_buf${chunk.into_str_lossy()}"
+            let (evs, rest) = lib_mcp_sse_take_events(appended)
+            sse_buf = rest
+            for i in 0..evs.len() {
+                seen_events.push(LibSseEvent { event: evs[i].event.clone(), data: evs[i].data.clone() })
+            }
+        }
+    }
+}
+
 /// Real Legacy SSE MCP probe (`GET` `Accept: text/event-stream` -> `event: endpoint` ->
 /// `POST` `initialize` + `notifications/initialized` + paginated `tools/list` matched on the SSE stream).
 pub fn lib_mcp_sse_probe_and_list(
@@ -1303,6 +1564,14 @@ pub fn lib_mcp_sse_probe_and_list(
     let eff_ms = if timeout_ms == 0 { LIB_MCP_HTTP_TIMEOUT_MS } else { timeout_ms }
     let deadline_ns = start_ns + eff_ms * 1_000_000u64
 
+    if lib_http_validate_headers(custom_headers) is .Err(m) {
+        return lib_mcp_probe_fail("protocol", m, "connect", secrets, .None, .None, start_ns)
+    }
+    if bearer_opt is .Some(tok) && !tok.is_empty() {
+        if lib_http_validate_header("Authorization", "Bearer $tok") is .Err(m) {
+            return lib_mcp_probe_fail("protocol", m, "connect", secrets, .None, .None, start_ns)
+        }
+    }
     let parsed = match lib_http_parse_url(url) {
         .Ok(u) => u,
         .Err(m) => return lib_mcp_probe_fail("unreachable", m, "connect", secrets, .None, .None, start_ns),
@@ -1312,7 +1581,7 @@ pub fn lib_mcp_sse_probe_and_list(
         return lib_mcp_probe_fail("unreachable", "offline mode blocks non-loopback network request", "connect", secrets, .None, .None, start_ns)
     }
     if parsed.scheme != "http" || !is_lo {
-        return lib_mcp_http_probe_and_list(url, custom_headers, bearer_opt, eff_ms)
+        return lib_mcp_sse_probe_curl_stream(url, custom_headers, bearer_opt, eff_ms)
     }
 
     let addr = match lib_http_connect_addr(parsed) {

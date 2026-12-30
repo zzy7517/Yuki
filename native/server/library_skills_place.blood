@@ -810,6 +810,19 @@ priv fn lib_dom_skill_parent_safe(target_path: str, within_opt: Option<str>) -> 
     .Ok(())
 }
 
+priv fn lib_dom_safe_backup_seg(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '/' || c == '\\' || c == ':' || c <= 0x20u8 || c == 0x7Fu8 {
+            out.push_byte('-')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
 /// Safely places `tgt.library_dir` at `tgt.target_path` (symlink-first or marked copy for `requires_copy` / fallback),
 /// enforcing PM 086 / PM 103 / PM 217 and updating `skill_applied`.
 priv fn lib_dom_skill_ensure_placed_disk(
@@ -850,7 +863,7 @@ priv fn lib_dom_skill_ensure_placed_disk(
             }
             // PM 103: backup own copy before rewriting!
             let bdir = lib_dom_skill_backups_dir(data_dir)
-            let bdest = std.path.join(bdir, "${tgt.runtime_key}-${tgt.skill_name}-$now_ms")
+            let bdest = std.path.join(bdir, "${lib_dom_safe_backup_seg(tgt.runtime_key)}-${lib_dom_safe_backup_seg(tgt.skill_name)}-$now_ms")
             let bk_err: Option<str> = try {
                 std.sys.Fs.make_dir_all(bdir)?
                 std.sys.Fs.rename(tgt.target_path, bdest)?
@@ -942,7 +955,7 @@ priv fn lib_dom_skill_retract_one_disk(
         },
         .Copied => {
             let bdir = lib_dom_skill_backups_dir(data_dir)
-            let bdest = std.path.join(bdir, "${tgt.runtime_key}-${tgt.skill_name}-retract-$now_ms")
+            let bdest = std.path.join(bdir, "${lib_dom_safe_backup_seg(tgt.runtime_key)}-${lib_dom_safe_backup_seg(tgt.skill_name)}-retract-$now_ms")
             let ok = try {
                 std.sys.Fs.make_dir_all(bdir)?
                 std.sys.Fs.rename(tgt.target_path, bdest)?
@@ -1238,8 +1251,8 @@ pub fn lib_dom_skill_backup_conflict(
         if !is_conflict { return .Ok(()) }
         let bdir = lib_dom_skill_backups_dir(data_dir)
         let label = match w.runtime {
-            .Some(rt) => "$rt-${row.name}",
-            .None => "project-${row.name}",
+            .Some(rt) => "${lib_dom_safe_backup_seg(rt)}-${lib_dom_safe_backup_seg(row.name)}",
+            .None => "project-${lib_dom_safe_backup_seg(row.name)}",
         }
         let bdest = std.path.join(bdir, "$label-$now_ms")
         let note_path = "$bdest.txt"

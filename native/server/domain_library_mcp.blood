@@ -1129,6 +1129,7 @@ priv fn lib_mcp_market_parse_registry_body(raw_body: str) -> Vec<LibMcpMarketEnt
 
 priv fn lib_mcp_market_fetch_live(
     db: SqliteDb,
+    data_dir: str,
     q: str,
     now_ms: i64,
 ) -> (Vec<LibMcpMarketEntry>, Option<str>) needs {
@@ -1142,9 +1143,15 @@ priv fn lib_mcp_market_fetch_live(
     if !is_lo && lib_http_is_offline_env() {
         return ([], .None)
     }
-    let cache_key = "library.market.mcp.cache.${host_str_slice(host_sha256_str("$endpoint\n$q"), 0u64, 16u64)}"
-    if (try host_db_get_setting(db, cache_key)) is .Ok(.Some(cached_row)) {
-        let cb = host_str_bytes(cached_row.value)
+    let cache_dir = std.path.join(data_dir, "cache/market")
+    let cache_file = std.path.join(cache_dir, "mcp-${host_str_slice(host_sha256_str("$endpoint\n$q"), 0u64, 16u64)}.json")
+    let cached_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(cache_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if cached_opt is .Some(cached_val) {
+        let cb = host_str_bytes(cached_val)
         let cc = std.json.Cursor.new(cb.view_of())
         if (try cc.next_doc()) is .Ok(.Some(cdoc)) {
             let at_ms = match acp_json_opt_field(cdoc, "at") {
@@ -1173,8 +1180,13 @@ priv fn lib_mcp_market_fetch_live(
     w.field_i64("at", now_ms)
     w.field_str("body", resp.body)
     w.end_object()
-    match try host_db_set_setting(db, cache_key, w.finish(), now_ms) {
-        .Ok(_) | .Err(_) => (),
+    let payload_b = host_str_bytes(w.finish())
+    match try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write_atomic(cache_file, payload_b.view_of())?
+        ()
+    } {
+        .Ok(()) | .Err(_) => (),
     }
     (entries, .None)
 }
@@ -1225,6 +1237,7 @@ priv fn lib_dom_mcp_market_entry_score(entry: LibMcpMarketEntry, q: str) -> i64 
 
 priv fn lib_dom_mcp_handle_market(
     db: SqliteDb,
+    data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
@@ -1272,8 +1285,8 @@ priv fn lib_dom_mcp_handle_market(
             repository: .Some(f.repository.clone()), featured: true,
         })
     }
-    // Live MCP Registry fetch + 10m TTL cache when q.len() >= 2 (M-108)
-    let (live_entries, live_err) = lib_mcp_market_fetch_live(db, q, now_ms)
+    // Live MCP Registry fetch + 10m TTL file cache under <dataDir>/cache/market/ when q.len() >= 2 (M-108)
+    let (live_entries, live_err) = lib_mcp_market_fetch_live(db, data_dir, q, now_ms)
     let ranked_live: Vec<(i64, u64)> = []
     for i in 0..live_entries.len() {
         let sc = lib_dom_mcp_market_entry_score(live_entries[i], q)
