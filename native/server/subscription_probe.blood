@@ -230,15 +230,8 @@ priv fn dsub_probe_source(
         if src == "antigravity" { args.push("acp") }
         if r.profile_id is .Some(id) {
             if !(src == "codex" || src == "claude") || !domain_attachments_valid_id(id) { return "usage_unsupported" }
-            let home = std.path.join(domain_runtime_profiles_dir(rt.subs.data_dir, src, id), "home")
-            if dpl_has_symlink_component(home) || !(rp_verify_dir_nofollow_0700(home) is .Ok(true)) {
-                return "credentials_missing"
-            }
-            let key = if src == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }
-            env = ["$key=$home"]
-            for name in ["HOME","PATH","LANG","TMPDIR","CODEX_PATH","CLAUDE_CODE_EXECUTABLE"] {
-                if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") }
-            }
+            let .Some(profile_env) = rp_adapter_env(rt.subs.data_dir, src, id) else { return "credentials_missing" }
+            env = profile_env
         }
     } else {
         let .Some((h, at)) = dsub_remote(db, mid)? else { return "machine_offline" }

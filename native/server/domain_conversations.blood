@@ -211,7 +211,7 @@ pub fn domain_conversations_dispatch(
     if action == "send" { return .Some(domain_conv_handle_send(db, mut rt, doc, args_raw, caller, now_ms)) }
     if action == "stop" { return .Some(domain_conv_handle_stop(db, mut rt, doc, now_ms)) }
     if action == "answerAsk" { return .Some(domain_conv_handle_answer_ask(db, doc, now_ms)) }
-    if action == "retry" { return .Some(domain_conv_handle_retry(db, doc, now_ms)) }
+    if action == "retry" { return .Some(domain_conv_handle_retry(db, mut rt, doc, now_ms)) }
     if action == "rewind" { return .Some(domain_conv_handle_rewind(db, mut rt, doc, now_ms)) }
     if action == "retract" { return .Some(domain_conv_handle_retract(db, doc, now_ms)) }
     if action == "recall" { return .Some(domain_conv_handle_recall(db, doc, now_ms)) }
@@ -3377,7 +3377,7 @@ priv fn domain_conv_active_reply_for_agent(
 
 priv fn domain_conv_handle_send(
     db: SqliteDb,
-    mut _rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     args_raw: str,
     caller: CallerContext,
@@ -3765,6 +3765,7 @@ priv fn domain_conv_handle_send(
         }
 
         db.exec("COMMIT")?
+        for reply in replies { rt.pending_replies.push(reply.id.clone()) }
         let evs: Vec<HostWireOutboundEvent> = [
             HostWireOutboundEvent { target: "conversations.$cid", name: "message:created", data_json: result_json.clone(), at_ms: now_ms },
         ]
@@ -3783,6 +3784,29 @@ priv fn domain_conv_handle_send(
 // P0 Op Handlers 11-20: stop, answerAsk, retry, rewind, retract, recall,
 //   editQueuedLock, editQueuedUnlock, editQueuedSave, deliverNow
 // ============================================================================
+
+priv fn domain_conv_dequeue(db: SqliteDb, reply: str) needs { SqliteFfi } fails { ServerError } {
+    let pop = db.prepare("DELETE FROM conversation_input WHERE reply_id=?1;")?
+    defer pop.finalize_quiet()
+    pop.bind_text(1, reply)?
+    let _ = pop.step()?
+}
+
+priv fn domain_conv_restore_queue(db: SqliteDb) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    domain_conv_ensure_temp_tables(db)?
+    let q = db.prepare(
+        "SELECT m.id FROM conversation_input q JOIN message m ON m.id=q.reply_id
+         JOIN conversation c ON c.id=m.conversation_id JOIN agent a ON a.id=m.agent_id
+         LEFT JOIN project p ON p.id=c.project_id
+         WHERE m.author='agent' AND m.status='queued' AND c.scope <> 'task'
+           AND COALESCE(a.machine_id,'primary')='primary' AND COALESCE(p.machine_id,'primary')='primary'
+         ORDER BY q.seq;",
+    )?
+    defer q.finalize_quiet()
+    let pending: Vec<str> = []
+    while q.step()? is .Row { pending.push(q.column_text(0)?) }
+    pending
+}
 
 priv fn domain_conv_handle_stop(
     db: SqliteDb,
@@ -3828,6 +3852,7 @@ priv fn domain_conv_handle_stop(
             u.bind_i64(1, now_ms)?
             u.bind_text(2, tid)?
             let _ = u.step()?
+            domain_conv_dequeue(db, tid)?
             if domain_conv_load_message(db, tid)? is .Some(row) {
                 out.push(row)
             }
@@ -3839,7 +3864,9 @@ priv fn domain_conv_handle_stop(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     if !stopped_rows.is_empty() {
-        let _ = host_api_reap_sessions_for_conversation(mut rt, cid, "stopped")
+        for row in stopped_rows {
+            let _ = host_reap_conversation_turn(mut rt, cid, .Some(row.id.clone()), "stopped")
+        }
     }
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"stopped\":[")
@@ -3933,6 +3960,7 @@ priv fn domain_conv_handle_answer_ask(
 
 priv fn domain_conv_handle_retry(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
@@ -4018,6 +4046,7 @@ priv fn domain_conv_handle_retry(
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    rt.pending_replies.push(reply_row.id.clone())
     let json = domain_conv_encode_send_result(orig_user, [reply_row], [], false)
     .Ok {
         result_json: json.clone(),

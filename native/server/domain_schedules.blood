@@ -160,7 +160,7 @@ pub fn domain_schedules_dispatch(
         return .Some(dsched_handle_delete(db, doc, now_ms))
     }
     if action == "runNow" {
-        return .Some(dsched_handle_run_now(db, doc, now_ms))
+        return .Some(dsched_handle_run_now(db, mut rt, doc, now_ms))
     }
     if action == "runs" {
         return .Some(dsched_handle_runs(db, doc))
@@ -1712,6 +1712,7 @@ priv fn dsched_handle_delete(
 
 priv fn dsched_handle_run_now(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
@@ -1807,6 +1808,7 @@ priv fn dsched_handle_run_now(
         .Ok(.Busy) => return .Err { message: "Schedule is already running", problem_code: .Some("busy") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    rt.pending_schedules.push((id.clone(), run_id))
     let sched_json = match try dsched_encode_view(db, updated_sched) {
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },

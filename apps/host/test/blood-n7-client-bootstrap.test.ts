@@ -215,12 +215,177 @@ const hasBloodBin =
 describe.skipIf(!hasBloodBin)(
   "Wave 11B Client Bootstrap Parity (Real @yuki/client-transport Wire <-> Live yuki-server host)",
   () => {
+    it.each([true, false])(
+      "executes queued tasks and manual schedules with a configured adapter=%s",
+      async (configured) => {
+        const dataDir = makeTempDir("ys-jobs-");
+        const repoDir = makeTempDir("ys-repo-");
+        const host = await launchStandaloneBloodHost({
+          dataDir,
+          port: 0,
+          bloodServerBin,
+          sqliteLib: resolveTestSqliteLib(),
+          acpCmd: configured ? process.execPath : join(dataDir, "absent"),
+          acpArgs: [
+            new URL("fixtures/mock-acp-agent.mjs", import.meta.url).pathname,
+          ],
+        });
+        hosts.push(host);
+        const client = connectRealWire(host.wsUrl);
+        clients.push(client);
+        await client.greeted;
+        const call = async (
+          target: string,
+          action: string,
+          args: Record<string, unknown>,
+        ) => {
+          const r = await client.wire.call(target, action, args);
+          if (!isRecord(r)) {
+            throw new Error(`Missing ${target}.${action} result`);
+          }
+          return r;
+        };
+        const { agent } = await call("agents", "resolveRuntime", {
+          runtime: "codex",
+        });
+        const { project } = await call("projects", "create", {
+          name: "Jobs",
+          path: repoDir,
+        });
+        if (
+          !isRecord(agent) ||
+          !isRecord(project) ||
+          !Array.isArray(project.directories)
+        ) {
+          throw new Error("Missing agent or project");
+        }
+        const dir: unknown = project.directories[0];
+        const { tasks } = await call("tasks", "create", {
+          projectId: project.id,
+          tasks: [
+            {
+              projectId: project.id,
+              directoryId: isRecord(dir) ? dir.id : undefined,
+              workspaceMode: "direct",
+              title: "Run",
+              description: "verify",
+              assignee: agent.id,
+            },
+          ],
+        });
+        if (!Array.isArray(tasks) || !isRecord(tasks[0])) {
+          throw new Error("Missing task");
+        }
+        const taskId = tasks[0].id;
+        if (typeof taskId !== "string") {
+          throw new TypeError("Missing task ID");
+        }
+        const { schedule } = await call("schedules", "create", {
+          name: "Manual",
+          projectId: project.id,
+          cron: "0 1 1 1 *",
+          prompt: "ping",
+          agentId: agent.id,
+        });
+        if (!isRecord(schedule) || typeof schedule.id !== "string") {
+          throw new Error("Missing schedule");
+        }
+        const db = openDatabase(join(dataDir, "yuki.sqlite"));
+        try {
+          const state = configured ? "completed" : "failed";
+          const task = await call("tasks", "rerun", {
+            taskId,
+            clientMutationId: "job-replay",
+          });
+          await call("schedules", "runNow", { id: schedule.id });
+          await waitUntil(
+            () =>
+              db
+                .prepare("SELECT status FROM task_run WHERE task_id=?")
+                .get(taskId)?.status === state,
+            "task settlement",
+          );
+          expect(
+            await call("tasks", "rerun", {
+              taskId,
+              clientMutationId: "job-replay",
+            }),
+          ).toEqual(task);
+          expect(
+            db
+              .prepare("SELECT COUNT(*) AS n FROM task_run WHERE task_id=?")
+              .get(taskId)?.n,
+          ).toBe(1);
+          await waitUntil(
+            () =>
+              db
+                .prepare(
+                  "SELECT status FROM schedule_run WHERE trigger='manual'",
+                )
+                .get()?.status === state,
+            "manual settlement",
+          );
+          if (configured) {
+            expect(
+              db.prepare("SELECT output FROM schedule_run").get()?.output,
+            ).toBe("echo:ping");
+            db.prepare("UPDATE schedule SET next_run_at=? WHERE id=?").run(
+              Date.now() - 500,
+              schedule.id,
+            );
+            await waitUntil(
+              () =>
+                db
+                  .prepare(
+                    "SELECT output FROM schedule_run WHERE trigger='schedule'",
+                  )
+                  .get()?.output === "echo:ping",
+              "automatic settlement",
+            );
+          } else {
+            const { globalLeader } = await call(
+              "conversations",
+              "ensureGlobalLeader",
+              { agentId: agent.id },
+            );
+            if (
+              !isRecord(globalLeader) ||
+              typeof globalLeader.conversationId !== "string"
+            ) {
+              throw new Error("Missing leader");
+            }
+            const conversationId = globalLeader.conversationId;
+            await call("conversations", "send", {
+              conversationId: globalLeader.conversationId,
+              text: "hello",
+            });
+            await waitUntil(
+              () =>
+                db
+                  .prepare(
+                    "SELECT status FROM message WHERE conversation_id=? AND author='agent'",
+                  )
+                  .get(conversationId)?.status === "failed",
+              "reply failure",
+            );
+          }
+        } finally {
+          db.close();
+        }
+      },
+      30_000,
+    );
     it("boots Global Leader, workspace/PTY, swarm, relay, attachments HTTP, and restart + sessions.resync with 0 TypeChecker errors", async () => {
       const dataDir = makeTempDir("yuki-w11b-boot-data-");
       const repoDir = makeTempDir("yuki-w11b-boot-repo-");
       writeFileSync(join(repoDir, "README.md"), "# Bootstrap Repo\n", "utf8");
 
       const host1 = await launchStandaloneBloodHost({
+        acpCmd: process.execPath,
+        acpArgs: [
+          new URL("fixtures/mock-acp-agent.mjs", import.meta.url).pathname,
+          "--load-session",
+        ],
         dataDir,
         port: 0,
         bloodServerBin,
@@ -321,6 +486,48 @@ describe.skipIf(!hasBloodBin)(
       expect(
         validateStateSnapshot(`conversations.${convId}`, convSectionsAfter),
       ).toEqual([]);
+      const db = openDatabase(join(dataDir, "yuki.sqlite"));
+      let liveSessionId = "";
+      try {
+        const echo = "echo:Hello Global Leader on Blood Host";
+        await waitUntil(
+          () =>
+            JSON.stringify(
+              client1.state().targets[`conversations.${convId}`]?.sections,
+            ).includes(echo),
+          "ACP reply in subscriber snapshot",
+        );
+        await checkedCall("conversations", "send", {
+          conversationId: convId,
+          text: "Hello Global Leader on Blood Host",
+          clientMutationId: "boot-msg-1",
+        });
+        expect(
+          db
+            .prepare(
+              "SELECT author, status, text FROM message WHERE conversation_id=? ORDER BY seq",
+            )
+            .all(convId),
+        ).toEqual([
+          {
+            author: "user",
+            status: "done",
+            text: "Hello Global Leader on Blood Host",
+          },
+          { author: "agent", status: "done", text: echo },
+        ]);
+        const row = db
+          .prepare(
+            "SELECT session_id FROM participant WHERE conversation_id=? AND agent_id=?",
+          )
+          .get(convId, leaderAgentId);
+        if (typeof row?.session_id !== "string") {
+          throw new TypeError("Missing live session");
+        }
+        liveSessionId = row.session_id;
+      } finally {
+        db.close();
+      }
       unsubConv();
 
       // 4. Project + Task + TaskWorkspace status + live PTY terminal lifecycle.
@@ -477,38 +684,57 @@ describe.skipIf(!hasBloodBin)(
       expect(attHead.status).toBe(200);
       expect(attHead.headers.get("content-security-policy")).toBe("sandbox");
 
-      // 7. Clean SIGTERM restart + seed persisted session transcript + reconnect + sessions.resync + TypeChecker validation.
+      const enqueue = async (text: string) => {
+        const { replies } = await checkedCall("conversations", "send", {
+          conversationId: convId,
+          mode: "queue",
+          text,
+        });
+        if (
+          !Array.isArray(replies) ||
+          !isRecord(replies[0]) ||
+          typeof replies[0].id !== "string"
+        ) {
+          throw new Error("Expected queued reply");
+        }
+        return replies[0].id;
+      };
+      const before = openDatabase(join(dataDir, "yuki.sqlite"));
+      try {
+        const running = await enqueue("delayed-turn:900:2:3:still-active");
+        const dropped = await enqueue("drop me");
+        await checkedCall("conversations", "stop", {
+          conversationId: convId,
+          messageId: dropped,
+        });
+        const status = before.prepare("SELECT status FROM message WHERE id=?");
+        expect(status.get(dropped)?.status).toBe("stopped");
+        await waitUntil(
+          () => status.get(running)?.status === "done",
+          "active turn survives cancelling queued reply",
+        );
+        const interrupted = await enqueue("delayed-turn:60000:2:3:interrupted");
+        await waitUntil(
+          () => status.get(interrupted)?.status === "working",
+          "turn running before shutdown",
+        );
+        const pending = await enqueue("after restart");
+        expect(status.get(pending)?.status).toBe("queued");
+      } finally {
+        before.close();
+      }
+
+      // 7. Clean SIGTERM restart + retain the real ACP transcript + reconnect + sessions.resync + TypeChecker validation.
       client1.close();
       const exit1 = await host1.stop();
       expect(exit1.code).toBe(0);
 
-      const liveSessionId = "sess-bootstrap-resync-1";
-      const seededDb = openDatabase(join(dataDir, "yuki.sqlite"));
-      try {
-        const ts = Date.now();
-        seededDb
-          .prepare(
-            "INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, last_seq, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?);",
-          )
-          .run(liveSessionId, leaderAgentId, convId, "codex", repoDir, ts, ts);
-        seededDb
-          .prepare(
-            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?, 1, 'e-1', ?, ?);",
-          )
-          .run(
-            liveSessionId,
-            JSON.stringify({
-              role: "user",
-              content: "Hello Global Leader on Blood Host",
-              timestamp: ts,
-            }),
-            ts,
-          );
-      } finally {
-        seededDb.close();
-      }
-
       const host2 = await launchStandaloneBloodHost({
+        acpCmd: process.execPath,
+        acpArgs: [
+          new URL("fixtures/mock-acp-agent.mjs", import.meta.url).pathname,
+          "--load-session",
+        ],
         dataDir,
         port: 0,
         bloodServerBin,
@@ -520,6 +746,25 @@ describe.skipIf(!hasBloodBin)(
       clients.push(client2);
       await client2.greeted;
 
+      const after = openDatabase(join(dataDir, "yuki.sqlite"));
+      try {
+        const replies = after.prepare(
+          "SELECT status,text FROM message WHERE conversation_id=? AND author='agent' ORDER BY seq",
+        );
+        await waitUntil(
+          () => replies.all(convId).at(-1)?.text === "echo:after restart",
+          "unstarted turn resumes on restart",
+        );
+        expect(replies.all(convId).map((row) => row.status)).toEqual([
+          "done",
+          "done",
+          "stopped",
+          "failed",
+          "done",
+        ]);
+      } finally {
+        after.close();
+      }
       const state2 = client2.state();
       for (const target of Object.keys(state2.targets)) {
         expect(
@@ -554,6 +799,12 @@ describe.skipIf(!hasBloodBin)(
           client2.state().targets[`sessions.${liveSessionId}`]?.sections ?? {},
         ),
       ).toEqual([]);
+      expect(
+        JSON.stringify(
+          client2.state().targets[`sessions.${liveSessionId}`]?.sections
+            .transcript,
+        ),
+      ).toContain("echo:Hello Global Leader on Blood Host");
       unsubSess();
     }, 30_000);
   },

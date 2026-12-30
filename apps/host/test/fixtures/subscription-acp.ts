@@ -63,8 +63,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     });
     continue;
   }
+  const localUsage = isolated ? 19 : 0;
   const win = {
-    usedPercent: remote ? 73 : isolated ? 19 : 0,
+    usedPercent: remote ? 73 : localUsage,
     windowDurationSeconds: 18_000,
     resetsAtEpochSeconds: 1_700_000_001,
   };

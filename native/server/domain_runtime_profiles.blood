@@ -227,6 +227,20 @@ pub fn domain_runtime_profiles_dir(data_dir: str, runtime: str, profile_id: str)
     std.path.join(rt_dir, profile_id)
 }
 
+// Both quota probes and prompt turns must use the selected account or refuse to launch.
+priv fn rp_adapter_env(data_dir: str, runtime: str, id: str) -> Option<Vec<str>>
+    needs { std.sys.Env, std.sys.Fs } {
+    if !(runtime == "codex" || runtime == "claude") || !domain_attachments_valid_id(id) { return .None }
+    let home = std.path.join(domain_runtime_profiles_dir(data_dir, runtime, id), "home")
+    if dpl_has_symlink_component(home) || !(rp_verify_dir_nofollow_0700(home) is .Ok(true)) { return .None }
+    let key = if runtime == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }
+    let env: Vec<str> = ["$key=$home"]
+    for name in ["HOME","PATH","LANG","TMPDIR","CODEX_PATH","CLAUDE_CODE_EXECUTABLE"] {
+        if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") }
+    }
+    .Some(env)
+}
+
 priv fn rp_ensure_private_0700(path: str) needs { std.sys.Fs } fails { ServerError } {
     match try std.sys.Fs.lstat(path) {
         .Ok(st) => {

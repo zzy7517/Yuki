@@ -2614,6 +2614,15 @@ pub fn host_boot_server(
         fail err
     }
 
+    let queued_replies = match try domain_conv_restore_queue(db) {
+        .Ok(ids) => ids,
+        .Err(err) => {
+            db.close_quiet()
+            lock.release()
+            fail err
+        },
+    }
+
     // Persist `--checkout`, startup HEAD commit, `--web-dir`, `--dev`, and supervisor state
     // so `upgrade.check` / `upgrade.start` / `/upgrade/verification` know the running checkout.
     if (try domain_upgrade_configure_checkout(
@@ -2743,7 +2752,9 @@ pub fn host_boot_server(
         config.plugin_cmd,
         config.plugin_args,
     )
+    runtime.worktrees_dir = meta.worktrees_dir.clone()
     runtime.child_env = child_env_sanitized
+    runtime.pending_replies = queued_replies
     let local_ws_url = "ws://${meta.display_host}:${meta.port}/ws"
 
     // Optional in-process Relay & Devbox worker synchronization primitives.
@@ -3115,7 +3126,8 @@ pub fn host_boot_server(
                 host_evict_revoked_conns(db, meta.ws_max_outbox_bytes, mut poll, mut runtime, mut conns, now_ns, tick_wall_ms, mut pending_events)
             }
 
-            if !stopping && now_ns >= next_schedule_poll {
+            let tick_jobs = now_ns >= next_schedule_poll
+            if !stopping && tick_jobs {
                 let at = if schedules_starting { boot_now_ms } else { tick_wall_ms }
                 if (try host_api_tick_schedules(db, mut runtime, at, schedules_starting)) is .Err(err) {
                     std.sys.Stdio.eprintln("schedule tick: ${err.format()}")
@@ -3124,6 +3136,14 @@ pub fn host_boot_server(
                 next_schedule_poll = now_ns + 1_000_000_000u64
             }
 
+            let scan_tasks = tick_jobs || (for ev in pending_events {
+                if ev.target == "tasks" { break true }
+            } else { false })
+            if !stopping && (scan_tasks || !runtime.pending_schedules.is_empty() || !runtime.pending_replies.is_empty()) {
+                if (try host_api_dispatch_ready(db, mut runtime, tick_wall_ms, scan_tasks)) is .Err(err) {
+                    std.sys.Stdio.eprintln("dispatch: ${err.format()}")
+                }
+            }
             // Poll all live in-process Blood ACP sessions and canonical PTY terminals.
             if !stopping && runtime.has_active_sessions() {
                 let acp_evs = host_api_poll_live_sessions(db, mut runtime)

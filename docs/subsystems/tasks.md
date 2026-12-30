@@ -89,6 +89,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 ### 任务分支
 
+独立 Blood 主机在[创建任务](../../native/server/domain_tasks.blood)时登记项目目录和执行会话。对于工作树模式的本机任务，[重跑](../../native/server/host_api.blood)和[打开终端](../../native/server/domain_terminal.blood)共用[工作树分配逻辑](../../native/server/task_checkout.blood)。首次使用核对仓库根目录和起点，重开核对已登记的目录、仓库和分支。当前支持单个已绑定的本机 Git 仓库，遇到多目录、起点不明确或分支已切换时拒绝打开并保留现场。见[复盘 211](../../postmortem/211-blood-task-create-workspace.md) 和[复盘 212](../../postmortem/212-host-turn-dispatch.md)。
+
 任务编号用于看板、依赖和工作树目录。Git 分支描述工作内容，例如 `yuki/fix-pr-status`。`local` 模式直接使用项目目录。
 
 - [派单工具](../../apps/host/src/tasks/proposals.ts)在 `draft_task` 和 `create_subtask` 中通过可选的 `branch_slug` 建议 2 到 5 个小写英文单词，用短横线连接。用户可以在新建任务或确认草稿时填写或修改 `branchSlug`，清空会移除建议。没有有效建议时使用任务随机 UUID 的前 8 位。主机不复制标题或提示词，也不为命名单独调用模型。

@@ -499,6 +499,36 @@ priv fn dterm_handle_open(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let cols = match dterm_parse_dim(doc, "cols", .Some(DOMAIN_TERMINAL_DEFAULT_COLS), 2u32, 500u32) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let rows = match dterm_parse_dim(doc, "rows", .Some(DOMAIN_TERMINAL_DEFAULT_ROWS), 1u32, 200u32) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+
+    // Allocate only after validating the complete task/directory binding. Reads,
+    // attach and resize must never create a new worktree.
+    if acp_json_opt_str(doc, "taskId") is .Some(task) && acp_json_opt_str(doc, "conversationId").is_none() {
+        let prepare = try {
+            let q = db.prepare(
+                "SELECT w.task_id FROM task_workspace w JOIN task t ON t.id=w.task_id
+                 JOIN project p ON p.id=t.project_id WHERE t.id=?1 AND t.workspace_mode='worktree'
+                 AND t.archived_at IS NULL AND p.archived=0 AND p.deleted_at IS NULL AND p.machine_id='primary'
+                 AND COALESCE(t.machine_id,'primary')='primary' AND w.position=0 AND w.path IS NULL
+                 AND (?2='' OR ?2=w.directory_id) AND (?3='' OR ?3=p.id OR ?3=w.directory_id);",
+            )?
+            defer q.finalize_quiet()
+            q.bind_text(1, task)?
+            q.bind_text(2, acp_json_opt_str(doc, "directoryId") ?? "")?
+            q.bind_text(3, acp_json_opt_str(doc, "projectId") ?? "")?
+            if q.step()? is .Row { let _ = task_checkout(db, task, rt.worktrees_dir)? }
+        }
+        if prepare is .Err(_) {
+            return .Err { message: "Could not prepare the task worktree", problem_code: .Some("no_workspace") }
+        }
+    }
     // Strictly resolve cwd & binding scope via `domain_workspace_where` (NEVER trust raw client cwd!)
     let where = match domain_workspace_where(db, rt, doc) {
         .Ok(w) => w,
@@ -510,15 +540,6 @@ priv fn dterm_handle_open(
             problem_code: .Some("no_terminal"),
         }
     }
-    let cols = match dterm_parse_dim(doc, "cols", .Some(DOMAIN_TERMINAL_DEFAULT_COLS), 2u32, 500u32) {
-        .Ok(v) => v,
-        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
-    }
-    let rows = match dterm_parse_dim(doc, "rows", .Some(DOMAIN_TERMINAL_DEFAULT_ROWS), 1u32, 200u32) {
-        .Ok(v) => v,
-        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
-    }
-
     let tid = dterm_generate_id()
     let shell = dterm_choose_shell()
     let open_w = std.json.Writer.with_capacity(256)
