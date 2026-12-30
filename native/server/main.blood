@@ -214,6 +214,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         return host_run_cli(args)
     } else if cmd == "relay-bridge" {
         return host_relay_run_cli(args)
+    } else if cmd == "relay" {
+        return host_relay_server_run_cli(args)
     } else if cmd == "devbox-serve" {
         return host_devbox_run_cli(args)
     } else if cmd == "db-check" {

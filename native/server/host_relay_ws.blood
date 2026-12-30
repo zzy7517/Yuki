@@ -1073,3 +1073,564 @@ priv fn relay_jitter_or_half() -> f64 needs { std.sys.Random } {
         .Err(_) => 0.5,
     }
 }
+
+// ============================================================================
+// Server-Side RFC 6455 Upgrade Check & Loopback Bridge Control Channel
+// ============================================================================
+
+/// Validates an RFC 6455 WebSocket upgrade request on any path and returns `Sec-WebSocket-Accept`.
+pub fn host_ws_server_check_upgrade(method: str, headers_text: str) -> Option<str> {
+    if method != "GET" {
+        return .None
+    }
+    let upg = match host_header_get(headers_text, "upgrade") {
+        .Some(u) if host_eq_ci(u, "websocket") => u,
+        _ => return .None,
+    }
+    let _ = upg
+    let conn = match host_header_get(headers_text, "connection") {
+        .Some(c) if relay_header_has_token_ci(c, "upgrade") => c,
+        _ => return .None,
+    }
+    let _ = conn
+    let ver = match host_header_get(headers_text, "sec-websocket-version") {
+        .Some(v) if v == "13" => v,
+        _ => return .None,
+    }
+    let _ = ver
+    let key = match host_header_get(headers_text, "sec-websocket-key") {
+        .Some(k) if !k.is_empty() && k.len() <= 128 => k,
+        _ => return .None,
+    }
+    .Some(host_ws_accept_key(key))
+}
+
+/// Path to the live relay bridge loopback control endpoint descriptor (`<dataDir>/relay-bridge.ctl`).
+pub fn host_relay_ctl_path(data_dir: str) -> str {
+    std.path.join(data_dir, "relay-bridge.ctl")
+}
+
+/// Reads `(port, token)` from `<dataDir>/relay-bridge.ctl`, or `.None` if absent/invalid.
+pub fn host_relay_ctl_read_endpoint(
+    data_dir: str,
+) -> Option<(u16, str)> needs { std.sys.Fs } {
+    let path = host_relay_ctl_path(data_dir)
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    let rb = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) => d,
+        _ => return .None,
+    }
+    let port_u64 = acp_json_opt_u64(doc, "port") ?? 0u64
+    let token = acp_json_opt_str(doc, "token") ?? ""
+    if port_u64 == 0u64 || port_u64 > 65_535u64 || token.is_empty() {
+        return .None
+    }
+    .Some((port_u64.to_u16(), token))
+}
+
+/// Writes `<dataDir>/relay-bridge.ctl` atomically with `0600` permissions.
+pub fn host_relay_ctl_write_file(
+    data_dir: str,
+    port: u16,
+    token: str,
+) needs { std.sys.Fs } fails { ServerError } {
+    let path = host_relay_ctl_path(data_dir)
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_u64("port", port.to_u64())
+    w.field_str("token", token)
+    w.field_u64("pid", std.os.current_pid().to_u64())
+    w.end_object()
+    let bytes = w.finish_bytes()
+    bytes.push_byte('\n')
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let tmp_path = std.path.OsPath.from_str("$path.tmp-$pid-$nonce")
+    try {
+        let fd = std.sys.Fs.open_mode_os(tmp_path, .CreateNew, 384u32)?
+        {
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+        }
+        std.sys.Fs.rename_os(tmp_path, std.path.OsPath.from_str(path))?
+    } catch {
+        err => {
+            std.sys.Fs.remove_os(tmp_path) ?? ()
+            fail io_err("relay.ctl_write", err)
+        },
+    }
+}
+
+/// Removes `<dataDir>/relay-bridge.ctl` ONLY if its `token` matches the caller's owned `token`.
+pub fn host_relay_ctl_remove_if_owned(data_dir: str, token: str) needs { std.sys.Fs } {
+    if host_relay_ctl_read_endpoint(data_dir) is .Some((_, file_tok)) {
+        if file_tok == token {
+            std.sys.Fs.remove(host_relay_ctl_path(data_dir)) ?? ()
+        }
+    }
+}
+
+/// Sends one synchronous NDJSON control request to the live `host_relay_run_bridge` loopback
+/// control endpoint and awaits one NDJSON reply line within `timeout_ms`.
+/// Returns `.None` if no live bridge is running or reachable; returns `.Some(reply_json)` on reply.
+pub fn host_relay_ctl_call(
+    data_dir: str,
+    op_body_without_braces: str,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let .Some((port, token)) = host_relay_ctl_read_endpoint(data_dir) else {
+        return .None
+    }
+    let conn_timeout = std.os.Timespec { sec: 1i64, nsec: 0i64 }
+    let sock = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(conn_timeout)) {
+        .Ok(fd) => move fd,
+        .Err(_) => return .None,
+    }
+    let raw_fd = std.os.into_raw(move sock)
+    defer host_fd_close(raw_fd)
+
+    let sf = std.os.from_raw(raw_fd)
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(sf, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move sf)
+    if !nb_ok {
+        return .None
+    }
+
+    let req = std.bytes.Bytes.with_capacity(op_body_without_braces.len() + token.len() + 32)
+    req.push_str("{\"token\":")
+    req.push_str(std.json.encode<str>(token))
+    if !op_body_without_braces.is_empty() {
+        req.push_byte(',')
+        req.push_str(op_body_without_braces)
+    }
+    req.push_str("}\n")
+
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let sent: u64 = 0u64
+    while sent < req.len() {
+        match host_fd_write(raw_fd, req, sent) {
+            .Done { n } => {
+                sent += n
+                if n == 0 {
+                    return .None
+                }
+            },
+            .WouldBlock => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    return .None
+                }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            },
+            .Eof | .Err { .. } => return .None,
+        }
+    }
+
+    let inbox = std.bytes.Bytes.with_capacity(512)
+    loop {
+        if host_str_find_byte_in_bytes(inbox, '\n') is .Some(nl) {
+            let line = std.bytes.Bytes.with_capacity(nl)
+            line.push_bytes(inbox.view_range(0u64, nl))
+            return .Some(line.into_str_lossy())
+        }
+        if inbox.len() > 65_536u64 {
+            return .None
+        }
+        match host_fd_read(raw_fd, mut inbox) {
+            .Done { .. } => continue,
+            .WouldBlock => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    return .None
+                }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                continue
+            },
+            .Eof => {
+                if inbox.len() > 0 {
+                    return .Some(inbox.into_str_lossy().trim())
+                }
+                return .None
+            },
+            .Err { .. } => return .None,
+        }
+    }
+}
+
+priv fn host_str_find_byte_in_bytes(buf: std.bytes.Bytes, target: u8) -> Option<u64> {
+    for i in 0..buf.len() {
+        if buf.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Bridge Loopback Control Server Helpers (used by `host_relay.blood`)
+// ============================================================================
+
+priv const HOST_RELAY_CTL_TOKEN_LISTENER: u64 = 9_223_372_036_854_775_832u64
+priv const HOST_RELAY_CTL_FD_BASE: u64 = 500_000_000u64
+priv const HOST_RELAY_CTL_FD_MAX: u64 = 900_000_000u64
+
+priv struct RelayCtlConn {
+    fd: i32
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    handled: bool
+    waiting: bool
+    opened_at_ms: i64
+}
+
+priv fn relay_ctl_bind_listener(
+    data_dir: str,
+) -> Option<(i32, u16, str)> needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+    let token = match try host_relay_random_token(24u64) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 32 }
+    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts) {
+        .Ok(fd) => move fd,
+        .Err(_) => return .None,
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            return .None
+        },
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let raw = std.os.into_raw(move listener)
+    if !nb_ok {
+        host_fd_close(raw)
+        return .None
+    }
+    if (try host_relay_ctl_write_file(data_dir, port, token)) is .Err(_) {
+        host_fd_close(raw)
+        return .None
+    }
+    .Some((raw, port, token))
+}
+
+priv fn relay_ctl_watch_conn(mut poll: std.sys.Poller, conn: RelayCtlConn) -> bool needs { std.sys.Poll } {
+    let want_w = conn.outbox.len() > 0u64
+    let want_r = !conn.handled && !conn.waiting
+    let interest = if want_w && want_r {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want_w {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    relay_watch_token(mut poll, conn.fd, HOST_RELAY_CTL_FD_BASE + conn.fd.to_u64(), interest)
+}
+
+priv fn relay_ctl_finish_reply(
+    mut poll: std.sys.Poller,
+    mut ctl_conns: Map<i32, RelayCtlConn>,
+    fd: i32,
+    json: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    if ctl_conns.remove(fd) is .Some(conn) {
+        conn.waiting = false
+        conn.handled = true
+        conn.outbox.push_str(json)
+        conn.outbox.push_byte('\n')
+        let ok = relay_flush_outbox(conn.fd, mut conn.outbox)
+        if ok && conn.outbox.len() > 0u64 && relay_ctl_watch_conn(mut poll, conn) {
+            ctl_conns.insert(conn.fd, move conn)
+        } else {
+            std.sys.Poll.deregister(mut poll, conn.fd) ?? ()
+            host_fd_close(conn.fd)
+        }
+    }
+}
+
+priv fn relay_ctl_err_json(code: str, error: str) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("code", code)
+    w.field_str("error", error)
+    w.end_object()
+    w.finish()
+}
+
+priv fn relay_ctl_install_err_json(error: str) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_bool("committed", false)
+    w.field_i64("expiresAt", 0i64)
+    w.field_str("error", error)
+    w.end_object()
+    w.finish()
+}
+
+/// Parses CLI arguments for `yuki-server relay-bridge`.
+priv fn relay_parse_bridge_cli_args(
+    args: Vec<str>,
+) -> HostRelayBridgeConfig needs { std.sys.Env } fails { ServerError } {
+    let relay_url = ""
+    let join_secret: Option<str> = std.sys.Env.var("YUKI_RELAY_JOIN_SECRET")
+    let data_dir = ""
+    let host_ws_url = ""
+    let host_auth_token: Option<str> = std.sys.Env.var("YUKI_HOST_AUTH_TOKEN")
+    let host_name = "yuki-blood-host"
+    let ready_file: Option<str> = .None
+    let pair_offer_file: Option<str> = .None
+    let reconnect_base_ms: u64 = 0u64
+    let handshake_timeout_ms: u64 = HOST_RELAY_CHALLENGE_TIMEOUT_MS
+    let silent_timeout_ms_override: u64 = 0u64
+    let local_relay_port: u16 = HOST_RELAY_DEFAULT_PORT
+
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--relay" {
+            if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--relay requires a ws:// URL" } }
+            relay_url = args[idx + 1].clone()
+            idx += 2
+        } else if a == "--relay-join-secret" {
+            if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--relay-join-secret requires a value" } }
+            join_secret = .Some(args[idx + 1].clone())
+            idx += 2
+        } else if a == "--data-dir" {
+            if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--data-dir requires a path" } }
+            data_dir = args[idx + 1].clone()
+            idx += 2
+        } else if a == "--host-ws" {
+            if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--host-ws requires a ws:// URL" } }
+            host_ws_url = args[idx + 1].clone()
+            idx += 2
+        } else if a == "--host-auth-token" {
+            if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--host-auth-token requires a value" } }
+            host_auth_token = .Some(args[idx + 1].clone())
+            idx += 2
+        } else if a == "--host-name" {
+            if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--host-name requires a value" } }
+            host_name = args[idx + 1].clone()
+            idx += 2
+        } else if a == "--ready-file" {
+            if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--ready-file requires a path" } }
+            ready_file = .Some(args[idx + 1].clone())
+            idx += 2
+        } else if a == "--pair-offer-file" {
+            if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--pair-offer-file requires a path" } }
+            pair_offer_file = .Some(args[idx + 1].clone())
+            idx += 2
+        } else if a == "--local-relay-port" {
+            if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--local-relay-port requires a port" } }
+            let raw_p = args[idx + 1]
+            let p = try {
+                std.num.parse_u64(raw_p)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg { detail: "invalid --local-relay-port '$raw_p'" },
+            }
+            if p > 65_535u64 { fail ServerError.InvalidArg { detail: "invalid --local-relay-port '$raw_p'" } }
+            local_relay_port = p.to_u16()
+            idx += 2
+        } else if a == "--reconnect-base-ms" {
+            if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--reconnect-base-ms requires milliseconds" } }
+            let raw_ms = args[idx + 1]
+            reconnect_base_ms = try {
+                std.num.parse_u64(raw_ms)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg { detail: "invalid --reconnect-base-ms '$raw_ms'" },
+            }
+            idx += 2
+        } else if a == "--handshake-timeout-ms" {
+            if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--handshake-timeout-ms requires milliseconds" } }
+            let raw_ms = args[idx + 1]
+            let ms = try {
+                std.num.parse_u64(raw_ms)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg { detail: "invalid --handshake-timeout-ms '$raw_ms'" },
+            }
+            if ms < 50u64 { fail ServerError.InvalidArg { detail: "--handshake-timeout-ms must be >= 50" } }
+            handshake_timeout_ms = ms
+            idx += 2
+        } else if a == "--silent-timeout-ms" {
+            if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--silent-timeout-ms requires milliseconds" } }
+            let raw_ms = args[idx + 1]
+            let ms = try {
+                std.num.parse_u64(raw_ms)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg { detail: "invalid --silent-timeout-ms '$raw_ms'" },
+            }
+            if ms < 100u64 { fail ServerError.InvalidArg { detail: "--silent-timeout-ms must be >= 100" } }
+            silent_timeout_ms_override = ms
+            idx += 2
+        } else {
+            fail ServerError.InvalidArg { detail: "unknown relay-bridge argument '$a'" }
+        }
+    }
+    if relay_url.is_empty() { fail ServerError.InvalidArg { detail: "requires --relay <ws://...>" } }
+    if data_dir.is_empty() { fail ServerError.InvalidArg { detail: "requires --data-dir <dir>" } }
+    if host_ws_url.is_empty() { fail ServerError.InvalidArg { detail: "requires --host-ws <ws://127.0.0.1:port/ws>" } }
+    HostRelayBridgeConfig {
+        relay_url,
+        join_secret,
+        data_dir,
+        host_ws_url,
+        host_auth_token,
+        host_name,
+        ready_file,
+        pair_offer_file,
+        reconnect_base_ms,
+        handshake_timeout_ms,
+        silent_timeout_ms_override,
+        local_relay_port,
+    }
+}
+
+priv fn relay_bridge_sweep_ctl_timeouts(
+    mut poll: std.sys.Poller,
+    mut ctl_conns: Map<i32, RelayCtlConn>,
+    mut pending_ctl_invites: Map<str, PendingCtlInvite>,
+    mut pending_ctl_installs: Map<str, i32>,
+    mut pending_start_local_fds: Vec<i32>,
+    now_ms: i64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let fds = ctl_conns.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let expired = match try ctl_conns.get(fd) {
+            .Ok(cc) => now_ms - cc.opened_at_ms > 5_000i64,
+            .Err(_) => false,
+        }
+        if expired {
+            if ctl_conns.remove(fd) is .Some(cc) {
+                std.sys.Poll.deregister(mut poll, cc.fd) ?? ()
+                host_fd_close(cc.fd)
+            }
+        }
+    }
+    let ikeys = pending_ctl_invites.keys()
+    for i in 0..ikeys.len() {
+        let k = ikeys[i]
+        let stale = match try pending_ctl_invites.get(k) {
+            .Ok(pi) => (try ctl_conns.get(pi.ctl_fd)) is .Err(_),
+            .Err(_) => false,
+        }
+        if stale {
+            let _ = pending_ctl_invites.remove(k)
+        }
+    }
+    let ckeys = pending_ctl_installs.keys()
+    for i in 0..ckeys.len() {
+        let k = ckeys[i]
+        let stale = match try pending_ctl_installs.get(k) {
+            .Ok(cfd) => (try ctl_conns.get(cfd)) is .Err(_),
+            .Err(_) => false,
+        }
+        if stale {
+            let _ = pending_ctl_installs.remove(k)
+        }
+    }
+    let kept_sl: Vec<i32> = []
+    for i in 0..pending_start_local_fds.len() {
+        let sfd = pending_start_local_fds[i]
+        if (try ctl_conns.get(sfd)) is .Ok(_) {
+            kept_sl.push(sfd)
+        }
+    }
+    pending_start_local_fds = kept_sl
+}
+
+priv fn relay_bridge_accept_ctl(
+    ctl_listener_fd: i32,
+    mut poll: std.sys.Poller,
+    mut ctl_conns: Map<i32, RelayCtlConn>,
+    tick_ms: i64,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let l = std.os.from_raw(ctl_listener_fd)
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match accepted {
+            .None => break,
+            .Some(cfd) => {
+                let nb_ok = try {
+                    std.sys.Net.set_nonblocking(cfd, true)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let raw = std.os.into_raw(move cfd)
+                if !nb_ok {
+                    host_fd_close(raw)
+                    continue
+                }
+                let cc = RelayCtlConn {
+                    fd: raw,
+                    inbox: std.bytes.Bytes.with_capacity(512),
+                    outbox: std.bytes.Bytes.with_capacity(512),
+                    handled: false,
+                    waiting: false,
+                    opened_at_ms: tick_ms,
+                }
+                if relay_ctl_watch_conn(mut poll, cc) {
+                    ctl_conns.insert(raw, move cc)
+                } else {
+                    host_fd_close(raw)
+                }
+            },
+        }
+    }
+}
+
+/// CLI entrypoint for `yuki-server relay-bridge`.
+pub fn host_relay_run_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    SqliteFfi,
+    TlsFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let cfg = match try relay_parse_bridge_cli_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("yuki-server relay-bridge: ${err.format()}")
+            return 2u8
+        },
+    }
+    let snap_slot = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial(cfg.relay_url.clone()))
+    defer std.sync.Shared.release_mutex(move snap_slot)
+    try {
+        host_relay_run_bridge(cfg, move .None, .None, move .Some(snap_slot.share()))?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server relay-bridge: ${err.format()}")
+            1u8
+        },
+    }
+}

@@ -449,6 +449,144 @@ pub fn host_relay_check_wire_frame_scope(
 }
 
 // ============================================================================
+// Persisted Boot Relay Config Loader (`M-027` — `host_relay_boot_load_config`)
+// ============================================================================
+
+/// Resolved persisted relay configuration loaded from `yuki.sqlite` (`setting('relay.config')`
+/// with read-only fallback to legacy `relay.mode`/`relay.url`/`relay.joinSecret`).
+pub struct HostRelayBootConfig {
+    pub configured: bool
+    pub mode: str
+    pub url: Option<str>
+    pub connect_url: Option<str>
+    pub join_secret: Option<str>
+    pub managed_local: bool
+    pub status: str
+    pub relay_epoch: i64
+    pub error: Option<str>
+    pub updated_at: i64
+}
+
+pub fn HostRelayBootConfig.disabled() -> HostRelayBootConfig {
+    HostRelayBootConfig {
+        configured: false,
+        mode: "disabled",
+        url: .None,
+        connect_url: .None,
+        join_secret: .None,
+        managed_local: false,
+        status: "disabled",
+        relay_epoch: 1i64,
+        error: .None,
+        updated_at: 0i64,
+    }
+}
+
+/// Loads persisted relay configuration from `yuki.sqlite` at host boot (when `--relay` is omitted)
+/// and on dynamic bridge reconfigure ticks. Never mutates the database.
+pub fn host_relay_boot_load_config(
+    db: SqliteDb,
+) -> HostRelayBootConfig needs { SqliteFfi } fails { ServerError } {
+    if host_db_get_setting(db, "relay.config")? is .Some(row) {
+        let b = host_str_bytes(row.value)
+        let cur = std.json.Cursor.new(b.view_of())
+        if (try cur.next_doc()) is .Ok(.Some(doc)) {
+            let mode = acp_json_opt_str(doc, "mode") ?? "disabled"
+            let url = acp_json_opt_str(doc, "url")
+            let connect_url = acp_json_opt_str(doc, "connectUrl")
+            let join_secret = acp_json_opt_str(doc, "joinSecret")
+            let managed_local = acp_json_opt_bool(doc, "managedLocal") ?? (mode == "local")
+            let status_raw = acp_json_opt_str(doc, "status") ?? "disabled"
+            let epoch = acp_json_opt_i64(doc, "relayEpoch") ?? 1i64
+            let err = acp_json_opt_str(doc, "error")
+            let configured = mode == "local" || url.is_some()
+            let status = if !configured {
+                "disabled"
+            } else if status_raw == "connected" || status_raw == "connecting" || status_raw == "reconnecting" || status_raw == "error" {
+                status_raw
+            } else {
+                "connecting"
+            }
+            return HostRelayBootConfig {
+                configured,
+                mode,
+                url,
+                connect_url,
+                join_secret,
+                managed_local,
+                status,
+                relay_epoch: if epoch > 0i64 { epoch } else { 1i64 },
+                error: err,
+                updated_at: row.updated_at,
+            }
+        }
+    }
+    let leg_mode = match host_db_get_setting(db, "relay.mode")? {
+        .Some(r) => r.value.trim(),
+        .None => "",
+    }
+    let leg_url_row = host_db_get_setting(db, "relay.url")?
+    let leg_url: Option<str> = match leg_url_row {
+        .Some(r) if !r.value.trim().is_empty() => match drelay_normalize_url(r.value.trim()) {
+            .Ok(norm) => .Some(norm),
+            .Err(_) => .None,
+        },
+        _ => .None,
+    }
+    let leg_updated = match leg_url_row {
+        .Some(r) => r.updated_at,
+        .None => 0i64,
+    }
+    let leg_secret: Option<str> = match host_db_get_setting(db, "relay.joinSecret")? {
+        .Some(r) if !r.value.is_empty() => .Some(r.value),
+        _ => .None,
+    }
+    if leg_mode == "local" {
+        return HostRelayBootConfig {
+            configured: true,
+            mode: "local",
+            url: leg_url,
+            connect_url: .None,
+            join_secret: leg_secret,
+            managed_local: true,
+            status: "connecting",
+            relay_epoch: 1i64,
+            error: .None,
+            updated_at: leg_updated,
+        }
+    }
+    if leg_url is .Some(u) {
+        return match try host_relay_parse_url(u, true) {
+            .Ok(parsed) => HostRelayBootConfig {
+                configured: true,
+                mode: "external",
+                url: .Some(parsed.origin),
+                connect_url: .None,
+                join_secret: leg_secret,
+                managed_local: false,
+                status: "connecting",
+                relay_epoch: 1i64,
+                error: .None,
+                updated_at: leg_updated,
+            },
+            .Err(err) => HostRelayBootConfig {
+                configured: false,
+                mode: "external",
+                url: .None,
+                connect_url: .None,
+                join_secret: .None,
+                managed_local: false,
+                status: "error",
+                relay_epoch: 1i64,
+                error: .Some(err.format()),
+                updated_at: leg_updated,
+            },
+        }
+    }
+    HostRelayBootConfig.disabled()
+}
+
+// ============================================================================
 // Bridge Config, Liveness & Runtime State Structs
 // ============================================================================
 
@@ -468,6 +606,8 @@ pub struct HostRelayBridgeConfig {
     pub reconnect_base_ms: u64 = 0
     pub handshake_timeout_ms: u64 = HOST_RELAY_CHALLENGE_TIMEOUT_MS
     pub silent_timeout_ms_override: u64 = 0
+    pub local_relay_port: u16 = HOST_RELAY_DEFAULT_PORT
+    pub lan_ip_override: Option<str> = .None
 }
 
 /// Control-plane liveness action evaluated on every poll tick.
@@ -1438,6 +1578,15 @@ priv fn relay_open_data_leg(
     if conn_id.is_empty() || conn_ticket.is_empty() || relay_has_ws_path_bad_char(conn_id) || relay_has_crlf_or_nul(conn_ticket) {
         return
     }
+    // M-030: Reject duplicate `connId` in `conn-open` (matching `apps/host/src/relay/data-legs.ts`).
+    let existing_fds = legs.keys()
+    for ei in 0..existing_fds.len() {
+        if legs.get_view(existing_fds[ei]) is .Some(existing) {
+            if existing.conn_id == conn_id {
+                return
+            }
+        }
+    }
     let .Some(hc) = acp_json_opt_field(doc, "e2eeHello") else { return }
     let .Some(hello) = host_relay_parse_e2ee_hello_cursor(hc) else { return }
     let .Ok((e2ee_sess, e2ee_ready)) = try host_relay_e2ee_prepare(identity, hello) else { return }
@@ -1512,6 +1661,36 @@ priv fn relay_open_data_leg(
     }
 }
 
+/// Closes all active non-direct relay data legs with WS `close_code` & `reason`.
+priv fn relay_close_all_legs(
+    mut poll: std.sys.Poller,
+    mut legs: Map<i32, RelayDataLeg>,
+    mut upstream_to_leg: Map<i32, i32>,
+    mut pending_installs: Map<str, PendingPairInstall>,
+    close_code: u16,
+    reason: str,
+) needs { TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let lf = legs.keys()
+    for i in 0..lf.len() {
+        if legs.remove(lf[i]) is .Some(leg) {
+            if leg.data_stage == .Open {
+                host_ws_client_encode_close(mut leg.data_outbox, close_code, reason)
+                let _ = relay_flush_sock(
+                    leg.data_fd,
+                    leg.data_tls_handle,
+                    mut leg.data_outbox,
+                    mut leg.data_tls_write_want_read,
+                )
+            }
+            if leg.upstream_fd >= 0 && leg.upstream_stage == .Open {
+                host_ws_client_encode_close(mut leg.upstream_outbox, HOST_WS_CLOSE_GOING_AWAY, reason)
+                let _ = relay_flush_outbox(leg.upstream_fd, mut leg.upstream_outbox)
+            }
+            relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+        }
+    }
+}
+
 priv fn relay_shutdown_bridge(
     db: SqliteDb,
     mut poll: std.sys.Poller,
@@ -1530,7 +1709,7 @@ priv fn relay_shutdown_bridge(
 ) needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     if ctrl.len() > 0 {
         if ctrl[0].stage == .Open {
-            host_ws_client_encode_close(mut ctrl[0].outbox, HOST_WS_CLOSE_GOING_AWAY, "host_shutdown")
+            host_ws_client_encode_close(mut ctrl[0].outbox, HOST_WS_CLOSE_GOING_AWAY, "host_stopping")
             let _ = relay_flush_sock(
                 ctrl[0].fd,
                 ctrl[0].tls_handle,
@@ -1541,25 +1720,15 @@ priv fn relay_shutdown_bridge(
         std.sys.Poll.deregister(mut poll, ctrl[0].fd) ?? ()
         relay_close_sock(ctrl[0].fd, ctrl[0].tls_handle)
     }
-    let lf = legs.keys()
-    for i in 0..lf.len() {
-        if legs.remove(lf[i]) is .Some(leg) {
-            if leg.data_stage == .Open {
-                host_ws_client_encode_close(mut leg.data_outbox, HOST_WS_CLOSE_GOING_AWAY, "host_shutdown")
-                let _ = relay_flush_sock(
-                    leg.data_fd,
-                    leg.data_tls_handle,
-                    mut leg.data_outbox,
-                    mut leg.data_tls_write_want_read,
-                )
-            }
-            if leg.upstream_fd >= 0 && leg.upstream_stage == .Open {
-                host_ws_client_encode_close(mut leg.upstream_outbox, HOST_WS_CLOSE_GOING_AWAY, "host_shutdown")
-                let _ = relay_flush_outbox(leg.upstream_fd, mut leg.upstream_outbox)
-            }
-            relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
-        }
-    }
+    // M-030: Close all data legs with WS `4408` `"host_stopping"` on shutdown.
+    relay_close_all_legs(
+        mut poll,
+        mut legs,
+        mut upstream_to_leg,
+        mut pending_installs,
+        RELAY_CLOSE_PEER_GONE.to_u16(),
+        "host_stopping",
+    )
     relay_persist_live_state(
         db,
         false,
