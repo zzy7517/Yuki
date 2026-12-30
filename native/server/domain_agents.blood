@@ -43,26 +43,21 @@ priv struct DaRuntimeCatalogItem {
     bundled: bool
 }
 
-/// Exact 17 built-in runtimes in canonical `AGENT_RUNTIMES` order (`packages/client-contracts/src/agent-runtime.ts`).
+/// Exact 17 built-in runtimes in canonical `AGENT_RUNTIMES` order (`packages/client-contracts/src/agent-runtime.ts`),
+/// derived from the single authoritative `adapter_catalog_all()` registry (`adapter_bundle.blood`).
 priv fn da_runtime_catalog_17() -> Vec<DaRuntimeCatalogItem> {
-    let out: Vec<DaRuntimeCatalogItem> = Vec.with_capacity(17)
-    out.push(DaRuntimeCatalogItem { id: "claude", label: "Claude Code", primary_cmd: "claude", alt_cmd: "", can_lead: true, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "codex", label: "Codex", primary_cmd: "codex", alt_cmd: "", can_lead: true, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "opencode", label: "OpenCode", primary_cmd: "opencode", alt_cmd: "", can_lead: false, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "pi", label: "Pi", primary_cmd: "pi", alt_cmd: "", can_lead: false, bundled: true })
-    out.push(DaRuntimeCatalogItem { id: "antigravity", label: "Antigravity", primary_cmd: "agy", alt_cmd: "", can_lead: true, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "grok", label: "Grok Build", primary_cmd: "grok", alt_cmd: "", can_lead: false, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "qwen", label: "Qwen Code", primary_cmd: "qwen", alt_cmd: "", can_lead: false, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "cursor", label: "Cursor", primary_cmd: "cursor-agent", alt_cmd: "", can_lead: false, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "vibe", label: "Mistral Vibe", primary_cmd: "vibe-acp", alt_cmd: "", can_lead: false, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "bottega", label: "Bottega", primary_cmd: "bottega", alt_cmd: "", can_lead: false, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "codebuddy", label: "CodeBuddy Code", primary_cmd: "codebuddy", alt_cmd: "", can_lead: false, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "devin", label: "Devin", primary_cmd: "devin", alt_cmd: "", can_lead: false, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "dsh", label: "DeepSeek Harness", primary_cmd: "dsh", alt_cmd: "", can_lead: false, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "factory", label: "Factory Droid", primary_cmd: "droid", alt_cmd: "", can_lead: false, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "kimi", label: "Kimi Code", primary_cmd: "kimi", alt_cmd: "", can_lead: false, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "muse", label: "Muse Code", primary_cmd: "muse", alt_cmd: "", can_lead: false, bundled: false })
-    out.push(DaRuntimeCatalogItem { id: "qoder", label: "Qoder", primary_cmd: "qodercli", alt_cmd: "qoder", can_lead: false, bundled: false })
+    let entries = adapter_catalog_all()
+    let out: Vec<DaRuntimeCatalogItem> = Vec.with_capacity(entries.len())
+    for item in move entries {
+        out.push(DaRuntimeCatalogItem {
+            id: item.id,
+            label: item.label,
+            primary_cmd: item.primary_cmd,
+            alt_cmd: item.alt_cmd,
+            can_lead: item.can_lead,
+            bundled: item.bundled_runtime,
+        })
+    }
     out
 }
 
@@ -1600,8 +1595,9 @@ priv fn da_handle_runtime_account(
 
 priv fn da_handle_runtime_admin(
     db: SqliteDb,
+    rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let runtime = match da_opt_str(doc, "runtime") {
         .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
         .Ok(_) => return .Err { message: "agents.runtimeAdmin requires runtime", problem_code: .Some("invalid_args") },
@@ -1618,12 +1614,17 @@ priv fn da_handle_runtime_admin(
     if da_check_machine_online(db, machine_id) is .Err(e) {
         return e
     }
-    if da_opt_str(doc, "profileId") is .Ok(.Some(pid)) && !pid.trim().is_empty() {
-        match try domain_runtime_profiles_require_for(db, pid.trim(), machine_id, runtime) {
-            .Ok(.Ok(_)) => (),
-            .Ok(.Err(e)) => return e,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
+    let profile_id_opt: Option<str> = match da_opt_str(doc, "profileId") {
+        .Ok(.Some(pid)) if !pid.trim().is_empty() => {
+            let trimmed_pid = pid.trim()
+            match try domain_runtime_profiles_require_for(db, trimmed_pid, machine_id, runtime) {
+                .Ok(.Ok(_)) => .Some(trimmed_pid),
+                .Ok(.Err(e)) => return e,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        },
+        .Ok(_) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
     let .Some(req_field) = acp_json_opt_field(doc, "request") else {
         return .Err { message: "agents.runtimeAdmin requires request object", problem_code: .Some("invalid_args") }
@@ -1637,30 +1638,28 @@ priv fn da_handle_runtime_admin(
         return .Ok { result_json: "{\"kind\":\"account\",\"account\":$acct}", events: [] }
     }
     if req_action == "plan" {
-        let w = std.json.Writer.with_capacity(192)
+        let (steps, source) = adapter_runtime_admin_plan(runtime, machine_id, profile_id_opt, rt.subs.data_dir)
+        let w = std.json.Writer.with_capacity(256)
         w.begin_object()
         w.field_str("kind", "plan")
         w.key("steps")
         w.begin_array()
-        if item.bundled {
-            w.str("Bundled runtime '${item.label}' is ready without external installation.")
-        } else {
-            w.str("Install '${item.primary_cmd}' onto PATH to enable ${item.label}.")
+        for i in 0..steps.len() {
+            w.str(steps[i])
         }
         w.end_array()
-        w.field_str("source", "builtin")
+        w.field_str("source", source)
         w.end_object()
         return .Ok { result_json: w.finish(), events: [] }
     }
     if req_action == "check" {
-        let probed = da_probe_runtime_command(item)
-        let installed = if probed.is_some() || item.bundled { "installed" } else { "missing" }
-        let w = std.json.Writer.with_capacity(128)
+        let (installed, latest, available) = adapter_runtime_admin_check(runtime, machine_id, rt.subs.data_dir)
+        let w = std.json.Writer.with_capacity(160)
         w.begin_object()
         w.field_str("kind", "update")
         w.field_str("installed", installed)
-        w.field_str("latest", installed)
-        w.field_bool("available", false)
+        w.field_str("latest", latest)
+        w.field_bool("available", available)
         w.end_object()
         return .Ok { result_json: w.finish(), events: [] }
     }
@@ -1722,7 +1721,7 @@ pub fn domain_agents_dispatch(
     if action == "runtimes" { return .Some(da_handle_runtimes(db, doc)) }
     if action == "library" { return .Some(da_handle_library(db, doc)) }
     if action == "runtimeAccount" { return .Some(da_handle_runtime_account(db, doc)) }
-    if action == "runtimeAdmin" { return .Some(da_handle_runtime_admin(db, doc)) }
+    if action == "runtimeAdmin" { return .Some(da_handle_runtime_admin(db, rt, doc)) }
     .None
 }
 
