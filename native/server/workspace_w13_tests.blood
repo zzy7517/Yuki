@@ -258,6 +258,9 @@ test "W13-09 remote machine workspace descriptors validate SSH identity and neve
                ('sh-off','m-off','off.internal','manual',0,1,1);
              INSERT INTO ssh_connection(host_id,status,stage,attempts,at,kept) VALUES
                ('sh-ok','connected',NULL,1,1,0);
+             INSERT INTO ssh_host_runtime(host_id,conn_gen,log_text,updated_at) VALUES
+               ('sh-ok',1,'',1);
+             -- TODO(w2-integrator): remove setting('ssh.gen.*') once w2-6 merges
              INSERT INTO setting(key,value,updated_at) VALUES
                ('ssh.gen.sh-ok','1',1);
              INSERT INTO project(id,machine_id,name,created_at,updated_at) VALUES
@@ -521,33 +524,23 @@ test "W13-09 PM 131 pre-delete live safety re-check blocks on late untracked/hid
         let .Some(.Ok { result_json: rm_msg_j, .. }) = r_rm_msg else { assert false; return }
         assert rm_msg_j.contains("\"cause\":\"run-going\"") && std.sys.Fs.exists(wt_occ)?
 
-        // Finish agent message, then add active `execution.dispatch.*` ledger (`delivered`) -> STILL blocked!
-        db.exec("UPDATE message SET status='done' WHERE id='m-working';")?
-        let rec = DispatchLedgerRecord {
-            dispatch_key: "disp-occ-1",
-            run_ref: RunRef { session_id: "s-occ", source: .Task { task_run_id: "tr-1" }, turn_id: "turn-1" },
-            config_ref: RuntimeConfigRef {
-                machine_id: "primary",
-                agent_id: "a1",
-                runtime_id: "claude",
-                profile_id: .None,
-                model: "claude-sonnet",
-                role: "task",
-                config_version: 1u64,
-            },
-            phase: .Delivered,
-            host_epoch: 1i64,
-            turn_gen: 1u64,
-            run_token: "tok-1",
-            conn_gen: 1u64,
-            native_id: .None,
-            committed_remote_seq: .None,
-            committed_entry_seq: 0i64,
-            ack_json: .None,
-            delivery_attempts: 1u64,
-            updated_at: 1000i64,
-        }
-        let _ = host_db_set_setting(db, execution_dispatch_setting_key("disp-occ-1"), rec.to_json(), 1000i64)?
+        // Finish agent message, then add active `execution_dispatch` row (`delivered`) -> STILL blocked!
+        db.exec(
+            "UPDATE message SET status='done' WHERE id='m-working';
+             INSERT INTO execution_dispatch (
+               dispatch_key, session_id, source_kind, source_id, turn_id,
+               machine_id, agent_id, runtime_id, profile_id, model, role, config_version,
+               phase, host_epoch, turn_gen, run_token, conn_gen,
+               native_id, committed_remote_seq, committed_entry_seq, ack_json,
+               delivery_attempts, updated_at
+             ) VALUES (
+               'disp-occ-1', 's-occ', 'task', 'tr-1', 'turn-1',
+               'primary', 'a1', 'claude', NULL, 'claude-sonnet', 'task', 1,
+               'delivered', 1, 1, 'tok-1', 1,
+               NULL, NULL, 0, NULL,
+               1, 1000
+             );",
+        )?
 
         let r_rm_disp = domain_workspace_dispatch(
             db, mut rt, "workspaces", "remove",
@@ -558,8 +551,7 @@ test "W13-09 PM 131 pre-delete live safety re-check blocks on late untracked/hid
         assert rm_disp_j.contains("\"cause\":\"run-going\"") && std.sys.Fs.exists(wt_occ)?
 
         // Commit dispatch ledger, then open a live PTY terminal -> automatic `workspaces.runNow` MUST keep worktree!
-        let done_rec = DispatchLedgerRecord { phase: .Committed, ..rec }
-        let _ = host_db_set_setting(db, execution_dispatch_setting_key("disp-occ-1"), done_rec.to_json(), 1004i64)?
+        db.exec("UPDATE execution_dispatch SET phase='committed', updated_at=1004 WHERE dispatch_key='disp-occ-1';")?
         let r_pty = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"t-occ\"}", caller, 1005i64)
         assert r_pty is .Some(.Ok { .. })
 
