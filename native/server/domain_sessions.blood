@@ -1,0 +1,1813 @@
+namespace yuki_server
+
+// ============================================================================
+// D13 Sessions (`native/server/domain_sessions.blood` · Tier L3)
+//
+// Owns `session`, `session_entry`, `session_native_child`, `session_manual_child`,
+// `session_seen`, `agent_context` projections and canonical P0 Wire Ops (7/15):
+//   - `sessions.resync`
+//   - `sessions.nativeChildDetail`
+//   - `sessions.breakdown`
+//   - `sessions.stopTask`
+//   - `sessions.image`
+//   - `sessions.setGoal`
+//   - `sessions.clearGoal`
+//
+// Owns 2 dynamic `@yuki/client-contracts` state target families:
+//   - `sessions.<id>` -> ALL 13 sections:
+//       core, transcript, usage, model, context, spend, rate, tasks,
+//       nativeChildren, subagents, nativeGoal, ledger, liveFacts
+//   - `sessions.<id>.nativeChild.<childKey>` -> ALL 3 sections:
+//       meta, committed, tail
+//
+// CRITICAL: Cold SQLite rehydration works with ZERO live ACP process so
+// `followSession(id)` and `sessions.resync` render historical sessions immediately
+// after host restart.
+// ============================================================================
+
+priv const DOMAIN_SESSION_TRANSCRIPT_WINDOW: i64 = 200
+priv const DOMAIN_SESSION_INLINE_IMAGE_CHARS: u64 = 200_000
+
+// ============================================================================
+// Standard Module Export Interface (Wave 11B)
+// ============================================================================
+
+/// Returns the exact 7 canonical P0 Wire ops owned by `D13 Sessions`.
+pub fn domain_sessions_ops() -> Vec<HostWireOpDesc> {
+    [
+        HostWireOpDesc {
+            name: "sessions.resync",
+            target: "sessions",
+            action: "resync",
+            description: "Cold-rehydrate and push a fresh snapshot of sessions.<id>",
+        },
+        HostWireOpDesc {
+            name: "sessions.nativeChildDetail",
+            target: "sessions",
+            action: "nativeChildDetail",
+            description: "Return bounded public steps and streamTarget for one native subagent",
+        },
+        HostWireOpDesc {
+            name: "sessions.breakdown",
+            target: "sessions",
+            action: "breakdown",
+            description: "Return host-injected context sources and cached/live runtime breakdown",
+        },
+        HostWireOpDesc {
+            name: "sessions.stopTask",
+            target: "sessions",
+            action: "stopTask",
+            description: "Stop the active task turn running under a session",
+        },
+        HostWireOpDesc {
+            name: "sessions.image",
+            target: "sessions",
+            action: "image",
+            description: "Fetch an omitted inline image from a session transcript entry",
+        },
+        HostWireOpDesc {
+            name: "sessions.setGoal",
+            target: "sessions",
+            action: "setGoal",
+            description: "Set the session objective, optional token budget, and status",
+        },
+        HostWireOpDesc {
+            name: "sessions.clearGoal",
+            target: "sessions",
+            action: "clearGoal",
+            description: "Clear the active goal on a session",
+        },
+    ]
+}
+
+/// Dispatches canonical `D13 Sessions` P0 Wire calls.
+pub fn domain_sessions_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if target != "sessions" {
+        return .None
+    }
+    let known = action == "resync"
+        || action == "nativeChildDetail"
+        || action == "breakdown"
+        || action == "stopTask"
+        || action == "image"
+        || action == "setGoal"
+        || action == "clearGoal"
+    if !known {
+        return .None
+    }
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "caller is not permitted to invoke sessions.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let bytes = domain_sess_str_bytes(args_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err {
+            message: "invalid JSON arguments",
+            problem_code: .Some("invalid_args"),
+        }),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Some(.Err {
+            message: "invalid JSON arguments",
+            problem_code: .Some("invalid_args"),
+        })
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err {
+            message: "invalid JSON arguments",
+            problem_code: .Some("invalid_args"),
+        }),
+    }
+    if kind != .Object {
+        return .Some(.Err {
+            message: "arguments must be a JSON object",
+            problem_code: .Some("invalid_args"),
+        })
+    }
+
+    if action == "resync" {
+        return .Some(domain_sess_handle_resync(db, rt, doc, now_ms))
+    }
+    if action == "nativeChildDetail" {
+        return .Some(domain_sess_handle_native_child_detail(db, doc))
+    }
+    if action == "breakdown" {
+        return .Some(domain_sess_handle_breakdown(db, doc, now_ms))
+    }
+    if action == "stopTask" {
+        return .Some(domain_sess_handle_stop_task(db, mut rt, doc, now_ms))
+    }
+    if action == "image" {
+        return .Some(domain_sess_handle_image(db, doc))
+    }
+    if action == "setGoal" {
+        return .Some(domain_sess_handle_set_goal(db, doc, now_ms))
+    }
+    if action == "clearGoal" {
+        return .Some(domain_sess_handle_clear_goal(db, doc, now_ms))
+    }
+    .None
+}
+
+/// Projects `sessions.<id>` (13 sections) and `sessions.<id>.nativeChild.<childKey>` (3 sections)
+/// from cold SQLite + live overlay without requiring a live ACP child process.
+pub fn domain_sessions_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    _compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if !target.starts_with("sessions.") {
+        return .None
+    }
+    let rest = domain_sess_slice(target, 9u64, target.len())
+    if rest.is_empty() {
+        return .None
+    }
+    // Check for `sessions.<id>.nativeChild.<childKey>` first.
+    let marker = ".nativeChild."
+    if domain_sess_find_substr(rest, marker) is .Some(pos) {
+        let sid = domain_sess_slice(rest, 0u64, pos)
+        let ckey = domain_sess_slice(rest, pos + marker.len(), rest.len())
+        if sid.is_empty() || ckey.is_empty() || domain_sess_has_dot(sid) || domain_sess_has_dot(ckey) {
+            return .None
+        }
+        return match try domain_sess_project_native_child(db, sid, ckey) {
+            .Ok(snap) => snap,
+            .Err(_) => .None,
+        }
+    }
+    if domain_sess_has_dot(rest) {
+        return .None
+    }
+    match try domain_sess_project_session(db, rt, rest, now_ms) {
+        .Ok(snap) => snap,
+        .Err(_) => .None,
+    }
+}
+
+// ============================================================================
+// String & JSON Helpers
+// ============================================================================
+
+priv fn domain_sess_str_bytes(raw: str) -> std.bytes.Bytes {
+    let src = if raw.is_empty() { "{}" } else { raw }
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_str(src)
+    b
+}
+
+priv fn domain_sess_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let cap = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(cap - start)
+    for i in start..cap {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn domain_sess_has_dot(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == '.' { return true }
+    }
+    false
+}
+
+priv fn domain_sess_find_substr(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return .None
+    }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0..limit {
+        let matched = for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn domain_sess_num_or_zero(raw: Option<str>) -> str {
+    match raw {
+        .Some(s) if !s.is_empty() => s.clone(),
+        _ => "0",
+    }
+}
+
+// ============================================================================
+// Full Session SQLite Record (Cold Rehydration)
+// ============================================================================
+
+priv struct DomainSessionRecord {
+    id: str
+    agent_id: str
+    conversation_id: Option<str>
+    project_id: Option<str>
+    task_id: Option<str>
+    runtime: str
+    native_id: Option<str>
+    cwd: str
+    model: Option<str>
+    model_override: Option<str>
+    retired: bool
+    purpose: str
+    last_seq: i64
+    context_used: Option<i64>
+    context_window: Option<i64>
+    context_observed_at: Option<i64>
+    context_model: Option<str>
+    context_compacted_at: Option<i64>
+    context_reason: Option<str>
+    context_sources_json: Option<str>
+    context_breakdown_json: Option<str>
+    context_breakdown_at: Option<i64>
+    created_at: i64
+    updated_at: i64
+}
+
+priv fn domain_sess_load_record(
+    db: SqliteDb,
+    session_id: str,
+) -> Option<DomainSessionRecord> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT s.id, s.agent_id, s.conversation_id, s.project_id,
+                CASE WHEN s.conversation_id IS NULL THEN s.task_id
+                     ELSE (SELECT COALESCE(c.task_id, c.bug_review_task_id) FROM conversation c WHERE c.id = s.conversation_id)
+                END AS resolved_task_id,
+                s.runtime, s.native_id, s.cwd, s.model, s.model_override, s.retired, s.purpose, s.last_seq,
+                s.context_used, s.context_window, s.context_observed_at, s.context_model,
+                s.context_compacted_at, s.context_reason,
+                s.context_sources_json, s.context_breakdown_json, s.context_breakdown_at,
+                s.created_at, s.updated_at
+         FROM session s
+         WHERE s.id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, session_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(DomainSessionRecord {
+            id: stmt.column_text(0)?,
+            agent_id: stmt.column_text(1)?,
+            conversation_id: stmt.column_text_opt(2)?,
+            project_id: stmt.column_text_opt(3)?,
+            task_id: stmt.column_text_opt(4)?,
+            runtime: stmt.column_text(5)?,
+            native_id: stmt.column_text_opt(6)?,
+            cwd: stmt.column_text(7)?,
+            model: stmt.column_text_opt(8)?,
+            model_override: stmt.column_text_opt(9)?,
+            retired: stmt.column_i64(10) != 0i64,
+            purpose: stmt.column_text(11)?,
+            last_seq: stmt.column_i64(12),
+            context_used: stmt.column_i64_opt(13)?,
+            context_window: stmt.column_i64_opt(14)?,
+            context_observed_at: stmt.column_i64_opt(15)?,
+            context_model: stmt.column_text_opt(16)?,
+            context_compacted_at: stmt.column_i64_opt(17)?,
+            context_reason: stmt.column_text_opt(18)?,
+            context_sources_json: stmt.column_text_opt(19)?,
+            context_breakdown_json: stmt.column_text_opt(20)?,
+            context_breakdown_at: stmt.column_i64_opt(21)?,
+            created_at: stmt.column_i64(22),
+            updated_at: stmt.column_i64(23),
+        }),
+    }
+}
+
+priv fn domain_sess_has_active_persisted_turn(
+    db: SqliteDb,
+    rec: DomainSessionRecord,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    {
+        let s1 = db.prepare(
+            "SELECT 1 FROM task_run WHERE session_id = ?1 AND status IN ('starting', 'running') LIMIT 1;",
+        )?
+        defer s1.finalize_quiet()
+        s1.bind_text(1, rec.id)?
+        if s1.step()? is .Row { return true }
+    }
+    {
+        let s2 = db.prepare(
+            "SELECT 1 FROM participant p
+             JOIN message m ON m.conversation_id = p.conversation_id AND m.agent_id = p.agent_id
+             WHERE p.session_id = ?1 AND m.author = 'agent' AND m.status IN ('working', 'waiting_for_input')
+             LIMIT 1;",
+        )?
+        defer s2.finalize_quiet()
+        s2.bind_text(1, rec.id)?
+        if s2.step()? is .Row { return true }
+    }
+    if rec.conversation_id is .Some(cid) {
+        let s3 = db.prepare(
+            "SELECT 1 FROM message
+             WHERE conversation_id = ?1 AND agent_id = ?2 AND author = 'agent'
+               AND status IN ('working', 'waiting_for_input')
+             LIMIT 1;",
+        )?
+        defer s3.finalize_quiet()
+        s3.bind_text(1, cid)?
+        s3.bind_text(2, rec.agent_id)?
+        if s3.step()? is .Row { return true }
+    }
+    false
+}
+
+// ============================================================================
+// State Projection: `sessions.<id>` (ALL 13 Sections)
+// ============================================================================
+
+priv fn domain_sess_project_core_json(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    rec: DomainSessionRecord,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let live_running = match rec.conversation_id {
+        .Some(cid) => host_api_has_active_turn_for_conversation(rt, cid),
+        .None => match rec.task_id {
+            .Some(tid) => host_api_has_active_turn_for_task(rt, tid),
+            .None => false,
+        },
+    }
+    let running = live_running || domain_sess_has_active_persisted_turn(db, rec)?
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("session", rec.id)
+    w.field_str("cwd", rec.cwd)
+    w.field_bool("running", running)
+    w.end_object()
+    w.finish()
+}
+
+priv fn domain_sess_sanitize_message_images(raw_msg_json: str) -> str {
+    // Fast path: if the serialized message is smaller than the inline image threshold, keep verbatim.
+    if raw_msg_json.len() <= DOMAIN_SESSION_INLINE_IMAGE_CHARS {
+        return raw_msg_json.clone()
+    }
+    let b = domain_sess_str_bytes(raw_msg_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return raw_msg_json.clone() }
+    let .Some(doc) = doc_opt else { return raw_msg_json.clone() }
+    let role = acp_json_opt_str(doc, "role") ?? ""
+    if role != "user" && role != "toolResult" {
+        return raw_msg_json.clone()
+    }
+    let .Some(content_cur) = acp_json_opt_field(doc, "content") else { return raw_msg_json.clone() }
+    if acp_json_kind_or_null(content_cur) != .Array {
+        return raw_msg_json.clone()
+    }
+    // Check if any image part exceeds the inline threshold; if not, preserve original JSON.
+    let needs_strip = false
+    let scan_cur = content_cur
+    while acp_json_next_elem(mut scan_cur) is .Some(part) {
+        if (acp_json_opt_str(part, "type") ?? "") == "image" {
+            let d = acp_json_opt_str(part, "data") ?? ""
+            if d.len() > DOMAIN_SESSION_INLINE_IMAGE_CHARS {
+                needs_strip = true
+                break
+            }
+        }
+    }
+    if !needs_strip {
+        return raw_msg_json.clone()
+    }
+    // Rebuild array stripping oversized image payloads into `{type:"image",mimeType,data:"",bytes}`.
+    let parts_out = std.bytes.Bytes.with_capacity(512)
+    parts_out.push_byte('[')
+    let pcount: u64 = 0
+    let iter_cur = content_cur
+    while acp_json_next_elem(mut iter_cur) is .Some(part) {
+        if pcount > 0 { parts_out.push_byte(',') }
+        let ptype = acp_json_opt_str(part, "type") ?? ""
+        if ptype == "image" {
+            let mime = acp_json_opt_str(part, "mimeType") ?? "application/octet-stream"
+            let data = acp_json_opt_str(part, "data") ?? ""
+            let pw = std.json.Writer.with_capacity(128)
+            pw.begin_object()
+            pw.field_str("type", "image")
+            pw.field_str("mimeType", mime)
+            if data.len() > DOMAIN_SESSION_INLINE_IMAGE_CHARS {
+                pw.field_str("data", "")
+                pw.field_u64("bytes", (data.len() * 3u64) / 4u64)
+            } else {
+                pw.field_str("data", data)
+            }
+            pw.end_object()
+            parts_out.push_str(pw.finish())
+        } else {
+            let text = acp_json_opt_str(part, "text") ?? ""
+            let pw = std.json.Writer.with_capacity(64 + text.len())
+            pw.begin_object()
+            pw.field_str("type", if ptype.is_empty() { "text" } else { ptype })
+            pw.field_str("text", text)
+            pw.end_object()
+            parts_out.push_str(pw.finish())
+        }
+        pcount += 1
+    }
+    parts_out.push_byte(']')
+    let ts = acp_json_opt_i64(doc, "timestamp") ?? 0i64
+    let out = std.bytes.Bytes.with_capacity(128 + parts_out.len())
+    out.push_str("{\"role\":")
+    out.push_str(std.json.encode<str>(role))
+    if role == "toolResult" {
+        let tcid = acp_json_opt_str(doc, "toolCallId") ?? ""
+        let tname = acp_json_opt_str(doc, "toolName") ?? ""
+        let is_err = acp_json_bool_or(doc, "isError", false)
+        out.push_str(",\"toolCallId\":")
+        out.push_str(std.json.encode<str>(tcid))
+        out.push_str(",\"toolName\":")
+        out.push_str(std.json.encode<str>(tname))
+        out.push_str(",\"isError\":")
+        out.push_str(if is_err { "true" } else { "false" })
+    }
+    out.push_str(",\"content\":")
+    out.push_bytes(parts_out.view_of())
+    out.push_str(",\"timestamp\":")
+    out.push_i64(ts)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn domain_sess_extract_msg_timestamp(raw_msg_json: str, fallback: i64) -> i64 {
+    let b = domain_sess_str_bytes(raw_msg_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return fallback }
+    let .Some(doc) = doc_opt else { return fallback }
+    acp_json_opt_i64(doc, "timestamp") ?? fallback
+}
+
+priv struct DomainTranscriptRow {
+    entry_id: str
+    seq: i64
+    created_at: i64
+    message_json: str
+}
+
+priv fn domain_sess_project_transcript_json(
+    db: SqliteDb,
+    session_id: str,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    // Read newest TRANSCRIPT_WINDOW + 1 rows DESC, then reverse to oldest-first.
+    let stmt = db.prepare(
+        "SELECT seq, entry_id, message, created_at
+         FROM session_entry
+         WHERE session_id = ?1
+         ORDER BY seq DESC
+         LIMIT ?2;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, session_id)?
+    stmt.bind_i64(2, DOMAIN_SESSION_TRANSCRIPT_WINDOW + 1i64)?
+    let desc: Vec<DomainTranscriptRow> = []
+    while stmt.step()? is .Row {
+        desc.push(DomainTranscriptRow {
+            seq: stmt.column_i64(0),
+            entry_id: stmt.column_text(1)?,
+            message_json: stmt.column_text(2)?,
+            created_at: stmt.column_i64(3),
+        })
+    }
+    let has_older = desc.len() > DOMAIN_SESSION_TRANSCRIPT_WINDOW.to_u64()
+    let keep = if has_older { DOMAIN_SESSION_TRANSCRIPT_WINDOW.to_u64() } else { desc.len() }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"messages\":[")
+    let i = keep
+    let first = true
+    while i > 0 {
+        i -= 1
+        let row = desc[i]
+        if !first { out.push_byte(',') }
+        first = false
+        let at_ms = domain_sess_extract_msg_timestamp(row.message_json, row.created_at)
+        let view_json = domain_sess_sanitize_message_images(row.message_json)
+        out.push_str("{\"entryId\":")
+        out.push_str(std.json.encode<str>(row.entry_id))
+        out.push_str(",\"seq\":")
+        out.push_i64(row.seq)
+        out.push_str(",\"at\":")
+        out.push_i64(at_ms)
+        out.push_str(",\"message\":")
+        out.push_str(view_json)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if has_older && keep > 0 {
+        let oldest_seq = desc[keep - 1].seq
+        out.push_str(",\"messagesBefore\":")
+        out.push_i64(oldest_seq)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn domain_sess_project_usage_and_spend(
+    db: SqliteDb,
+    session_id: str,
+) -> (str, str) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT
+            COUNT(*) AS reqs,
+            COALESCE(SUM(COALESCE(input, 0)), 0) AS sum_in,
+            COALESCE(SUM(COALESCE(output, 0)), 0) AS sum_out,
+            COALESCE(SUM(COALESCE(cache_read, 0)), 0) AS sum_cr,
+            COALESCE(SUM(COALESCE(cache_write, 0)), 0) AS sum_cw,
+            COALESCE(SUM(COALESCE(cache_write_1h, 0)), 0) AS sum_cw1h,
+            COALESCE(SUM(COALESCE(reasoning, 0)), 0) AS sum_reas,
+            SUM(CASE WHEN reasoning IS NOT NULL THEN 1 ELSE 0 END) AS has_reas,
+            COALESCE(SUM(COALESCE(total, COALESCE(input, 0) + COALESCE(output, 0) + COALESCE(cache_read, 0) + COALESCE(cache_write, 0))), 0) AS sum_tot,
+            CAST(COALESCE(SUM(
+                CASE
+                    WHEN provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308 THEN provider_cost
+                    WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
+                    ELSE 0.0
+                END
+            ), 0.0) AS TEXT) AS cost_total,
+            SUM(CASE WHEN input IS NOT NULL THEN 1 ELSE 0 END) AS in_cnt,
+            SUM(CASE WHEN output IS NOT NULL THEN 1 ELSE 0 END) AS out_cnt,
+            SUM(CASE WHEN cache_reported = 1 THEN 1 ELSE 0 END) AS cache_cnt
+         FROM usage
+         WHERE session_id = ?1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, session_id)?
+
+    let reqs: i64 = 0
+    let s_in: i64 = 0
+    let s_out: i64 = 0
+    let s_cr: i64 = 0
+    let s_cw: i64 = 0
+    let s_cw1h: i64 = 0
+    let s_reas: i64 = 0
+    let has_reas: i64 = 0
+    let s_tot: i64 = 0
+    let cost_text = "0"
+    let in_cnt: i64 = 0
+    let out_cnt: i64 = 0
+    let cache_cnt: i64 = 0
+    if stmt.step()? is .Row {
+        reqs = stmt.column_i64(0)
+        s_in = stmt.column_i64(1)
+        s_out = stmt.column_i64(2)
+        s_cr = stmt.column_i64(3)
+        s_cw = stmt.column_i64(4)
+        s_cw1h = stmt.column_i64(5)
+        s_reas = stmt.column_i64(6)
+        has_reas = stmt.column_i64(7)
+        s_tot = stmt.column_i64(8)
+        cost_text = domain_sess_num_or_zero(stmt.column_text_opt(9)?)
+        in_cnt = stmt.column_i64(10)
+        out_cnt = stmt.column_i64(11)
+        cache_cnt = stmt.column_i64(12)
+    }
+
+    // Usage (`data.ts`: Usage)
+    let u = std.bytes.Bytes.with_capacity(256)
+    u.push_str("{\"input\":")
+    u.push_i64(s_in)
+    u.push_str(",\"output\":")
+    u.push_i64(s_out)
+    u.push_str(",\"cacheRead\":")
+    u.push_i64(s_cr)
+    u.push_str(",\"cacheWrite\":")
+    u.push_i64(s_cw)
+    if s_cw1h > 0i64 {
+        u.push_str(",\"cacheWrite1h\":")
+        u.push_i64(s_cw1h)
+    }
+    if has_reas > 0i64 {
+        u.push_str(",\"reasoning\":")
+        u.push_i64(s_reas)
+    }
+    u.push_str(",\"totalTokens\":")
+    u.push_i64(s_tot)
+    u.push_str(",\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":")
+    u.push_str(cost_text)
+    u.push_str("}}")
+
+    // MemberSpend (`context-usage.ts`: Record<"input"|"output"|"cache", ReportedTokens|null>)
+    let sp = std.bytes.Bytes.with_capacity(192)
+    sp.push_str("{\"input\":")
+    if in_cnt > 0i64 {
+        let cov = if in_cnt == reqs { "complete" } else { "partial" }
+        sp.push_str("{\"value\":")
+        sp.push_i64(s_in)
+        sp.push_str(",\"coverage\":\"$cov\"}")
+    } else {
+        sp.push_str("null")
+    }
+    sp.push_str(",\"output\":")
+    if out_cnt > 0i64 {
+        let cov = if out_cnt == reqs { "complete" } else { "partial" }
+        sp.push_str("{\"value\":")
+        sp.push_i64(s_out)
+        sp.push_str(",\"coverage\":\"$cov\"}")
+    } else {
+        sp.push_str("null")
+    }
+    sp.push_str(",\"cache\":")
+    if cache_cnt > 0i64 {
+        let cov = if cache_cnt == reqs { "complete" } else { "partial" }
+        sp.push_str("{\"value\":")
+        sp.push_i64(s_cr + s_cw)
+        sp.push_str(",\"coverage\":\"$cov\"}")
+    } else {
+        sp.push_str("null")
+    }
+    sp.push_byte('}')
+
+    (u.into_str_lossy(), sp.into_str_lossy())
+}
+
+priv fn domain_sess_project_model_json(
+    db: SqliteDb,
+    rec: DomainSessionRecord,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let asked: Option<str> = {
+        let stmt = db.prepare("SELECT thinking_level FROM agent WHERE id = ?1 LIMIT 1;")?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, rec.agent_id)?
+        match stmt.step()? {
+            .Row => stmt.column_text_opt(0)?,
+            .Done => .None,
+        }
+    }
+    let model_part = match rec.model {
+        .Some(m) if !m.is_empty() => m,
+        _ => "default",
+    }
+    let full_id = "${rec.runtime}:$model_part"
+    let level = match asked {
+        .Some(tl) if !tl.is_empty() => tl.clone(),
+        _ => "off",
+    }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("id", full_id)
+    w.field_str("thinkingLevel", level)
+    match asked {
+        .Some(tl) if !tl.is_empty() => w.field_str("thinkingAsked", tl),
+        _ => w.field_null("thinkingAsked"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn domain_sess_project_context_json(
+    rec: DomainSessionRecord,
+    now_ms: i64,
+) -> str {
+    let fallback_model = match rec.model {
+        .Some(m) if !m.is_empty() => "${rec.runtime}:$m",
+        _ => "${rec.runtime}:default",
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("session", rec.id)
+    w.field_str("model", rec.context_model ?? fallback_model)
+    w.field_null("runId")
+    w.field_str("observation", "last-observed")
+    w.field_str("source", "oar")
+    match rec.context_observed_at {
+        .Some(obs) => {
+            w.field_i64("observedAt", obs)
+            match rec.context_compacted_at {
+                .Some(c) => w.field_i64("compactedAt", c),
+                .None => w.field_null("compactedAt"),
+            }
+            match rec.context_used {
+                .Some(u) => w.field_i64("used", u),
+                .None => w.field_null("used"),
+            }
+            match rec.context_window {
+                .Some(win) => w.field_i64("window", win),
+                .None => w.field_null("window"),
+            }
+            match rec.context_reason {
+                .Some(r) if !r.is_empty() => w.field_str("reason", r),
+                _ => w.field_null("reason"),
+            }
+        },
+        .None => {
+            w.field_i64("observedAt", now_ms)
+            w.field_null("compactedAt")
+            w.field_null("used")
+            w.field_null("window")
+            w.field_str("reason", "missing")
+        },
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv struct DomainNativeChildRow {
+    child_key: str
+    parent_key: Option<str>
+    depth: i64
+    name: str
+    status: str
+    background: Option<i64>
+    model: Option<str>
+    runtime: Option<str>
+    capability: str
+    no_terminal_event: bool
+    summary: Option<str>
+    output: Option<str>
+    rounds: i64
+    step_count: i64
+    seq: i64
+    truncated: bool
+    truncation_reasons_json: str
+    steps_json: str
+    started_at: i64
+    updated_at: i64
+}
+
+priv fn domain_sess_encode_native_child_view(c: DomainNativeChildRow) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(c.child_key))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode<str>(c.name))
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode<str>(c.status))
+    if c.background is .Some(bg) {
+        out.push_str(",\"background\":")
+        out.push_str(if bg != 0i64 { "true" } else { "false" })
+    }
+    if c.model is .Some(m) && !m.is_empty() {
+        out.push_str(",\"model\":")
+        out.push_str(std.json.encode<str>(m))
+    }
+    if c.output is .Some(o) && !o.is_empty() {
+        out.push_str(",\"output\":")
+        out.push_str(std.json.encode<str>(o))
+    }
+    if c.summary is .Some(s) && !s.is_empty() {
+        out.push_str(",\"summary\":")
+        out.push_str(std.json.encode<str>(s))
+    }
+    if c.parent_key is .Some(pk) && !pk.is_empty() {
+        out.push_str(",\"parentId\":")
+        out.push_str(std.json.encode<str>(pk))
+    }
+    out.push_str(",\"depth\":")
+    out.push_i64(c.depth)
+    let cap = if c.capability == "summary_only" { "summary_only" } else { "live_stream" }
+    out.push_str(",\"capability\":")
+    out.push_str(std.json.encode<str>(cap))
+    if c.no_terminal_event {
+        out.push_str(",\"noTerminalEvent\":true")
+    }
+    if c.runtime is .Some(rt_name) && !rt_name.is_empty() {
+        out.push_str(",\"runtime\":")
+        out.push_str(std.json.encode<str>(rt_name))
+    }
+    let rounds = if c.rounds < 1i64 { 1i64 } else { c.rounds }
+    let step_count = if c.step_count < 0i64 { 0i64 } else { c.step_count }
+    out.push_str(",\"rounds\":")
+    out.push_i64(rounds)
+    out.push_str(",\"stepCount\":")
+    out.push_i64(step_count)
+    let has_reasons = c.truncation_reasons_json != "[]" && !c.truncation_reasons_json.is_empty()
+    if c.truncated || has_reasons {
+        out.push_str(",\"truncated\":true")
+    }
+    if has_reasons {
+        out.push_str(",\"truncationReasons\":")
+        out.push_str(c.truncation_reasons_json)
+    }
+    out.push_str(",\"startedAt\":")
+    out.push_i64(c.started_at)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(c.updated_at)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn domain_sess_load_native_children(
+    db: SqliteDb,
+    session_id: str,
+) -> Vec<DomainNativeChildRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT child_key, parent_key, depth, name, status, background, model, runtime,
+                capability, no_terminal_event, summary, output, rounds, step_count,
+                seq, truncated, truncation_reasons, steps_json, started_at, updated_at
+         FROM session_native_child
+         WHERE session_id = ?1
+         ORDER BY started_at ASC, rowid ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, session_id)?
+    let out: Vec<DomainNativeChildRow> = []
+    while stmt.step()? is .Row {
+        out.push(DomainNativeChildRow {
+            child_key: stmt.column_text(0)?,
+            parent_key: stmt.column_text_opt(1)?,
+            depth: stmt.column_i64(2),
+            name: stmt.column_text(3)?,
+            status: stmt.column_text(4)?,
+            background: stmt.column_i64_opt(5)?,
+            model: stmt.column_text_opt(6)?,
+            runtime: stmt.column_text_opt(7)?,
+            capability: stmt.column_text(8)?,
+            no_terminal_event: stmt.column_i64(9) != 0i64,
+            summary: stmt.column_text_opt(10)?,
+            output: stmt.column_text_opt(11)?,
+            rounds: stmt.column_i64(12),
+            step_count: stmt.column_i64(13),
+            seq: stmt.column_i64(14),
+            truncated: stmt.column_i64(15) != 0i64,
+            truncation_reasons_json: stmt.column_text_opt(16)? ?? "[]",
+            steps_json: stmt.column_text_opt(17)? ?? "[]",
+            started_at: stmt.column_i64(18),
+            updated_at: stmt.column_i64(19),
+        })
+    }
+    out
+}
+
+priv fn domain_sess_load_one_native_child(
+    db: SqliteDb,
+    session_id: str,
+    child_key: str,
+) -> Option<DomainNativeChildRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT child_key, parent_key, depth, name, status, background, model, runtime,
+                capability, no_terminal_event, summary, output, rounds, step_count,
+                seq, truncated, truncation_reasons, steps_json, started_at, updated_at
+         FROM session_native_child
+         WHERE session_id = ?1 AND child_key = ?2
+         LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, session_id)?
+    stmt.bind_text(2, child_key)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(DomainNativeChildRow {
+            child_key: stmt.column_text(0)?,
+            parent_key: stmt.column_text_opt(1)?,
+            depth: stmt.column_i64(2),
+            name: stmt.column_text(3)?,
+            status: stmt.column_text(4)?,
+            background: stmt.column_i64_opt(5)?,
+            model: stmt.column_text_opt(6)?,
+            runtime: stmt.column_text_opt(7)?,
+            capability: stmt.column_text(8)?,
+            no_terminal_event: stmt.column_i64(9) != 0i64,
+            summary: stmt.column_text_opt(10)?,
+            output: stmt.column_text_opt(11)?,
+            rounds: stmt.column_i64(12),
+            step_count: stmt.column_i64(13),
+            seq: stmt.column_i64(14),
+            truncated: stmt.column_i64(15) != 0i64,
+            truncation_reasons_json: stmt.column_text_opt(16)? ?? "[]",
+            steps_json: stmt.column_text_opt(17)? ?? "[]",
+            started_at: stmt.column_i64(18),
+            updated_at: stmt.column_i64(19),
+        }),
+    }
+}
+
+priv fn domain_sess_project_native_children_json(
+    db: SqliteDb,
+    session_id: str,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let rows = domain_sess_load_native_children(db, session_id)?
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('[')
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(domain_sess_encode_native_child_view(rows[i]))
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn domain_sess_project_subagents_json(
+    db: SqliteDb,
+    session_id: str,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, runtime, task, state, report_json
+         FROM session_manual_child
+         WHERE session_id = ?1
+         ORDER BY updated_at ASC, rowid ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, session_id)?
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('[')
+    let count: u64 = 0
+    while stmt.step()? is .Row {
+        if count > 0 { out.push_byte(',') }
+        let id = stmt.column_text(0)?
+        let runtime = stmt.column_text(1)?
+        let task = stmt.column_text(2)?
+        let state = stmt.column_text(3)?
+        let report_opt = stmt.column_text_opt(4)?
+        out.push_str("{\"id\":")
+        out.push_str(std.json.encode<str>(id))
+        out.push_str(",\"runtime\":")
+        out.push_str(std.json.encode<str>(runtime))
+        out.push_str(",\"task\":")
+        out.push_str(std.json.encode<str>(task))
+        out.push_str(",\"state\":")
+        out.push_str(std.json.encode<str>(state))
+        if report_opt is .Some(rj) && !rj.is_empty() {
+            out.push_str(",\"report\":")
+            out.push_str(rj)
+        }
+        out.push_byte('}')
+        count += 1
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn domain_sess_goal_setting_key(session_id: str) -> str {
+    "session.goal.$session_id"
+}
+
+priv fn domain_sess_project_native_goal_json(
+    db: SqliteDb,
+    session_id: str,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = host_db_get_setting(db, domain_sess_goal_setting_key(session_id))? else {
+        return "null"
+    }
+    if row.value.is_empty() {
+        return "null"
+    }
+    row.value
+}
+
+priv fn domain_sess_project_session(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    session_id: str,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } fails { ServerError } {
+    let .Some(rec) = domain_sess_load_record(db, session_id)? else {
+        return .None
+    }
+    let core_json = domain_sess_project_core_json(db, rt, rec)?
+    let transcript_json = domain_sess_project_transcript_json(db, rec.id)?
+    let (usage_json, spend_json) = domain_sess_project_usage_and_spend(db, rec.id)?
+    let model_json = domain_sess_project_model_json(db, rec)?
+    let context_json = domain_sess_project_context_json(rec, now_ms)
+    let native_children_json = domain_sess_project_native_children_json(db, rec.id)?
+    let subagents_json = domain_sess_project_subagents_json(db, rec.id)?
+    let native_goal_json = domain_sess_project_native_goal_json(db, rec.id)?
+
+    .Some(WireTargetSnapshot.from_pairs([
+        ("core", core_json),
+        ("transcript", transcript_json),
+        ("usage", usage_json),
+        ("model", model_json),
+        ("context", context_json),
+        ("spend", spend_json),
+        ("rate", "null"),
+        ("tasks", "[]"),
+        ("nativeChildren", native_children_json),
+        ("subagents", subagents_json),
+        ("nativeGoal", native_goal_json),
+        ("ledger", "null"),
+        ("liveFacts", "null"),
+    ]))
+}
+
+// ============================================================================
+// State Projection: `sessions.<id>.nativeChild.<childKey>` (ALL 3 Sections)
+// ============================================================================
+
+priv fn domain_sess_encode_native_child_meta(
+    session_id: str,
+    child: DomainNativeChildRow,
+    live: bool,
+) -> str {
+    let reasons = if child.truncation_reasons_json.is_empty() { "[]" } else { child.truncation_reasons_json }
+    let has_reasons = reasons != "[]"
+    let truncated = child.truncated || has_reasons
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"sessionId\":")
+    out.push_str(std.json.encode<str>(session_id))
+    out.push_str(",\"childKey\":")
+    out.push_str(std.json.encode<str>(child.child_key))
+    out.push_str(",\"child\":")
+    out.push_str(domain_sess_encode_native_child_view(child))
+    out.push_str(",\"seq\":")
+    out.push_i64(if child.seq < 0i64 { 0i64 } else { child.seq })
+    out.push_str(",\"live\":")
+    out.push_str(if live { "true" } else { "false" })
+    out.push_str(",\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    out.push_str(",\"truncationReasons\":")
+    out.push_str(reasons)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn domain_sess_project_native_child(
+    db: SqliteDb,
+    session_id: str,
+    child_key: str,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } fails { ServerError } {
+    let .Some(child) = domain_sess_load_one_native_child(db, session_id, child_key)? else {
+        return .None
+    }
+    let meta_json = domain_sess_encode_native_child_meta(session_id, child, false)
+    let committed_json = if child.steps_json.is_empty() { "[]" } else { child.steps_json }
+    // Cold SQLite children are not actively streaming; all persisted steps belong to `committed`.
+    .Some(WireTargetSnapshot.from_pairs([
+        ("meta", meta_json),
+        ("committed", committed_json),
+        ("tail", "[]"),
+    ]))
+}
+
+// ============================================================================
+// Canonical P0 Op Handlers (7/15)
+// ============================================================================
+
+priv fn domain_sess_handle_resync(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let sid = acp_json_opt_str(doc, "session") ?? ""
+    if sid.is_empty() {
+        return .Err { message: "sessions.resync requires session", problem_code: .Some("invalid_args") }
+    }
+    let snap_opt = match try domain_sess_project_session(db, rt, sid, now_ms) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if snap_opt.is_none() {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    let w = std.json.Writer.with_capacity(64 + sid.len())
+    w.begin_object()
+    w.field_str("session", sid)
+    w.end_object()
+    let result_json = w.finish()
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "sessions.$sid",
+            name: "state:resync",
+            data_json: result_json.clone(),
+            at_ms: now_ms,
+        },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn domain_sess_filter_steps_after_seq(steps_json: str, after_seq_opt: Option<i64>) -> str {
+    let .Some(after_seq) = after_seq_opt else {
+        return if steps_json.is_empty() { "[]" } else { steps_json.clone() }
+    }
+    // Extract raw JSON elements from top-level array whose `"seq"` > `after_seq`.
+    let b = domain_sess_str_bytes(steps_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return "[]" }
+    let .Some(arr) = doc_opt else { return "[]" }
+    if acp_json_kind_or_null(arr) != .Array {
+        return "[]"
+    }
+    // Collect matching elements by scanning raw JSON object boundaries inside `[...]`.
+    let out = std.bytes.Bytes.with_capacity(steps_json.len())
+    out.push_byte('[')
+    let n = steps_json.len()
+    let pos: u64 = 0
+    while pos < n && steps_json.byte(pos) != '[' { pos += 1 }
+    if pos < n { pos += 1 }
+    let kept: u64 = 0
+    while pos < n {
+        while pos < n && (steps_json.byte(pos) == ' ' || steps_json.byte(pos) == '\t' || steps_json.byte(pos) == '\n' || steps_json.byte(pos) == '\r' || steps_json.byte(pos) == ',') {
+            pos += 1
+        }
+        if pos >= n || steps_json.byte(pos) == ']' { break }
+        if steps_json.byte(pos) != '{' { break }
+        let elem_start = pos
+        let depth: i32 = 0
+        let in_str = false
+        let esc = false
+        while pos < n {
+            let ch = steps_json.byte(pos)
+            if in_str {
+                if esc { esc = false }
+                else if ch == '\\' { esc = true }
+                else if ch == '"' { in_str = false }
+            } else {
+                if ch == '"' { in_str = true }
+                else if ch == '{' { depth += 1 }
+                else if ch == '}' {
+                    depth -= 1
+                    if depth == 0 {
+                        pos += 1
+                        break
+                    }
+                }
+            }
+            pos += 1
+        }
+        let elem_str = domain_sess_slice(steps_json, elem_start, pos)
+        let eb = domain_sess_str_bytes(elem_str)
+        let ec = std.json.Cursor.new(eb.view_of())
+        let step_seq: i64 = match try ec.next_doc() {
+            .Ok(.Some(ed)) => acp_json_opt_i64(ed, "seq") ?? 0i64,
+            _ => 0i64,
+        }
+        if step_seq > after_seq {
+            if kept > 0 { out.push_byte(',') }
+            out.push_str(elem_str)
+            kept += 1
+        }
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn domain_sess_handle_native_child_detail(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let sid = acp_json_opt_str(doc, "session") ?? ""
+    let ckey = acp_json_opt_str(doc, "childKey") ?? ""
+    if sid.is_empty() || ckey.is_empty() {
+        return .Err {
+            message: "sessions.nativeChildDetail requires session and childKey",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let rec_opt = match try domain_sess_load_record(db, sid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(rec) = rec_opt else {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    if rec.retired {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    if acp_json_opt_str(doc, "taskId") is .Some(want_tid) {
+        let matches = match rec.task_id {
+            .Some(actual) => actual == want_tid,
+            .None => false,
+        }
+        if !matches {
+            return .Err {
+                message: "Session does not belong to this task",
+                problem_code: .Some("forbidden"),
+            }
+        }
+    }
+    if acp_json_opt_str(doc, "conversationId") is .Some(want_cid) {
+        let matches = match rec.conversation_id {
+            .Some(actual) => actual == want_cid,
+            .None => false,
+        }
+        if !matches {
+            return .Err {
+                message: "Session does not belong to this conversation",
+                problem_code: .Some("forbidden"),
+            }
+        }
+    }
+    let child_opt = match try domain_sess_load_one_native_child(db, sid, ckey) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(child) = child_opt else {
+        return .Err { message: "Native subagent not found", problem_code: .Some("not_found") }
+    }
+    let after_seq = acp_json_opt_i64(doc, "afterSeq")
+    let steps_json = domain_sess_filter_steps_after_seq(child.steps_json, after_seq)
+    let stream_target = "sessions.$sid.nativeChild.$ckey"
+    let reasons = if child.truncation_reasons_json.is_empty() { "[]" } else { child.truncation_reasons_json }
+    let truncated = child.truncated || reasons != "[]"
+
+    let out = std.bytes.Bytes.with_capacity(512 + steps_json.len())
+    out.push_str("{\"sessionId\":")
+    out.push_str(std.json.encode<str>(sid))
+    out.push_str(",\"childKey\":")
+    out.push_str(std.json.encode<str>(ckey))
+    out.push_str(",\"child\":")
+    out.push_str(domain_sess_encode_native_child_view(child))
+    out.push_str(",\"seq\":")
+    out.push_i64(if child.seq < 0i64 { 0i64 } else { child.seq })
+    out.push_str(",\"live\":false,\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    out.push_str(",\"truncationReasons\":")
+    out.push_str(reasons)
+    out.push_str(",\"steps\":")
+    out.push_str(steps_json)
+    out.push_str(",\"streamTarget\":")
+    out.push_str(std.json.encode<str>(stream_target))
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn domain_sess_handle_breakdown(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let sid = acp_json_opt_str(doc, "session") ?? ""
+    if sid.is_empty() {
+        return .Err { message: "sessions.breakdown requires session", problem_code: .Some("invalid_args") }
+    }
+    let rec_opt = match try domain_sess_load_record(db, sid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(rec) = rec_opt else {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    let instr_chars: i64 = match try {
+        let s = db.prepare("SELECT LENGTH(instructions) FROM agent WHERE id = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, rec.agent_id)?
+        match s.step()? {
+            .Row => s.column_i64(0),
+            .Done => 0i64,
+        }
+    } {
+        .Ok(n) => n,
+        .Err(_) => 0i64,
+    }
+
+    let has_cache = match rec.context_breakdown_json {
+        .Some(raw) if !raw.is_empty() => true,
+        _ => false,
+    }
+    let breakdown_json = match rec.context_breakdown_json {
+        .Some(raw) if !raw.is_empty() => raw,
+        _ => "null",
+    }
+    let supports = rec.runtime == "claude" || has_cache
+    let rb_status = if has_cache {
+        "cached"
+    } else if supports {
+        "dormant"
+    } else {
+        "unsupported"
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512 + breakdown_json.len())
+    out.push_str("{\"breakdown\":")
+    out.push_str(breakdown_json)
+    out.push_str(",\"hostSources\":{\"basis\":\"configured\",\"runtime\":")
+    out.push_str(std.json.encode<str>(rec.runtime))
+    out.push_str(",\"observedAt\":")
+    out.push_i64(now_ms)
+    out.push_str(",\"totalChars\":")
+    out.push_i64(instr_chars)
+    out.push_str(",\"sources\":[")
+    if instr_chars > 0i64 {
+        out.push_str("{\"kind\":\"instructions\",\"status\":\"configured\",\"chars\":")
+        out.push_i64(instr_chars)
+        out.push_byte('}')
+    }
+    out.push_str("]},\"runtimeBreakdown\":{\"status\":")
+    out.push_str(std.json.encode<str>(rb_status))
+    out.push_str(",\"live\":false,\"supported\":")
+    out.push_str(if supports { "true" } else { "false" })
+    out.push_str(",\"cached\":")
+    out.push_str(if has_cache { "true" } else { "false" })
+    out.push_str(",\"observedAt\":")
+    match rec.context_breakdown_at {
+        .Some(t) if has_cache => out.push_i64(t),
+        _ => out.push_str("null"),
+    }
+    out.push_str("}}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn domain_sess_handle_stop_task(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sid = acp_json_opt_str(doc, "session") ?? ""
+    let tid = acp_json_opt_str(doc, "taskId") ?? ""
+    if sid.is_empty() || tid.is_empty() {
+        return .Err {
+            message: "sessions.stopTask requires session and taskId",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let rec_opt = match try domain_sess_load_record(db, sid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if rec_opt.is_none() {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+
+    let stopped = false
+    let events: Vec<HostWireOutboundEvent> = []
+    match host_api_cancel_session_live(db, mut rt, sid, "task_stopped", now_ms) {
+        .Cancelled { events: evs, .. } => {
+            stopped = true
+            for ev in move evs { events.push(move ev) }
+        },
+        .CommitPending => {
+            return .Err { message: "session '$sid' has a pending turn commit", problem_code: .Some("commit_pending") }
+        },
+        .SettlementFailed { message } => {
+            return .Err { message, problem_code: .Some("db_error") }
+        },
+        .NotLive => (),
+    }
+
+    // Also settle any open persisted task_run bound to `(session_id, task_id)`.
+    let persisted_open = match try {
+        let chk = db.prepare(
+            "SELECT COUNT(*) FROM task_run
+             WHERE session_id = ?1 AND task_id = ?2 AND status IN ('queued', 'starting', 'running');",
+        )?
+        defer chk.finalize_quiet()
+        chk.bind_text(1, sid)?
+        chk.bind_text(2, tid)?
+        match chk.step()? {
+            .Row => chk.column_i64(0),
+            .Done => 0i64,
+        }
+    } {
+        .Ok(n) => n,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if persisted_open > 0i64 {
+        let upd_res: Result<(), ServerError> = try {
+            let u = db.prepare(
+                "UPDATE task_run SET status = 'interrupted', finished_at = ?1
+                 WHERE session_id = ?2 AND task_id = ?3 AND status IN ('queued', 'starting', 'running');",
+            )?
+            defer u.finalize_quiet()
+            u.bind_i64(1, now_ms)?
+            u.bind_text(2, sid)?
+            u.bind_text(3, tid)?
+            let _ = u.step()?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if upd_res is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        stopped = true
+    }
+
+    let w = std.json.Writer.with_capacity(32)
+    w.begin_object()
+    w.field_bool("stopped", stopped)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move events }
+}
+
+priv fn domain_sess_handle_image(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let sid = acp_json_opt_str(doc, "session") ?? ""
+    let entry_id = acp_json_opt_str(doc, "entryId") ?? ""
+    let raw_idx = acp_json_opt_i64(doc, "index") ?? -1i64
+    if sid.is_empty() || entry_id.is_empty() {
+        return .Err {
+            message: "sessions.image requires session and entryId",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let rec_opt = match try domain_sess_load_record(db, sid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if rec_opt.is_none() {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    let msg_opt: Option<str> = match try {
+        let s = db.prepare("SELECT message FROM session_entry WHERE session_id = ?1 AND entry_id = ?2 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, sid)?
+        s.bind_text(2, entry_id)?
+        let row_msg: Option<str> = match s.step()? {
+            .Row => .Some(s.column_text(0)?),
+            .Done => .None,
+        }
+        row_msg
+    } {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(msg_json) = msg_opt else {
+        return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
+    }
+
+    let b = domain_sess_str_bytes(msg_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let mdoc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(mdoc) = mdoc_opt else {
+        return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
+    }
+    let .Some(content_cur) = acp_json_opt_field(mdoc, "content") else {
+        return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
+    }
+    if acp_json_kind_or_null(content_cur) != .Array {
+        return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
+    }
+
+    let want_idx: i64 = if raw_idx < 0i64 { 0i64 } else { raw_idx }
+    let seen: i64 = 0
+    let iter = content_cur
+    while acp_json_next_elem(mut iter) is .Some(part) {
+        if (acp_json_opt_str(part, "type") ?? "") == "image" {
+            if seen == want_idx {
+                let mime = acp_json_opt_str(part, "mimeType") ?? ""
+                let data = acp_json_opt_str(part, "data") ?? ""
+                if mime.is_empty() || data.is_empty() {
+                    return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
+                }
+                let w = std.json.Writer.with_capacity(64 + mime.len() + data.len())
+                w.begin_object()
+                w.field_str("mimeType", mime)
+                w.field_str("data", data)
+                w.end_object()
+                return .Ok { result_json: w.finish(), events: [] }
+            }
+            seen += 1
+        }
+    }
+    .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
+}
+
+priv fn domain_sess_handle_set_goal(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let sid = acp_json_opt_str(doc, "session") ?? ""
+    let objective = (acp_json_opt_str(doc, "objective") ?? "").trim()
+    if sid.is_empty() || objective.is_empty() {
+        return .Err {
+            message: "sessions.setGoal requires non-empty session and objective",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let rec_opt = match try domain_sess_load_record(db, sid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if rec_opt.is_none() {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    let status = acp_json_opt_str(doc, "status") ?? "active"
+    let budget = acp_json_opt_i64(doc, "tokenBudget")
+    if budget is .Some(b) && b < 0i64 {
+        return .Err { message: "tokenBudget must be non-negative", problem_code: .Some("invalid_args") }
+    }
+
+    let gw = std.json.Writer.with_capacity(128 + objective.len())
+    gw.begin_object()
+    gw.field_str("objective", objective)
+    gw.field_str("status", status)
+    if budget is .Some(b) {
+        gw.field_i64("tokenBudget", b)
+    }
+    gw.end_object()
+    let goal_json = gw.finish()
+
+    if (try host_db_set_setting(db, domain_sess_goal_setting_key(sid), goal_json, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "sessions.$sid",
+            name: "session:goal",
+            data_json: goal_json,
+            at_ms: now_ms,
+        },
+    ]
+    .Ok { result_json: "{\"set\":true}", events: move evs }
+}
+
+priv fn domain_sess_handle_clear_goal(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let sid = acp_json_opt_str(doc, "session") ?? ""
+    if sid.is_empty() {
+        return .Err { message: "sessions.clearGoal requires session", problem_code: .Some("invalid_args") }
+    }
+    let rec_opt = match try domain_sess_load_record(db, sid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if rec_opt.is_none() {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    let cleared = match try host_db_delete_setting(db, domain_sess_goal_setting_key(sid)) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let evs: Vec<HostWireOutboundEvent> = if cleared {
+        [
+            HostWireOutboundEvent {
+                target: "sessions.$sid",
+                name: "session:goal",
+                data_json: "null",
+                at_ms: now_ms,
+            },
+        ]
+    } else {
+        []
+    }
+    let result_json = if cleared { "{\"cleared\":true}" } else { "{\"cleared\":false}" }
+    .Ok { result_json, events: move evs }
+}
+
+// ============================================================================
+// Unit Tests (`domain_sessions`)
+// ============================================================================
+
+priv fn domain_sess_test_contains(hay: str, needle: str) -> bool {
+    domain_sess_find_substr(hay, needle).is_some()
+}
+
+test "D13 domain_sessions_ops exports exact 7 P0 ops" {
+    let ops = domain_sessions_ops()
+    assert ops.len() == 7u64
+    let expected = [
+        "sessions.resync",
+        "sessions.nativeChildDetail",
+        "sessions.breakdown",
+        "sessions.stopTask",
+        "sessions.image",
+        "sessions.setGoal",
+        "sessions.clearGoal",
+    ]
+    for i in 0..expected.len() {
+        assert ops[i].name == expected[i]
+        assert ops[i].target == "sessions"
+    }
+}
+
+test "D13 sessions cold SQLite rehydration (all 13 sections), nativeChild (3 sections), and all 7 P0 ops" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d13")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+
+        // Phase 1: Populate session, transcript with image, usage, native child, manual child, and task_run.
+        {
+            let db = SqliteDb.open(db_path, 5000)?
+            defer db.close_quiet()
+            let _ = host_apply_migrations(db, host_embedded_migrations())?
+            let _ = host_db_ensure_primary_machine(db, "local", .Some(tmp.path().clone()), "linux", 1000i64)?
+            let _ = host_db_create_agent(db, "agent-1", "Coder", "claude", .Some("sonnet-4"), 1000i64)?
+            db.exec("UPDATE agent SET instructions = 'Be concise.', thinking_level = 'medium' WHERE id = 'agent-1';")?
+            let _ = host_db_create_project(db, "proj-1", "Repo", "", 1000i64)?
+            let _ = host_db_create_conversation(db, "conv-1", "proj-1", "Chat", 1000i64)?
+            let _ = host_db_create_task(db, "task-1", "Build", "Do work", .Some("proj-1"), .Some("agent-1"), 1000i64)?
+            let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+                session_id: "sess-cold-1",
+                agent_id: .Some("agent-1"),
+                conversation_id: .Some("conv-1"),
+                project_id: .Some("proj-1"),
+                task_id: .Some("task-1"),
+                runtime: "claude",
+                cwd: tmp.path().clone(),
+                model: "sonnet-4",
+                purpose: "chat",
+                at: 1000i64,
+            })?
+            db.exec(
+                "UPDATE session
+                 SET context_used = 12000, context_window = 200000, context_observed_at = 1500,
+                     context_model = 'claude:sonnet-4', context_breakdown_json = '{\"total\":12000}',
+                     context_breakdown_at = 1500
+                 WHERE id = 'sess-cold-1';",
+            )?
+            db.exec(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES
+                 ('sess-cold-1', 1, 'e1', '{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"see pic\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}],\"timestamp\":1100}', 1100),
+                 ('sess-cold-1', 2, 'e2', '{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"api\":\"anthropic\",\"provider\":\"claude\",\"model\":\"sonnet-4\",\"usage\":{\"input\":100,\"output\":50,\"cacheRead\":10,\"cacheWrite\":5,\"totalTokens\":165,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0.01}},\"stopReason\":\"stop\",\"timestamp\":1200}', 1200);",
+            )?
+            db.exec(
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model, input, output, cache_read, cache_write, total, cache_reported, cost, price_known, provider_cost, status)
+                 VALUES (1200, 'sess-cold-1', 'agent-1', 'conv-1', 'claude', 'sonnet-4', 100, 50, 10, 5, 165, 1, 0.02, 1, 0.015, 'ok');",
+            )?
+            db.exec(
+                "INSERT INTO session_native_child (session_id, child_key, parent_key, depth, name, status, background, model, runtime, capability, no_terminal_event, summary, output, rounds, step_count, seq, source_seq, truncated, truncation_reasons, steps_json, address, started_at, updated_at)
+                 VALUES ('sess-cold-1', 'child-a', NULL, 0, 'Explorer', 'completed', 0, 'haiku', 'claude', 'live_stream', 0, 'found files', 'ok', 1, 2, 2, 2, 0, '[]',
+                 '[{\"seq\":1,\"round\":1,\"at\":1110,\"kind\":\"text\",\"text\":\"scanning\"},{\"seq\":2,\"round\":1,\"at\":1120,\"kind\":\"status\",\"status\":\"completed\",\"summary\":\"found files\"}]',
+                 'addr-1', 1105, 1120);",
+            )?
+            db.exec(
+                "INSERT INTO session_manual_child (id, session_id, runtime, task, state, report_json, updated_at)
+                 VALUES ('sub-1', 'sess-cold-1', 'claude', 'audit', 'idle', NULL, 1150);",
+            )?
+            let _ = host_db_create_task_run(db, HostCreateTaskRunInput {
+                run_id: "tr-1",
+                task_id: "task-1",
+                agent_id: "agent-1",
+                session_id: "sess-cold-1",
+                workspace: tmp.path().clone(),
+                at: 1300i64,
+            })?
+        }
+
+        // Phase 2: Reopen DB completely COLD (simulating restart, ZERO live ACP process!).
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path().clone(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(2u64, 2000i64)
+
+        // 1. Project `sessions.sess-cold-1` -> verify ALL 13 exact sections!
+        let snap_opt = domain_sessions_project_state(db, rt, "sessions.sess-cold-1", false, 2000i64)
+        let .Some(snap) = snap_opt else { fail ServerError.Assertion { detail: "expected cold session snapshot" } }
+        assert snap.sections.len() == 13u64
+        let expected_secs = [
+            "core", "transcript", "usage", "model", "context", "spend", "rate",
+            "tasks", "nativeChildren", "subagents", "nativeGoal", "ledger", "liveFacts",
+        ]
+        for i in 0..expected_secs.len() {
+            assert snap.sections[i].name == expected_secs[i]
+            assert snap.sections[i].revision.len() == 16u64
+        }
+        assert domain_sess_test_contains(snap.sections[0].json, "\"session\":\"sess-cold-1\"")
+        assert domain_sess_test_contains(snap.sections[1].json, "\"entryId\":\"e1\"")
+        assert domain_sess_test_contains(snap.sections[1].json, "\"entryId\":\"e2\"")
+        assert domain_sess_test_contains(snap.sections[2].json, "\"totalTokens\":165")
+        assert domain_sess_test_contains(snap.sections[2].json, "\"total\":0.015")
+        assert domain_sess_test_contains(snap.sections[3].json, "\"id\":\"claude:sonnet-4\"")
+        assert domain_sess_test_contains(snap.sections[3].json, "\"thinkingLevel\":\"medium\"")
+        assert domain_sess_test_contains(snap.sections[4].json, "\"used\":12000")
+        assert domain_sess_test_contains(snap.sections[8].json, "\"id\":\"child-a\"")
+        assert domain_sess_test_contains(snap.sections[9].json, "\"id\":\"sub-1\"")
+        assert snap.sections[10].json == "null"
+
+        // Missing session returns .None
+        assert domain_sessions_project_state(db, rt, "sessions.does-not-exist", false, 2000i64).is_none()
+
+        // 2. Project `sessions.sess-cold-1.nativeChild.child-a` -> ALL 3 exact sections!
+        let csnap_opt = domain_sessions_project_state(db, rt, "sessions.sess-cold-1.nativeChild.child-a", false, 2000i64)
+        let .Some(csnap) = csnap_opt else { fail ServerError.Assertion { detail: "expected native child snapshot" } }
+        assert csnap.sections.len() == 3u64
+        assert csnap.sections[0].name == "meta"
+        assert csnap.sections[1].name == "committed"
+        assert csnap.sections[2].name == "tail"
+        assert domain_sess_test_contains(csnap.sections[0].json, "\"childKey\":\"child-a\"")
+        assert domain_sess_test_contains(csnap.sections[1].json, "\"scanning\"")
+        assert csnap.sections[2].json == "[]"
+
+        // 3. `sessions.resync`
+        let resync = domain_sessions_dispatch(db, mut rt, "sessions", "resync", "{\"session\":\"sess-cold-1\"}", caller, 2010i64)
+        let .Some(.Ok { result_json: rj, events: revs }) = resync else { fail ServerError.Assertion { detail: "resync failed" } }
+        assert rj == "{\"session\":\"sess-cold-1\"}"
+        assert revs.len() == 1u64 && revs[0].target == "sessions.sess-cold-1"
+
+        // 4. `sessions.nativeChildDetail` (with afterSeq=1 filtering and forbidden task check)
+        let ncd = domain_sessions_dispatch(
+            db, mut rt, "sessions", "nativeChildDetail",
+            "{\"session\":\"sess-cold-1\",\"childKey\":\"child-a\",\"afterSeq\":1}",
+            caller, 2011i64,
+        )
+        let .Some(.Ok { result_json: nj, .. }) = ncd else { fail ServerError.Assertion { detail: "nativeChildDetail failed" } }
+        assert domain_sess_test_contains(nj, "\"streamTarget\":\"sessions.sess-cold-1.nativeChild.child-a\"")
+        assert !domain_sess_test_contains(nj, "\"scanning\"")
+        assert domain_sess_test_contains(nj, "\"found files\"")
+
+        let ncd_bad = domain_sessions_dispatch(
+            db, mut rt, "sessions", "nativeChildDetail",
+            "{\"session\":\"sess-cold-1\",\"childKey\":\"child-a\",\"taskId\":\"wrong-task\"}",
+            caller, 2012i64,
+        )
+        assert ncd_bad is .Some(.Err { problem_code: .Some("forbidden"), .. })
+
+        // 5. `sessions.breakdown`
+        let bd = domain_sessions_dispatch(
+            db, mut rt, "sessions", "breakdown",
+            "{\"session\":\"sess-cold-1\",\"includeRuntime\":false}",
+            caller, 2013i64,
+        )
+        let .Some(.Ok { result_json: bj, .. }) = bd else { fail ServerError.Assertion { detail: "breakdown failed" } }
+        assert domain_sess_test_contains(bj, "\"status\":\"cached\"")
+        assert domain_sess_test_contains(bj, "\"totalChars\":11")
+
+        // 6. `sessions.image`
+        let img = domain_sessions_dispatch(
+            db, mut rt, "sessions", "image",
+            "{\"session\":\"sess-cold-1\",\"entryId\":\"e1\"}",
+            caller, 2014i64,
+        )
+        let .Some(.Ok { result_json: ij, .. }) = img else { fail ServerError.Assertion { detail: "image failed" } }
+        assert domain_sess_test_contains(ij, "\"mimeType\":\"image/png\"")
+        assert domain_sess_test_contains(ij, "\"data\":\"iVBORw0KGgo=\"")
+
+        let img_oob = domain_sessions_dispatch(
+            db, mut rt, "sessions", "image",
+            "{\"session\":\"sess-cold-1\",\"entryId\":\"e1\",\"index\":5}",
+            caller, 2015i64,
+        )
+        assert img_oob is .Some(.Err { problem_code: .Some("not_found"), .. })
+
+        // 7. `sessions.setGoal` & `sessions.clearGoal` (reflected in `sessions.<id>.nativeGoal`)
+        let sg = domain_sessions_dispatch(
+            db, mut rt, "sessions", "setGoal",
+            "{\"session\":\"sess-cold-1\",\"objective\":\"Ship Wave 11B\",\"tokenBudget\":50000}",
+            caller, 2016i64,
+        )
+        assert sg is .Some(.Ok { result_json: "{\"set\":true}", .. })
+        let snap_goal = domain_sessions_project_state(db, rt, "sessions.sess-cold-1", false, 2017i64)
+        let .Some(sg_snap) = snap_goal else { fail ServerError.Assertion { detail: "missing snap after setGoal" } }
+        assert domain_sess_test_contains(sg_snap.sections[10].json, "\"objective\":\"Ship Wave 11B\"")
+        assert domain_sess_test_contains(sg_snap.sections[10].json, "\"tokenBudget\":50000")
+
+        let cg = domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-cold-1\"}", caller, 2018i64)
+        assert cg is .Some(.Ok { result_json: "{\"cleared\":true}", .. })
+        let cg2 = domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-cold-1\"}", caller, 2019i64)
+        assert cg2 is .Some(.Ok { result_json: "{\"cleared\":false}", .. })
+
+        // 8. `sessions.stopTask`
+        let st = domain_sessions_dispatch(
+            db, mut rt, "sessions", "stopTask",
+            "{\"session\":\"sess-cold-1\",\"taskId\":\"task-1\"}",
+            caller, 2020i64,
+        )
+        assert st is .Some(.Ok { result_json: "{\"stopped\":true}", .. })
+        let st2 = domain_sessions_dispatch(
+            db, mut rt, "sessions", "stopTask",
+            "{\"session\":\"sess-cold-1\",\"taskId\":\"task-1\"}",
+            caller, 2021i64,
+        )
+        assert st2 is .Some(.Ok { result_json: "{\"stopped\":false}", .. })
+    }
+}
