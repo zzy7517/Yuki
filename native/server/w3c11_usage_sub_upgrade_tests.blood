@@ -1,0 +1,1045 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3C Track 11 Revert-Fails Tests (`M-109`, `M-110`, `M-111`, `M-112`)
+//
+// Strictly isolated TempDir + loopback mock HTTP servers + temp git repos.
+// NEVER touches `~/.yuki` or external internet endpoints!
+// ============================================================================
+
+priv fn w3c11_write_file(path: str, content: str) needs { std.sys.Fs } fails { ServerError } {
+    let b = host_str_bytes(content)
+    try {
+        std.sys.Fs.write_atomic(path, b.view_of())?
+    } catch {
+        err => fail io_err("w3c11.write", err),
+    }
+}
+
+priv fn w3c11_chmod_exec(path: str) needs { std.sys.Process } fails { ServerError } {
+    let c = std.sys.command("chmod")
+    std.sys.arg(mut c, "755")
+    std.sys.arg(mut c, path)
+    try {
+        let _ = std.sys.Process.run(c)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ServerError.Process { detail: "chmod failed: ${kind.message()}" },
+        std.sys.Nonzero { .. } => fail ServerError.Process { detail: "chmod exited non-zero" },
+    }
+}
+
+priv fn w3c11_git(dir: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.in_dir(mut cmd, dir)
+    let env = upg_build_git_env()
+    env.push("GIT_AUTHOR_NAME=Yuki Test")
+    env.push("GIT_AUTHOR_EMAIL=test@yuki.local")
+    env.push("GIT_COMMITTER_NAME=Yuki Test")
+    env.push("GIT_COMMITTER_EMAIL=test@yuki.local")
+    cmd.env = .Some(move env)
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+priv fn w3c11_make_jwt(payload_json: str) -> str {
+    let hdr = host_relay_b64url_encode(host_str_bytes("{\"alg\":\"none\",\"typ\":\"JWT\"}").view_of())
+    let body = host_relay_b64url_encode(host_str_bytes(payload_json).view_of())
+    "$hdr.$body.sig"
+}
+
+priv fn w3c11_poll_dsub_until_idle(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mid: str,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let deadline = std.sys.Clock.now() + 8_000_000_000u64
+    while dsub_pending(rt.subs, mid) && std.sys.Clock.now() < deadline {
+        let evs: Vec<HostWireOutboundEvent> = []
+        let dirty: Vec<str> = []
+        dsub_poll(db, mut rt, now_ms, mut evs, mut dirty)
+        if dsub_pending(rt.subs, mid) {
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+    }
+}
+
+priv fn w3c11_poll_upgrade_until_exit(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    start_ms: i64,
+) -> (bool, i64) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let evs: Vec<HostWireOutboundEvent> = []
+    let dirty: Vec<str> = []
+    let tick_ms = start_ms
+    let deadline = std.sys.Clock.now() + 15_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if domain_upgrade_poll(db, mut rt, tick_ms, mut evs, mut dirty) {
+            return (true, tick_ms)
+        }
+        tick_ms += 50i64
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    (false, tick_ms)
+}
+
+priv fn w3c11_poll_upgrade_until_terminal(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    data_dir: str,
+    start_ms: i64,
+) -> i64 needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let evs: Vec<HostWireOutboundEvent> = []
+    let dirty: Vec<str> = []
+    let tick_ms = start_ms
+    let deadline = std.sys.Clock.now() + 15_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let _ = domain_upgrade_poll(db, mut rt, tick_ms, mut evs, mut dirty)
+        if upg_read_public_status(data_dir, tick_ms) is .Some(st) && st.state != "running" {
+            return tick_ms
+        }
+        tick_ms += 50i64
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    tick_ms
+}
+
+priv fn w3c11_poll_upgrade_until_stage(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    data_dir: str,
+    want_stage: str,
+    start_ms: i64,
+) -> i64 needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let evs: Vec<HostWireOutboundEvent> = []
+    let dirty: Vec<str> = []
+    let tick_ms = start_ms
+    let deadline = std.sys.Clock.now() + 15_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let _ = domain_upgrade_poll(db, mut rt, tick_ms, mut evs, mut dirty)
+        if upg_runner_load(data_dir) is .Some(r) && r.stage == want_stage {
+            return tick_ms
+        }
+        tick_ms += 20i64
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    tick_ms
+}
+
+// ============================================================================
+// M-109: Cursor Primary Native Quota Probe (Loopback HTTP + JWT + Unified CLI)
+// ============================================================================
+
+test "W3C11 M-109: Cursor primary native quota probe (loopback HTTP, pools, fallback, JWT expiry, unified CLI)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c11-m109-cur")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = host_now_ms()
+
+        // Launch a loopback mock Cursor usage-summary HTTP server (zero external network!).
+        let srv_js = std.path.join(tmp.path(), "cursor-mock.mjs")
+        let cookie_log = std.path.join(tmp.path(), "cookie.txt")
+        let js_src = """
+import http from 'node:http';
+import fs from 'node:fs';
+const logPath = process.argv[2];
+const srv = http.createServer((req, res) => {
+  fs.writeFileSync(logPath, String(req.headers.cookie || ''), 'utf8');
+  if (req.url === '/ok-pools') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      membershipType: 'pro',
+      isUnlimited: false,
+      billingCycleStart: 1700000000,
+      billingCycleEnd: 1702592000,
+      individualUsage: { plan: { enabled: true, autoPercentUsed: 25, apiPercentUsed: 60 } },
+    }));
+    return;
+  }
+  if (req.url === '/ok-fallback') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      membershipType: 'business',
+      isUnlimited: false,
+      individualUsage: { overall: { enabled: true, totalPercentUsed: 100 } },
+    }));
+    return;
+  }
+  if (req.url === '/disabled') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ individualUsage: { plan: { enabled: false } } }));
+    return;
+  }
+  if (req.url === '/unauth') { res.writeHead(401); res.end('nope'); return; }
+  if (req.url === '/ratelimit') { res.writeHead(429); res.end('slow'); return; }
+  res.writeHead(500); res.end('err');
+});
+srv.listen(0, '127.0.0.1', () => process.stdout.write('READY:' + srv.address().port + '\\n'));
+setTimeout(() => process.exit(0), 20000);
+"""
+        w3c11_write_file(srv_js, js_src)?
+        let scmd = std.sys.command("node")
+        std.sys.arg(mut scmd, srv_js)
+        std.sys.arg(mut scmd, cookie_log)
+        let srv = std.sys.spawn_io(scmd, piped_own_group_options())?
+        defer srv.abort()
+        let out_b = std.bytes.Bytes.with_capacity(64)
+        let err_b = BoundedStderr.new(256)
+        let ready = read_child_line(mut srv, mut out_b, mut err_b, 64, 5000)?
+        assert ready.starts_with("READY:")
+        let port = std.num.parse_u64(ready[6..ready.len()])?.to_u16()
+
+        // Disable Magpie on primary in this test so any live Magpie gateway on the dev host
+        // cannot intercept the primary native Cursor probe!
+        dsub_set_magpie_enabled(db, "primary", false, now)?
+
+        // 1. Missing auth.json -> unavailable / credentials_missing
+        let missing_auth = std.path.join(tmp.path(), "no-auth.json")
+        let _ = host_db_set_setting(db, DSUB_CURSOR_SETTING_AUTH, missing_auth, now)?
+        let _ = host_db_set_setting(db, DSUB_CURSOR_SETTING_URL, "http://127.0.0.1:$port/ok-pools", now)?
+        let r_miss = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"cursor\",\"force\":true}", caller, now,
+        )
+        let .Some(.Ok { result_json: miss_j, .. }) = r_miss else { assert false; return }
+        assert miss_j.contains("\"reason\":\"credentials_missing\"")
+
+        // 2. Expired JWT -> unavailable / credentials_expired
+        let exp_auth = std.path.join(tmp.path(), "exp-auth.json")
+        let exp_jwt = w3c11_make_jwt("{\"sub\":\"user_old\",\"exp\":1000}")
+        w3c11_write_file(exp_auth, "{\"accessToken\":\"$exp_jwt\"}")?
+        let _ = host_db_set_setting(db, DSUB_CURSOR_SETTING_AUTH, exp_auth, now + 40_000i64)?
+        let r_exp = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"cursor\",\"force\":true}", caller, now + 40_000i64,
+        )
+        let .Some(.Ok { result_json: exp_j, .. }) = r_exp else { assert false; return }
+        assert exp_j.contains("\"reason\":\"credentials_expired\"")
+
+        // 3. Valid JWT -> /ok-pools -> 2 model pools + pro plan + Cookie sent via stdin `-K -`!
+        let ok_auth = std.path.join(tmp.path(), "ok-auth.json")
+        let future_exp = (now / 1000i64) + 3600i64
+        let ok_jwt = w3c11_make_jwt("{\"sub\":\"user_abc\",\"exp\":$future_exp}")
+        w3c11_write_file(ok_auth, "{\"accessToken\":\"$ok_jwt\"}")?
+        let _ = host_db_set_setting(db, DSUB_CURSOR_SETTING_AUTH, ok_auth, now + 80_000i64)?
+        let _ = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"cursor\",\"force\":true}", caller, now + 80_000i64,
+        )
+        w3c11_poll_dsub_until_idle(db, mut rt, "primary", now + 80_000i64)
+        let cache1 = dsub_load_cache(db, "primary")?
+        let .Some(cur1) = dsub_find_cached(cache1, "cursor", .None) else { assert false; return }
+        assert cur1.status == "ok"
+        assert cur1.plan == .Some("pro")
+        assert !cur1.rate_limited
+        assert cur1.pools_json.contains("Cursor Models")
+        assert cur1.pools_json.contains("Other Models")
+        assert cur1.pools_json.contains("0.25")
+        assert cur1.pools_json.contains("0.6")
+        let sent_cookie = std.sys.Fs.read_text(cookie_log)?
+        assert sent_cookie.contains("WorkosCursorSessionToken=user_abc%3A%3A")
+
+        // 4. /ratelimit (429) -> transient error `rate_limited`, KEEPING prior pools!
+        let _ = host_db_set_setting(db, DSUB_CURSOR_SETTING_URL, "http://127.0.0.1:$port/ratelimit", now + 120_000i64)?
+        let _ = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"cursor\",\"force\":true}", caller, now + 120_000i64,
+        )
+        w3c11_poll_dsub_until_idle(db, mut rt, "primary", now + 120_000i64)
+        let cache2 = dsub_load_cache(db, "primary")?
+        let .Some(cur2) = dsub_find_cached(cache2, "cursor", .None) else { assert false; return }
+        assert cur2.status == "error"
+        assert cur2.reason == .Some("rate_limited")
+        assert cur2.pools_json.contains("Cursor Models")
+
+        // 5. /ok-fallback -> account Plan pool at 100% -> rateLimited: true
+        let _ = host_db_set_setting(db, DSUB_CURSOR_SETTING_URL, "http://127.0.0.1:$port/ok-fallback", now + 160_000i64)?
+        let _ = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"cursor\",\"force\":true}", caller, now + 160_000i64,
+        )
+        w3c11_poll_dsub_until_idle(db, mut rt, "primary", now + 160_000i64)
+        let cache3 = dsub_load_cache(db, "primary")?
+        let .Some(cur3) = dsub_find_cached(cache3, "cursor", .None) else { assert false; return }
+        assert cur3.status == "ok"
+        assert cur3.rate_limited
+        assert cur3.plan == .Some("business")
+        assert cur3.pools_json.contains("\"label\":\"Plan\"")
+
+        // 6. /unauth (401) -> unavailable / credentials_rejected (clears pools!)
+        let _ = host_db_set_setting(db, DSUB_CURSOR_SETTING_URL, "http://127.0.0.1:$port/unauth", now + 200_000i64)?
+        let _ = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"cursor\",\"force\":true}", caller, now + 200_000i64,
+        )
+        w3c11_poll_dsub_until_idle(db, mut rt, "primary", now + 200_000i64)
+        let cache4 = dsub_load_cache(db, "primary")?
+        let .Some(cur4) = dsub_find_cached(cache4, "cursor", .None) else { assert false; return }
+        assert cur4.status == "unavailable"
+        assert cur4.reason == .Some("credentials_rejected")
+        assert cur4.pools_json == "[]"
+
+        // 7. Unified `cursor-agent` (`grok 1.0 [unified]` + `usage --json`) probe!
+        let mock_cli = std.path.join(tmp.path(), "mock-cursor-agent")
+        w3c11_write_file(
+            mock_cli,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'grok 2.0.0 [unified]'; exit 0; fi
+if [ "$1" = "usage" ]; then echo '{"status":"ok","usedPercent":42,"plan":"team","period":"weekly","resetsAt":"2026-12-31T00:00:00Z"}'; exit 0; fi
+exit 1
+"#,
+        )?
+        w3c11_chmod_exec(mock_cli)?
+        let _ = host_db_set_setting(db, DSUB_CURSOR_SETTING_URL, "", now + 240_000i64)?
+        let _ = host_db_set_setting(db, DSUB_CURSOR_SETTING_AUTH, "", now + 240_000i64)?
+        let _ = host_db_set_setting(db, DSUB_CURSOR_SETTING_CLI, mock_cli, now + 240_000i64)?
+        let _ = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"cursor\",\"force\":true}", caller, now + 240_000i64,
+        )
+        w3c11_poll_dsub_until_idle(db, mut rt, "primary", now + 240_000i64)
+        let cache5 = dsub_load_cache(db, "primary")?
+        let .Some(cur5) = dsub_find_cached(cache5, "cursor", .None) else { assert false; return }
+        assert cur5.status == "ok"
+        assert cur5.plan == .Some("team")
+        assert cur5.pools_json.contains("0.42")
+        assert cur5.pools_json.contains("604800000")
+    }
+}
+
+// ============================================================================
+// M-109: `dsub_invalidate_machine` & Full Multi-Slot Magpie Purge
+// ============================================================================
+
+test "W3C11 M-109: dsub_invalidate_machine clears cache + dirties subscription, and setMagpie(false) purges all slots" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c11-m109-inv")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        let _ = domain_ssh_dispatch(db, mut rt, "sshHosts", "add", "{\"host\":\"purge.invalid\"}", caller, now)
+        let machines = dsub_known_machines(db)?
+        assert machines.len() == 2u64
+        let mid = machines[1]
+
+        // Seed multi-slot Magpie cards in BOTH `magpie_accounts` AND `readings` alongside one native reading!
+        let mp_claude = DsubReading {
+            source: "claude", profile_id: .None, profile_label: .None, brand_id: .Some("anthropic"),
+            via_magpie: true, status: "ok", pools_json: "[{\"id\":\"account\",\"scope\":\"account\",\"windows\":[]}]",
+            sampled_at: .Some(now), read_at: .Some(now), asked_at: .Some(now),
+            plan: .Some("pro"), rate_limited: false, reason: .None,
+        }
+        let mp_cursor = DsubReading {
+            source: "cursor", profile_id: .None, profile_label: .None, brand_id: .Some("cursor"),
+            via_magpie: true, status: "ok", pools_json: "[{\"id\":\"account\",\"scope\":\"account\",\"windows\":[]}]",
+            sampled_at: .Some(now), read_at: .Some(now), asked_at: .Some(now),
+            plan: .Some("pro"), rate_limited: false, reason: .None,
+        }
+        let native_codex = DsubReading {
+            source: "codex", profile_id: .None, profile_label: .None, brand_id: .None,
+            via_magpie: false, status: "ok", pools_json: "[{\"id\":\"native\",\"scope\":\"account\",\"windows\":[]}]",
+            sampled_at: .Some(now), read_at: .Some(now), asked_at: .Some(now),
+            plan: .Some("plus"), rate_limited: false, reason: .None,
+        }
+        let mp_extra = DsubReading {
+            source: "magpie", profile_id: .Some("card-extra-1"), profile_label: .Some("Extra"), brand_id: .Some("grok"),
+            via_magpie: true, status: "ok", pools_json: "[{\"id\":\"account\",\"scope\":\"account\",\"windows\":[]}]",
+            sampled_at: .Some(now), read_at: .Some(now), asked_at: .Some(now),
+            plan: .None, rate_limited: false, reason: .None,
+        }
+        dsub_save_cache(
+            db,
+            mid,
+            DsubMachineCache {
+                magpie_detected: true,
+                magpie_unread: true,
+                readings: [mp_claude, mp_cursor, native_codex],
+                magpie_accounts: [dsub_clone_reading(mp_extra)],
+            },
+            now,
+        )?
+
+        // Turn Magpie OFF -> ALL Magpie cards purged across every slot (`claude`, `cursor`, `magpie_accounts`),
+        // while the native `codex` reading stays intact!
+        let off_res = domain_subscription_dispatch(
+            db, mut rt, "subscription", "setMagpie",
+            "{\"machineId\":\"$mid\",\"enabled\":false}", caller, now + 1000i64,
+        )
+        let .Some(.Ok { result_json: off_json, .. }) = off_res else { assert false; return }
+        assert !off_json.contains("\"viaMagpie\":true")
+        assert !off_json.contains("card-extra-1")
+        assert !off_json.contains("\"magpieUnread\":true")
+        let after_off = dsub_load_cache(db, mid)?
+        assert after_off.magpie_accounts.is_empty()
+        assert !after_off.magpie_unread
+        for r in after_off.readings {
+            assert !r.via_magpie
+            assert r.source != "magpie"
+        }
+        let .Some(codex_kept) = dsub_find_cached(after_off, "codex", .None) else { assert false; return }
+        assert codex_kept.status == "ok" && !codex_kept.via_magpie
+
+        // Register a Wire subscriber on `subscription`, then call `dsub_invalidate_machine`!
+        let init_snap = domain_subscription_project_state(db, rt, "subscription", false, now + 1000i64)
+        rt.wire.register_conn(77u64, caller, [])
+        let _ = rt.wire.subscribe(77u64, "subscription", .None, false, init_snap, std.sys.Clock.now())
+        let _ = rt.wire.conn_take_outbox(77u64)
+
+        dsub_invalidate_machine(db, mut rt, mid)
+        let after_inv = dsub_load_cache(db, mid)?
+        assert after_inv.readings.is_empty()
+        assert after_inv.magpie_accounts.is_empty()
+        // Subscribed client MUST have received an immediate dirty `"subscription"` update frame!
+        let pushed = rt.wire.conn_take_outbox(77u64).into_str_lossy()
+        assert pushed.contains("\"target\":\"subscription\"")
+    }
+}
+
+// ============================================================================
+// M-110: Bundled Gzip Catalog, Full Normalization, 1h Cache & >200k Tiers
+// ============================================================================
+
+test "W3C11 M-110: bundled-prices.json.gz baseline, normalizeModel, Bedrock -v1:0, withOneHourFor & >200k tiers" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        // 1. Bundled gzip catalog MUST load far more than the old 14-model list!
+        let cat = dusage_load_bundled_catalog_for("")
+        assert cat.count > 1000u64
+
+        // 2. Full `normalizeModelQuery`: parentheticals, Bedrock `-v1:0`, date suffixes, routing prefixes.
+        let empty_set: Set<str> = Set.new()
+        let q1 = dusage_normalize_model_query("anthropic", "claude-sonnet-4-6 (high)", empty_set)
+        assert q1.bare == "claude-sonnet-4-6"
+        let q2 = dusage_normalize_model_query("", "us.anthropic.claude-haiku-4-5-20251001-v1:0", empty_set)
+        assert q2.bare == "claude-haiku-4-5-20251001"
+        assert host_vec_contains_str(q2.providers, "anthropic")
+        assert dusage_strip_date_suffix("claude-haiku-4-5-20251001") == "claude-haiku-4-5"
+        assert dusage_strip_date_suffix("gpt-4o-2024-11-20") == "gpt-4o"
+        assert dusage_strip_date_suffix("claude-3@20250929") == "claude-3"
+        assert dusage_strip_date_suffix("glm-4-1017") == "glm-4"
+        assert dusage_strip_date_suffix("glm-4-261017") == "glm-4"
+        assert dusage_catalog_lookup(cat, "", "us.anthropic.claude-haiku-4-5-20251001-v1:0").is_some()
+        assert dusage_catalog_lookup(cat, "anthropic", "openrouter/anthropic/claude-haiku-4-5 (thinking)[1m]:high").is_some()
+
+        // 3. `withOneHourFor` derives 2x input for Claude models (base + tiers), NOT for non-Claude models.
+        let tier_json = """
+        {
+          "anthropic": {
+            "models": {
+              "claude-tiered-test": {
+                "id": "claude-tiered-test",
+                "cost": {
+                  "input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75,
+                  "context_over_200k": { "input": 6.0, "output": 22.5, "cache_read": 0.6, "cache_write": 7.5 }
+                }
+              }
+            }
+          },
+          "openai": {
+            "models": {
+              "gpt-tier-test": {
+                "id": "gpt-tier-test",
+                "cost": { "input": 2.0, "output": 8.0, "cache_read": 0.5, "cache_write": 2.5 }
+              }
+            }
+          }
+        }
+        """
+        let tcat = dusage_parse_models_dev_api(tier_json)
+        let .Some(cp) = dusage_catalog_lookup(tcat, "anthropic", "claude-tiered-test") else { assert false; return }
+        assert (cp.cache_write_1h - 6.0) > -1e-9 && (cp.cache_write_1h - 6.0) < 1e-9
+        assert cp.tiers.len() == 1u64
+        assert cp.tiers[0].above == 200_000i64
+        assert (cp.tiers[0].cache_write_1h - 12.0) > -1e-9 && (cp.tiers[0].cache_write_1h - 12.0) < 1e-9
+
+        let .Some(op) = dusage_catalog_lookup(tcat, "openai", "gpt-tier-test") else { assert false; return }
+        assert op.cache_write_1h == 0.0
+
+        // 4. Tier boundary: strictly > 200,000 prompt tokens on request boundaries ONLY!
+        let empty_customs: Vec<DusageCustomPrice> = []
+        let at_200k = DusageRawRow {
+            at: 1000i64, agent_id: .None, provider: "anthropic", model: "claude-tiered-test",
+            input: 100_000, output: 10_000, cache_read: 100_000, cache_write: 0, cache_write_1h: 0,
+            reasoning: 0, total: 210_000, cache_reported: true, provider_cost: .None, failed: false,
+            request_boundary: true,
+        }
+        let over_200k = DusageRawRow {
+            at: 1000i64, agent_id: .None, provider: "anthropic", model: "claude-tiered-test",
+            input: 100_001, output: 10_000, cache_read: 100_000, cache_write: 0, cache_write_1h: 0,
+            reasoning: 0, total: 210_001, cache_reported: true, provider_cost: .None, failed: false,
+            request_boundary: true,
+        }
+        let legacy_300k = DusageRawRow {
+            at: 1000i64, agent_id: .None, provider: "anthropic", model: "claude-tiered-test",
+            input: 200_000, output: 10_000, cache_read: 100_000, cache_write: 0, cache_write_1h: 0,
+            reasoning: 0, total: 310_000, cache_reported: true, provider_cost: .None, failed: false,
+            request_boundary: false,
+        }
+        let ev_at = dusage_evaluate_row(at_200k, empty_customs, tcat)
+        let ev_over = dusage_evaluate_row(over_200k, empty_customs, tcat)
+        let ev_leg = dusage_evaluate_row(legacy_300k, empty_customs, tcat)
+        // At 200k: (100k*3 + 10k*15 + 100k*0.3)/1e6 = 0.48
+        assert (ev_at.cost * 1_000_000.0 + 0.5).to_i64() == 480_000i64
+        // Over 200k: (100001*6 + 10k*22.5 + 100k*0.6)/1e6 = 0.885006
+        assert (ev_over.cost * 1_000_000.0 + 0.5).to_i64() == 885_006i64
+        // Legacy 300k (NOT request boundary): stays on base rate = (200k*3 + 10k*15 + 100k*0.3)/1e6 = 0.78
+        assert (ev_leg.cost * 1_000_000.0 + 0.5).to_i64() == 780_000i64
+    }
+}
+
+// ============================================================================
+// M-110: Live `models.dev` Loopback Refresh, Cache Persistence & 90-Day Prune
+// ============================================================================
+
+test "W3C11 M-110: usage.refreshPricing loopback mock fetch/cache/failure & domain_usage_prune_old 90d retention" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c11-m110-live")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_770_000_000_000i64
+        let owner = CallerContext.local(1u64, now)
+
+        let srv_js = std.path.join(tmp.path(), "models-dev-mock.mjs")
+        let js_src = """
+import http from 'node:http';
+const srv = http.createServer((req, res) => {
+  if (req.url === '/api.json') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      acme: {
+        id: 'acme',
+        models: {
+          'acme-live-v1': {
+            id: 'acme-live-v1',
+            cost: { input: 4.0, output: 12.0, cache_read: 0.4, cache_write: 5.0 },
+          },
+        },
+      },
+    }));
+    return;
+  }
+  if (req.url === '/empty') { res.writeHead(200); res.end('{}'); return; }
+  res.writeHead(500); res.end('boom');
+});
+srv.listen(0, '127.0.0.1', () => process.stdout.write('READY:' + srv.address().port + '\\n'));
+setTimeout(() => process.exit(0), 20000);
+"""
+        w3c11_write_file(srv_js, js_src)?
+        let scmd = std.sys.command("node")
+        std.sys.arg(mut scmd, srv_js)
+        let srv = std.sys.spawn_io(scmd, piped_own_group_options())?
+        defer srv.abort()
+        let out_b = std.bytes.Bytes.with_capacity(64)
+        let err_b = BoundedStderr.new(256)
+        let ready = read_child_line(mut srv, mut out_b, mut err_b, 64, 5000)?
+        let port = std.num.parse_u64(ready[6..ready.len()])?.to_u16()
+
+        // Seed: 1 recent row for `acme-live-v1` (initially unpriced), 1 row at 91d old, 1 row at 89d old.
+        let t_recent = now - 60_000i64
+        let t_old_91d = now - (91i64 * 86_400_000i64)
+        let t_keep_89d = now - (89i64 * 86_400_000i64)
+        db.exec(
+            "INSERT INTO usage (at, provider, model, input, output, total, status, usage_source) VALUES
+               ($t_recent, 'acme', 'acme-live-v1', 500000, 250000, 750000, 'ok', 'response'),
+               ($t_old_91d, 'acme', 'old-model', 100, 100, 200, 'ok', 'response'),
+               ($t_keep_89d, 'acme', 'keep-model', 100, 100, 200, 'ok', 'response');",
+        )?
+
+        // Before refresh: `acme-live-v1` is unpriced.
+        let .Some(s_before) = domain_usage_project_state(db, rt, "usage", false, now) else { assert false; return }
+        assert s_before.sections[3].json.contains("\"unpriced\":1")
+
+        // Refresh against loopback mock `/api.json`: caches file, prices `acme-live-v1`, prunes 91d row!
+        let _ = host_db_set_setting(db, DUSAGE_SETTING_PRICING_URL, "http://127.0.0.1:$port/api.json", now)?
+        let ref_ok = domain_usage_dispatch(db, mut rt, "usage", "refreshPricing", "{}", owner, now)
+        let .Some(.Ok { result_json: ok_j, .. }) = ref_ok else { assert false; return }
+        assert ok_j.contains("\"ok\":true")
+        assert ok_j.contains("\"models\":1")
+        assert ok_j.contains("\"updatedAt\":$now")
+        assert std.sys.Fs.exists(std.path.join(tmp.path(), "pricing-cache.json"))?
+        // 91d row pruned, 89d + recent kept!
+        assert db.query_i64("SELECT COUNT(*) FROM usage;")? == 2i64
+
+        // Now `acme-live-v1` is priced: 500k*4 + 250k*12 = $5.00, unpriced == 0!
+        let .Some(s_after) = domain_usage_project_state(db, rt, "usage", false, now + 1000i64) else { assert false; return }
+        assert s_after.sections[3].json.contains("\"cost\":5")
+        assert s_after.sections[3].json.contains("\"unpriced\":0")
+
+        // Bundled fallback still prices `anthropic/claude-haiku-4-5` even though `/api.json` only had `acme`!
+        let eff_cat = dusage_load_effective_catalog(tmp.path(), "")
+        assert dusage_catalog_lookup(eff_cat, "anthropic", "claude-haiku-4-5").is_some()
+
+        // Refresh against HTTP 500 preserves previous catalog & `updatedAt`, returns `ok: false`!
+        let _ = host_db_set_setting(db, DUSAGE_SETTING_PRICING_URL, "http://127.0.0.1:$port/fail", now + 2000i64)?
+        let ref_500 = domain_usage_dispatch(db, mut rt, "usage", "refreshPricing", "{}", owner, now + 2000i64)
+        let .Some(.Ok { result_json: err_j, .. }) = ref_500 else { assert false; return }
+        assert err_j.contains("\"ok\":false")
+        assert err_j.contains("\"updatedAt\":$now")
+        assert err_j.contains("HTTP 500")
+
+        // Direct `domain_usage_prune_old` boundary test (at == cutoff kept, at < cutoff deleted).
+        let cutoff = (now + 5000i64) - DUSAGE_RETENTION_MS
+        db.exec(
+            "INSERT INTO usage (at, provider, model, input, output, total, status) VALUES
+               (${cutoff - 1i64}, 'p', 'drop-me', 10, 10, 20, 'ok'),
+               ($cutoff, 'p', 'keep-me', 10, 10, 20, 'ok');",
+        )?
+        let pruned = domain_usage_prune_old(db, now + 5000i64)?
+        assert pruned == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM usage WHERE model = 'drop-me';")? == 0i64
+        assert db.query_i64("SELECT COUNT(*) FROM usage WHERE model = 'keep-me';")? == 1i64
+    }
+}
+
+// ============================================================================
+// M-111 & M-112: Real Async Upgrade Runner, Rollback, Halt, Remotes, Busy & Scope
+// ============================================================================
+
+priv fn w3c11_setup_upgrade_repo(base: str) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ServerError } {
+    let bare = std.path.join(base, "upstream.git")
+    let work = std.path.join(base, "checkout")
+    let push = std.path.join(base, "pusher")
+    try {
+        std.sys.Fs.make_dir_all(bare)?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.make_dir_all(push)?
+    } catch { err => fail io_err("w3c11.mkdir", err) }
+
+    w3c11_git(bare, ["init", "--bare", "--initial-branch=main"])
+    w3c11_git(work, ["clone", bare.clone(), "."])
+    w3c11_git(work, ["checkout", "-B", "main"])
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(work, "apps/client"))?
+        std.sys.Fs.make_dir_all(std.path.join(work, "apps/remote"))?
+        std.sys.Fs.make_dir_all(std.path.join(work, "apps/host"))?
+    } catch { err => fail io_err("w3c11.dirs", err) }
+    w3c11_write_file(std.path.join(work, "apps/client/App.tsx"), "export const v = 1;\n")?
+    w3c11_write_file(std.path.join(work, "apps/remote/index.ts"), "export const v = 1;\n")?
+    w3c11_write_file(std.path.join(work, "apps/host/index.ts"), "export const v = 1;\n")?
+    w3c11_git(work, ["add", "."])
+    w3c11_git(work, ["commit", "-m", "v1"])
+    w3c11_git(work, ["push", "-u", "origin", "main"])
+    let v1 = domain_upgrade_checkout_head(work) ?? ""
+
+    w3c11_git(push, ["clone", bare, "."])
+    w3c11_write_file(std.path.join(push, "apps/host/index.ts"), "export const v = 2;\n")?
+    w3c11_git(push, ["add", "."])
+    w3c11_git(push, ["commit", "-m", "v2 release"])
+    w3c11_git(push, ["push", "origin", "main"])
+    let v2 = domain_upgrade_checkout_head(push) ?? ""
+    (work, v1, v2)
+}
+
+test "W3C11 M-111: real async upgrade runner end-to-end (wait -> fetch -> ff -> install -> build -> dry-run -> POST /restart + cooperative writer)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c11-m111-e2e")?
+        defer tmp.close_quiet()
+        let data_dir = std.path.join(tmp.path(), "data")
+        host_ensure_private_dir(data_dir)?
+        let db = SqliteDb.open(std.path.join(data_dir, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        let (work_dir, v1_sha, v2_sha) = w3c11_setup_upgrade_repo(tmp.path())?
+        assert v1_sha.len() == 40u64 && v2_sha.len() == 40u64 && v1_sha != v2_sha
+
+        // Fake `pnpm` script implementing install, web build, remote build, and `--version` dry-run.
+        let fake_pnpm = std.path.join(tmp.path(), "fake-pnpm.sh")
+        w3c11_write_file(
+            fake_pnpm,
+            r#"#!/bin/sh
+if [ "$1" = "install" ]; then echo "installed deps"; exit 0; fi
+if [ "$1" = "exec" ] && [ "$3" = "../../scripts/nsh.mjs" ]; then
+  mkdir -p dist/.upgrade-next
+  echo "<html>v2</html>" > dist/.upgrade-next/index.html
+  echo "built web"
+  exit 0
+fi
+if [ "$1" = "exec" ] && [ "$3" = "scripts/remote.mjs" ]; then
+  mkdir -p "$6"
+  echo "// remote v2" > "$6/yuki-remote.cjs"
+  echo "built remote"
+  exit 0
+fi
+if [ "$1" = "run" ] && [ "$2" = "serve" ] && [ "$3" = "--version" ]; then
+  echo "yuki-host 2.0.0"
+  exit 0
+fi
+echo "unexpected pnpm args: $*" >&2
+exit 1
+"#,
+        )?
+        w3c11_chmod_exec(fake_pnpm)?
+
+        // Loopback mock `supervisor.mjs` handling `/ping` and `/restart` with bearer auth!
+        let sup_js = std.path.join(tmp.path(), "mock-supervisor.mjs")
+        let restart_log = std.path.join(tmp.path(), "restart-req.json")
+        let status_file = std.path.join(data_dir, "upgrade-status.json")
+        w3c11_write_file(
+            sup_js,
+            """
+import http from 'node:http';
+import fs from 'node:fs';
+const token = process.argv[2];
+const outPath = process.argv[3];
+const statusPath = process.argv[4];
+const srv = http.createServer((req, res) => {
+  if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401); res.end(); return; }
+  if (req.method === 'GET' && req.url === '/ping') { res.writeHead(200); res.end('ok'); return; }
+  if (req.method === 'POST' && req.url === '/restart') {
+    let body = '';
+    req.on('data', (c) => body += c);
+    req.on('end', () => {
+      fs.writeFileSync(outPath, body, 'utf8');
+      const cur = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+      cur.owner = 'supervisor';
+      cur.phase = 'restarting';
+      fs.writeFileSync(statusPath, JSON.stringify(cur), { mode: 0o600 });
+      res.writeHead(200);
+      res.end('ok');
+    });
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+srv.listen(0, '127.0.0.1', () => process.stdout.write('READY:' + srv.address().port + '\\n'));
+setTimeout(() => process.exit(0), 25000);
+""",
+        )?
+        let sup_tok = "sup-secret-token-123"
+        let scmd = std.sys.command("node")
+        std.sys.arg(mut scmd, sup_js)
+        std.sys.arg(mut scmd, sup_tok)
+        std.sys.arg(mut scmd, restart_log)
+        std.sys.arg(mut scmd, status_file)
+        let sup_child = std.sys.spawn_io(scmd, piped_own_group_options())?
+        defer sup_child.abort()
+        let out_b = std.bytes.Bytes.with_capacity(64)
+        let err_b = BoundedStderr.new(256)
+        let ready = read_child_line(mut sup_child, mut out_b, mut err_b, 64, 5000)?
+        let sup_port = std.num.parse_u64(ready[6..ready.len()])?.to_u16()
+
+        domain_upgrade_configure_checkout(db, UpgradeCheckoutConfig {
+            checkout_dir: work_dir.clone(),
+            running_commit: .Some(v1_sha.clone()),
+            web_dir: .None,
+            dev_mode: false,
+            supervised: true,
+        }, now)?
+        let _ = host_db_set_setting(db, UPG_SETTING_SUPERVISOR_URL, "http://127.0.0.1:$sup_port", now)?
+        let _ = host_db_set_setting(db, UPG_SETTING_SUPERVISOR_TOKEN, sup_tok, now)?
+        let _ = host_db_set_setting(db, UPG_SETTING_PNPM, fake_pnpm, now)?
+        let _ = host_db_set_setting(db, UPG_SETTING_POLL_MS, "10", now)?
+
+        // Seed an active local chat reply so `waiting` holds before advancing!
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'Local', 'online', 1) ON CONFLICT DO NOTHING;
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('ag-1', 'Alice', 'claude', 'primary', 1, 1);
+             INSERT INTO project (id, machine_id, name, created_at, updated_at) VALUES ('proj-1', 'primary', 'P1', 1, 1);
+             INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('conv-1', 'proj-1', 'group', 'Design Chat', 1, 1);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, created_at, updated_at)
+               VALUES ('msg-1', 'conv-1', 1, 'message', 'agent', 'ag-1', '', 'working', 1, 1);",
+        )?
+
+        let start_res = domain_upgrade_dispatch(
+            db, mut rt, "upgrade", "start",
+            "{\"release\":${std.json.encode<str>(v2_sha)}}", caller, now,
+        )
+        let .Some(.Ok { result_json: start_j, .. }) = start_res else { assert false; return }
+        let upg_id = std.json.Value.parse(start_j)?.get("id")?.as_str() ?? ""
+        assert !upg_id.is_empty()
+
+        // Verify `upgrade-status.json` was written with strict `0600` mode!
+        let st_info = std.sys.Fs.stat(status_file)?
+        assert (st_info.mode & 511u16) == 384u16 // 0o600
+
+        // Poll while chat reply is `working`: MUST stay in `waiting` and NOT touch git HEAD!
+        let evs: Vec<HostWireOutboundEvent> = []
+        let dirty: Vec<str> = []
+        assert !domain_upgrade_poll(db, mut rt, now + 20i64, mut evs, mut dirty)
+        assert domain_upgrade_checkout_head(work_dir) == .Some(v1_sha.clone())
+        let mid_st = upg_read_public_status(data_dir, now + 20i64)
+        assert mid_st is .Some(UpgStoredStatus { phase: "waiting", .. })
+
+        // Complete the chat reply and pump `domain_upgrade_poll` to confirmed supervisor hand-off!
+        db.exec("UPDATE message SET status = 'done' WHERE id = 'msg-1';")?
+        let (exit_req, tick_ms) = w3c11_poll_upgrade_until_exit(db, mut rt, now + 100i64)
+        assert exit_req
+        assert domain_upgrade_checkout_head(work_dir) == .Some(v2_sha.clone())
+        assert std.sys.Fs.exists(std.path.join(work_dir, "apps/client/dist/.upgrade-next/index.html"))?
+        assert std.sys.Fs.exists(std.path.join(work_dir, "apps/remote/dist/.upgrade-next/yuki-remote.cjs"))?
+        let req_raw = std.sys.Fs.read_text(restart_log)?
+        assert req_raw.contains(upg_id)
+        assert req_raw.contains(v1_sha)
+        assert req_raw.contains(v2_sha)
+        assert req_raw.contains("apps/client/dist")
+        assert req_raw.contains("apps/remote/dist")
+
+        // Cooperative `UpgStatusWriter` MUST yield once supervisor wrote `owner: "supervisor"`!
+        let coop = upg_writer_attach(data_dir, upg_id, "host", std.sys.Process.pid().to_i64(), tick_ms)
+        assert coop.yielded
+        assert !upg_writer_can_write(mut coop)
+        // Cancel / halt MUST refuse once handoff is confirmed!
+        assert !domain_upgrade_halt(db, mut rt, tick_ms + 10i64)
+    }
+}
+
+test "W3C11 M-111/M-112: failure rollback & halt/cancel clearIndexLock + git reset --keep" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c11-m111-rb")?
+        defer tmp.close_quiet()
+        let data_dir = std.path.join(tmp.path(), "data")
+        host_ensure_private_dir(data_dir)?
+        let db = SqliteDb.open(std.path.join(data_dir, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        let (work_dir, v1_sha, v2_sha) = w3c11_setup_upgrade_repo(tmp.path())?
+        // Fake pnpm that passes install & builds, then FAILS on `--version` dry-run -> triggers rollback!
+        let fail_pnpm = std.path.join(tmp.path(), "fail-dryrun-pnpm.sh")
+        w3c11_write_file(
+            fail_pnpm,
+            r#"#!/bin/sh
+if [ "$1" = "install" ]; then exit 0; fi
+if [ "$1" = "exec" ] && [ "$3" = "../../scripts/nsh.mjs" ]; then
+  mkdir -p dist/.upgrade-next && echo "x" > dist/.upgrade-next/app.js && exit 0
+fi
+if [ "$1" = "exec" ] && [ "$3" = "scripts/remote.mjs" ]; then
+  mkdir -p "$6" && echo "x" > "$6/remote.cjs" && exit 0
+fi
+echo "ModuleNotFoundError: broken dry-run" >&2
+exit 1
+"#,
+        )?
+        w3c11_chmod_exec(fail_pnpm)?
+
+        domain_upgrade_configure_checkout(db, UpgradeCheckoutConfig {
+            checkout_dir: work_dir.clone(),
+            running_commit: .Some(v1_sha.clone()),
+            web_dir: .None,
+            dev_mode: false,
+            supervised: true,
+        }, now)?
+        let _ = host_db_set_setting(db, UPG_SETTING_PNPM, fail_pnpm, now)?
+
+        let _ = domain_upgrade_dispatch(db, mut rt, "upgrade", "start", "{\"force\":true}", caller, now)
+        let tick_ms = w3c11_poll_upgrade_until_terminal(db, mut rt, data_dir, now + 50i64)
+        // Checkout MUST be rolled back to v1_sha, `.upgrade-next` removed, state == "failed"!
+        assert domain_upgrade_checkout_head(work_dir) == .Some(v1_sha.clone())
+        assert !std.sys.Fs.exists(std.path.join(work_dir, "apps/client/dist/.upgrade-next"))?
+        assert !std.sys.Fs.exists(std.path.join(work_dir, "apps/remote/dist/.upgrade-next"))?
+        let .Some(fail_st) = upg_read_public_status(data_dir, tick_ms) else { assert false; return }
+        assert fail_st.state == "failed"
+        assert (fail_st.error ?? "").contains("ModuleNotFoundError")
+
+        // Now test `domain_upgrade_halt` mid-install after `ff` moved HEAD to v2_sha + synthetic `index.lock`!
+        let slow_pnpm = std.path.join(tmp.path(), "slow-pnpm.sh")
+        w3c11_write_file(
+            slow_pnpm,
+            r#"#!/bin/sh
+if [ "$1" = "install" ]; then sleep 10; fi
+exit 0
+"#,
+        )?
+        w3c11_chmod_exec(slow_pnpm)?
+        let _ = host_db_set_setting(db, UPG_SETTING_PNPM, slow_pnpm, tick_ms + 100i64)?
+        let _ = host_db_set_setting(db, UPG_SETTING_SKIP_ROLLBACK_INSTALL, "1", tick_ms + 100i64)?
+
+        let _ = domain_upgrade_dispatch(db, mut rt, "upgrade", "start", "{\"force\":true}", caller, tick_ms + 100i64)
+        let t2 = w3c11_poll_upgrade_until_stage(db, mut rt, data_dir, "installing", tick_ms + 150i64)
+        assert domain_upgrade_checkout_head(work_dir) == .Some(v2_sha)
+        // Plant `.git/index.lock` to prove `domain_upgrade_halt` runs `clearIndexLock` before `git reset --keep`!
+        let idx_lock = std.path.join(work_dir, ".git/index.lock")
+        w3c11_write_file(idx_lock, "stale-lock")?
+        assert std.sys.Fs.exists(idx_lock)?
+
+        assert domain_upgrade_halt(db, mut rt, t2 + 100i64)
+        assert !std.sys.Fs.exists(idx_lock)?
+        assert domain_upgrade_checkout_head(work_dir) == .Some(v1_sha)
+        let .Some(halt_st) = upg_read_public_status(data_dir, t2 + 100i64) else { assert false; return }
+        assert halt_st.state == "cancelled"
+    }
+}
+
+test "W3C11 M-112: remotes SQL/4 standings, busy chats/daemon-hosted/bg-sessions, scope guard, live ping, dirty detail & core.sshCommand" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c11-m112-pol")?
+        defer tmp.close_quiet()
+        let data_dir = std.path.join(tmp.path(), "data")
+        host_ensure_private_dir(data_dir)?
+        let db = SqliteDb.open(std.path.join(data_dir, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let reader = CallerContext {
+            conn_id: 2u64,
+            device_id: .Some("dev-ro"),
+            transport: .ScopedBearer,
+            scopes: .Some(["read"]),
+            peer_uid: .None,
+            authenticated_at_ms: 1_700_000_000_000i64,
+        }
+        let now = 1_700_000_000_000i64
+
+        let (work_dir, v1_sha, _) = w3c11_setup_upgrade_repo(tmp.path())?
+
+        // 0. Live supervisor ping in `upgrade.check` against dead port (clean checkout)
+        //    -> `supervised: false, blocked: "no-supervisor"`!
+        domain_upgrade_configure_checkout(db, UpgradeCheckoutConfig {
+            checkout_dir: work_dir.clone(),
+            running_commit: .Some(v1_sha.clone()),
+            web_dir: .None,
+            dev_mode: false,
+            supervised: true,
+        }, now)?
+        // Bind & close an ephemeral port to guarantee connection refused (dead supervisor).
+        let dead_l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let dead_port = match try std.sys.Net.local_port(dead_l) {
+            .Ok(p) => p,
+            .Err(_) => 1u16,
+        }
+        std.sys.Net.close_quiet(move dead_l)
+        let _ = host_db_set_setting(db, UPG_SETTING_SUPERVISOR_URL, "http://127.0.0.1:$dead_port", now)?
+        let _ = host_db_set_setting(db, UPG_SETTING_SUPERVISOR_TOKEN, "tok", now)?
+        let chk_dead = domain_upgrade_dispatch(db, mut rt, "upgrade", "check", "{}", owner, now)
+        let .Some(.Ok { result_json: dead_j, .. }) = chk_dead else { assert false; return }
+        let dv = std.json.Value.parse(dead_j)?
+        assert !(dv.get("supervised")?.as_bool() ?? true)
+        assert (dv.get("blocked")?.as_str() ?? "") == "no-supervisor"
+
+        // 1. `upg_collect_remotes`: fixed SQL (`sh.machine_id`, `COALESCE(NULLIF(sh.label,''), m.name, sh.host)`)
+        //    and all 4 standings (`current`, `older`, `pending`, `offline`), excluding `removed_at IS NOT NULL`.
+        std.sys.Fs.make_dir_all(std.path.join(work_dir, "apps/remote/dist"))?
+        w3c11_write_file(
+            std.path.join(work_dir, "apps/remote/dist/yuki-remote.meta.json"),
+            "{\"sha256\":\"sha-current-123\"}",
+        )?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES
+               ('primary', 'primary', 'Local', 'online', 1),
+               ('m-cur', 'ssh', 'MachCur', 'online', 2),
+               ('m-old', 'ssh', 'GPU Node', 'online', 3),
+               ('m-pend', 'ssh', 'PendBox', 'online', 4),
+               ('m-off', 'ssh', 'OffBox', 'offline', 5),
+               ('m-gone', 'ssh', 'GoneBox', 'offline', 6)
+             ON CONFLICT DO NOTHING;
+             INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at, removed_at) VALUES
+               ('sh-cur', 'm-cur', 'Build Box', 'cur.local', 22, '', 'manual', 2, 2, NULL),
+               ('sh-old', 'm-old', '', 'old.local', 22, '', 'manual', 3, 3, NULL),
+               ('sh-pend', 'm-pend', '', 'pend.local', 22, '', 'manual', 4, 4, NULL),
+               ('sh-off', 'm-off', '', 'off.local', 22, '', 'manual', 5, 5, NULL),
+               ('sh-gone', 'm-gone', 'Removed', 'gone.local', 22, '', 'manual', 6, 6, 999);
+             INSERT INTO ssh_connection (host_id, status, at, remote_version) VALUES
+               ('sh-cur', 'connected', 10, 'sha-current-123'),
+               ('sh-old', 'connected', 10, 'sha-older-000'),
+               ('sh-pend', 'connected', 10, 'sha-older-000'),
+               ('sh-off', 'disconnected', 10, 'sha-current-123');
+             INSERT INTO ssh_host_runtime (host_id, conn_gen, deploy_meta_json, updated_at) VALUES
+               ('sh-cur', 1, '{\"programStatus\":\"running\"}', 10),
+               ('sh-old', 1, '{\"programStatus\":\"running\"}', 10),
+               ('sh-pend', 1, '{\"programStatus\":\"update-pending\"}', 10),
+               ('sh-off', 1, '{\"programStatus\":\"failed\"}', 10);",
+        )?
+        let rems = upg_collect_remotes(db, work_dir)
+        assert rems.len() == 4u64
+        let saw_cur = false
+        let saw_old = false
+        let saw_pend = false
+        let saw_off = false
+        for i in 0..rems.len() {
+            let r = rems[i]
+            if r.machine_id == "m-cur" { assert r.name == "Build Box" && r.state == "current"; saw_cur = true }
+            if r.machine_id == "m-old" { assert r.name == "GPU Node" && r.state == "older"; saw_old = true }
+            if r.machine_id == "m-pend" { assert r.name == "PendBox" && r.state == "pending"; saw_pend = true }
+            if r.machine_id == "m-off" { assert r.name == "OffBox" && r.state == "offline"; saw_off = true }
+        }
+        assert saw_cur && saw_old && saw_pend && saw_off
+
+        // 2. `upg_collect_busy`: local chat replies (excluding stopping & remote), daemon-hosted survival,
+        //    and local background sessions (`session_native_child` background=1).
+        db.exec(
+            "INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES
+               ('ag-loc', 'LocalBot', 'claude', 'primary', 1, 1),
+               ('ag-rem', 'RemoteBot', 'claude', 'm-cur', 1, 1);
+             INSERT INTO project (id, machine_id, name, created_at, updated_at) VALUES
+               ('p-loc', 'primary', 'PLoc', 1, 1);
+             INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES
+               ('c-work', 'p-loc', 'group', 'Active Chat', 1, 1),
+               ('c-q', 'p-loc', 'group', 'Queued Chat', 1, 1),
+               ('c-stop', 'p-loc', 'group', 'Stopping Chat', 1, 1),
+               ('c-rem', 'p-loc', 'group', 'Remote Chat', 1, 1),
+               ('c-bg', 'p-loc', 'group', 'Bg Chat', 1, 1);
+             INSERT INTO session (id, agent_id, conversation_id, runtime, native_id, cwd, retired, created_at, updated_at) VALUES
+               ('s-open', 'ag-loc', 'c-work', 'claude', 'nat-123', '/tmp/ploc', 0, 1, 1),
+               ('s-bg', 'ag-loc', 'c-bg', 'claude', NULL, '/tmp/ploc', 0, 1, 1);
+             INSERT INTO participant (conversation_id, agent_id, session_id, invited_at) VALUES
+               ('c-work', 'ag-loc', 's-open', 1);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, created_at, updated_at) VALUES
+               ('m1', 'c-work', 1, 'message', 'agent', 'ag-loc', '', 'working', 1, 1),
+               ('m2', 'c-q', 1, 'message', 'agent', 'ag-loc', '', 'queued', 2, 2),
+               ('m3', 'c-stop', 1, 'message', 'agent', 'ag-loc', '', 'stopping', 3, 3),
+               ('m4', 'c-rem', 1, 'message', 'agent', 'ag-rem', '', 'working', 4, 4);
+             INSERT INTO session_native_child (session_id, child_key, name, status, background, started_at, updated_at) VALUES
+               ('s-bg', 'bg-1', 'SubWorker', 'running', 1, 1, 1);",
+        )?
+        // Non-daemon-hosted: Active Chat + Queued Chat + Bg Chat = 3 (Stopping & Remote excluded!).
+        let busy_local = upg_collect_busy(db, rt)
+        assert busy_local.len() == 3u64
+        // Daemon-hosted (`local_broker.enabled = true`): `c-work` (has native_id) & `c-q` (queued) survive restart;
+        // only `Bg Chat` remains!
+        rt.local_broker.enabled = true
+        let busy_daemon = upg_collect_busy(db, rt)
+        assert busy_daemon.len() == 1u64
+        assert busy_daemon[0].name == "Bg Chat"
+        rt.local_broker.enabled = false
+
+        // 3. `caller_permits_op` in `domain_upgrade_dispatch`: read-only caller refused on start/cancel!
+        assert domain_upgrade_dispatch(db, mut rt, "upgrade", "start", "{}", reader, now)
+            is .Some(.Err { problem_code: .Some("insufficient_scope"), .. })
+        assert domain_upgrade_dispatch(db, mut rt, "upgrade", "cancel", "{}", reader, now)
+            is .Some(.Err { problem_code: .Some("insufficient_scope"), .. })
+        assert domain_upgrade_dispatch(db, mut rt, "upgrade", "status", "{}", reader, now) is .Some(.Ok { .. })
+
+        // 4. Dirty checkout -> `upgrade_blocked` includes structured `detail` in `problem_code`!
+        w3c11_write_file(std.path.join(work_dir, "dirty-a.txt"), "a")?
+        w3c11_write_file(std.path.join(work_dir, "dirty-b.txt"), "b")?
+        let dirty_err = domain_upgrade_dispatch(db, mut rt, "upgrade", "start", "{}", owner, now)
+        let .Some(.Err { problem_code: pcode, .. }) = dirty_err else { assert false; return }
+        let (code_opt, params_opt) = host_wire_split_problem(pcode)
+        assert code_opt == .Some("upgrade_blocked")
+        let .Some(pjson) = params_opt else { assert false; return }
+        assert pjson.contains("dirty-a.txt\\ndirty-b.txt")
+
+        // 6. `core.sshCommand` / `sshOfFetch` parity!
+        assert upg_ssh_of_fetch(true, .Some("ssh -i /key")).is_none()
+        assert upg_ssh_of_fetch(false, .None) == .Some("ssh -oBatchMode=yes")
+        assert upg_ssh_of_fetch(false, .Some("ssh -i /key")) == .Some("ssh -i /key -oBatchMode=yes")
+        assert upg_ssh_of_fetch(false, .Some("/usr/bin/ssh -p 2222")) == .Some("/usr/bin/ssh -p 2222 -oBatchMode=yes")
+        assert upg_ssh_of_fetch(false, .Some("/opt/my-ssh-wrapper --arg")).is_none()
+    }
+}

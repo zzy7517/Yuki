@@ -1,0 +1,1242 @@
+namespace yuki_server
+
+// ============================================================================
+// Usage Pricing Catalog, Normalization, Tiers & Live `models.dev` Refresh (`M-110`)
+//
+// Direct Blood port of `apps/host/src/usage/pricing.ts` (`magpie` ledger rules):
+// - Loads `bundled-prices.json.gz` (gzip-inflated via `std.compress.gzip.decompress`)
+//   searching `YUKI_BUNDLED_PRICES_PATH`, `native/server/assets/bundled-prices.json.gz`,
+//   and `apps/host/src/usage/bundled-prices.json.gz` (plus relative test paths).
+// - Fetches & caches `https://models.dev/api.json` (configurable via `YUKI_MODELS_DEV_URL`
+//   or `setting('usage.pricing.url')` for isolated loopback mock tests) to
+//   `<dataDir>/pricing-cache.json` (`0600`), retaining bundled fallback on refresh.
+// - Applies `context_over_200k` / `tiers` strictly above prompt-token boundary on
+//   request-boundary rows (`usage_source != 'legacy' && usage_source != 'delta'`).
+// - Full `normalizeModelQuery` (parentheticals, `[1m]` marks, routing prefixes,
+//   Bedrock geo/maker/`-v1:0`, calendar snapshot dates) & `withOneHourFor` 1h cache
+//   write derivation (`2 * input` for Claude models when 5m cache write > 0).
+// ============================================================================
+
+priv const DUSAGE_MODELS_DEV_URL: str = "https://models.dev/api.json"
+priv const DUSAGE_SETTING_PRICING_URL: str = "usage.pricing.url"
+priv const DUSAGE_PRICING_CACHE_FILE: str = "pricing-cache.json"
+priv const DUSAGE_MAX_CATALOG_BYTES: u64 = 33_554_432u64
+
+@derive(Copy)
+priv struct DusagePriceTier {
+    above: i64
+    input: f64
+    output: f64
+    cache_read: f64
+    cache_write: f64
+    cache_write_1h: f64
+}
+
+priv struct DusageModelPrice {
+    input: f64
+    output: f64
+    cache_read: f64
+    cache_write: f64
+    cache_write_1h: f64
+    tiers: Vec<DusagePriceTier>
+}
+
+priv struct DusageNormalizedQuery {
+    raw_model: str
+    bare: str
+    providers: Vec<str>
+}
+
+priv struct DusageCatalog {
+    prices: Vec<DusageModelPrice>
+    by_provider_model: Map<str, u64>
+    by_model: Map<str, u64>
+    by_provider_bare: Map<str, u64>
+    by_bare: Map<str, u64>
+    by_provider_dashed: Map<str, u64>
+    by_dashed: Map<str, u64>
+    by_provider_snap: Map<str, i64>
+    by_snap: Map<str, u64>
+    providers: Set<str>
+    count: u64
+    fallback: Vec<DusageCatalog>
+}
+
+priv struct DusageRefreshOutcome {
+    ok: bool
+    models: u64
+    updated_at: Option<i64>
+    error: Option<str>
+}
+
+// ============================================================================
+// Normalization, Bedrock Framing, Date Suffixes & 1h Cache Derivation
+// ============================================================================
+
+priv fn dusage_clone_price(p: DusageModelPrice) -> DusageModelPrice {
+    let tiers: Vec<DusagePriceTier> = Vec.with_capacity(p.tiers.len())
+    for i in 0..p.tiers.len() {
+        tiers.push(p.tiers[i])
+    }
+    DusageModelPrice {
+        input: p.input,
+        output: p.output,
+        cache_read: p.cache_read,
+        cache_write: p.cache_write,
+        cache_write_1h: p.cache_write_1h,
+        tiers,
+    }
+}
+
+priv fn dusage_same_price(a: DusageModelPrice, b: DusageModelPrice) -> bool {
+    let d1 = a.input - b.input
+    let d2 = a.output - b.output
+    let d3 = a.cache_read - b.cache_read
+    let d4 = a.cache_write - b.cache_write
+    let d5 = a.cache_write_1h - b.cache_write_1h
+    (if d1 < 0.0 { -d1 } else { d1 }) < 1e-12
+        && (if d2 < 0.0 { -d2 } else { d2 }) < 1e-12
+        && (if d3 < 0.0 { -d3 } else { d3 }) < 1e-12
+        && (if d4 < 0.0 { -d4 } else { d4 }) < 1e-12
+        && (if d5 < 0.0 { -d5 } else { d5 }) < 1e-12
+}
+
+priv fn dusage_is_router_id(id: str) -> bool {
+    id == "default" || id == "auto" || id == "free"
+}
+
+priv fn dusage_canonical_provider(raw: str) -> str {
+    let p = host_ascii_lower(raw.trim())
+    if p == "claude" { return "anthropic" }
+    if p == "codex" { return "openai" }
+    if p == "gemini" { return "google" }
+    if p == "vibe" { return "mistral" }
+    if p == "grok" { return "xai" }
+    if p == "qwen" { return "alibaba" }
+    if p == "deepseek-ai" { return "deepseek" }
+    if p == "zhipu" { return "zhipuai" }
+    if p == "z-ai" { return "zai" }
+    if p == "bedrock" { return "amazon-bedrock" }
+    if p == "vertex" { return "google-vertex" }
+    p
+}
+
+priv fn dusage_is_known_colon_prefix(prefix: str) -> bool {
+    prefix == "anthropic"
+        || prefix == "openai"
+        || prefix == "google"
+        || prefix == "claude"
+        || prefix == "codex"
+        || prefix == "gemini"
+        || prefix == "vibe"
+        || prefix == "mistral"
+        || prefix == "cursor"
+        || prefix == "grok"
+        || prefix == "xai"
+        || prefix == "qwen"
+        || prefix == "alibaba"
+        || prefix == "deepseek"
+        || prefix == "zhipu"
+        || prefix == "zhipuai"
+        || prefix == "zai"
+        || prefix == "z-ai"
+        || prefix == "openrouter"
+        || prefix == "bedrock"
+        || prefix == "amazon-bedrock"
+        || prefix == "vertex"
+        || prefix == "google-vertex"
+        || prefix == "hf"
+        || prefix == "pi"
+        || prefix == "acp"
+        || prefix == "togetherai"
+        || prefix == "fireworks"
+        || prefix == "groq"
+        || prefix == "cerebras"
+        || prefix == "opencode"
+}
+
+priv fn dusage_dashed(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        out.push_byte(if b == '.' { '-' } else { b })
+    }
+    out.into_str_lossy()
+}
+
+priv fn dusage_parse_2digits(s: str, off: u64) -> i64 {
+    let b0 = s.byte(off)
+    let b1 = s.byte(off + 1u64)
+    if !host_is_ascii_digit(b0) || !host_is_ascii_digit(b1) { return -1i64 }
+    (b0 - '0').to_i64() * 10i64 + (b1 - '0').to_i64()
+}
+
+priv fn dusage_valid_mm_dd(s: str, mm_off: u64, dd_off: u64) -> bool {
+    let mm = dusage_parse_2digits(s, mm_off)
+    let dd = dusage_parse_2digits(s, dd_off)
+    mm >= 1i64 && mm <= 12i64 && dd >= 1i64 && dd <= 31i64
+}
+
+/// Strips bounded calendar snapshot date suffixes matching `DATE_SUFFIX_RE` in `pricing.ts`:
+/// `-20250929`, `@20250929`, `-2024-11-20`, `@2024-11-20`, `-261017`, `-1017`.
+priv fn dusage_strip_date_suffix(id: str) -> str {
+    let n = id.len()
+    // 1. [-@]20YY-MM-DD (11 chars)
+    if n >= 13u64 {
+        let p = n - 11u64
+        let sep = id.byte(p)
+        if (sep == '-' || sep == '@')
+            && id.byte(p + 1u64) == '2'
+            && id.byte(p + 2u64) == '0'
+            && host_is_ascii_digit(id.byte(p + 3u64))
+            && host_is_ascii_digit(id.byte(p + 4u64))
+            && id.byte(p + 5u64) == '-'
+            && id.byte(p + 8u64) == '-'
+            && dusage_valid_mm_dd(id, p + 6u64, p + 9u64)
+        {
+            return host_str_slice(id, 0u64, p)
+        }
+    }
+    // 2. [-@]20YYMMDD (9 chars)
+    if n >= 11u64 {
+        let p = n - 9u64
+        let sep = id.byte(p)
+        if (sep == '-' || sep == '@')
+            && id.byte(p + 1u64) == '2'
+            && id.byte(p + 2u64) == '0'
+            && host_is_ascii_digit(id.byte(p + 3u64))
+            && host_is_ascii_digit(id.byte(p + 4u64))
+            && dusage_valid_mm_dd(id, p + 5u64, p + 7u64)
+        {
+            return host_str_slice(id, 0u64, p)
+        }
+    }
+    // 3. -YYMMDD where YY in 23..=29 (7 chars)
+    if n >= 9u64 {
+        let p = n - 7u64
+        if id.byte(p) == '-'
+            && id.byte(p + 1u64) == '2'
+            && id.byte(p + 2u64) >= '3'
+            && id.byte(p + 2u64) <= '9'
+            && dusage_valid_mm_dd(id, p + 3u64, p + 5u64)
+        {
+            return host_str_slice(id, 0u64, p)
+        }
+    }
+    // 4. -MMDD (5 chars)
+    if n >= 7u64 {
+        let p = n - 5u64
+        if id.byte(p) == '-' && dusage_valid_mm_dd(id, p + 1u64, p + 3u64) {
+            return host_str_slice(id, 0u64, p)
+        }
+    }
+    id.clone()
+}
+
+priv fn dusage_strip_trailing_bracket(s: str) -> str {
+    let cur = s.trim()
+    let n = cur.len()
+    if n < 4u64 || !(cur.ends_with("k]") || cur.ends_with("m]")) { return cur.clone() }
+    let i = n - 2u64
+    let decimal = false
+    while i > 0u64 {
+        let b = cur.byte(i - 1u64)
+        if b == '[' && i < n - 2u64 {
+            let trimmed = host_str_slice(cur, 0u64, i - 1u64).trim()
+            return if trimmed.is_empty() { cur.clone() } else { trimmed.clone() }
+        }
+        if b == '.' && !decimal && i < n - 2u64 && i >= 2u64 && host_is_ascii_digit(cur.byte(i - 2u64)) {
+            decimal = true
+        } else if !host_is_ascii_digit(b) {
+            break
+        }
+        i -= 1u64
+    }
+    cur.clone()
+}
+
+/// Strips trailing parenthetical variant (`(high)`, `(thinking)`, `(xhigh)`).
+priv fn dusage_strip_trailing_paren(s: str) -> str {
+    let cur = s.trim()
+    let n = cur.len()
+    if n < 3u64 || cur.byte(n - 1u64) != ')' { return cur.clone() }
+    let i = n - 2u64
+    let open_idx: Option<u64> = .None
+    loop {
+        let b = cur.byte(i)
+        if b == ')' { return cur.clone() }
+        if b == '(' {
+            if i + 1u64 < n - 1u64 { open_idx = .Some(i) }
+            break
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    let .Some(oi) = open_idx else { return cur.clone() }
+    let base = host_str_slice(cur, 0u64, oi).trim()
+    if base.is_empty() { cur.clone() } else { base.clone() }
+}
+
+/// Strips trailing Bedrock version suffix (`-v1:0`, `-v1`, `-v2:0`).
+priv fn dusage_strip_bedrock_version(s: str) -> str {
+    let n = s.len()
+    if n < 4u64 { return s.clone() }
+    let i = n
+    // Optional `:digits`
+    let has_colon_digits = false
+    while i > 0u64 && host_is_ascii_digit(s.byte(i - 1u64)) {
+        i -= 1u64
+    }
+    if i == n { return s.clone() }
+    if i > 0u64 && s.byte(i - 1u64) == ':' {
+        has_colon_digits = true
+        i -= 1u64
+        let after_v = i
+        while i > 0u64 && host_is_ascii_digit(s.byte(i - 1u64)) {
+            i -= 1u64
+        }
+        if i == after_v { return s.clone() }
+    }
+    let _ = has_colon_digits
+    if i >= 2u64 && s.byte(i - 1u64) == 'v' && s.byte(i - 2u64) == '-' {
+        let base = host_str_slice(s, 0u64, i - 2u64)
+        if !base.is_empty() { return base }
+    }
+    s.clone()
+}
+
+priv fn dusage_strip_bedrock_framing(id: str) -> (str, Option<str>) {
+    let s = id.clone()
+    let geos: Vec<str> = ["global.", "us-gov.", "us.", "eu.", "apac.", "jp.", "au.", "ca.", "in."]
+    for i in 0..geos.len() {
+        let geo = geos[i]
+        if s.starts_with(geo) && host_str_find_byte(s, '.', geo.len()).is_some() {
+            s = host_str_slice(s, geo.len(), s.len())
+            break
+        }
+    }
+    let maker: Option<str> = .None
+    let makers: Vec<str> = [
+        "anthropic.", "openai.", "meta.", "mistral.", "deepseek.",
+        "cohere.", "amazon.", "zai.", "zhipu.", "qwen.", "google.",
+    ]
+    for i in 0..makers.len() {
+        let pre = makers[i]
+        if s.starts_with(pre) {
+            maker = .Some(dusage_canonical_provider(host_str_slice(pre, 0u64, pre.len() - 1u64)))
+            s = host_str_slice(s, pre.len(), s.len())
+            break
+        }
+    }
+    s = dusage_strip_bedrock_version(s)
+    (s, maker)
+}
+
+priv fn dusage_push_provider(mut list: Vec<str>, raw_opt: Option<str>) {
+    let .Some(raw) = raw_opt else { return }
+    let clean = host_ascii_lower(raw.trim())
+    if clean.is_empty() { return }
+    let mapped = dusage_canonical_provider(clean)
+    if !host_vec_contains_str(list, mapped) { list.push(mapped) }
+    if !host_vec_contains_str(list, clean) { list.push(clean) }
+}
+
+/// Full port of `normalizeModelQuery` from `apps/host/src/usage/pricing.ts`.
+priv fn dusage_normalize_model_query(
+    provider: str,
+    model: str,
+    known_providers: Set<str>,
+) -> DusageNormalizedQuery {
+    let s = host_ascii_lower(model.trim())
+    let raw_model = s.clone()
+    let providers: Vec<str> = []
+
+    // Strip trailing context window marks (`[1m]`) and parenthetical variants (`(high)`).
+    loop {
+        let changed = false
+        let no_win = dusage_strip_trailing_bracket(s)
+        if no_win != s && !no_win.is_empty() {
+            s = no_win
+            changed = true
+        }
+        let no_paren = dusage_strip_trailing_paren(s)
+        if no_paren != s && !no_paren.is_empty() {
+            s = no_paren
+            changed = true
+        }
+        if !changed { break }
+    }
+
+    // Handle leading `provider:rest` (no `/` before `:`).
+    let first_colon = host_str_find_byte(s, ':', 0u64)
+    if first_colon is .Some(ci) && ci > 0u64 && ci + 1u64 < s.len() {
+        let pre = host_str_slice(s, 0u64, ci)
+        let rest = host_str_slice(s, ci + 1u64, s.len())
+        if !host_str_contains_byte(pre, '/')
+            && !rest.is_empty()
+            && (dusage_is_known_colon_prefix(pre) || known_providers.contains(pre))
+        {
+            dusage_push_provider(mut providers, .Some(pre))
+            s = rest
+        }
+    }
+
+    // Strip routing `/` prefix(es) (e.g. `openrouter/anthropic/claude-sonnet-4.5`).
+    let last_slash: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '/' && i + 1u64 < s.len() {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(si) && si > 0u64 {
+        let route = host_str_slice(s, 0u64, si)
+        let segs: Vec<str> = []
+        let start: u64 = 0
+        for i in 0..route.len() {
+            if route.byte(i) == '/' {
+                if i > start { segs.push(host_str_slice(route, start, i)) }
+                start = i + 1u64
+            }
+        }
+        if start < route.len() { segs.push(host_str_slice(route, start, route.len())) }
+        if !segs.is_empty() {
+            dusage_push_provider(mut providers, .Some(segs[segs.len() - 1u64].clone()))
+            if segs.len() > 1u64 {
+                dusage_push_provider(mut providers, .Some(segs[0].clone()))
+            }
+        }
+        s = host_str_slice(s, si + 1u64, s.len())
+    }
+
+    // Strip Bedrock geo/maker/`-v1:0` framing before trailing `:tag`.
+    let (bare_br, maker) = dusage_strip_bedrock_framing(s)
+    if maker.is_some() {
+        dusage_push_provider(mut providers, maker)
+    }
+    s = bare_br
+
+    // Strip trailing `:tag` variant qualifier (`:high`, `:thinking`, `:free`, etc.).
+    if host_str_find_byte(s, ':', 0u64) is .Some(tc) && tc > 0u64 {
+        s = host_str_slice(s, 0u64, tc)
+    }
+
+    // Re-strip window mark / parens / Bedrock version in case they preceded `:tag`.
+    s = dusage_strip_bedrock_version(dusage_strip_trailing_paren(dusage_strip_trailing_bracket(s))).trim().clone()
+
+    dusage_push_provider(mut providers, .Some(provider.clone()))
+    DusageNormalizedQuery { raw_model, bare: s, providers }
+}
+
+/// Normalizes a lowercased model id by stripping provider/routing prefixes,
+/// context marks (`[1m]`/`[1.5m]`), parentheticals, Bedrock framing, `:tag`, `-latest`,
+/// and calendar snapshot date suffixes.
+priv fn dusage_strip_model_prefix(model_lower: str) -> str {
+    let empty_known: Set<str> = Set.new()
+    let norm = dusage_normalize_model_query("", model_lower, empty_known)
+    let s = norm.bare
+    if s.ends_with("-latest") && s.len() > 7u64 {
+        s = host_str_slice(s, 0u64, s.len() - 7u64)
+    }
+    dusage_strip_date_suffix(s)
+}
+
+/// Generates bounded normalized candidate keys from a bare model id (no unbounded prefix chops).
+priv fn dusage_normalized_candidates(bare: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bases: Vec<str> = [bare.clone()]
+    if bare.ends_with("-latest") && bare.len() > 7u64 {
+        bases.push(host_str_slice(bare, 0u64, bare.len() - 7u64))
+    }
+    for i in 0..bases.len() {
+        let b = bases[i]
+        if !b.is_empty() && !host_vec_contains_str(out, b) { out.push(b.clone()) }
+        let d = dusage_dashed(b)
+        if !d.is_empty() && !host_vec_contains_str(out, d) { out.push(d.clone()) }
+        let snap = dusage_strip_date_suffix(b)
+        if snap != b {
+            if !snap.is_empty() && !host_vec_contains_str(out, snap) { out.push(snap.clone()) }
+            let dsnap = dusage_dashed(snap)
+            if !dsnap.is_empty() && !host_vec_contains_str(out, dsnap) { out.push(dsnap) }
+        }
+        let d_snap = dusage_strip_date_suffix(d)
+        if d_snap != d && !d_snap.is_empty() && !host_vec_contains_str(out, d_snap) {
+            out.push(d_snap)
+        }
+    }
+    out
+}
+
+/// Fills Anthropic's 1-hour cache write rate (`2 * input`) when a 5-minute write rate is present
+/// on a Claude model (and for any context tiers on that model), matching `withOneHourFor` in `pricing.ts`.
+priv fn dusage_with_one_hour_for(model_id: str, move price: DusageModelPrice) -> DusageModelPrice {
+    if price.cache_write <= 0.0 || price.cache_write_1h > 0.0 || !host_ascii_lower(model_id).contains("claude") {
+        return price
+    }
+    price.cache_write_1h = 2.0 * price.input
+    for i in 0..price.tiers.len() {
+        if price.tiers[i].cache_write_1h <= 0.0 {
+            price.tiers[i].cache_write_1h = 2.0 * price.tiers[i].input
+        }
+    }
+    price
+}
+
+// ============================================================================
+// Parsing `models.dev/api.json` & Bundled Gzip Snapshot
+// ============================================================================
+
+priv fn dusage_json_num_nonneg(c: std.json.Cursor, key: str) -> f64 {
+    let .Some(f) = acp_json_opt_field(c, key) else { return 0.0 }
+    match try f.as_f64() {
+        .Ok(v) if v.is_finite() && v >= 0.0 => v,
+        _ => match try f.as_i64() {
+            .Ok(i) if i >= 0i64 => i.to_f64(),
+            _ => 0.0,
+        },
+    }
+}
+
+priv fn dusage_json_num_pos_or(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    let v = dusage_json_num_nonneg(c, key)
+    if v > 0.0 { v } else { fallback }
+}
+
+priv fn dusage_parse_raw_cost(model_id: str, cost_c: std.json.Cursor) -> Option<DusageModelPrice> {
+    if acp_json_kind_or_null(cost_c) != .Object { return .None }
+    let input = dusage_json_num_nonneg(cost_c, "input")
+    let output = dusage_json_num_nonneg(cost_c, "output")
+    let cache_read = dusage_json_num_nonneg(cost_c, "cache_read")
+    let cache_write = dusage_json_num_nonneg(cost_c, "cache_write")
+    let cache_write_1h = dusage_json_num_nonneg(cost_c, "cache_write_1h")
+    if input == 0.0 && output == 0.0 && cache_read == 0.0 && cache_write == 0.0 {
+        return .None
+    }
+
+    let tiers: Vec<DusagePriceTier> = []
+    if acp_json_opt_field(cost_c, "tiers") is .Some(tarr) && acp_json_kind_or_null(tarr) == .Array {
+        let iter = tarr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_kind_or_null(el) != .Object { continue }
+            let .Some(tobj) = acp_json_opt_field(el, "tier") else { continue }
+            if acp_json_kind_or_null(tobj) != .Object { continue }
+            if acp_json_opt_str(tobj, "type") != .Some("context") { continue }
+            let sz = dusage_json_num_nonneg(tobj, "size")
+            if sz <= 0.0 { continue }
+            tiers.push(DusagePriceTier {
+                above: sz.to_i64(),
+                input: dusage_json_num_pos_or(el, "input", input),
+                output: dusage_json_num_pos_or(el, "output", output),
+                cache_read: dusage_json_num_pos_or(el, "cache_read", cache_read),
+                cache_write: dusage_json_num_pos_or(el, "cache_write", cache_write),
+                cache_write_1h: dusage_json_num_pos_or(el, "cache_write_1h", cache_write_1h),
+            })
+        }
+    } else if acp_json_opt_field(cost_c, "context_over_200k") is .Some(over)
+        && acp_json_kind_or_null(over) == .Object
+    {
+        tiers.push(DusagePriceTier {
+            above: 200_000i64,
+            input: dusage_json_num_pos_or(over, "input", input),
+            output: dusage_json_num_pos_or(over, "output", output),
+            cache_read: dusage_json_num_pos_or(over, "cache_read", cache_read),
+            cache_write: dusage_json_num_pos_or(over, "cache_write", cache_write),
+            cache_write_1h: dusage_json_num_pos_or(over, "cache_write_1h", cache_write_1h),
+        })
+    }
+    if tiers.len() > 1u64 {
+        tiers.sort_by { a, b => a.above.cmp(b.above) }
+    }
+    let base = DusageModelPrice { input, output, cache_read, cache_write, cache_write_1h, tiers }
+    .Some(dusage_with_one_hour_for(model_id, move base))
+}
+
+priv fn dusage_empty_catalog() -> DusageCatalog {
+    DusageCatalog {
+        prices: [],
+        by_provider_model: Map.new(),
+        by_model: Map.new(),
+        by_provider_bare: Map.new(),
+        by_bare: Map.new(),
+        by_provider_dashed: Map.new(),
+        by_dashed: Map.new(),
+        by_provider_snap: Map.new(),
+        by_snap: Map.new(),
+        providers: Set.new(),
+        count: 0u64,
+        fallback: [],
+    }
+}
+
+priv fn dusage_canonical_provider_rank(p_lower: str) -> i64 {
+    if p_lower == "anthropic" { return 0i64 }
+    if p_lower == "openai" { return 1i64 }
+    if p_lower == "google" { return 2i64 }
+    if p_lower == "deepseek" { return 3i64 }
+    if p_lower == "mistral" { return 4i64 }
+    if p_lower == "xai" { return 5i64 }
+    if p_lower == "alibaba" { return 6i64 }
+    if p_lower == "zhipuai" { return 7i64 }
+    if p_lower == "zai" { return 8i64 }
+    if p_lower == "opencode" { return 9i64 }
+    if p_lower == "openrouter" { return 10i64 }
+    if p_lower == "amazon-bedrock" { return 11i64 }
+    if p_lower == "google-vertex" { return 12i64 }
+    999i64
+}
+
+priv fn dusage_catalog_index_normalized(
+    mut cat: DusageCatalog,
+    p_key: str,
+    raw_id: str,
+    price_idx: u64,
+) {
+    let empty_known: Set<str> = Set.new()
+    let norm = dusage_normalize_model_query(p_key, raw_id, empty_known)
+    let bare = norm.bare
+    if bare.is_empty() || dusage_is_router_id(bare) { return }
+    let dashed = dusage_dashed(bare)
+    let p_bare = "$p_key/$bare"
+    let p_dashed = "$p_key/$dashed"
+    if cat.by_provider_bare.lookup(p_bare).is_none() {
+        cat.by_provider_bare.insert(p_bare, price_idx)
+    }
+    if cat.by_bare.lookup(bare).is_none() {
+        cat.by_bare.insert(bare, price_idx)
+    }
+    if cat.by_provider_dashed.lookup(p_dashed).is_none() {
+        cat.by_provider_dashed.insert(p_dashed, price_idx)
+    }
+    if cat.by_dashed.lookup(dashed).is_none() {
+        cat.by_dashed.insert(dashed.clone(), price_idx)
+    }
+    let snap = dusage_strip_date_suffix(dashed)
+    if snap != dashed {
+        let p_snap = "$p_key/$snap"
+        match cat.by_provider_snap.lookup(p_snap) {
+            .None => {
+                cat.by_provider_snap.insert(p_snap, price_idx.to_i64())
+            },
+            .Some(existing) if existing >= 0i64 => {
+                if !dusage_same_price(cat.prices[existing.to_u64()], cat.prices[price_idx]) {
+                    cat.by_provider_snap.insert(p_snap, -1i64)
+                }
+            },
+            .Some(_) => (),
+        }
+        if cat.by_snap.lookup(snap).is_none() {
+            cat.by_snap.insert(snap, price_idx)
+        }
+    }
+}
+
+priv struct DusageParsedModelEntry {
+    model_key: str
+    id: str
+    canonical_model_id: Option<str>
+    price: DusageModelPrice
+}
+
+priv struct DusageParsedProviderEntry {
+    rank: i64
+    p_key: str
+    models: Vec<DusageParsedModelEntry>
+}
+
+priv fn dusage_parse_models_dev_api(raw_json: str) -> DusageCatalog {
+    let cat = dusage_empty_catalog()
+    if raw_json.is_empty() { return cat }
+    let bytes = host_str_bytes(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return cat }
+    let .Some(root) = doc_opt else { return cat }
+    if acp_json_kind_or_null(root) != .Object { return cat }
+
+    // Parse all providers and models into owned structs so canonical makers sort before resellers.
+    let prov_entries: Vec<DusageParsedProviderEntry> = []
+    let r_iter = root
+    loop {
+        let entry_opt = try { r_iter.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(entry) = entry_opt else { break }
+        let pid = entry.key_str() ?? ""
+        if pid.is_empty() || acp_json_kind_or_null(entry.value) != .Object { continue }
+        let .Some(models_c) = acp_json_opt_field(entry.value, "models") else { continue }
+        if acp_json_kind_or_null(models_c) != .Object { continue }
+        let p_lower = host_ascii_lower(pid)
+
+        let m_entries: Vec<DusageParsedModelEntry> = []
+        let m_iter = models_c
+        loop {
+            let me_opt = try { m_iter.next_field()? } catch { std.json.Bad { .. } => break }
+            let .Some(me) = me_opt else { break }
+            let mk = me.key_str() ?? ""
+            if mk.is_empty() || acp_json_kind_or_null(me.value) != .Object { continue }
+            let .Some(cost_c) = acp_json_opt_field(me.value, "cost") else { continue }
+            let id = acp_json_opt_str(me.value, "id") ?? mk.clone()
+            let .Some(price) = dusage_parse_raw_cost(id, cost_c) else { continue }
+            m_entries.push(DusageParsedModelEntry {
+                model_key: mk,
+                id,
+                canonical_model_id: acp_json_opt_str(me.value, "canonical_model_id"),
+                price,
+            })
+        }
+        m_entries.sort_by { a, b => a.model_key.cmp(b.model_key) }
+        prov_entries.push(DusageParsedProviderEntry {
+            rank: dusage_canonical_provider_rank(p_lower),
+            p_key: p_lower,
+            models: m_entries,
+        })
+    }
+    prov_entries.sort_by { a, b =>
+        let rcmp = a.rank.cmp(b.rank)
+        if rcmp != .Equal { rcmp } else { a.p_key.cmp(b.p_key) }
+    }
+
+    for pi in 0..prov_entries.len() {
+        let p_key = prov_entries[pi].p_key.clone()
+        let _ = cat.providers.insert(p_key.clone())
+        let m_list = prov_entries[pi].models
+        for mi in 0..m_list.len() {
+            let model_key = m_list[mi].model_key.clone()
+            let id = m_list[mi].id.clone()
+            let canon_opt = m_list[mi].canonical_model_id.clone()
+            let price_idx = cat.prices.len()
+            cat.prices.push(dusage_clone_price(m_list[mi].price))
+
+            let m_key = host_ascii_lower(id)
+            let pm_key = "$p_key/$m_key"
+            if cat.by_provider_model.lookup(pm_key).is_none() {
+                cat.count += 1u64
+            }
+            cat.by_provider_model.insert(pm_key, price_idx)
+            if cat.by_model.lookup(m_key).is_none() {
+                cat.by_model.insert(m_key.clone(), price_idx)
+            }
+            dusage_catalog_index_normalized(mut cat, p_key, id, price_idx)
+            let mk_lower = host_ascii_lower(model_key)
+            if mk_lower != m_key {
+                dusage_catalog_index_normalized(mut cat, p_key, model_key, price_idx)
+            }
+            if canon_opt is .Some(canon_raw) {
+                let canon = host_ascii_lower(canon_raw.trim())
+                if host_str_find_byte(canon, '/', 0u64) is .Some(sl) && sl > 0u64 {
+                    let maker = host_str_slice(canon, 0u64, sl)
+                    if maker == p_key || p_key.starts_with("$maker-") {
+                        dusage_catalog_index_normalized(mut cat, p_key, canon, price_idx)
+                    }
+                }
+            }
+        }
+    }
+    cat
+}
+
+priv fn dusage_fallback_minimal_catalog() -> DusageCatalog {
+    let cat = dusage_empty_catalog()
+    let rows: Vec<(str, str, f64, f64, f64, f64, f64)> = [
+        ("anthropic", "claude-opus-4-6", 5.0, 25.0, 0.5, 6.25, 10.0),
+        ("anthropic", "claude-sonnet-4-6", 3.0, 15.0, 0.3, 3.75, 6.0),
+        ("anthropic", "claude-sonnet-4-5", 3.0, 15.0, 0.3, 3.75, 6.0),
+        ("anthropic", "claude-haiku-4-5", 1.0, 5.0, 0.1, 1.25, 2.0),
+        ("openai", "gpt-5", 1.25, 10.0, 0.125, 0.0, 0.0),
+        ("openai", "gpt-5-codex", 1.25, 10.0, 0.125, 0.0, 0.0),
+        ("openai", "gpt-4.1", 2.0, 8.0, 0.5, 0.0, 0.0),
+        ("openai", "o3", 2.0, 8.0, 0.5, 0.0, 0.0),
+        ("openai", "o4-mini", 1.1, 4.4, 0.275, 0.0, 0.0),
+        ("google", "gemini-2.5-pro", 1.25, 10.0, 0.3125, 0.0, 0.0),
+        ("google", "gemini-2.5-flash", 0.3, 2.5, 0.075, 0.0, 0.0),
+        ("deepseek", "deepseek-chat", 0.27, 1.1, 0.07, 0.0, 0.0),
+        ("deepseek", "deepseek-reasoner", 0.55, 2.19, 0.14, 0.0, 0.0),
+        ("xai", "grok-3", 3.0, 15.0, 0.75, 0.0, 0.0),
+    ]
+    for i in 0..rows.len() {
+        let (p, m, inp, out, cr, cw, cw1h) = rows[i]
+        let _ = cat.providers.insert(p.clone())
+        let idx = cat.prices.len()
+        let mp = DusageModelPrice { input: inp, output: out, cache_read: cr, cache_write: cw, cache_write_1h: cw1h, tiers: [] }
+        cat.prices.push(dusage_with_one_hour_for(m, move mp))
+        cat.by_provider_model.insert("$p/$m", idx)
+        cat.by_model.insert(m.clone(), idx)
+        cat.count += 1u64
+        dusage_catalog_index_normalized(mut cat, p, m, idx)
+    }
+    cat
+}
+
+priv fn dusage_bundled_gz_candidates(checkout_dir: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("YUKI_BUNDLED_PRICES_PATH") is .Some(env_p) && !env_p.trim().is_empty() {
+        out.push(env_p.trim().clone())
+    }
+    if !checkout_dir.is_empty() {
+        out.push(std.path.join(checkout_dir, "native/server/assets/bundled-prices.json.gz"))
+        out.push(std.path.join(checkout_dir, "apps/host/src/usage/bundled-prices.json.gz"))
+    }
+    out.push("native/server/assets/bundled-prices.json.gz")
+    out.push("assets/bundled-prices.json.gz")
+    out.push("apps/host/src/usage/bundled-prices.json.gz")
+    out.push("../../apps/host/src/usage/bundled-prices.json.gz")
+    out
+}
+
+priv fn dusage_load_bundled_catalog_for(checkout_dir: str) -> DusageCatalog needs { std.sys.Env, std.sys.Fs } {
+    let candidates = dusage_bundled_gz_candidates(checkout_dir)
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        let raw_gz = match try std.sys.Fs.read(p) {
+            .Ok(b) if b.len() > 0u64 => b,
+            _ => continue,
+        }
+        let gz_buf = std.bytes.Bytes.with_capacity(raw_gz.len())
+        gz_buf.push_bytes(raw_gz.slice(0, raw_gz.len()))
+        let inflated = match try std.compress.gzip.decompress(gz_buf.view_of(), DUSAGE_MAX_CATALOG_BYTES) {
+            .Ok(b) => b,
+            .Err(_) => continue,
+        }
+        let inf_buf = std.bytes.Bytes.with_capacity(inflated.len())
+        inf_buf.push_bytes(inflated.slice(0, inflated.len()))
+        let parsed = dusage_parse_models_dev_api(inf_buf.into_str_lossy())
+        if parsed.count > 0u64 {
+            return parsed
+        }
+    }
+    dusage_builtin_catalog()
+}
+
+/// Offline minimal 14-model fallback catalog used only when `bundled-prices.json.gz`
+/// is unavailable on disk. Live host paths (`dusage_load_effective_catalog`) always
+/// load `bundled-prices.json.gz` first.
+priv fn dusage_builtin_catalog() -> DusageCatalog {
+    dusage_fallback_minimal_catalog()
+}
+
+priv fn dusage_pricing_cache_path(data_dir: str) -> str {
+    std.path.join(data_dir, DUSAGE_PRICING_CACHE_FILE)
+}
+
+priv fn dusage_load_effective_catalog(
+    data_dir: str,
+    checkout_dir: str,
+) -> DusageCatalog needs { std.sys.Env, std.sys.Fs } {
+    let bundled = dusage_load_bundled_catalog_for(checkout_dir)
+    if data_dir.is_empty() { return bundled }
+    let cache_path = dusage_pricing_cache_path(data_dir)
+    let raw_bytes = match try std.sys.Fs.read(cache_path) {
+        .Ok(b) if b.len() > 0u64 && b.len() <= DUSAGE_MAX_CATALOG_BYTES => b,
+        _ => return bundled,
+    }
+    let buf = std.bytes.Bytes.with_capacity(raw_bytes.len())
+    buf.push_bytes(raw_bytes.slice(0, raw_bytes.len()))
+    let raw = buf.into_str_lossy()
+    let cur = std.json.Cursor.new(raw)
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return bundled }
+    if acp_json_kind_or_null(doc) != .Object { return bundled }
+    let data_json = match acp_json_opt_field(doc, "data") {
+        .Some(dc) => acp_cursor_raw_str(dc) ?? raw,
+        .None => raw,
+    }
+    let parsed = dusage_parse_models_dev_api(data_json)
+    if parsed.count > 0u64 {
+        parsed.fallback.push(bundled)
+        return parsed
+    }
+    bundled
+}
+
+// ============================================================================
+// Catalog Lookup & Context-Length Tier Selection
+// ============================================================================
+
+priv fn dusage_match_catalog_index(
+    cat: DusageCatalog,
+    provider: str,
+    model: str,
+) -> Option<u64> {
+    let trimmed = model.trim()
+    if trimmed.is_empty() { return .None }
+    let lowered = host_ascii_lower(trimmed)
+    if dusage_is_router_id(lowered) { return .None }
+
+    let norm = dusage_normalize_model_query(provider, trimmed, cat.providers)
+    if norm.bare.is_empty() || dusage_is_router_id(norm.bare) { return .None }
+
+    let candidates = dusage_normalized_candidates(norm.bare)
+
+    // 1. Exact catalog match on raw model ID.
+    for pi in 0..norm.providers.len() {
+        let p = norm.providers[pi]
+        if cat.by_provider_model.lookup("$p/${norm.raw_model}") is .Some(idx) {
+            return .Some(idx)
+        }
+    }
+    if cat.by_model.lookup(norm.raw_model) is .Some(idx) {
+        return .Some(idx)
+    }
+
+    // 2. Bounded normalized index cascade (provider-specific first).
+    for ci in 0..candidates.len() {
+        let cand = candidates[ci]
+        for pi in 0..norm.providers.len() {
+            let p = norm.providers[pi]
+            let key = "$p/$cand"
+            if cat.by_provider_bare.lookup(key) is .Some(idx) {
+                return .Some(idx)
+            }
+            if cat.by_provider_dashed.lookup(key) is .Some(idx) {
+                return .Some(idx)
+            }
+            if cat.by_provider_snap.lookup(key) is .Some(sidx) && sidx >= 0i64 {
+                return .Some(sidx.to_u64())
+            }
+        }
+    }
+
+    // 3. Cross-provider fallback (canonical makers indexed first).
+    for ci in 0..candidates.len() {
+        let cand = candidates[ci]
+        if cat.by_bare.lookup(cand) is .Some(idx) {
+            return .Some(idx)
+        }
+        if cat.by_dashed.lookup(cand) is .Some(idx) {
+            return .Some(idx)
+        }
+        if cat.by_snap.lookup(cand) is .Some(idx) {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn dusage_catalog_lookup(
+    cat: DusageCatalog,
+    provider: str,
+    model: str,
+) -> Option<DusageModelPrice> {
+    if dusage_match_catalog_index(cat, provider, model) is .Some(idx) {
+        return .Some(dusage_clone_price(cat.prices[idx]))
+    }
+    // Bundled fallback when cached refresh predates newly bundled models.
+    if !cat.fallback.is_empty() {
+        return dusage_catalog_lookup(cat.fallback[0], provider, model)
+    }
+    .None
+}
+
+/// Selects the effective per-million token rates for one request, applying context-length tiers
+/// strictly above `tier.above` ONLY when `request_boundary == true` (`usage_source != 'legacy' && != 'delta'`).
+priv fn dusage_effective_rates(
+    price: DusageModelPrice,
+    row: DusageRawRow,
+) -> (f64, f64, f64, f64, f64) {
+    if row.request_boundary && !price.tiers.is_empty() {
+        let prompt = (if row.input > 0i64 { row.input } else { 0i64 })
+            + (if row.cache_read > 0i64 { row.cache_read } else { 0i64 })
+            + (if row.cache_write > 0i64 { row.cache_write } else { 0i64 })
+        let chosen: Option<DusagePriceTier> = .None
+        for i in 0..price.tiers.len() {
+            if prompt > price.tiers[i].above {
+                chosen = .Some(price.tiers[i])
+            }
+        }
+        if chosen is .Some(t) {
+            return (t.input, t.output, t.cache_read, t.cache_write, t.cache_write_1h)
+        }
+    }
+    (price.input, price.output, price.cache_read, price.cache_write, price.cache_write_1h)
+}
+
+// ============================================================================
+// Live `models.dev` HTTP Fetch (Loopback TCP + HTTPS curl) & Cache Persistence
+// ============================================================================
+
+priv fn dusage_parse_loopback_http(url: str) -> Option<(u16, str)> {
+    let rest = if url.starts_with("http://127.0.0.1:") {
+        host_str_slice(url, 17u64, url.len())
+    } else if url.starts_with("http://localhost:") {
+        host_str_slice(url, 17u64, url.len())
+    } else {
+        return .None
+    }
+    let end: u64 = 0
+    while end < rest.len() && host_is_ascii_digit(rest.byte(end)) {
+        end += 1u64
+    }
+    if end == 0u64 || end > 5u64 { return .None }
+    let port_u64 = std.num.parse_u64(host_str_slice(rest, 0u64, end)) ?? 0u64
+    if port_u64 == 0u64 || port_u64 > 65_535u64 { return .None }
+    let path = if end < rest.len() { host_str_slice(rest, end, rest.len()) } else { "/" }
+    if !path.starts_with("/") { return .None }
+    .Some((port_u64.to_u16(), path))
+}
+
+priv fn dusage_decode_chunked_body(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0
+    let n = raw.len()
+    while pos < n {
+        let crlf: Option<u64> = for i in pos..n {
+            if i + 1u64 < n && raw.byte(i) == '\r' && raw.byte(i + 1u64) == '\n' { break .Some(i) }
+        } else { .None }
+        let .Some(eol) = crlf else { break }
+        let size_line = host_str_slice(raw, pos, eol).trim()
+        let semi = host_str_find_byte(size_line, ';', 0u64) ?? size_line.len()
+        let hex = host_str_slice(size_line, 0u64, semi).trim()
+        let chunk_len: u64 = 0
+        for j in 0..hex.len() {
+            let b = hex.byte(j)
+            let digit: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a' + 10u8).to_u64()
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A' + 10u8).to_u64()
+            } else {
+                break
+            }
+            chunk_len = chunk_len * 16u64 + digit
+        }
+        pos = eol + 2u64
+        if chunk_len == 0u64 { break }
+        let end = if pos + chunk_len > n { n } else { pos + chunk_len }
+        for k in pos..end { out.push_byte(raw.byte(k)) }
+        pos = end
+        if pos + 1u64 < n && raw.byte(pos) == '\r' && raw.byte(pos + 1u64) == '\n' {
+            pos += 2u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn dusage_http_get_loopback(port: u16, path: str) -> Result<(i64, str), str> needs { std.sys.Net } {
+    let timeout = std.os.Timespec { sec: 10i64, nsec: 0i64 }
+    let fd = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout)) {
+        .Ok(f) => f,
+        .Err(err) => return .Err(err.kind.message()),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = std.bytes.Bytes.with_capacity(192 + path.len())
+    req.push_str("GET ")
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    req.push_u64(port.to_u64())
+    req.push_str("\r\nAccept: application/json\r\nConnection: close\r\n\r\n")
+    if (try std.sys.Net.send(fd, req.view_of())) is .Err(err) {
+        return .Err(err.kind.message())
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if rx.len() >= DUSAGE_MAX_CATALOG_BYTES { break }
+        let got = match try std.sys.Net.recv_upto(fd, mut rx, 65_536u64) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        if got == 0u64 { break }
+    }
+    let full = rx.into_str_lossy()
+    let sep: Option<u64> = for i in 0..full.len() {
+        if i + 3u64 < full.len()
+            && full.byte(i) == '\r'
+            && full.byte(i + 1u64) == '\n'
+            && full.byte(i + 2u64) == '\r'
+            && full.byte(i + 3u64) == '\n'
+        {
+            break .Some(i)
+        }
+    } else { .None }
+    let .Some(hdr_end) = sep else { return .Err("malformed HTTP response") }
+    let hdrs = host_str_slice(full, 0u64, hdr_end)
+    let raw_body = host_str_slice(full, hdr_end + 4u64, full.len())
+    let sp1 = host_str_find_byte(hdrs, ' ', 0u64) ?? 0u64
+    let sp2 = host_str_find_byte(hdrs, ' ', sp1 + 1u64) ?? hdrs.len()
+    let status = if sp1 > 0u64 && sp2 > sp1 + 1u64 {
+        std.num.parse_i64(host_str_slice(hdrs, sp1 + 1u64, sp2).trim()) ?? 0i64
+    } else {
+        0i64
+    }
+    let body = if host_ascii_lower(hdrs).contains("transfer-encoding: chunked") {
+        dusage_decode_chunked_body(raw_body)
+    } else {
+        raw_body
+    }
+    .Ok((status, body))
+}
+
+priv fn dusage_http_get_https(url: str) -> Result<(i64, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(curl_bin) = places_find_in_path("curl") else {
+        return .Err("curl unavailable for pricing refresh")
+    }
+    let cmd = std.sys.command(curl_bin)
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--tlsv1.2")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--location")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "10")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "30")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "33554432")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Accept: application/json")
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+    cmd.env = .Some(domain_upgrade_sanitized_child_env())
+    std.sys.timeout(mut cmd, 35_000_000_000u64)
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(err.kind.message()),
+    }
+    let full = out.stdout
+    let last_nl: Option<u64> = .None
+    for i in 0..full.len() {
+        if full.byte(i) == '\n' { last_nl = .Some(i) }
+    }
+    let .Some(nl) = last_nl else {
+        let msg = if !out.stderr.trim().is_empty() { out.stderr.trim().clone() } else { "HTTP request failed" }
+        return .Err(msg)
+    }
+    let body = host_str_slice(full, 0u64, nl)
+    let code = std.num.parse_i64(host_str_slice(full, nl + 1u64, full.len()).trim()) ?? 0i64
+    if code <= 0i64 {
+        let msg = if !out.stderr.trim().is_empty() { out.stderr.trim().clone() } else { "HTTP request failed" }
+        return .Err(msg)
+    }
+    .Ok((code, body))
+}
+
+priv fn dusage_write_private_cache(
+    data_dir: str,
+    now_ms: i64,
+    raw_data_json: str,
+) needs { std.sys.Fs, std.sys.Process } {
+    if data_dir.is_empty() { return }
+    match try host_ensure_private_dir(data_dir) {
+        .Ok(()) | .Err(_) => (),
+    }
+    let path = dusage_pricing_cache_path(data_dir)
+    let pid = std.sys.Process.pid().to_u64()
+    let part = "$path.$pid.part"
+    let payload = std.bytes.Bytes.with_capacity(raw_data_json.len() + 64u64)
+    payload.push_str("{\"updatedAt\":")
+    payload.push_i64(now_ms)
+    payload.push_str(",\"data\":")
+    payload.push_str(raw_data_json)
+    payload.push_byte('}')
+    let part_os = std.path.OsPath.from_str(part)
+    std.sys.Fs.remove_os(part_os) ?? ()
+    let write_ok: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open_mode_os(part_os, .CreateNew, 384u32)?
+        {
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.write_all(fd, payload.view_of())?
+            std.sys.Fs.sync(fd, .Ordered)?
+        }
+        std.sys.Fs.rename_os(part_os, std.path.OsPath.from_str(path))?
+    }
+    if write_ok is .Err(_) {
+        std.sys.Fs.remove_os(part_os) ?? ()
+    }
+}
+
+priv fn dusage_refresh_live_catalog(
+    db: SqliteDb,
+    data_dir: str,
+    checkout_dir: str,
+    now_ms: i64,
+) -> DusageRefreshOutcome needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let cur_cat = dusage_load_effective_catalog(data_dir, checkout_dir)
+    let prev_updated_at: Option<i64> = match try dusage_read_pricing_updated_at(db) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    let explicit_url: Option<str> = match try host_db_get_setting(db, DUSAGE_SETTING_PRICING_URL) {
+        .Ok(.Some(row)) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
+        _ => match std.sys.Env.var("YUKI_MODELS_DEV_URL") {
+            .Some(v) if !v.trim().is_empty() => .Some(v.trim().clone()),
+            _ => .None,
+        },
+    }
+    let offline = match std.sys.Env.var("BLOOD_OFFLINE") {
+        .Some(v) => v.trim() == "1" || host_ascii_lower(v.trim()) == "true",
+        .None => false,
+    }
+
+    // Never contact external internet during `BLOOD_OFFLINE=1` test runs unless an explicit
+    // loopback URL was configured for the test.
+    if explicit_url.is_none() && offline {
+        match try {
+            db.with_transaction({ =>
+                let _ = host_db_set_setting(db, DUSAGE_SETTING_PRICING_UPDATED_AT, "$now_ms", now_ms)?
+            })?
+        } {
+            .Ok(()) | .Err(_) => (),
+        }
+        return DusageRefreshOutcome {
+            ok: true,
+            models: cur_cat.count,
+            updated_at: .Some(now_ms),
+            error: .None,
+        }
+    }
+
+    let url = explicit_url ?? DUSAGE_MODELS_DEV_URL
+    let fetched: Result<(i64, str), str> = if dusage_parse_loopback_http(url) is .Some((port, path)) {
+        dusage_http_get_loopback(port, path)
+    } else if url.starts_with("https://") {
+        dusage_http_get_https(url)
+    } else {
+        .Err("pricing URL must use https:// or loopback http://")
+    }
+
+    let (status, body) = match fetched {
+        .Ok(pair) => pair,
+        .Err(msg) => return DusageRefreshOutcome {
+            ok: false,
+            models: cur_cat.count,
+            updated_at: prev_updated_at,
+            error: .Some(msg),
+        },
+    }
+    if status < 200i64 || status >= 300i64 {
+        return DusageRefreshOutcome {
+            ok: false,
+            models: cur_cat.count,
+            updated_at: prev_updated_at,
+            error: .Some("HTTP $status"),
+        }
+    }
+    let parsed = dusage_parse_models_dev_api(body)
+    if parsed.count == 0u64 {
+        return DusageRefreshOutcome {
+            ok: false,
+            models: cur_cat.count,
+            updated_at: prev_updated_at,
+            error: .Some("Catalog contained no priced models"),
+        }
+    }
+
+    dusage_write_private_cache(data_dir, now_ms, body)
+    match try {
+        db.with_transaction({ =>
+            let _ = host_db_set_setting(db, DUSAGE_SETTING_PRICING_UPDATED_AT, "$now_ms", now_ms)?
+        })?
+    } {
+        .Ok(()) | .Err(_) => (),
+    }
+    DusageRefreshOutcome {
+        ok: true,
+        models: parsed.count,
+        updated_at: .Some(now_ms),
+        error: .None,
+    }
+}
