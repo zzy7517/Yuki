@@ -1,13 +1,109 @@
 namespace yuki_server
 
+// ============================================================================
+// Core Swarm Domain Engine (`native/server/swarms_engine.blood`)
+// Pure validation, UTF-16 accounting, multi-channel mention routing, state
+// machine (`stateOf`, `openAsks`, `stallTick`, `sanitizePlan`), normalized
+// 0085 SQLite persistence (`swarm`, `swarm_member`, `swarm_post`), PM 132
+// board-tail fencing, and working-copy `(dev, ino)` verification.
+// ============================================================================
+
+pub const SWARM_DEFAULT_TITLE: str = "Swarm"
+pub const SWARM_MAIN_CHANNEL: str = "main"
+pub const SWARM_MEMBERS_MAX: u64 = 40
+pub const SWARM_MEMBER_NAME_MAX: u64 = 24
+pub const SWARM_GROUP_N_MAX: u64 = 12
+pub const SWARM_CHANNELS_MAX: u64 = 64
+pub const SWARM_PLAN_THREADS_MAX: u64 = 12
+pub const SWARM_PLAN_TASKS_MAX: u64 = 64
+pub const SWARM_PLAN_KEY_MAX: u64 = 64
+pub const SWARM_PLAN_THREAD_ID_MAX: u64 = 64
+pub const SWARM_PLAN_THREAD_TASKS_MAX: u64 = 64
+pub const SWARM_POST_TEXT_MAX: u64 = 16_000
+pub const SWARM_POSTS_MAX: u64 = 20_000
+pub const SWARM_SNAPSHOT_POSTS_MAX: u64 = 600
+pub const SWARM_LIST_MAX: u64 = 50
+pub const SWARM_READ_DEFAULT_WINDOW: u64 = 40
+pub const SWARM_WAIT_DEFAULT_SEC: i64 = 240
+pub const SWARM_WAIT_MIN_SEC: i64 = 5
+pub const SWARM_WAIT_MAX_SEC: i64 = 280
+pub const SWARM_TITLE_MAX: u64 = 80
+pub const SWARM_PLAN_TITLE_MAX: u64 = 120
+pub const SWARM_PLAN_TEXT_MAX: u64 = 400
+pub const SWARM_DONE_SUMMARY_MAX: u64 = 2_000
+pub const SWARM_ACTIVITY_MAX: u64 = 200
+pub const SWARM_WAKE_TITLE_MAX: u64 = 60
+pub const SWARM_WAKE_POST_LINE_MAX: u64 = 3_000
+pub const SWARM_READ_POST_LINE_MAX: u64 = 4_000
+pub const SWARM_DELIVERY_BATCH_MAX: u64 = 8
+
+pub const SWARM_KICK_DEBOUNCE_MS: i64 = 300
+pub const SWARM_SWEEP_INTERVAL_MS: i64 = 5_000
+pub const SWARM_SETTLE_MS: i64 = 4_000
+pub const SWARM_DELIVERING_GUARD_MS: i64 = 3_000
+pub const SWARM_START_GRACE_MS: i64 = 90_000
+pub const SWARM_OWN_TURN_MS: i64 = 30_000
+pub const SWARM_REVIVE_COOLDOWN_MS: i64 = 120_000
+pub const SWARM_STALL_SILENCE_MS: i64 = 180_000
+pub const SWARM_STALL_REPEAT_MS: i64 = 600_000
+pub const SWARM_STALL_MAX_ALERTS: i64 = 3
+
 @derive(Copy, Eq)
 pub enum SwarmMemberRole {
     Coordinator
     Worker
 }
 
-/// Persistent member state inside a Task Swarm (ADR-0014 / Postmortem 132 / W13-06).
-/// All W13-06 extension fields carry defaults to preserve literal compatibility across callers.
+pub struct SwarmChannel {
+    pub name: str
+    pub archived: bool = false
+    pub created_by: Option<str> = .None
+}
+
+pub struct SwarmPlanGoal {
+    pub title: Option<str> = .None
+    pub line: Option<str> = .None
+}
+
+pub struct SwarmPlanTaskEntry {
+    pub key: str
+    pub text: str
+}
+
+pub struct SwarmPlanThread {
+    pub id: str
+    pub title: str
+    pub goal: Option<str> = .None
+    pub tasks: Vec<str> = []
+}
+
+pub struct SwarmPlan {
+    pub goal: Option<SwarmPlanGoal> = .None
+    pub tasks: Vec<SwarmPlanTaskEntry> = []
+    pub threads: Vec<SwarmPlanThread> = []
+}
+
+pub struct SwarmMemberProbe {
+    pub exists: bool
+    pub archived: bool
+    pub machine_online: bool
+    pub agent_exists: bool
+    pub lane_busy: bool
+    pub has_active_session: bool
+    pub has_completed_turn: bool
+    pub status: str               // "working" | "blocked" | "idle" | "done" | "missing"
+    pub blocked_kind: Option<str> // "ask" | "approve" | "usage_limit" | "disconnected"
+    pub activity: Option<str>
+}
+
+@derive(Copy)
+pub struct SwarmMonitorState {
+    pub alerts: i64 = 0
+    pub last_alert_at: Option<i64> = .None
+    pub quiet_since: Option<i64> = .None
+}
+
+/// Persistent member state inside a Task Swarm (ADR-0014 / Postmortem 132 / W13-06 / M-077..080).
 pub struct SwarmMember {
     pub name: str
     pub role: SwarmMemberRole
@@ -29,6 +125,22 @@ pub struct SwarmMember {
     pub lost_dir_reason: Option<str> = .None
     pub subtask_result: Option<str> = .None
     pub running: bool = false
+    pub runtime: str = "acp"
+    pub model: Option<str> = .None
+    pub channels: Vec<str> = []
+    pub brief_seq: Option<i64> = .None
+    pub intro_text: Option<str> = .None
+    pub branch: Option<str> = .None
+    pub joined_at: i64 = 0
+    pub answered_seq: i64 = 0
+    pub started_at: i64 = 0
+    pub stopped_at: Option<i64> = .None
+    pub working_at: Option<i64> = .None
+    pub prompted_at: Option<i64> = .None
+    pub revived_at: Option<i64> = .None
+    pub delivering_until: Option<i64> = .None
+    pub asked: bool = false
+    pub seen_seq: i64 = 0
 }
 
 /// Board post record inside a Task Swarm.
@@ -38,6 +150,9 @@ pub struct SwarmPost {
     pub text: str
     pub to: Vec<str>
     pub kind: str
+    pub time_ms: i64 = 0
+    pub all_flag: bool = false
+    pub channel: Option<str> = .None
 }
 
 /// Authoritative in-memory state of a single Task Swarm.
@@ -56,9 +171,21 @@ pub struct SwarmState {
     pub posts: Vec<SwarmPost>
     pub task_run_id: str = ""
     pub stop_board_tail: i64 = 0
+    pub project_id: str = ""
+    pub machine_id: str = ""
+    pub coordinator_skill_injected: bool = false
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+    pub done_at: Option<i64> = .None
+    pub done_summary: Option<str> = .None
+    pub channels: Vec<SwarmChannel> = []
+    pub plan: Option<SwarmPlan> = .None
+    pub monitor: SwarmMonitorState = SwarmMonitorState {}
+    pub revision: i64 = 0
+    pub last_sweep_ms: i64 = 0
+    pub kick_due_ms: Option<i64> = .None
 }
 
-/// Plan returned by `swarm_stop_all` / `swarm_stop_all_tx` BEFORE awaiting worker termination.
 pub struct SwarmStopPlan {
     pub board_tail: i64
     pub stop_epoch: u64
@@ -66,8 +193,6 @@ pub struct SwarmStopPlan {
     pub cancelled_replies: Vec<str> = []
 }
 
-/// Durable full-stop fence record persisted in the `swarm` table
-/// inside the same atomic transaction as `swarm_delivery` cursors.
 @derive(Eq)
 pub struct SwarmFenceRecord {
     pub swarm_id: str
@@ -79,13 +204,11 @@ pub struct SwarmFenceRecord {
     pub updated_at: i64
 }
 
-/// Mention resolution result for `@member`, `@group`, `@all`/`@everyone`, and `@you`.
 pub struct SwarmMentionResolution {
     pub to: Vec<str>
     pub all: bool
 }
 
-/// Directory health verification outcome for worker lost-directory detection (W13-06 Req 3).
 @derive(Eq)
 pub enum SwarmDirHealth {
     Valid { path: str, identity: SwarmDirIdentity }
@@ -95,7 +218,6 @@ pub enum SwarmDirHealth {
     IdentityChanged { path: str, expected: SwarmDirIdentity, actual: SwarmDirIdentity }
 }
 
-/// Per-worker subtask aggregation entry (W13-06 Req 1).
 pub struct SwarmSubtaskReport {
     pub member_name: str
     pub group: Option<str>
@@ -107,7 +229,6 @@ pub struct SwarmSubtaskReport {
     pub done_seq: Option<i64>
 }
 
-/// Aggregated subtask/result summary across all workers and the coordinator.
 pub struct SwarmAggregationView {
     pub swarm_id: str
     pub task_id: str
@@ -122,13 +243,11 @@ pub struct SwarmAggregationView {
     pub reports: Vec<SwarmSubtaskReport>
 }
 
-/// Task -> current active Swarm mapping entry.
 priv struct SwarmTaskBinding {
     task_id: str
     swarm_id: str
 }
 
-/// Host-side registry indexing Task Swarms by ID and by task's *current* active swarm.
 pub struct SwarmRegistry {
     pub swarms: Vec<SwarmState>
     priv current_by_task: Vec<SwarmTaskBinding>
@@ -147,9 +266,7 @@ pub fn SwarmRegistry.register(mut reg: SwarmRegistry, state: SwarmState) {
             reg.swarms[i] = state.clone()
             break true
         }
-    } else {
-        false
-    }
+    } else { false }
     if !replaced {
         reg.swarms.push(state.clone())
     }
@@ -168,9 +285,7 @@ pub fn SwarmRegistry.register(mut reg: SwarmRegistry, state: SwarmState) {
                     reg.current_by_task[j].swarm_id = sid.clone()
                     break true
                 }
-            } else {
-                false
-            }
+            } else { false }
             if !updated {
                 reg.current_by_task.push(SwarmTaskBinding { task_id: tid, swarm_id: sid })
             }
@@ -188,7 +303,7 @@ pub fn SwarmRegistry.current_swarm_for_task(reg: SwarmRegistry, task_id: str) ->
 }
 
 // ============================================================================
-// Pure String, Validation, Mention Routing & [done] Helpers
+// Pure Validation, Mention/Channel Routing, Permissions & [done] Helpers
 // ============================================================================
 
 priv fn sw_is_alpha(b: u8) -> bool {
@@ -199,37 +314,34 @@ priv fn sw_is_ident_char(b: u8) -> bool {
     sw_is_alpha(b) || host_is_ascii_digit(b) || b == '_' || b == '-'
 }
 
-priv fn sw_is_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+priv fn sw_is_mention_boundary_forbidden(b: u8) -> bool {
+    sw_is_ident_char(b) || b == '@' || b == '#' || b == '.' || b == '/'
 }
 
-/// Checks if `member_name` matches a numbered group prefix `<group_base>-<digits>`.
-pub fn swarm_matches_group(member_name: str, group_base: str) -> bool {
-    let blen = group_base.len()
-    let mlen = member_name.len()
-    if blen == 0 || mlen <= blen + 1 { return false }
-    for i in 0..blen {
-        if member_name.byte(i) != group_base.byte(i) { return false }
+priv fn sw_ends_with_numbered_suffix(name: str) -> bool {
+    let n = name.len()
+    if n < 2u64 { return false }
+    let i = n
+    let digits: u64 = 0u64
+    while i > 0u64 && host_is_ascii_digit(name.byte(i - 1u64)) {
+        i -= 1u64
+        digits += 1u64
     }
-    if member_name.byte(blen) != '-' { return false }
-    for i in (blen + 1)..mlen {
-        if !host_is_ascii_digit(member_name.byte(i)) { return false }
-    }
-    true
+    digits > 0u64 && i > 0u64 && name.byte(i - 1u64) == '-'
 }
 
-/// Validates and normalizes a Swarm member/group base name (ADR-0014 / Alma §3.1).
+/// Validates and normalizes a Swarm member/group base name (Alma §3.1 — rejects `-<digits>`).
 pub fn swarm_validate_member_name(raw: str) -> Result<str, str> {
-    let name = host_ascii_lower(raw.trim())
-    if name.is_empty() || name.len() > 24 {
-        return .Err("member name must be 1..24 lowercase letters, digits, '-' or '_'")
+    let name = host_ascii_lower(swarm_trim_js(raw))
+    if name.is_empty() || name.len() > SWARM_MEMBER_NAME_MAX {
+        return .Err("a name is lowercase letters, digits, - and _, starting with a letter (at most 24)")
     }
     if !sw_is_alpha(name.byte(0)) {
-        return .Err("member name must start with a letter")
+        return .Err("a name is lowercase letters, digits, - and _, starting with a letter (at most 24)")
     }
     for i in 0..name.len() {
         if !sw_is_ident_char(name.byte(i)) {
-            return .Err("member name contains invalid character")
+            return .Err("a name is lowercase letters, digits, - and _, starting with a letter (at most 24)")
         }
     }
     if name == "coordinator"
@@ -241,47 +353,229 @@ pub fn swarm_validate_member_name(raw: str) -> Result<str, str> {
         || name == "user"
         || name == "me"
     {
+        return .Err("\"$name\" is reserved")
+    }
+    if sw_ends_with_numbered_suffix(name) {
+        return .Err("a name ending in -<number> belongs to a numbered group; use --n")
+    }
+    .Ok(name)
+}
+
+/// Relaxed member-name validation permitting legacy direct `-<digits>` worker names.
+pub fn swarm_validate_member_name_relaxed(raw: str) -> Result<str, str> {
+    let name = host_ascii_lower(swarm_trim_js(raw))
+    if name.is_empty() || name.len() > SWARM_MEMBER_NAME_MAX || !sw_is_alpha(name.byte(0)) {
+        return .Err("member name must be 1..24 lowercase letters, digits, '-' or '_'")
+    }
+    for i in 0..name.len() {
+        if !sw_is_ident_char(name.byte(i)) {
+            return .Err("member name contains invalid character")
+        }
+    }
+    if name == "coordinator" || name == "you" || name == "monitor" || name == "all"
+        || name == "everyone" || name == "swarm" || name == "user" || name == "me"
+    {
         return .Err("'$name' is a reserved swarm member name")
     }
     .Ok(name)
 }
 
-/// Resolves `@member`, `@group`, `@all`/`@everyone`, and `@you` mentions against live swarm members.
-/// Exact member/group names are checked before trimming trailing `-`/`_`.
-/// Self-mentions (`target == sender`) are excluded so `@you` from `"you"` never unpauses a paused swarm.
-pub fn swarm_resolve_mentions(state: SwarmState, sender: str, text: str) -> SwarmMentionResolution {
-    let raw_tokens: Vec<str> = []
-    let is_all = false
-    let n = text.len()
-    let i: u64 = 0
-    while i < n {
-        if text.byte(i) == '@' {
-            let prev_ok = i == 0 || !sw_is_ident_char(text.byte(i - 1))
-            if prev_ok && i + 1 < n && sw_is_alpha(text.byte(i + 1)) {
-                let start = i + 1
-                let end = start
-                while end < n && sw_is_ident_char(text.byte(end)) {
-                    end += 1
+/// Validates and normalizes a channel name (strips optional leading `#`).
+pub fn swarm_validate_channel_name(raw: str) -> Result<str, str> {
+    let t = swarm_trim_js(raw)
+    let stripped = if !t.is_empty() && t.byte(0) == '#' {
+        swarm_trim_js(host_str_slice(t, 1u64, t.len()))
+    } else {
+        t
+    }
+    let name = host_ascii_lower(stripped)
+    if name.is_empty() || name.len() > SWARM_MEMBER_NAME_MAX || !sw_is_alpha(name.byte(0)) {
+        return .Err("a channel name is lowercase letters, digits, - and _, starting with a letter (at most 24)")
+    }
+    for i in 0..name.len() {
+        if !sw_is_ident_char(name.byte(i)) {
+            return .Err("a channel name is lowercase letters, digits, - and _, starting with a letter (at most 24)")
+        }
+    }
+    .Ok(name)
+}
+
+/// Validates a model identifier (`^[A-Za-z0-9_./:@\[\]-]+$`).
+pub fn swarm_validate_model_name(raw: str) -> Result<str, str> {
+    let model = swarm_trim_js(raw)
+    if model.is_empty() {
+        return .Err("invalid model name")
+    }
+    for i in 0..model.len() {
+        let b = model.byte(i)
+        let ok = sw_is_ident_char(b) || b == '.' || b == '/' || b == ':' || b == '@' || b == '[' || b == ']'
+        if !ok { return .Err("invalid model name") }
+    }
+    .Ok(model)
+}
+
+/// Strips an optional `<runtime>:` prefix from a scoped model identifier.
+pub fn swarm_strip_runtime_model_prefix(runtime: str, model_opt: Option<str>) -> Option<str> {
+    let .Some(raw) = model_opt else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let prefix = "$runtime:"
+    if !runtime.is_empty() && host_starts_with(trimmed, prefix) {
+        let rest = host_str_slice(trimmed, prefix.len(), trimmed.len())
+        if rest.is_empty() { .None } else { .Some(rest) }
+    } else {
+        .Some(trimmed)
+    }
+}
+
+/// Ensures `state.channels` always contains `"main"` and returns member's non-archived channels.
+pub fn swarm_live_channels(state: SwarmState, member_channels: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let src: Vec<str> = if member_channels.is_empty() { [SWARM_MAIN_CHANNEL] } else { member_channels }
+    for i in 0..src.len() {
+        let ch = src[i]
+        let is_archived = if ch == SWARM_MAIN_CHANNEL {
+            false
+        } else {
+            for ci in 0..state.channels.len() {
+                if state.channels[ci].name == ch && state.channels[ci].archived { break true }
+            } else { false }
+        }
+        if !is_archived && !host_vec_contains_str(out, ch) {
+            out.push(ch.clone())
+        }
+    }
+    if out.is_empty() { out.push(SWARM_MAIN_CHANNEL.clone()) }
+    out
+}
+
+/// Checks whether `by` is allowed to manage `target` (`coordinator`/`you`/ancestor chain).
+pub fn swarm_may_manage(state: SwarmState, by: str, target_name: str) -> bool {
+    if by == "coordinator" || by == "you" { return true }
+    let seen: Vec<str> = []
+    let cur_name = target_name.clone()
+    loop {
+        if host_vec_contains_str(seen, cur_name) { break }
+        seen.push(cur_name.clone())
+        let found_parent: Option<str> = .None
+        for i in 0..state.members.len() {
+            if state.members[i].name == cur_name {
+                found_parent = match state.members[i].parent {
+                    .Some(p) if !p.is_empty() => .Some(p.clone()),
+                    _ => .None,
                 }
-                let raw = host_ascii_lower(host_str_slice(text, start, end))
-                let tend = raw.len()
-                while tend > 0 && (raw.byte(tend - 1) == '-' || raw.byte(tend - 1) == '_') {
-                    tend -= 1
-                }
-                let trimmed = host_str_slice(raw, 0, tend)
-                if trimmed == "all" || trimmed == "everyone" {
-                    is_all = true
-                } else if !raw.is_empty() && !host_vec_contains_str(raw_tokens, raw) {
-                    raw_tokens.push(raw)
-                }
-                i = end
-                continue
+                break
             }
         }
-        i += 1
+        let .Some(parent) = found_parent else { break }
+        if parent == by { return true }
+        cur_name = parent
+    }
+    false
+}
+
+priv fn sw_has_channel(state: SwarmState, ch_name: str) -> bool {
+    if ch_name == SWARM_MAIN_CHANNEL { return true }
+    for i in 0..state.channels.len() {
+        if state.channels[i].name == ch_name { return true }
+    }
+    false
+}
+
+priv fn sw_channel_is_open(state: SwarmState, ch_name: str) -> bool {
+    if ch_name == SWARM_MAIN_CHANNEL { return true }
+    for i in 0..state.channels.len() {
+        if state.channels[i].name == ch_name && !state.channels[i].archived { return true }
+    }
+    false
+}
+
+priv fn sw_member_in_channel(m: SwarmMember, ch_name: str) -> bool {
+    if m.channels.is_empty() {
+        return ch_name == SWARM_MAIN_CHANNEL
+    }
+    host_vec_contains_str(m.channels, ch_name)
+}
+
+/// Resolves `@member`, `@group`, `@#channel`, `@all`/`@everyone`, and `@you` mentions.
+pub fn swarm_resolve_mentions(state: SwarmState, sender: str, text: str) -> SwarmMentionResolution {
+    let raw_names: Vec<str> = []
+    let raw_channels: Vec<str> = []
+    let is_all = false
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == '@' {
+            let prev_ok = i == 0u64 || !sw_is_mention_boundary_forbidden(text.byte(i - 1u64))
+            if prev_ok && i + 1u64 < n {
+                let is_hash = text.byte(i + 1u64) == '#'
+                let start = if is_hash { i + 2u64 } else { i + 1u64 }
+                if start < n && sw_is_alpha(text.byte(start)) {
+                    let end = start
+                    while end < n && sw_is_ident_char(text.byte(end)) {
+                        end += 1u64
+                    }
+                    let raw = host_ascii_lower(host_str_slice(text, start, end))
+                    let tend = raw.len()
+                    while tend > 0u64 && (raw.byte(tend - 1u64) == '-' || raw.byte(tend - 1u64) == '_') {
+                        tend -= 1u64
+                    }
+                    let trimmed = host_str_slice(raw, 0u64, tend)
+                    let exact = raw != trimmed && (if is_hash {
+                        sw_has_channel(state, raw)
+                    } else {
+                        for mi in 0..state.members.len() {
+                            let m = state.members[mi]
+                            if m.name == raw || (m.group is .Some(g) && g == raw) { break true }
+                        } else { false }
+                    })
+                    let word = if exact { raw } else { trimmed }
+                    if !word.is_empty() {
+                        if is_hash {
+                            if !host_vec_contains_str(raw_channels, word) { raw_channels.push(word) }
+                        } else if word == "all" || word == "everyone" {
+                            is_all = true
+                        } else if !host_vec_contains_str(raw_names, word) {
+                            raw_names.push(word)
+                        }
+                    }
+                    i = end
+                    continue
+                }
+            }
+        }
+        i += 1u64
     }
 
     let recipients: Vec<str> = []
+    for ti in 0..raw_names.len() {
+        let tok = raw_names[ti]
+        if tok == "you" {
+            if sender != "you" && !host_vec_contains_str(recipients, "you") {
+                recipients.push("you")
+            }
+            continue
+        }
+        for mi in 0..state.members.len() {
+            let m = state.members[mi]
+            if m.killed || m.name == sender { continue }
+            let group_hit = match m.group { .Some(g) => g == tok, .None => false }
+            if m.name == tok || group_hit {
+                if !host_vec_contains_str(recipients, m.name) { recipients.push(m.name.clone()) }
+            }
+        }
+    }
+    for ci in 0..raw_channels.len() {
+        let ch = raw_channels[ci]
+        if !sw_channel_is_open(state, ch) { continue }
+        for mi in 0..state.members.len() {
+            let m = state.members[mi]
+            if m.killed || m.name == sender { continue }
+            if sw_member_in_channel(m, ch) && !host_vec_contains_str(recipients, m.name) {
+                recipients.push(m.name.clone())
+            }
+        }
+    }
     if is_all {
         for mi in 0..state.members.len() {
             let m = state.members[mi]
@@ -289,96 +583,56 @@ pub fn swarm_resolve_mentions(state: SwarmState, sender: str, text: str) -> Swar
                 recipients.push(m.name.clone())
             }
         }
-    } else {
-        for ti in 0..raw_tokens.len() {
-            let tok = raw_tokens[ti]
-            let tend = tok.len()
-            while tend > 0 && (tok.byte(tend - 1) == '-' || tok.byte(tend - 1) == '_') {
-                tend -= 1
-            }
-            let stripped = host_str_slice(tok, 0, tend)
-
-            if (tok == "you" || stripped == "you") && sender != "you" {
-                if !host_vec_contains_str(recipients, "you") {
-                    recipients.push("you")
-                }
-                continue
-            }
-
-            // Prefer exact token match before trailing-punctuation fallback.
-            let matched_exact = false
-            for mi in 0..state.members.len() {
-                let m = state.members[mi]
-                if m.killed || m.name == sender { continue }
-                let group_hit = match m.group {
-                    .Some(g) => g == tok,
-                    .None => false,
-                }
-                if m.name == tok || group_hit || swarm_matches_group(m.name, tok) {
-                    matched_exact = true
-                    if !host_vec_contains_str(recipients, m.name) {
-                        recipients.push(m.name.clone())
-                    }
-                }
-            }
-            if !matched_exact && !stripped.is_empty() && stripped != tok {
-                for mi in 0..state.members.len() {
-                    let m = state.members[mi]
-                    if m.killed || m.name == sender { continue }
-                    let group_hit = match m.group {
-                        .Some(g) => g == stripped,
-                        .None => false,
-                    }
-                    if m.name == stripped || group_hit || swarm_matches_group(m.name, stripped) {
-                        if !host_vec_contains_str(recipients, m.name) {
-                            recipients.push(m.name.clone())
-                        }
-                    }
-                }
-            }
-        }
     }
-
     SwarmMentionResolution { to: recipients, all: is_all }
 }
 
 /// Parses optional leading `@mentions` followed by `[done] <summary>`.
-/// Returns `.Some((has_leading_mention, summary))` when the post is a `[done]` post.
+/// Returns `.Some((has_leading_mention, summary_clipped_2000_u16))` when the post is a `[done]` post.
 pub fn swarm_parse_done_post(text: str) -> Option<(bool, str)> {
     let n = text.len()
-    let i: u64 = 0
+    let i: u64 = 0u64
     let has_leading_mention = false
-    while i < n && sw_is_ws(text.byte(i)) { i += 1 }
+    while i < n {
+        let (cp, blen) = sw_decode_utf8(text, i)
+        if !sw_is_js_ws_cp(cp) { break }
+        i += blen
+    }
     while i < n && text.byte(i) == '@' {
+        let save = i
+        i += 1u64
+        if i < n && text.byte(i) == '#' { i += 1u64 }
+        if i >= n || !sw_is_alpha(text.byte(i)) {
+            i = save
+            break
+        }
         has_leading_mention = true
-        i += 1
-        if i < n && text.byte(i) == '#' { i += 1 }
-        while i < n && sw_is_ident_char(text.byte(i)) { i += 1 }
-        while i < n && (sw_is_ws(text.byte(i)) || text.byte(i) == ',' || text.byte(i) == ':') {
-            i += 1
+        while i < n && sw_is_ident_char(text.byte(i)) { i += 1u64 }
+        while i < n {
+            let b = text.byte(i)
+            if b == ',' || b == ':' { i += 1u64; continue }
+            let (cp, blen) = sw_decode_utf8(text, i)
+            if sw_is_js_ws_cp(cp) { i += blen; continue }
+            break
         }
     }
-    if i + 6 > n {
-        return .None
-    }
-    let tag = host_ascii_lower(host_str_slice(text, i, i + 6))
-    if tag != "[done]" {
-        return .None
-    }
-    let summary = host_str_slice(text, i + 6, n).trim()
-    .Some((has_leading_mention, summary))
+    if i + 6u64 > n { return .None }
+    let tag = host_ascii_lower(host_str_slice(text, i, i + 6u64))
+    if tag != "[done]" { return .None }
+    let raw_sum = swarm_trim_js(host_str_slice(text, i + 6u64, n))
+    .Some((has_leading_mention, swarm_slice16(raw_sum, SWARM_DONE_SUMMARY_MAX)))
 }
 
-/// Builds the W13-00 `RunRef` for a member of a Task Swarm:
-/// each worker/coordinator uses its OWN Yuki `session_id` while sharing the task's `Task` run ref.
-pub fn swarm_member_run_ref(
-    state: SwarmState,
-    member_name: str,
-    turn_id: str,
-) -> Option<RunRef> {
-    if turn_id.is_empty() {
-        return .None
+/// True when `text` starts directly with `[done]` (no leading `@mention`, Alma `isSwarmDone`).
+pub fn swarm_is_swarm_done(text: str) -> bool {
+    match swarm_parse_done_post(text) {
+        .Some((false, _)) => true,
+        _ => false,
     }
+}
+
+pub fn swarm_member_run_ref(state: SwarmState, member_name: str, turn_id: str) -> Option<RunRef> {
+    if turn_id.is_empty() { return .None }
     let task_run_id = if !state.task_run_id.is_empty() {
         state.task_run_id.clone()
     } else if !state.task_id.is_empty() {
@@ -389,48 +643,35 @@ pub fn swarm_member_run_ref(
     for i in 0..state.members.len() {
         let m = state.members[i]
         if m.name == member_name && !m.killed {
-            let sid = if !m.session_id.is_empty() {
-                m.session_id.clone()
-            } else {
-                "sess-${state.id}-${m.name}"
-            }
-            return .Some(RunRef {
-                session_id: sid,
-                source: .Task { task_run_id },
-                turn_id: turn_id.clone(),
-            })
+            let sid = if !m.session_id.is_empty() { m.session_id.clone() } else { "sess-${state.id}-${m.name}" }
+            return .Some(RunRef { session_id: sid, source: .Task { task_run_id }, turn_id: turn_id.clone() })
         }
     }
     .None
 }
 
-/// Aggregates subtask completion, `[done]` summaries, and lost-directory failures across all workers.
 pub fn swarm_aggregate_subtasks(state: SwarmState) -> SwarmAggregationView {
     let total_workers: i64 = 0
     let done_workers: i64 = 0
     let active_workers: i64 = 0
     let failed_workers: i64 = 0
     let coord_done = state.done_seq.is_some()
-    let coord_summary: Option<str> = .None
+    let coord_summary: Option<str> = match state.done_summary { .Some(s) => .Some(s.clone()), .None => .None }
     let reports: Vec<SwarmSubtaskReport> = []
 
     for i in 0..state.members.len() {
         let m = state.members[i]
         if m.role is .Coordinator {
             if m.done { coord_done = true }
-            if m.subtask_result is .Some(s) { coord_summary = .Some(s.clone()) }
+            if coord_summary.is_none() && m.subtask_result is .Some(s) { coord_summary = .Some(s.clone()) }
             continue
         }
         let is_lost = m.lost_dir_reason.is_some()
         if !m.killed {
             total_workers += 1
-            if is_lost {
-                failed_workers += 1
-            } else if m.done {
-                done_workers += 1
-            } else {
-                active_workers += 1
-            }
+            if is_lost { failed_workers += 1 }
+            else if m.done { done_workers += 1 }
+            else { active_workers += 1 }
         }
         let dseq: Option<i64> = .None
         if m.done {
@@ -489,151 +730,142 @@ pub fn swarm_aggregate_subtasks(state: SwarmState) -> SwarmAggregationView {
 // SQLite Schema & Durable Normalized Persistence (`swarm`, `swarm_member`, `swarm_post`)
 // ============================================================================
 
-/// Initialize SQLite tables matching the real Host production migration schema
-/// (`0001-init.sql`, `0028`, `0032`, `0038`, `0049`, `0077-steer-delivery.sql`,
-/// `0083`, `0084-swarm-delivery.sql`, `0085-blood-native-tables.sql`).
+priv fn sw_try_add_column(db: SqliteDb, sql: str) needs { SqliteFfi } {
+    match try db.exec(sql) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Idempotently ensures extended normalized columns exist on the `0085` `swarm*` tables.
+/// Zero `setting` blobs are ever created.
+pub fn swarm_ensure_extended_schema(db: SqliteDb) needs { SqliteFfi } {
+    if !host_sql_has_table(db, "swarm") { return }
+    let has_ext = match try db.prepare("SELECT coordinator_skill_injected, plan_json FROM swarm LIMIT 0;") {
+        .Ok(s) => { s.finalize_quiet(); true },
+        .Err(_) => false,
+    }
+    if !has_ext {
+        sw_try_add_column(db, "ALTER TABLE swarm ADD COLUMN project_id TEXT NOT NULL DEFAULT '';")
+        sw_try_add_column(db, "ALTER TABLE swarm ADD COLUMN machine_id TEXT NOT NULL DEFAULT '';")
+        sw_try_add_column(db, "ALTER TABLE swarm ADD COLUMN coordinator_skill_injected INTEGER NOT NULL DEFAULT 0;")
+        sw_try_add_column(db, "ALTER TABLE swarm ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;")
+        sw_try_add_column(db, "ALTER TABLE swarm ADD COLUMN done_at INTEGER;")
+        sw_try_add_column(db, "ALTER TABLE swarm ADD COLUMN done_summary TEXT;")
+        sw_try_add_column(db, "ALTER TABLE swarm ADD COLUMN channels_json TEXT NOT NULL DEFAULT '[{\"name\":\"main\"}]';")
+        sw_try_add_column(db, "ALTER TABLE swarm ADD COLUMN plan_json TEXT;")
+        sw_try_add_column(db, "ALTER TABLE swarm ADD COLUMN monitor_alerts INTEGER NOT NULL DEFAULT 0;")
+        sw_try_add_column(db, "ALTER TABLE swarm ADD COLUMN monitor_last_alert_at INTEGER;")
+        sw_try_add_column(db, "ALTER TABLE swarm ADD COLUMN monitor_quiet_since INTEGER;")
+        sw_try_add_column(db, "ALTER TABLE swarm ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;")
+    }
+    let has_m_ext = match try db.prepare("SELECT runtime, answered_seq FROM swarm_member LIMIT 0;") {
+        .Ok(s) => { s.finalize_quiet(); true },
+        .Err(_) => false,
+    }
+    if !has_m_ext {
+        sw_try_add_column(db, "ALTER TABLE swarm_member ADD COLUMN runtime TEXT NOT NULL DEFAULT 'acp';")
+        sw_try_add_column(db, "ALTER TABLE swarm_member ADD COLUMN model TEXT;")
+        sw_try_add_column(db, "ALTER TABLE swarm_member ADD COLUMN channels_json TEXT NOT NULL DEFAULT '[\"main\"]';")
+        sw_try_add_column(db, "ALTER TABLE swarm_member ADD COLUMN brief_seq INTEGER;")
+        sw_try_add_column(db, "ALTER TABLE swarm_member ADD COLUMN intro_text TEXT;")
+        sw_try_add_column(db, "ALTER TABLE swarm_member ADD COLUMN branch TEXT;")
+        sw_try_add_column(db, "ALTER TABLE swarm_member ADD COLUMN joined_at INTEGER NOT NULL DEFAULT 0;")
+        sw_try_add_column(db, "ALTER TABLE swarm_member ADD COLUMN answered_seq INTEGER NOT NULL DEFAULT 0;")
+    }
+    let has_p_ext = match try db.prepare("SELECT time_ms, all_flag, channel FROM swarm_post LIMIT 0;") {
+        .Ok(s) => { s.finalize_quiet(); true },
+        .Err(_) => false,
+    }
+    if !has_p_ext {
+        sw_try_add_column(db, "ALTER TABLE swarm_post ADD COLUMN time_ms INTEGER NOT NULL DEFAULT 0;")
+        sw_try_add_column(db, "ALTER TABLE swarm_post ADD COLUMN all_flag INTEGER NOT NULL DEFAULT 0;")
+        sw_try_add_column(db, "ALTER TABLE swarm_post ADD COLUMN channel TEXT;")
+    }
+}
+
+/// Initializes SQLite tables matching migrations `0001..0085`.
 pub fn swarm_init_sqlite_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
     db.exec(
-        "CREATE TABLE IF NOT EXISTS setting (
-           key TEXT PRIMARY KEY,
-           value TEXT NOT NULL,
-           updated_at INTEGER NOT NULL
-         );
+        "CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS conversation (
-           id TEXT PRIMARY KEY,
-           project_id TEXT NOT NULL DEFAULT 'proj-default',
+           id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT 'proj-default',
            kind TEXT NOT NULL DEFAULT 'group' CHECK (kind IN ('group', 'captain')),
-           name TEXT NOT NULL DEFAULT '',
-           last_seq INTEGER NOT NULL DEFAULT 0,
-           task_id TEXT,
-           direct_agent_id TEXT,
-           own_context INTEGER NOT NULL DEFAULT 0,
-           archived INTEGER NOT NULL DEFAULT 0,
-           archived_at INTEGER,
-           deleted_at INTEGER,
-           swarm_id TEXT,
-           created_at INTEGER NOT NULL DEFAULT 0,
-           updated_at INTEGER NOT NULL DEFAULT 0
+           name TEXT NOT NULL DEFAULT '', last_seq INTEGER NOT NULL DEFAULT 0,
+           task_id TEXT, direct_agent_id TEXT, own_context INTEGER NOT NULL DEFAULT 0,
+           archived INTEGER NOT NULL DEFAULT 0, archived_at INTEGER, deleted_at INTEGER,
+           swarm_id TEXT, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS agent (id TEXT PRIMARY KEY, deleted_at INTEGER);
          CREATE TABLE IF NOT EXISTS participant (
            conversation_id TEXT NOT NULL REFERENCES conversation(id) ON DELETE CASCADE,
            agent_id TEXT NOT NULL REFERENCES agent(id) ON DELETE CASCADE,
-           invited_at INTEGER NOT NULL,
-           PRIMARY KEY(conversation_id,agent_id)
+           invited_at INTEGER NOT NULL, PRIMARY KEY(conversation_id,agent_id)
          );
          CREATE TABLE IF NOT EXISTS message (
-           id TEXT PRIMARY KEY,
-           conversation_id TEXT NOT NULL REFERENCES conversation (id) ON DELETE CASCADE,
-           seq INTEGER NOT NULL,
-           kind TEXT NOT NULL CHECK (kind IN ('message', 'mention', 'system', 'task_draft', 'task_card')),
+           id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversation (id) ON DELETE CASCADE,
+           seq INTEGER NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('message', 'mention', 'system', 'task_draft', 'task_card')),
            author TEXT NOT NULL CHECK (author IN ('user', 'agent', 'system', 'captain')),
-           agent_id TEXT,
-           text TEXT NOT NULL DEFAULT '',
-           thinking TEXT NOT NULL DEFAULT '',
-           status TEXT NOT NULL DEFAULT 'done' CHECK (
-             status IN ('queued', 'working', 'waiting_for_input', 'done', 'failed', 'stopping', 'stopped')
-           ),
-           revision INTEGER NOT NULL DEFAULT 1,
-           mentions TEXT NOT NULL DEFAULT '[]',
-           root_message_id TEXT,
-           reply_to_id TEXT,
-           data TEXT NOT NULL DEFAULT '{}',
-           created_at INTEGER NOT NULL,
-           updated_at INTEGER NOT NULL,
-           UNIQUE (conversation_id, seq)
+           agent_id TEXT, text TEXT NOT NULL DEFAULT '', thinking TEXT NOT NULL DEFAULT '',
+           status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('queued', 'working', 'waiting_for_input', 'done', 'failed', 'stopping', 'stopped')),
+           revision INTEGER NOT NULL DEFAULT 1, mentions TEXT NOT NULL DEFAULT '[]',
+           root_message_id TEXT, reply_to_id TEXT, data TEXT NOT NULL DEFAULT '{}',
+           created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (conversation_id, seq)
          );
          CREATE TABLE IF NOT EXISTS conversation_input (
            seq INTEGER PRIMARY KEY AUTOINCREMENT,
            conversation_id TEXT NOT NULL REFERENCES conversation(id) ON DELETE CASCADE,
            message_id TEXT REFERENCES message(id) ON DELETE CASCADE,
            reply_id TEXT UNIQUE REFERENCES message(id) ON DELETE CASCADE,
-           reviewer_id TEXT,
-           note TEXT,
-           fresh INTEGER NOT NULL DEFAULT 0,
+           reviewer_id TEXT, note TEXT, fresh INTEGER NOT NULL DEFAULT 0,
            CHECK ((message_id IS NULL) <> (note IS NULL))
          );
          CREATE TABLE IF NOT EXISTS swarm_delivery (
-           swarm_id TEXT NOT NULL,
-           conversation_id TEXT NOT NULL REFERENCES conversation(id) ON DELETE CASCADE,
-           woke_at INTEGER NOT NULL,
-           nudged_at INTEGER NOT NULL,
-           PRIMARY KEY (swarm_id, conversation_id)
+           swarm_id TEXT NOT NULL, conversation_id TEXT NOT NULL REFERENCES conversation(id) ON DELETE CASCADE,
+           woke_at INTEGER NOT NULL, nudged_at INTEGER NOT NULL, PRIMARY KEY (swarm_id, conversation_id)
          );
          CREATE TABLE IF NOT EXISTS swarm (
-           id TEXT PRIMARY KEY,
-           task_id TEXT NOT NULL DEFAULT '',
-           task_run_id TEXT NOT NULL DEFAULT '',
-           title TEXT NOT NULL DEFAULT 'Swarm',
-           project_cwd TEXT NOT NULL DEFAULT '',
-           task_cwd TEXT NOT NULL DEFAULT '',
-           paused INTEGER NOT NULL DEFAULT 0,
-           retired INTEGER NOT NULL DEFAULT 0,
-           done_seq INTEGER,
-           next_seq INTEGER NOT NULL DEFAULT 1,
-           stop_epoch INTEGER NOT NULL DEFAULT 0,
-           stop_board_tail INTEGER NOT NULL DEFAULT 0,
-           is_current_for_task INTEGER NOT NULL DEFAULT 0,
+           id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '', task_run_id TEXT NOT NULL DEFAULT '',
+           title TEXT NOT NULL DEFAULT 'Swarm', project_cwd TEXT NOT NULL DEFAULT '', task_cwd TEXT NOT NULL DEFAULT '',
+           paused INTEGER NOT NULL DEFAULT 0, retired INTEGER NOT NULL DEFAULT 0, done_seq INTEGER,
+           next_seq INTEGER NOT NULL DEFAULT 1, stop_epoch INTEGER NOT NULL DEFAULT 0,
+           stop_board_tail INTEGER NOT NULL DEFAULT 0, is_current_for_task INTEGER NOT NULL DEFAULT 0,
            updated_at INTEGER NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS idx_swarm_updated
-           ON swarm (updated_at DESC, id DESC);
-         CREATE INDEX IF NOT EXISTS idx_swarm_task_current
-           ON swarm (task_id)
-           WHERE task_id <> '' AND retired = 0 AND is_current_for_task = 1;
+         CREATE INDEX IF NOT EXISTS idx_swarm_updated ON swarm (updated_at DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS idx_swarm_task_current ON swarm (task_id) WHERE task_id <> '' AND retired = 0 AND is_current_for_task = 1;
          CREATE TABLE IF NOT EXISTS swarm_member (
            swarm_id TEXT NOT NULL REFERENCES swarm (id) ON DELETE CASCADE,
-           name TEXT NOT NULL,
-           role TEXT NOT NULL CHECK (role IN ('coordinator', 'worker')),
-           conversation_id TEXT NOT NULL DEFAULT '',
-           agent_id TEXT NOT NULL DEFAULT '',
-           session_id TEXT NOT NULL DEFAULT '',
-           cwd TEXT NOT NULL DEFAULT '',
-           workdir TEXT,
-           group_name TEXT,
-           parent_name TEXT,
-           dir_dev INTEGER,
-           dir_ino INTEGER,
-           lost_dir_reason TEXT,
-           subtask_result TEXT,
-           killed INTEGER NOT NULL DEFAULT 0,
-           done INTEGER NOT NULL DEFAULT 0,
-           running INTEGER NOT NULL DEFAULT 0,
-           last_read_seq INTEGER NOT NULL DEFAULT 0,
-           woke_at INTEGER NOT NULL DEFAULT 0,
-           nudged_at INTEGER NOT NULL DEFAULT 0,
-           has_intro INTEGER NOT NULL DEFAULT 0,
-           intro_through INTEGER NOT NULL DEFAULT 0,
-           ordinal INTEGER NOT NULL DEFAULT 0,
+           name TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('coordinator', 'worker')),
+           conversation_id TEXT NOT NULL DEFAULT '', agent_id TEXT NOT NULL DEFAULT '',
+           session_id TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '', workdir TEXT,
+           group_name TEXT, parent_name TEXT, dir_dev INTEGER, dir_ino INTEGER,
+           lost_dir_reason TEXT, subtask_result TEXT, killed INTEGER NOT NULL DEFAULT 0,
+           done INTEGER NOT NULL DEFAULT 0, running INTEGER NOT NULL DEFAULT 0,
+           last_read_seq INTEGER NOT NULL DEFAULT 0, woke_at INTEGER NOT NULL DEFAULT 0,
+           nudged_at INTEGER NOT NULL DEFAULT 0, has_intro INTEGER NOT NULL DEFAULT 0,
+           intro_through INTEGER NOT NULL DEFAULT 0, ordinal INTEGER NOT NULL DEFAULT 0,
            PRIMARY KEY (swarm_id, name)
          );
-         CREATE INDEX IF NOT EXISTS idx_swarm_member_conversation
-           ON swarm_member (conversation_id)
-           WHERE conversation_id <> '';
+         CREATE INDEX IF NOT EXISTS idx_swarm_member_conversation ON swarm_member (conversation_id) WHERE conversation_id <> '';
          CREATE TABLE IF NOT EXISTS swarm_post (
            swarm_id TEXT NOT NULL REFERENCES swarm (id) ON DELETE CASCADE,
-           seq INTEGER NOT NULL,
-           agent TEXT NOT NULL,
-           text TEXT NOT NULL,
-           to_json TEXT NOT NULL DEFAULT '[]',
-           kind TEXT NOT NULL DEFAULT '',
+           seq INTEGER NOT NULL, agent TEXT NOT NULL, text TEXT NOT NULL,
+           to_json TEXT NOT NULL DEFAULT '[]', kind TEXT NOT NULL DEFAULT '',
            PRIMARY KEY (swarm_id, seq)
          );",
     )?
+    swarm_ensure_extended_schema(db)
 }
 
-priv fn sw_decode_to_json(raw: str) -> Vec<str> {
-    if raw.is_empty() {
-        return []
-    }
+priv fn sw_decode_str_array_json(raw: str) -> Vec<str> {
+    if raw.is_empty() { return [] }
     let parsed = host_json_with_doc(raw, { doc =>
         let out: Vec<str> = []
         let arr = doc
         loop {
             let .Some(item) = acp_json_next_elem(mut arr) else { break }
-            if (try item.as_str()) is .Ok(s) {
-                out.push(s)
-            }
+            if (try item.as_str()) is .Ok(s) { out.push(s) }
         }
         out
     })
@@ -656,27 +888,33 @@ priv fn sw_persist_state_in_tx(
         clr.bind_text(2, state.id)?
         let _ = clr.step()?
     }
+    let created = if state.created_at > 0 { state.created_at } else { now_ms }
+    let updated = if state.updated_at > 0 { state.updated_at } else { now_ms }
+    let ch_json = swarm_encode_channels_json(state.channels)
+    let plan_opt: Option<str> = match state.plan { .Some(p) => .Some(swarm_encode_plan_json(p)), .None => .None }
 
     let up_sw = db.prepare(
         "INSERT INTO swarm (
            id, task_id, task_run_id, title, project_cwd, task_cwd,
            paused, retired, done_seq, next_seq, stop_epoch, stop_board_tail,
-           is_current_for_task, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+           is_current_for_task, updated_at, project_id, machine_id,
+           coordinator_skill_injected, created_at, done_at, done_summary,
+           channels_json, plan_json, monitor_alerts, monitor_last_alert_at,
+           monitor_quiet_since, revision
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
          ON CONFLICT(id) DO UPDATE SET
-           task_id = excluded.task_id,
-           task_run_id = excluded.task_run_id,
-           title = excluded.title,
-           project_cwd = excluded.project_cwd,
-           task_cwd = excluded.task_cwd,
-           paused = excluded.paused,
-           retired = excluded.retired,
-           done_seq = excluded.done_seq,
-           next_seq = excluded.next_seq,
-           stop_epoch = excluded.stop_epoch,
-           stop_board_tail = excluded.stop_board_tail,
-           is_current_for_task = excluded.is_current_for_task,
-           updated_at = excluded.updated_at;",
+           task_id=excluded.task_id, task_run_id=excluded.task_run_id, title=excluded.title,
+           project_cwd=excluded.project_cwd, task_cwd=excluded.task_cwd,
+           paused=excluded.paused, retired=excluded.retired, done_seq=excluded.done_seq,
+           next_seq=excluded.next_seq, stop_epoch=excluded.stop_epoch,
+           stop_board_tail=excluded.stop_board_tail, is_current_for_task=excluded.is_current_for_task,
+           updated_at=excluded.updated_at, project_id=excluded.project_id, machine_id=excluded.machine_id,
+           coordinator_skill_injected=excluded.coordinator_skill_injected,
+           created_at=CASE WHEN swarm.created_at > 0 THEN swarm.created_at ELSE excluded.created_at END,
+           done_at=excluded.done_at, done_summary=excluded.done_summary,
+           channels_json=excluded.channels_json, plan_json=excluded.plan_json,
+           monitor_alerts=excluded.monitor_alerts, monitor_last_alert_at=excluded.monitor_last_alert_at,
+           monitor_quiet_since=excluded.monitor_quiet_since, revision=excluded.revision;",
     )?
     defer up_sw.finalize_quiet()
     up_sw.bind_text(1, state.id)?
@@ -692,7 +930,19 @@ priv fn sw_persist_state_in_tx(
     up_sw.bind_i64(11, state.stop_epoch.to_i64())?
     up_sw.bind_i64(12, state.stop_board_tail)?
     up_sw.bind_bool(13, is_current)?
-    up_sw.bind_i64(14, now_ms)?
+    up_sw.bind_i64(14, updated)?
+    up_sw.bind_text(15, state.project_id)?
+    up_sw.bind_text(16, state.machine_id)?
+    up_sw.bind_bool(17, state.coordinator_skill_injected)?
+    up_sw.bind_i64(18, created)?
+    up_sw.bind_opt_i64(19, state.done_at)?
+    up_sw.bind_opt_text(20, state.done_summary)?
+    up_sw.bind_text(21, ch_json)?
+    up_sw.bind_opt_text(22, plan_opt)?
+    up_sw.bind_i64(23, state.monitor.alerts)?
+    up_sw.bind_opt_i64(24, state.monitor.last_alert_at)?
+    up_sw.bind_opt_i64(25, state.monitor.quiet_since)?
+    up_sw.bind_i64(26, state.revision)?
     let _ = up_sw.step()?
 
     host_sql_exec_1_text(db, "DELETE FROM swarm_member WHERE swarm_id = ?1;", state.id)?
@@ -701,12 +951,15 @@ priv fn sw_persist_state_in_tx(
             "INSERT INTO swarm_member (
                swarm_id, name, role, conversation_id, agent_id, session_id, cwd, workdir,
                group_name, parent_name, dir_dev, dir_ino, lost_dir_reason, subtask_result,
-               killed, done, running, last_read_seq, woke_at, nudged_at, has_intro, intro_through, ordinal
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23);",
+               killed, done, running, last_read_seq, woke_at, nudged_at, has_intro, intro_through, ordinal,
+               runtime, model, channels_json, brief_seq, intro_text, branch, joined_at, answered_seq
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31);",
         )?
         defer ins_m.finalize_quiet()
         for i in 0..state.members.len() {
             let m = state.members[i]
+            let m_chs: Vec<str> = if m.channels.is_empty() { [SWARM_MAIN_CHANNEL] } else { m.channels.clone() }
+            let joined = if m.joined_at > 0 { m.joined_at } else { created }
             ins_m.reset()?
             ins_m.bind_text(1, state.id)?
             ins_m.bind_text(2, m.name)?
@@ -733,23 +986,30 @@ priv fn sw_persist_state_in_tx(
             ins_m.bind_bool(21, m.has_intro)?
             ins_m.bind_i64(22, m.intro_through)?
             ins_m.bind_i64(23, i.to_i64())?
+            ins_m.bind_text(24, if m.runtime.is_empty() { "acp" } else { m.runtime })?
+            ins_m.bind_opt_text(25, m.model)?
+            ins_m.bind_text(26, host_json_encode_str_array(m_chs))?
+            ins_m.bind_opt_i64(27, m.brief_seq)?
+            ins_m.bind_opt_text(28, m.intro_text)?
+            ins_m.bind_opt_text(29, m.branch)?
+            ins_m.bind_i64(30, joined)?
+            ins_m.bind_i64(31, m.answered_seq)?
             let _ = ins_m.step()?
         }
     }
 
     if !state.posts.is_empty() {
         let up_p = db.prepare(
-            "INSERT INTO swarm_post (swarm_id, seq, agent, text, to_json, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO swarm_post (swarm_id, seq, agent, text, to_json, kind, time_ms, all_flag, channel)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(swarm_id, seq) DO UPDATE SET
-               agent = excluded.agent,
-               text = excluded.text,
-               to_json = excluded.to_json,
-               kind = excluded.kind;",
+               agent=excluded.agent, text=excluded.text, to_json=excluded.to_json,
+               kind=excluded.kind, time_ms=excluded.time_ms, all_flag=excluded.all_flag, channel=excluded.channel;",
         )?
         defer up_p.finalize_quiet()
         for pi in 0..state.posts.len() {
             let p = state.posts[pi]
+            let pt = if p.time_ms > 0 { p.time_ms } else { updated }
             up_p.reset()?
             up_p.bind_text(1, state.id)?
             up_p.bind_i64(2, p.seq)?
@@ -757,19 +1017,16 @@ priv fn sw_persist_state_in_tx(
             up_p.bind_text(4, p.text)?
             up_p.bind_text(5, host_json_encode_str_array(p.to))?
             up_p.bind_text(6, p.kind)?
+            up_p.bind_i64(7, pt)?
+            up_p.bind_bool(8, p.all_flag)?
+            up_p.bind_opt_text(9, p.channel)?
             let _ = up_p.step()?
         }
     }
 }
 
-/// Loads the persisted full-stop fence for `swarm_id` from the `swarm` table, if present.
-pub fn swarm_load_fence(
-    db: SqliteDb,
-    swarm_id: str,
-) -> Option<SwarmFenceRecord> needs { SqliteFfi } fails { ServerError } {
-    if !host_sql_has_table(db, "swarm") {
-        return .None
-    }
+pub fn swarm_load_fence(db: SqliteDb, swarm_id: str) -> Option<SwarmFenceRecord> needs { SqliteFfi } fails { ServerError } {
+    if !host_sql_has_table(db, "swarm") { return .None }
     let stmt = db.prepare(
         "SELECT id, task_id, stop_epoch, stop_board_tail, paused, retired, updated_at
          FROM swarm WHERE id = ?1 LIMIT 1;",
@@ -793,33 +1050,19 @@ pub fn swarm_load_fence(
     }
 }
 
-/// Persists full `SwarmState` (header/fence, members, and board posts) into the
-/// normalized `swarm`, `swarm_member`, and `swarm_post` tables atomically.
-pub fn swarm_persist_state_tx(
-    db: SqliteDb,
-    state: SwarmState,
-    now_ms: i64,
-) needs { SqliteFfi } fails { ServerError } {
-    if !host_sql_has_table(db, "swarm") {
-        return
-    }
+pub fn swarm_persist_state_tx(db: SqliteDb, state: SwarmState, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    if !host_sql_has_table(db, "swarm") { return }
+    swarm_ensure_extended_schema(db)
     db.with_transaction() {
         sw_persist_state_in_tx(db, state, now_ms)?
     }?
 }
 
-/// Loads the authoritative current active swarm ID for `task_id` from the `swarm` table.
-pub fn swarm_load_current_task_swarm_id(
-    db: SqliteDb,
-    task_id: str,
-) -> Option<str> needs { SqliteFfi } fails { ServerError } {
-    if task_id.is_empty() || !host_sql_has_table(db, "swarm") {
-        return .None
-    }
+pub fn swarm_load_current_task_swarm_id(db: SqliteDb, task_id: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    if task_id.is_empty() || !host_sql_has_table(db, "swarm") { return .None }
     match host_sql_query_opt_text_1(
         db,
-        "SELECT id FROM swarm
-         WHERE task_id = ?1 AND retired = 0 AND is_current_for_task = 1
+        "SELECT id FROM swarm WHERE task_id = ?1 AND retired = 0 AND is_current_for_task = 1
          ORDER BY updated_at DESC, id DESC LIMIT 1;",
         task_id,
     )? {
@@ -828,24 +1071,25 @@ pub fn swarm_load_current_task_swarm_id(
     }
 }
 
-/// Loads all persisted `SwarmState` entries from `swarm` / `swarm_member` / `swarm_post`
-/// (newest first) and reconciles every entry against `swarm_delivery` for restart recovery.
-pub fn swarm_load_persisted_swarms(
-    db: SqliteDb,
-) -> Vec<SwarmState> needs { SqliteFfi } fails { ServerError } {
+pub fn swarm_load_persisted_swarms(db: SqliteDb) -> Vec<SwarmState> needs { SqliteFfi } fails { ServerError } {
     let out: Vec<SwarmState> = []
-    if !host_sql_has_table(db, "swarm") {
-        return out
-    }
+    if !host_sql_has_table(db, "swarm") { return out }
+    swarm_ensure_extended_schema(db)
     let stmt = db.prepare(
         "SELECT id, task_id, task_run_id, title, project_cwd, task_cwd,
-                paused, retired, done_seq, next_seq, stop_epoch, stop_board_tail
+                paused, retired, done_seq, next_seq, stop_epoch, stop_board_tail,
+                updated_at, project_id, machine_id, coordinator_skill_injected,
+                created_at, done_at, done_summary, channels_json, plan_json,
+                monitor_alerts, monitor_last_alert_at, monitor_quiet_since, revision
          FROM swarm ORDER BY updated_at DESC, id DESC;",
     )?
     let headers: Vec<SwarmState> = []
     let read_err: Option<ServerError> = try {
         while stmt.step()? is .Row {
             let raw_epoch = stmt.column_i64(10)
+            let upd_at = stmt.column_i64(12)
+            let cr_at = stmt.column_i64(16)
+            let plan_raw = stmt.column_text_opt(20)?
             headers.push(SwarmState {
                 id: stmt.column_text(0)?,
                 task_id: stmt.column_text(1)?,
@@ -861,27 +1105,39 @@ pub fn swarm_load_persisted_swarms(
                 posts: [],
                 task_run_id: stmt.column_text(2)?,
                 stop_board_tail: stmt.column_i64(11),
+                project_id: stmt.column_text(13)?,
+                machine_id: stmt.column_text(14)?,
+                coordinator_skill_injected: stmt.column_bool(15),
+                created_at: if cr_at > 0 { cr_at } else { upd_at },
+                updated_at: upd_at,
+                done_at: stmt.column_i64_opt(17)?,
+                done_summary: stmt.column_text_opt(18)?,
+                channels: swarm_decode_channels_json(stmt.column_text(19)?),
+                plan: match plan_raw { .Some(pr) => swarm_decode_plan_json(pr), .None => .None },
+                monitor: SwarmMonitorState {
+                    alerts: stmt.column_i64(21),
+                    last_alert_at: stmt.column_i64_opt(22)?,
+                    quiet_since: stmt.column_i64_opt(23)?,
+                },
+                revision: stmt.column_i64(24),
             })
         }
         .None
-    } catch {
-        err => .Some(err),
-    }
+    } catch { err => .Some(err) }
     stmt.finalize_quiet()
-    if read_err is .Some(err) {
-        fail err
-    }
+    if read_err is .Some(err) { fail err }
 
     let m_stmt = db.prepare(
         "SELECT name, role, conversation_id, agent_id, session_id, cwd, workdir,
                 group_name, parent_name, dir_dev, dir_ino, lost_dir_reason, subtask_result,
-                killed, done, running, last_read_seq, woke_at, nudged_at, has_intro, intro_through
+                killed, done, running, last_read_seq, woke_at, nudged_at, has_intro, intro_through,
+                runtime, model, channels_json, brief_seq, intro_text, branch, joined_at, answered_seq
          FROM swarm_member WHERE swarm_id = ?1 ORDER BY ordinal ASC, name ASC;",
     )?
     defer m_stmt.finalize_quiet()
 
     let p_stmt = db.prepare(
-        "SELECT seq, agent, text, to_json, kind
+        "SELECT seq, agent, text, to_json, kind, time_ms, all_flag, channel
          FROM swarm_post WHERE swarm_id = ?1 ORDER BY seq ASC;",
     )?
     defer p_stmt.finalize_quiet()
@@ -891,12 +1147,13 @@ pub fn swarm_load_persisted_swarms(
         m_stmt.reset()?
         m_stmt.bind_text(1, st.id)?
         while m_stmt.step()? is .Row {
-            let role_s = m_stmt.column_text(1)?
-            let role = if role_s == "coordinator" { SwarmMemberRole.Coordinator } else { SwarmMemberRole.Worker }
+            let role = if m_stmt.column_text(1)? == "coordinator" { SwarmMemberRole.Coordinator } else { SwarmMemberRole.Worker }
             let dir_id: Option<SwarmDirIdentity> = match (m_stmt.column_i64_opt(9)?, m_stmt.column_i64_opt(10)?) {
                 (.Some(dev), .Some(ino)) => .Some(SwarmDirIdentity { dev: dev.to_u64(), ino: ino.to_u64() }),
                 _ => .None,
             }
+            let chs = sw_decode_str_array_json(m_stmt.column_text(23)?)
+            let joined = m_stmt.column_i64(27)
             st.members.push(SwarmMember {
                 name: m_stmt.column_text(0)?,
                 role,
@@ -918,18 +1175,30 @@ pub fn swarm_load_persisted_swarms(
                 lost_dir_reason: m_stmt.column_text_opt(11)?,
                 subtask_result: m_stmt.column_text_opt(12)?,
                 running: m_stmt.column_bool(15),
+                runtime: m_stmt.column_text(21)?,
+                model: m_stmt.column_text_opt(22)?,
+                channels: if chs.is_empty() { [SWARM_MAIN_CHANNEL] } else { chs },
+                brief_seq: m_stmt.column_i64_opt(24)?,
+                intro_text: m_stmt.column_text_opt(25)?,
+                branch: m_stmt.column_text_opt(26)?,
+                joined_at: if joined > 0 { joined } else { st.created_at },
+                answered_seq: m_stmt.column_i64(28),
             })
         }
 
         p_stmt.reset()?
         p_stmt.bind_text(1, st.id)?
         while p_stmt.step()? is .Row {
+            let ptime = p_stmt.column_i64(5)
             st.posts.push(SwarmPost {
                 seq: p_stmt.column_i64(0),
                 agent: p_stmt.column_text(1)?,
                 text: p_stmt.column_text(2)?,
-                to: sw_decode_to_json(p_stmt.column_text(3)?),
+                to: sw_decode_str_array_json(p_stmt.column_text(3)?),
                 kind: p_stmt.column_text(4)?,
+                time_ms: if ptime > 0 { ptime } else { st.updated_at },
+                all_flag: p_stmt.column_bool(6),
+                channel: p_stmt.column_text_opt(7)?,
             })
         }
 
@@ -940,56 +1209,62 @@ pub fn swarm_load_persisted_swarms(
 }
 
 priv fn swarm_apply_delivery_mem(mut member: SwarmMember, woke_at: i64, nudged_at: i64) {
-    if woke_at > member.last_read_seq {
-        member.last_read_seq = woke_at
-    }
-    if woke_at > member.woke_at {
-        member.woke_at = woke_at
-    }
-    if nudged_at > member.nudged_at {
-        member.nudged_at = nudged_at
-    }
-    if member.has_intro && woke_at >= member.intro_through {
+    if woke_at > member.last_read_seq { member.last_read_seq = woke_at }
+    if woke_at > member.woke_at { member.woke_at = woke_at }
+    if nudged_at > member.nudged_at { member.nudged_at = nudged_at }
+    let thr = if member.intro_through > 0 { member.intro_through } else { member.brief_seq ?? 0 }
+    if (member.has_intro || member.intro_text.is_some()) && woke_at >= thr {
         member.has_intro = false
         member.intro_through = 0
+        member.intro_text = .None
     }
 }
 
-/// Postmortem 132 + ADR-0014: Append a post to the swarm board.
-/// - A human (`"you"`) post addressing at least one live non-`"you"` member clears `paused`,
-///   allowing post-stop mentions (`seq > board_tail`) to deliver while pre-stop mentions
-///   remain suppressed by `last_read_seq >= stop_board_tail`.
-/// - Worker `[done] <summary>` marks `member.done = true` and records `member.subtask_result`.
-/// - Any non-monitor post addressing a worker clears its `done` flag for follow-up work.
-/// - Coordinator bare `[done] <summary>` (no leading `@mention`, no recipients) sets `done_seq`.
-pub fn swarm_append_post(
+/// Appends a post to the swarm board with UTF-16 truncation, channel, `all_flag`, real timestamp,
+/// `[done]` detection (coordinator bare `[done]` even when mentioning `@member` in body),
+/// reopen-on-directed-post, and monitor reset. Returns `(seq, reopened_swarm)`.
+pub fn swarm_append_post_full(
     mut state: SwarmState,
     agent: str,
-    text: str,
+    raw_text: str,
     to: Vec<str>,
+    all_flag: bool,
+    channel: Option<str>,
     kind: str,
-) -> i64 {
+    now_ms: i64,
+) -> (i64, bool) {
+    let text = swarm_truncate16(raw_text, SWARM_POST_TEXT_MAX)
     let seq = state.next_seq
     state.next_seq += 1
     let has_member_recipients = for ri in 0..to.len() {
         if to[ri] != "you" { break true }
-    } else {
-        false
-    }
+    } else { false }
     let done_info = swarm_parse_done_post(text)
     let eff_kind = if kind.is_empty() && done_info.is_some() { "done" } else { kind.clone() }
+    let norm_ch: Option<str> = match channel {
+        .Some(c) if !c.is_empty() && c != SWARM_MAIN_CHANNEL => .Some(c.clone()),
+        _ => .None,
+    }
     state.posts.push(SwarmPost {
         seq,
         agent: agent.clone(),
         text: text.clone(),
         to: to.clone(),
         kind: eff_kind,
+        time_ms: now_ms,
+        all_flag,
+        channel: norm_ch,
     })
+    if state.posts.len() > SWARM_POSTS_MAX {
+        let drop_n = state.posts.len() - SWARM_POSTS_MAX
+        let kept: Vec<SwarmPost> = Vec.with_capacity(SWARM_POSTS_MAX)
+        for pi in drop_n..state.posts.len() { kept.push(state.posts[pi].clone()) }
+        state.posts = kept
+    }
+    let is_coord_done = false
     for i in 0..state.members.len() {
         if state.members[i].name == agent {
-            if seq > state.members[i].last_read_seq {
-                state.members[i].last_read_seq = seq
-            }
+            if seq > state.members[i].last_read_seq { state.members[i].last_read_seq = seq }
             if done_info is .Some((has_leading_mention, summary)) {
                 match state.members[i].role {
                     .Worker => {
@@ -999,12 +1274,15 @@ pub fn swarm_append_post(
                         state.members[i].subtask_result = .Some(s_val)
                     },
                     .Coordinator => {
-                        if !has_leading_mention && !has_member_recipients {
+                        if !has_leading_mention && state.done_seq.is_none() {
+                            is_coord_done = true
                             state.members[i].done = true
                             state.members[i].running = false
                             let s_val = if summary.is_empty() { "Done." } else { summary.clone() }
-                            state.members[i].subtask_result = .Some(s_val)
+                            state.members[i].subtask_result = .Some(s_val.clone())
                             state.done_seq = .Some(seq)
+                            state.done_at = .Some(now_ms)
+                            state.done_summary = .Some(s_val)
                         }
                     },
                 }
@@ -1016,47 +1294,62 @@ pub fn swarm_append_post(
     if agent == "you" && has_member_recipients && !state.retired {
         state.paused = false
     }
+    // Directed post by `"you"` or non-closing directed post by `"coordinator"` reopens a done non-retired swarm!
+    let reopened = false
+    if !state.retired && !to.is_empty() {
+        if state.done_seq is .Some(dseq) && seq > dseq {
+            if agent == "you" || (agent == "coordinator" && !is_coord_done && !swarm_is_swarm_done(text)) {
+                state.done_seq = .None
+                state.done_at = .None
+                state.done_summary = .None
+                reopened = true
+            }
+        }
+    }
+    // Non-monitor post resets stall alerts & quietSince (preserving lastAlertAt).
+    if agent != "monitor" {
+        state.monitor = SwarmMonitorState { alerts: 0, last_alert_at: state.monitor.last_alert_at, quiet_since: .None }
+    }
+    if now_ms > 0 {
+        state.updated_at = now_ms
+        if state.created_at == 0 { state.created_at = now_ms }
+    }
+    state.revision += 1
+    (seq, reopened)
+}
+
+/// Backwards-compatible wrapper for `swarm_append_post`.
+pub fn swarm_append_post(mut state: SwarmState, agent: str, text: str, to: Vec<str>, kind: str) -> i64 {
+    let (seq, _) = swarm_append_post_full(mut state, agent, text, to, false, .None, kind, state.updated_at)
     seq
 }
 
-/// Postmortem 132: Full Stop records `board_tail` (`next_seq - 1`), sets `paused = true`,
-/// increments `stop_epoch`, and advances every member's `last_read_seq` synchronously BEFORE
-/// awaiting any worker stop so pre-stop mentions are suppressed across restarts while later
-/// post-stop mentions still deliver once unpaused.
+/// Postmortem 132: Full Stop records `board_tail`, sets `paused = true`, increments `stop_epoch`,
+/// and advances every member's `last_read_seq` synchronously BEFORE awaiting worker termination.
 pub fn swarm_stop_all(mut state: SwarmState) -> SwarmStopPlan {
     state.paused = true
     state.stop_epoch += 1
     let cur_tail = if state.next_seq > 1 { state.next_seq - 1 } else { 0 }
-    if cur_tail > state.stop_board_tail {
-        state.stop_board_tail = cur_tail
-    }
+    if cur_tail > state.stop_board_tail { state.stop_board_tail = cur_tail }
     let board_tail = state.stop_board_tail
+    state.monitor = SwarmMonitorState { alerts: 0, last_alert_at: .None, quiet_since: .None }
     let active_workers: Vec<str> = []
     for i in 0..state.members.len() {
         state.members[i].has_intro = false
         state.members[i].intro_through = 0
+        state.members[i].intro_text = .None
         state.members[i].running = false
-        if board_tail > state.members[i].last_read_seq {
-            state.members[i].last_read_seq = board_tail
-        }
-        if state.members[i].role is .Worker &&
-            !state.members[i].killed &&
-            !state.members[i].conversation_id.is_empty()
-        {
+        state.members[i].working_at = .None
+        state.members[i].delivering_until = .None
+        if board_tail > state.members[i].last_read_seq { state.members[i].last_read_seq = board_tail }
+        if state.members[i].role is .Worker && !state.members[i].killed && !state.members[i].conversation_id.is_empty() {
             active_workers.push(state.members[i].conversation_id.clone())
         }
     }
-    SwarmStopPlan {
-        board_tail,
-        stop_epoch: state.stop_epoch,
-        active_worker_conv_ids: active_workers,
-    }
+    SwarmStopPlan { board_tail, stop_epoch: state.stop_epoch, active_worker_conv_ids: active_workers }
 }
 
-/// W13-06 Req 2 + Postmortem 132: Atomically applies `swarm_stop_all` AND persists BOTH
-/// `swarm_delivery` cursors (`board_tail`) AND durable `stop_epoch` + `board_tail` fence
-/// in the `swarm` / `swarm_member` / `swarm_post` tables inside ONE SQLite transaction
-/// **BEFORE** awaiting or reaping ANY worker termination!
+/// Atomically applies `swarm_stop_all` AND persists `swarm_delivery` + `swarm` tables in ONE SQLite TX.
 pub fn swarm_stop_all_tx(
     db: SqliteDb,
     mut state: SwarmState,
@@ -1064,6 +1357,9 @@ pub fn swarm_stop_all_tx(
 ) -> SwarmStopPlan needs { SqliteFfi } fails { ServerError } {
     let plan = swarm_stop_all(mut state)
     let has_swarm = host_sql_has_table(db, "swarm")
+    if has_swarm { swarm_ensure_extended_schema(db) }
+    state.updated_at = now_ms
+    state.revision += 1
 
     db.with_transaction() {
         let chk = db.prepare("SELECT 1 FROM conversation WHERE id = ?1 LIMIT 1;")?
@@ -1087,7 +1383,6 @@ pub fn swarm_stop_all_tx(
                 ups.bind_text(2, cid)?
                 ups.bind_i64(3, plan.board_tail)?
                 let _ = ups.step()?
-                // The queued -> stopped trigger removes conversation_input in the fence transaction.
                 let stop = db.prepare(
                     "UPDATE message SET status='stopped', updated_at=?2
                      WHERE conversation_id=?1 AND author='agent' AND status='queued' RETURNING id;",
@@ -1116,20 +1411,13 @@ pub fn swarm_stop_all_tx(
             clear.bind_text(1, state.task_id)?
             let _ = clear.step()?
         }
-        if has_swarm {
-            sw_persist_state_in_tx(db, state, now_ms)?
-        }
+        if has_swarm { sw_persist_state_in_tx(db, state, now_ms)? }
     }?
-
     plan
 }
 
-/// Pending mention sequence numbers eligible for delivery to `member_name`.
-/// Paused, retired, killed, or lost-directory members NEVER deliver pending posts (even across restart).
 pub fn swarm_pending_for(state: SwarmState, member_name: str) -> Vec<i64> {
-    if state.paused || state.retired {
-        return []
-    }
+    if state.paused || state.retired { return [] }
     let m_idx: Option<u64> = .None
     for i in 0..state.members.len() {
         if state.members[i].name == member_name && !state.members[i].killed && state.members[i].lost_dir_reason.is_none() {
@@ -1137,10 +1425,7 @@ pub fn swarm_pending_for(state: SwarmState, member_name: str) -> Vec<i64> {
             break
         }
     }
-    let idx = match m_idx {
-        .Some(v) => v,
-        .None => return [],
-    }
+    let .Some(idx) = m_idx else { return [] }
     let floor = if state.stop_board_tail > state.members[idx].last_read_seq {
         state.stop_board_tail
     } else {
@@ -1149,14 +1434,9 @@ pub fn swarm_pending_for(state: SwarmState, member_name: str) -> Vec<i64> {
     let out: Vec<i64> = []
     for p in 0..state.posts.len() {
         let post = state.posts[p]
-        if post.seq <= floor || post.agent == member_name {
-            continue
-        }
+        if post.seq <= floor || post.agent == member_name { continue }
         for r in 0..post.to.len() {
-            if post.to[r] == member_name {
-                out.push(post.seq)
-                break
-            }
+            if post.to[r] == member_name { out.push(post.seq); break }
         }
     }
     out
@@ -1177,10 +1457,6 @@ pub struct SwarmDelivery {
     pub sender: Option<str>
 }
 
-/// Commit the notice, queue entry and cursor together. Update memory only after COMMIT.
-/// Enforces `stop_epoch` + `board_tail` BOTH in memory AND inside the SQLite transaction
-/// (checking `swarm_delivery` AND the `swarm` table fence columns) so concurrent full-stop or
-/// stale replay NEVER wakes a worker.
 pub fn swarm_commit_delivery_tx(
     db: SqliteDb,
     mut state: SwarmState,
@@ -1189,9 +1465,7 @@ pub fn swarm_commit_delivery_tx(
     delivery: SwarmDelivery,
     inject_failure: bool,
 ) -> bool needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
-    if state.paused || state.retired || state.stop_epoch != expected_stop_epoch {
-        return false
-    }
+    if state.paused || state.retired || state.stop_epoch != expected_stop_epoch { return false }
     let m_idx: Option<u64> = .None
     for i in 0..state.members.len() {
         if state.members[i].name == member_name && !state.members[i].killed && state.members[i].lost_dir_reason.is_none() {
@@ -1199,26 +1473,20 @@ pub fn swarm_commit_delivery_tx(
             break
         }
     }
-    let idx = match m_idx {
-        .Some(v) => v,
-        .None => return false,
-    }
+    let .Some(idx) = m_idx else { return false }
     let worker: Option<str> = match state.members[idx].role {
         .Worker => .Some(state.members[idx].agent_id.clone()),
         .Coordinator => .None,
     }
     let conv_id = state.members[idx].conversation_id.clone()
-    if conv_id.is_empty() {
-        return false
-    }
-    // Reject pre-stop suppressed or already-delivered cursors before touching SQLite.
+    if conv_id.is_empty() { return false }
     let count = delivery.post_seqs.len()
     let woke_at = if count == 0 { state.members[idx].woke_at } else { delivery.post_seqs[count - 1] }
     let nudged_at = if delivery.kind == .Nudge { woke_at } else { state.members[idx].nudged_at }
-    if woke_at <= state.stop_board_tail {
-        return false
-    }
-    if woke_at <= state.members[idx].last_read_seq && nudged_at <= state.members[idx].nudged_at {
+    if delivery.kind != .Nudge {
+        if woke_at <= state.stop_board_tail { return false }
+        if woke_at <= state.members[idx].last_read_seq && nudged_at <= state.members[idx].nudged_at { return false }
+    } else if nudged_at <= state.members[idx].nudged_at && state.members[idx].nudged_at == woke_at && woke_at > 0 {
         return false
     }
     let swarm_id = state.id.clone()
@@ -1227,30 +1495,22 @@ pub fn swarm_commit_delivery_tx(
 
     let committed = try {
         db.with_transaction() {
-            // Re-check durable full-stop fence inside the write transaction (W13-06 Req 2 / PM 132).
             if has_swarm {
-                let fstmt = db.prepare(
-                    "SELECT stop_epoch, stop_board_tail, paused, retired FROM swarm WHERE id = ?1 LIMIT 1;",
-                )?
+                let fstmt = db.prepare("SELECT stop_epoch, stop_board_tail, paused, retired FROM swarm WHERE id = ?1 LIMIT 1;")?
                 defer fstmt.finalize_quiet()
                 fstmt.bind_text(1, swarm_id)?
                 if fstmt.step()? is .Row {
                     let f_epoch_raw = fstmt.column_i64(0)
                     let f_epoch = if f_epoch_raw < 0i64 { 0u64 } else { f_epoch_raw.to_u64() }
                     let f_tail = fstmt.column_i64(1)
-                    let f_paused = fstmt.column_bool(2)
-                    let f_retired = fstmt.column_bool(3)
-                    if f_retired
-                        || f_paused
-                        || f_epoch > expected_stop_epoch
-                        || woke_at <= f_tail
+                    if fstmt.column_bool(3) || fstmt.column_bool(2) || f_epoch > expected_stop_epoch
+                        || (delivery.kind != .Nudge && woke_at <= f_tail)
                     {
                         fail ServerError.Assertion { detail: "stale swarm stop_epoch or board_tail" }
                     }
                 }
             }
 
-            // The transaction owns the write lock until both the input and the cursor commit.
             let check = db.prepare(
                 "SELECT 1 FROM conversation c
                  WHERE c.id=?1 AND c.archived=0 AND c.deleted_at IS NULL
@@ -1275,25 +1535,16 @@ pub fn swarm_commit_delivery_tx(
             data.field_str("swarmId", swarm_id)
             data.field_str("swarmTitle", state.title)
             data.field_str("deliveryKind", match delivery.kind {
-                .Intro => "intro",
-                .Wake => "wake",
-                .Revive => "revive",
-                .Nudge => "nudge",
+                .Intro => "intro", .Wake => "wake", .Revive => "revive", .Nudge => "nudge",
             })
             data.key("postSeqs")
             data.begin_array()
-            for seq in delivery.post_seqs {
-                data.i64(seq)
-            }
+            for seq in delivery.post_seqs { data.i64(seq) }
             data.end_array()
-            if delivery.sender is .Some(sender) {
-                data.field_str("from", sender)
-            }
+            if delivery.sender is .Some(sender) { data.field_str("from", sender) }
             data.end_object()
             let at = host_now_ms()
             let input_id = conv_enqueue_system_tx(db, conv_id, worker, delivery.text, data.finish(), at)?
-            // A coordinator input is consumed by the task pump, never by chat.
-            // Use the same id so input, executor and cursor commit together.
             if worker.is_none() && !task_id.is_empty() && host_sql_has_table(db, "task_run") {
                 let run = db.prepare(
                     "INSERT INTO task_run(id,task_id,machine_id,status,waits_for_deps,role,created_at)
@@ -1309,7 +1560,6 @@ pub fn swarm_commit_delivery_tx(
                     fail ServerError.Assertion { detail: "swarm task is no longer active" }
                 }
             }
-
             let cursor = db.prepare(
                 "INSERT INTO swarm_delivery (swarm_id, conversation_id, woke_at, nudged_at)
                  VALUES (?1, ?2, ?3, ?4)
@@ -1323,10 +1573,7 @@ pub fn swarm_commit_delivery_tx(
             cursor.bind_i64(3, woke_at)?
             cursor.bind_i64(4, nudged_at)?
             let _ = cursor.step()?
-
-            if inject_failure {
-                fail ServerError.Assertion { detail: "injected swarm delivery rollback" }
-            }
+            if inject_failure { fail ServerError.Assertion { detail: "injected swarm delivery rollback" } }
         }?
         true
     } catch {
@@ -1340,32 +1587,17 @@ pub fn swarm_commit_delivery_tx(
     committed
 }
 
-/// Startup reconciliation (Postmortem 132 / 0084 / 0085 / W13-06 Req 2):
-/// 1. Merges SQLite `swarm_delivery` cursors with persisted state, keeping the newer (`max`) cursor.
-/// 2. Reconciles durable `swarm` table fence columns (`stop_epoch`, `stop_board_tail`, `paused`, `retired`)
-///    so even a stale pre-stop snapshot loaded after restart NEVER re-wakes pre-stop mentions.
-pub fn swarm_restore_deliveries(
-    db: SqliteDb,
-    mut state: SwarmState,
-) needs { SqliteFfi } fails { ServerError } {
-    if state.retired {
-        return
-    }
+pub fn swarm_restore_deliveries(db: SqliteDb, mut state: SwarmState) needs { SqliteFfi } fails { ServerError } {
+    if state.retired { return }
     if swarm_load_fence(db, state.id)? is .Some(fence) {
         if fence.stop_epoch > state.stop_epoch {
             state.stop_epoch = fence.stop_epoch
-            if fence.paused {
-                state.paused = true
-            }
+            if fence.paused { state.paused = true }
         } else if fence.stop_epoch == state.stop_epoch && fence.paused {
             state.paused = true
         }
-        if fence.retired {
-            state.retired = true
-        }
-        if fence.board_tail > state.stop_board_tail {
-            state.stop_board_tail = fence.board_tail
-        }
+        if fence.retired { state.retired = true }
+        if fence.board_tail > state.stop_board_tail { state.stop_board_tail = fence.board_tail }
         for i in 0..state.members.len() {
             if state.stop_board_tail > state.members[i].last_read_seq {
                 state.members[i].last_read_seq = state.stop_board_tail
@@ -1373,46 +1605,34 @@ pub fn swarm_restore_deliveries(
             if state.paused {
                 state.members[i].has_intro = false
                 state.members[i].intro_through = 0
+                state.members[i].intro_text = .None
                 state.members[i].running = false
             }
         }
     }
-    let stmt = db.prepare(
-        "SELECT woke_at, nudged_at FROM swarm_delivery WHERE swarm_id = ?1 AND conversation_id = ?2;",
-    )?
+    let stmt = db.prepare("SELECT woke_at, nudged_at FROM swarm_delivery WHERE swarm_id = ?1 AND conversation_id = ?2;")?
     let loop_err: Option<ServerError> = try {
         for i in 0..state.members.len() {
             stmt.reset()?
             stmt.bind_text(1, state.id)?
             stmt.bind_text(2, state.members[i].conversation_id)?
             match stmt.step()? {
-                .Row => {
-                    let w = stmt.column_i64(0)
-                    let n = stmt.column_i64(1)
-                    swarm_apply_delivery_mem(mut state.members[i], w, n)
-                },
+                .Row => swarm_apply_delivery_mem(mut state.members[i], stmt.column_i64(0), stmt.column_i64(1)),
                 .Done => (),
             }
         }
         .None
-    } catch {
-        err => .Some(err),
-    }
+    } catch { err => .Some(err) }
     stmt.finalize()?
-    if loop_err is .Some(err) {
-        fail err
-    }
+    if loop_err is .Some(err) { fail err }
 }
 
-/// Worker conversation routing decision (Postmortem 132 + W13-06 Req 3).
 pub enum SwarmWorkerRoute {
     Routed { swarm_id: str, member_name: str, cwd: str }
     OrdinaryChat
     Rejected { code: str, reason: str }
 }
 
-/// Postmortem 132 + W13-06: Strictly reject unbound, killed, retired, lost-dir, or cwd-less
-/// swarm worker conversations — NEVER fall back to ordinary chat or project root checkout.
 pub fn swarm_resolve_worker_route(
     reg: SwarmRegistry,
     conversation_id: str,
@@ -1422,65 +1642,41 @@ pub fn swarm_resolve_worker_route(
         let s = reg.swarms[si]
         for mi in 0..s.members.len() {
             let m = s.members[mi]
-            if m.conversation_id != conversation_id {
-                continue
-            }
+            if m.conversation_id != conversation_id { continue }
             if s.retired || m.killed {
-                return .Rejected {
-                    code: "swarm_worker_unbound",
-                    reason: "worker belongs to a retired swarm or was killed",
-                }
+                return .Rejected { code: "swarm_worker_unbound", reason: "worker belongs to a retired swarm or was killed" }
             }
             if m.lost_dir_reason is .Some(reason) {
-                return .Rejected {
-                    code: "swarm_dir_lost",
-                    reason: reason.clone(),
-                }
+                return .Rejected { code: "swarm_dir_lost", reason: reason.clone() }
             }
             let is_current = match reg.current_swarm_for_task(s.task_id) {
                 .Some(cur_id) => cur_id == s.id,
                 .None => false,
             }
             if !is_current {
-                return .Rejected {
-                    code: "swarm_inactive",
-                    reason: "worker does not belong to the task's current swarm",
-                }
+                return .Rejected { code: "swarm_inactive", reason: "worker does not belong to the task's current swarm" }
             }
             let effective_cwd = match m.workdir {
-                .Some(wd) => if !wd.is_empty() { wd.clone() } else { m.cwd.clone() },
-                .None => if !m.cwd.is_empty() { m.cwd.clone() } else { s.task_cwd.clone() },
+                .Some(wd) if !wd.is_empty() => wd.clone(),
+                _ => if !m.cwd.is_empty() { m.cwd.clone() } else { s.task_cwd.clone() },
             }
             if effective_cwd.is_empty() {
-                return .Rejected {
-                    code: "no_workspace",
-                    reason: "swarm worker has no valid working directory (refusing project root fallback)",
-                }
+                return .Rejected { code: "no_workspace", reason: "swarm worker has no valid working directory (refusing project root fallback)" }
             }
-            return .Routed {
-                swarm_id: s.id.clone(),
-                member_name: m.name.clone(),
-                cwd: effective_cwd,
-            }
+            return .Routed { swarm_id: s.id.clone(), member_name: m.name.clone(), cwd: effective_cwd }
         }
     }
     if conv_has_swarm_id {
-        return .Rejected {
-            code: "swarm_worker_unbound",
-            reason: "conversation carries swarm_id but has no active swarm binding",
-        }
+        return .Rejected { code: "swarm_worker_unbound", reason: "conversation carries swarm_id but has no active swarm binding" }
     }
     .OrdinaryChat
 }
 
-/// Panel operation authorization result (Postmortem 132).
 pub enum SwarmPanelVerdict {
     Allowed
     Rejected { code: str, reason: str }
 }
 
-/// Postmortem 132: Panel operations (`swarms.end`, `swarms.kill`, `swarms.post`) must verify
-/// that `swarm_id` is still the task's CURRENT non-retired swarm and was not superseded during stop.
 pub fn swarm_verify_panel_op(
     reg: SwarmRegistry,
     swarm_id: str,
@@ -1493,207 +1689,17 @@ pub fn swarm_verify_panel_op(
         .None => return .Rejected { code: "swarm_inactive", reason: "task has no active swarm" },
     }
     if cur != swarm_id {
-        return .Rejected {
-            code: "swarm_inactive",
-            reason: "panel targets a stale swarm superseded by a newer task swarm",
-        }
+        return .Rejected { code: "swarm_inactive", reason: "panel targets a stale swarm superseded by a newer task swarm" }
     }
     for i in 0..reg.swarms.len() {
         let s = reg.swarms[i]
         if s.id == swarm_id {
-            if s.retired {
-                return .Rejected { code: "swarm_inactive", reason: "swarm is retired" }
-            }
+            if s.retired { return .Rejected { code: "swarm_inactive", reason: "swarm is retired" } }
             if s.stop_epoch != expected_stop_epoch || s.next_seq != expected_next_seq {
-                return .Rejected {
-                    code: "swarm_inactive",
-                    reason: "swarm changed while stopping",
-                }
+                return .Rejected { code: "swarm_inactive", reason: "swarm changed while stopping" }
             }
             return .Allowed
         }
     }
     .Rejected { code: "swarm_inactive", reason: "swarm not found" }
-}
-
-/// Directory identity (`dev:ino`) captured at working-copy reservation time (Postmortem 132).
-@derive(Copy, std.Eq)
-pub struct SwarmDirIdentity {
-    pub dev: u64
-    pub ino: u64
-}
-
-/// Outcome of `swarm_safe_rollback_dir`.
-@derive(Copy, std.Eq)
-pub enum SwarmRollbackResult {
-    Removed
-    PreservedIdentityMismatch
-    PreservedUnverifiable
-}
-
-/// Strip trailing `/` separators and reject empty or root-only (`"/"`) paths so POSIX
-/// `readlink`/`lstat` cannot be tricked into following a trailing-slash symlink.
-priv fn swarm_normalize_dir_path(path: str) -> Option<str> {
-    let end = path.len()
-    while end > 0 && path.byte(end - 1) == 47u8 {
-        end -= 1
-    }
-    if end == 0 {
-        return .None
-    }
-    if end == path.len() {
-        return .Some(path.clone())
-    }
-    .Some(host_str_slice(path, 0u64, end))
-}
-
-/// Capture non-following directory identity (`dev`, `ino`) — rejects empty/root paths,
-/// trailing-slash symlinks, symlinks, and non-directories.
-pub fn swarm_read_dir_identity(path: str) -> Option<SwarmDirIdentity> needs { std.sys.Fs } {
-    let norm = match swarm_normalize_dir_path(path) {
-        .Some(p) => p,
-        .None => return .None,
-    }
-    // `read_link` succeeds iff `norm` is a symlink; refuse symlinks explicitly.
-    let is_link = try {
-        let _ = std.sys.Fs.read_link(norm)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if is_link {
-        return .None
-    }
-    let st = try {
-        std.sys.Fs.stat(norm)?
-    } catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    if st.kind != .Dir {
-        return .None
-    }
-    .Some(SwarmDirIdentity { dev: st.dev, ino: st.inode })
-}
-
-/// W13-06 Req 3: Verifies a swarm member's live working directory (`workdir` -> `cwd` -> `task_cwd`)
-/// before waking or continuing: rejects unset paths, missing/unreadable directories, symlink swaps,
-/// and `(dev, ino)` identity mismatches against the pinned directory identity.
-pub fn swarm_check_member_dir_health(
-    state: SwarmState,
-    member_name: str,
-) -> SwarmDirHealth needs { std.sys.Fs } {
-    let m_idx: Option<u64> = .None
-    for i in 0..state.members.len() {
-        if state.members[i].name == member_name {
-            m_idx = .Some(i)
-            break
-        }
-    }
-    let .Some(idx) = m_idx else { return .MissingPath }
-    let m = state.members[idx]
-    let eff_cwd = match m.workdir {
-        .Some(wd) if !wd.is_empty() => wd.clone(),
-        _ => if !m.cwd.is_empty() { m.cwd.clone() } else { state.task_cwd.clone() },
-    }
-    let .Some(norm) = swarm_normalize_dir_path(eff_cwd) else {
-        return .MissingPath
-    }
-    let is_link = try {
-        let _ = std.sys.Fs.read_link(norm)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if is_link {
-        return .SymlinkReplaced { path: eff_cwd }
-    }
-    let .Some(live_id) = swarm_read_dir_identity(norm) else {
-        return .MissingOrUnreadable { path: eff_cwd }
-    }
-    if m.dir_identity is .Some(expected) {
-        if live_id.dev != expected.dev || live_id.ino != expected.ino {
-            return .IdentityChanged { path: eff_cwd, expected, actual: live_id }
-        }
-    }
-    .Valid { path: eff_cwd, identity: live_id }
-}
-
-/// Formats a human-readable explanation for a failed `SwarmDirHealth` check.
-pub fn swarm_format_lost_dir_reason(health: SwarmDirHealth) -> Option<str> {
-    match health {
-        .Valid { .. } => .None,
-        .MissingPath => .Some("working directory is unset"),
-        .MissingOrUnreadable { path } => .Some("working directory '$path' is missing or unreadable"),
-        .SymlinkReplaced { path } => .Some("working directory '$path' was replaced by a symlink"),
-        .IdentityChanged { path, expected, actual } =>
-            .Some("working directory '$path' changed identity (expected ${expected.dev}:${expected.ino}, got ${actual.dev}:${actual.ino})"),
-    }
-}
-
-/// W13-06 Req 3: Stops a worker whose directory check failed and posts an explicit board
-/// failure report (`@coordinator [lost-dir] Worker @<name> stopped: <reason>.`).
-/// Idempotent: returns `.Some(post_seq)` when a new board report was posted, `.None` if already reported.
-pub fn swarm_report_lost_dir(
-    mut state: SwarmState,
-    member_name: str,
-    health: SwarmDirHealth,
-) -> Option<i64> {
-    let .Some(reason) = swarm_format_lost_dir_reason(health) else {
-        return .None
-    }
-    let m_idx: Option<u64> = .None
-    for i in 0..state.members.len() {
-        if state.members[i].name == member_name {
-            m_idx = .Some(i)
-            break
-        }
-    }
-    let .Some(idx) = m_idx else { return .None }
-    let already_same = match state.members[idx].lost_dir_reason {
-        .Some(prev) => prev == reason,
-        .None => false,
-    }
-    state.members[idx].lost_dir_reason = .Some(reason.clone())
-    state.members[idx].running = false
-    state.members[idx].has_intro = false
-    state.members[idx].intro_through = 0
-    if already_same {
-        return .None
-    }
-    let to: Vec<str> = []
-    for i in 0..state.members.len() {
-        if state.members[i].role is .Coordinator && !state.members[i].killed && state.members[i].name != member_name {
-            to.push(state.members[i].name.clone())
-            break
-        }
-    }
-    let prefix = if to.is_empty() { "" } else { "@${to[0]} " }
-    let text = "${prefix}[lost-dir] Worker @$member_name stopped: $reason."
-    let seq = swarm_append_post(mut state, "monitor", text, to, "system")
-    .Some(seq)
-}
-
-/// Postmortem 132: Roll back a failed working-copy directory ONLY when its live `(dev, ino)`
-/// still matches the exact directory we reserved; preserve any replacement directory or user draft.
-pub fn swarm_safe_rollback_dir(
-    path: str,
-    expected: SwarmDirIdentity,
-) -> SwarmRollbackResult needs { std.sys.Fs } fails { ServerError } {
-    let norm = match swarm_normalize_dir_path(path) {
-        .Some(p) => p,
-        .None => return .PreservedUnverifiable,
-    }
-    let live = match swarm_read_dir_identity(norm) {
-        .Some(id) => id,
-        .None => return .PreservedUnverifiable,
-    }
-    if live.dev != expected.dev || live.ino != expected.ino {
-        return .PreservedIdentityMismatch
-    }
-    try {
-        std.sys.Fs.remove_tree(norm)?
-    } catch {
-        err => fail io_err("swarm.rollback_remove_tree", err),
-    }
-    .Removed
 }

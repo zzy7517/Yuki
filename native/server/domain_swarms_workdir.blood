@@ -1,0 +1,1497 @@
+namespace yuki_server
+
+// ============================================================================
+// D21 Swarms — Working Copies (`share`/`branch`), Contained CWD, LayerFS
+// Task-Dir Resolution & Legacy `<dataDir>/swarms/` Upgrade Migration
+// (`native/server/domain_swarms_workdir.blood` · Layer L5)
+//
+// Reference: `apps/host/src/swarms/{working-copy,store,task-policy,adapter}.ts`
+// ============================================================================
+
+pub const SWARM_GIT_PROBE_TIMEOUT_MS: u64 = 15_000
+pub const SWARM_GIT_CREATE_TIMEOUT_MS: u64 = 120_000
+
+@derive(Copy, Eq)
+pub enum SwarmWorkspaceStrategy {
+    Inherit
+    Share
+    Branch
+}
+
+pub fn swarm_parse_workspace_strategy(raw: str) -> Result<SwarmWorkspaceStrategy, (str, str)> {
+    let t = swarm_trim_js(raw)
+    if t.is_empty() || t == "inherit" { return .Ok(.Inherit) }
+    if t == "share" { return .Ok(.Share) }
+    if t == "branch" { return .Ok(.Branch) }
+    .Err(("bad_workspace", "workspace must be \"inherit\", \"share\", or \"branch\""))
+}
+
+pub fn SwarmWorkspaceStrategy.as_str(ws: SwarmWorkspaceStrategy) -> str {
+    match ws { .Inherit => "inherit", .Share => "share", .Branch => "branch" }
+}
+
+pub struct SwarmWorkingCopyReq {
+    pub swarm_id: str
+    pub member_name: str
+    pub machine_id: str
+    pub base_cwd: str
+    pub workspace: SwarmWorkspaceStrategy
+    pub data_dir: str
+    pub branch_prefix: Option<str> = .None
+}
+
+pub struct SwarmWorkingCopyRes {
+    pub cwd: str
+    pub workdir: Option<str> = .None
+    pub branch: Option<str> = .None
+    pub prompt_branch: Option<str> = .None
+    pub repo_root: str = ""
+    pub worktree_root: str = ""
+    pub created: bool = false
+    pub dir_identity: Option<SwarmDirIdentity> = .None
+}
+
+/// Computes `(short, generated)` branch names: `swarm/<member>` and `swarm/<member>-<id[3..9]>`.
+pub fn swarm_branch_names(swarm_id: str, member_name: str) -> (str, str) {
+    let short = "swarm/$member_name"
+    let end = if swarm_id.len() < 9u64 { swarm_id.len() } else { 9u64 }
+    let suffix = if swarm_id.len() > 3u64 { host_str_slice(swarm_id, 3u64, end) } else { swarm_id.clone() }
+    (short.clone(), "$short-$suffix")
+}
+
+/// Branch name shown in a worker's prompt (`short` for default generated, verbatim otherwise).
+pub fn swarm_prompt_branch(actual: str, swarm_id: str, member_name: str) -> str {
+    let (short, generated) = swarm_branch_names(swarm_id, member_name)
+    if actual.is_empty() || actual == generated { short } else { actual.clone() }
+}
+
+/// Validates `"sw_" + 10 lowercase hex chars`.
+pub fn swarm_is_valid_id(id: str) -> bool {
+    if id.len() != 13u64 { return false }
+    if id.byte(0) != 's' || id.byte(1) != 'w' || id.byte(2) != '_' { return false }
+    for i in 3u64..13u64 {
+        let b = id.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn dsw_is_safe_segment(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '\\' || b == 0u8 { return false }
+    }
+    true
+}
+
+priv fn dsw_strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == '/' { end -= 1u64 }
+    if end == s.len() { s.clone() } else { host_str_slice(s, 0u64, end) }
+}
+
+priv fn dsw_normalize_posix(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    let is_abs = t.byte(0) == '/'
+    let parts: Vec<str> = []
+    let i: u64 = 0u64
+    let n = t.len()
+    while i < n {
+        while i < n && t.byte(i) == '/' { i += 1u64 }
+        let start = i
+        while i < n && t.byte(i) != '/' { i += 1u64 }
+        if i == start { break }
+        let seg = host_str_slice(t, start, i)
+        if seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                let _ = parts.pop() ?? ""
+            } else if !is_abs {
+                parts.push("..")
+            }
+        } else {
+            parts.push(seg)
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(t.len() + 2)
+    if is_abs { b.push_byte('/') }
+    for pi in 0..parts.len() {
+        if pi > 0 { b.push_byte('/') }
+        b.push_str(parts[pi])
+    }
+    let out = b.into_str_lossy()
+    if out.is_empty() { if is_abs { "/" } else { "." } } else { out }
+}
+
+priv fn dsw_resolve_against(anchor: str, rel: str) -> str {
+    if !rel.is_empty() && rel.byte(0) == '/' { return dsw_normalize_posix(rel) }
+    dsw_normalize_posix("${dsw_strip_trailing_slashes(anchor)}/$rel")
+}
+
+/// True when `candidate` equals `root` or lies strictly inside `root`'s directory subtree.
+pub fn domain_swarms_is_path_within(candidate: str, root: str) -> bool {
+    let c = dsw_strip_trailing_slashes(dsw_normalize_posix(candidate))
+    let r = dsw_strip_trailing_slashes(dsw_normalize_posix(root))
+    if c.is_empty() || r.is_empty() { return false }
+    if c == r { return true }
+    if r == "/" { return !c.is_empty() && c.byte(0) == '/' }
+    c.len() > r.len() && host_starts_with(c, r) && c.byte(r.len()) == '/'
+}
+
+// ============================================================================
+// LayerFS Task Directory & Execution CWD Resolution (`task-policy.ts`)
+// ============================================================================
+
+/// Returns `<dataDir>/layerfs-tasks/<taskId>` (matching `layerTaskDirectory`).
+pub fn domain_swarms_layer_task_dir(data_dir: str, task_id: str) -> str {
+    std.path.join(std.path.join(data_dir, "layerfs-tasks"), task_id)
+}
+
+/// Resolves a task's allocated execution directory:
+/// 1. If `task.layerfs_machine_id == primary_machine_id`, returns `<dataDir>/layerfs-tasks/<taskId>`.
+/// 2. Else returns first non-empty `task_workspace.path` (worktree mode) or `directory.path`.
+/// 3. Falls back to project primary directory or `project_repo_checkout` directory.
+pub fn domain_swarms_resolve_task_execution_cwd(
+    db: SqliteDb,
+    task_id: str,
+    data_dir: str,
+) -> Option<str> needs { SqliteFfi } {
+    if task_id.is_empty() || !host_sql_has_table(db, "task") { return .None }
+    let primary_mid = match try host_sql_primary_machine_id(db) { .Ok(m) => m, .Err(_) => "primary" }
+    let has_layer_col = match try db.prepare("SELECT layerfs_machine_id FROM task LIMIT 0;") {
+        .Ok(s) => { s.finalize_quiet(); true },
+        .Err(_) => false,
+    }
+    if has_layer_col {
+        if (try host_sql_query_opt_text_1(db, "SELECT layerfs_machine_id FROM task WHERE id = ?1 LIMIT 1;", task_id)) is .Ok(.Some(lmid)) {
+            let trimmed_lm = lmid.trim()
+            if !trimmed_lm.is_empty() && (trimmed_lm == primary_mid || trimmed_lm == "primary") {
+                return .Some(domain_swarms_layer_task_dir(data_dir, task_id))
+            }
+        }
+    }
+    // Check task_workspace paths (worktree path first, then directory path).
+    let q = match try db.prepare(
+        "SELECT CASE WHEN t.workspace_mode = 'worktree' AND COALESCE(w.path, '') <> '' THEN w.path
+                     WHEN COALESCE(w.path, '') <> '' THEN w.path
+                     ELSE COALESCE(d.path, '') END
+         FROM task t
+         LEFT JOIN task_workspace w ON w.task_id = t.id AND w.position = 0
+         LEFT JOIN directory d ON d.id = COALESCE(w.directory_id,
+           (SELECT directory_id FROM project_directory WHERE project_id = t.project_id ORDER BY position LIMIT 1))
+         WHERE t.id = ?1 LIMIT 1;",
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    defer q.finalize_quiet()
+    if (try q.bind_text(1, task_id)) is .Err(_) { return .None }
+    if (try q.step()) is .Ok(.Row) {
+        let p = match try q.column_text(0) { .Ok(v) => v.trim(), .Err(_) => "" }
+        if !p.is_empty() { return .Some(p) }
+    }
+    // Fallback for git-mode project_repo_checkout
+    if host_sql_has_table(db, "project_repo_checkout") {
+        if (try host_sql_query_opt_text_1(
+            db,
+            "SELECT d.path FROM task t
+             JOIN project_repo_checkout c ON c.project_id = t.project_id
+             JOIN directory d ON d.id = c.directory_id
+             WHERE t.id = ?1 ORDER BY c.rowid ASC LIMIT 1;",
+            task_id,
+        )) is .Ok(.Some(p)) {
+            if !p.trim().is_empty() { return .Some(p.trim()) }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Contained CWD Validation (`store.ts` & `adapter.ts`)
+// ============================================================================
+
+priv fn dsw_resolve_local_real_dir(target: str) -> Option<str> needs { std.sys.Fs } {
+    if host_str_has_nul(target) { return .None }
+    let t = target.trim()
+    if t.is_empty() { return .None }
+    let real = std.sys.Fs.resolve(t) ?? ""
+    if real.is_empty() || host_str_has_nul(real) { return .None }
+    let st = try { std.sys.Fs.stat(real)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .Dir { return .None }
+    .Some(real)
+}
+
+/// Validates a physically resolved candidate directory against `data_dir` exclusion,
+/// `trusted_roots` (task worktree / LayerFS dirs), and `allowed_roots` (project dirs).
+pub fn domain_swarms_validate_contained_cwd(
+    real_candidate: str,
+    data_dir: str,
+    real_data_dir: Option<str>,
+    real_allowed_roots: Vec<str>,
+    real_trusted_roots: Vec<str>,
+) -> Result<str, (str, str)> {
+    if real_candidate.is_empty() || host_str_has_nul(real_candidate) {
+        return .Err(("bad_cwd", "working directory must be an existing directory"))
+    }
+    let in_trusted = for i in 0..real_trusted_roots.len() {
+        if domain_swarms_is_path_within(real_candidate, real_trusted_roots[i]) { break true }
+    } else { false }
+    let clean_data = data_dir.trim()
+    let eff_data = real_data_dir ?? clean_data
+    if !in_trusted {
+        if (!eff_data.is_empty() && domain_swarms_is_path_within(real_candidate, eff_data))
+            || (!clean_data.is_empty() && domain_swarms_is_path_within(real_candidate, clean_data))
+        {
+            return .Err(("bad_cwd", "working directory cannot be inside the host data directory"))
+        }
+        let in_allowed = for i in 0..real_allowed_roots.len() {
+            if domain_swarms_is_path_within(real_candidate, real_allowed_roots[i]) { break true }
+        } else { false }
+        if !in_allowed {
+            return .Err(("bad_cwd", "working directory must stay inside the swarm's allowed project directories"))
+        }
+    }
+    .Ok(real_candidate.clone())
+}
+
+/// Validates and canonicalizes an explicit `cwd` on the local (primary) machine.
+pub fn domain_swarms_validate_local_cwd(
+    raw_cwd: str,
+    data_dir: str,
+    allowed_roots: Vec<str>,
+    trusted_roots: Vec<str>,
+    anchor_cwd: Option<str>,
+) -> Result<str, (str, str)> needs { std.sys.Env, std.sys.Fs } {
+    if host_str_has_nul(raw_cwd) {
+        return .Err(("bad_cwd", "working directory contains invalid characters"))
+    }
+    let trimmed = raw_cwd.trim()
+    if trimmed.is_empty() {
+        return .Err(("bad_cwd", "working directory cannot be empty"))
+    }
+    let expanded = if trimmed == "~" || host_starts_with(trimmed, "~/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { trimmed }
+        else if trimmed.len() == 1u64 { home }
+        else { "${dsw_strip_trailing_slashes(home)}${host_str_slice(trimmed, 1u64, trimmed.len())}" }
+    } else {
+        trimmed
+    }
+    let resolved = if !expanded.is_empty() && expanded.byte(0) == '/' {
+        dsw_normalize_posix(expanded)
+    } else if anchor_cwd is .Some(anc) && !anc.is_empty() && anc.byte(0) == '/' {
+        dsw_resolve_against(anc, expanded)
+    } else {
+        return .Err(("bad_cwd", "working directory must be an absolute path"))
+    }
+    let .Some(real_cand) = dsw_resolve_local_real_dir(resolved) else {
+        return .Err(("bad_cwd", "working directory must be an existing directory"))
+    }
+    let real_data = dsw_resolve_local_real_dir(data_dir)
+    let real_trusted: Vec<str> = []
+    for i in 0..trusted_roots.len() {
+        if dsw_resolve_local_real_dir(trusted_roots[i]) is .Some(r) { real_trusted.push(r) }
+    }
+    let real_allowed: Vec<str> = []
+    for i in 0..allowed_roots.len() {
+        if dsw_resolve_local_real_dir(allowed_roots[i]) is .Some(r) { real_allowed.push(r) }
+    }
+    domain_swarms_validate_contained_cwd(real_cand, data_dir, real_data, real_allowed, real_trusted)
+}
+
+/// Input for `domain_swarms_resolve_allowed_cwd`.
+pub struct SwarmResolveCwdReq {
+    pub raw_cwd: str
+    pub machine_id: str
+    pub task_id: str
+    pub project_id: str
+    pub swarm_cwd: str
+    pub anchor_cwd: Option<str> = .None
+}
+
+/// Validates and canonicalizes an explicit `cwd` on either primary or remote SSH machine.
+pub fn domain_swarms_resolve_allowed_cwd(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    req: SwarmResolveCwdReq,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw_cwd = req.raw_cwd
+    let machine_id = req.machine_id
+    let task_id = req.task_id
+    let project_id = req.project_id
+    let swarm_cwd = req.swarm_cwd
+    let anchor_cwd = req.anchor_cwd
+    if host_str_has_nul(raw_cwd) {
+        return .Err(("bad_cwd", "working directory contains invalid characters"))
+    }
+    let allowed: Vec<str> = []
+    let trusted: Vec<str> = []
+    if !swarm_cwd.trim().is_empty() { allowed.push(swarm_cwd.trim()) }
+    if !task_id.is_empty() {
+        if domain_swarms_resolve_task_execution_cwd(db, task_id, rt.subs.data_dir) is .Some(tcwd) {
+            if !host_vec_contains_str(trusted, tcwd) { trusted.push(tcwd.clone()) }
+            if !host_vec_contains_str(allowed, tcwd) { allowed.push(tcwd) }
+        }
+        if host_sql_has_table(db, "task_workspace") {
+            if (try db.prepare("SELECT COALESCE(path, '') FROM task_workspace WHERE task_id = ?1;")) is .Ok(ws) {
+                defer ws.finalize_quiet()
+                if (try ws.bind_text(1, task_id)) is .Ok(_) {
+                    while (try ws.step()) is .Ok(.Row) {
+                        if (try ws.column_text(0)) is .Ok(p) && !p.trim().is_empty() {
+                            if !host_vec_contains_str(trusted, p.trim()) { trusted.push(p.trim()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !project_id.is_empty() && host_sql_has_table(db, "project_directory") {
+        if (try db.prepare(
+            "SELECT d.path FROM project_directory pd JOIN directory d ON d.id = pd.directory_id
+             WHERE pd.project_id = ?1;",
+        )) is .Ok(ps) {
+            defer ps.finalize_quiet()
+            if (try ps.bind_text(1, project_id)) is .Ok(_) {
+                while (try ps.step()) is .Ok(.Row) {
+                    if (try ps.column_text(0)) is .Ok(p) && !p.trim().is_empty() {
+                        if !host_vec_contains_str(allowed, p.trim()) { allowed.push(p.trim()) }
+                    }
+                }
+            }
+        }
+    }
+    let is_primary = machine_id.is_empty() || match try host_sql_is_primary_machine(db, machine_id) {
+        .Ok(v) => v,
+        .Err(_) => machine_id == "primary",
+    }
+    if is_primary {
+        return domain_swarms_validate_local_cwd(raw_cwd, rt.subs.data_dir, allowed, trusted, anchor_cwd)
+    }
+    // Remote SSH machine containment via `places.serve` resolve RPC
+    let trimmed = raw_cwd.trim()
+    if trimmed.is_empty() { return .Err(("bad_cwd", "working directory cannot be empty")) }
+    let cand_path = if trimmed.byte(0) == '/' {
+        dsw_normalize_posix(trimmed)
+    } else if anchor_cwd is .Some(anc) && !anc.is_empty() && anc.byte(0) == '/' {
+        dsw_resolve_against(anc, trimmed)
+    } else {
+        return .Err(("bad_cwd", "working directory must be an absolute path"))
+    }
+    let params_w = std.json.Writer.with_capacity(cand_path.len() + 64)
+    params_w.begin_object()
+    params_w.field_str("op", "resolve")
+    params_w.field_str("path", cand_path)
+    params_w.end_object()
+    let real_cand = match ssh_remote_machine_rpc(db, rt, machine_id, "places.serve", params_w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS, .None) {
+        .Ok((raw_res, _)) => {
+            match host_json_with_object(raw_res, { doc =>
+                acp_json_opt_str(doc, "realPath") ?? acp_json_opt_str(doc, "path") ?? ""
+            }) {
+                .Ok(v) => v,
+                .Err(_) => "",
+            }
+        },
+        .Err((c, m)) => return .Err((c, m)),
+    }
+    if real_cand.is_empty() {
+        return .Err(("bad_cwd", "working directory must be an existing directory"))
+    }
+    let remote_data_dir = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok((client, spec)) => {
+            let home = if !client.hello.home.is_empty() { client.hello.home.clone() } else { spec.remote_home ?? "" }
+            client.close()
+            if home.is_empty() { "" } else { "${dsw_strip_trailing_slashes(home)}/.yuki-remote" }
+        },
+        .Err(_) => "",
+    }
+    domain_swarms_validate_contained_cwd(real_cand, remote_data_dir, .Some(remote_data_dir.clone()), allowed, trusted)
+}
+
+// ============================================================================
+// Git Execution (Local + Remote SSH) & Working Copy Preparation (`working-copy.ts`)
+// ============================================================================
+
+priv struct DswGitOut {
+    ok: bool
+    refused: bool
+    stdout: str
+    stderr: str
+}
+
+priv fn dsw_run_git_local(args: Vec<str>, cwd: str, timeout_ms: u64) -> DswGitOut needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(err) => return DswGitOut { ok: false, refused: false, stdout: "", stderr: err.kind.message() },
+    }
+    if out.timed_out {
+        return DswGitOut { ok: false, refused: false, stdout: "", stderr: "git timed out" }
+    }
+    match out.status {
+        .Code { code: 0u8 } => DswGitOut { ok: true, refused: false, stdout: out.stdout, stderr: out.stderr.trim() },
+        .Code { code } => DswGitOut { ok: false, refused: code == 128u8, stdout: out.stdout, stderr: out.stderr.trim() },
+        _ => DswGitOut { ok: false, refused: false, stdout: out.stdout, stderr: out.stderr.trim() },
+    }
+}
+
+priv fn dsw_run_git_remote(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    args: Vec<str>,
+    cwd: str,
+    timeout_ms: u64,
+) -> DswGitOut needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    host_json_write_str_array(mut w, "args", args)
+    w.field_str("cwd", cwd)
+    w.field_u64("timeoutMs", timeout_ms)
+    w.end_object()
+    match ssh_remote_machine_rpc(db, rt, machine_id, "git.run", w.finish(), timeout_ms, .None) {
+        .Ok((raw, _)) => {
+            match host_json_with_object(raw, { doc =>
+                let ok = acp_json_bool_or(doc, "ok", false)
+                let why = acp_json_opt_str(doc, "why") ?? ""
+                let stdout = acp_json_opt_str(doc, "stdout") ?? ""
+                let said = acp_json_opt_str(doc, "said") ?? acp_json_opt_str(doc, "stderr") ?? ""
+                DswGitOut { ok, refused: why == "refused", stdout, stderr: said }
+            }) {
+                .Ok(res) => res,
+                .Err(_) => DswGitOut { ok: false, refused: false, stdout: "", stderr: "malformed remote git response" },
+            }
+        },
+        .Err((_, msg)) => DswGitOut { ok: false, refused: false, stdout: "", stderr: msg },
+    }
+}
+
+priv fn dsw_run_git(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    is_primary: bool,
+    machine_id: str,
+    args: Vec<str>,
+    cwd: str,
+    timeout_ms: u64,
+) -> DswGitOut needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if is_primary { dsw_run_git_local(args, cwd, timeout_ms) }
+    else { dsw_run_git_remote(db, rt, machine_id, args, cwd, timeout_ms) }
+}
+
+priv fn dsw_parse_repo_prefix(raw: str) -> Vec<str> {
+    let t = raw.trim()
+    let end = t.len()
+    while end > 0u64 && t.byte(end - 1u64) == '/' { end -= 1u64 }
+    let s = host_str_slice(t, 0u64, end)
+    if s.is_empty() || s == "." { return [] }
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && s.byte(i) == '/' { i += 1u64 }
+        let start = i
+        while i < n && s.byte(i) != '/' { i += 1u64 }
+        if i > start {
+            let seg = host_str_slice(s, start, i)
+            if seg != "." && !seg.is_empty() { out.push(seg) }
+        }
+    }
+    out
+}
+
+priv fn dsw_canonical_compare(raw: str, is_primary: bool) -> str needs { std.sys.Fs } {
+    let t = raw.trim()
+    if !is_primary { return dsw_strip_trailing_slashes(dsw_normalize_posix(t)) }
+    let resolved = std.sys.Fs.resolve(t) ?? dsw_normalize_posix(t)
+    dsw_strip_trailing_slashes(resolved)
+}
+
+priv fn dsw_remote_mkdir_segments(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    base_dir: str,
+    segments: Vec<str>,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cur = dsw_strip_trailing_slashes(dsw_normalize_posix(base_dir))
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        let w = std.json.Writer.with_capacity(cur.len() + seg.len() + 64)
+        w.begin_object()
+        w.field_str("op", "mkdir")
+        w.field_str("parent", cur)
+        w.field_str("name", seg)
+        w.end_object()
+        let _ = ssh_remote_machine_rpc(db, rt, machine_id, "places.serve", w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS, .None)
+        cur = "$cur/$seg"
+    }
+    .Ok(cur)
+}
+
+priv fn dsw_rollback_reserved_dir(dest: str, rid: SwarmDirIdentity) -> bool needs { std.sys.Fs } {
+    match try swarm_safe_rollback_dir(dest, rid) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Prepares a swarm worker's working copy (`inherit` / `share` worktree / `branch` local clone)
+/// on either the primary machine or a connected remote SSH machine, preserving repository subdir
+/// prefixes and reserving the destination directory with `(dev, ino)` verification for safe rollback.
+pub fn domain_swarms_prepare_working_copy(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    req: SwarmWorkingCopyReq,
+) -> Result<SwarmWorkingCopyRes, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if req.workspace == .Inherit {
+        let id = swarm_read_dir_identity(req.base_cwd)
+        return .Ok(SwarmWorkingCopyRes { cwd: req.base_cwd.clone(), dir_identity: id })
+    }
+    let base_cwd = req.base_cwd.trim()
+    if base_cwd.is_empty() {
+        return .Err(("no_cwd", "a separate working copy needs a folder; the coordinator has none"))
+    }
+    if !dsw_is_safe_segment(req.swarm_id) || !dsw_is_safe_segment(req.member_name) {
+        return .Err(("git_failed", "swarmId and memberName must be valid single directory names"))
+    }
+    let is_primary = req.machine_id.is_empty() || match try host_sql_is_primary_machine(db, req.machine_id) {
+        .Ok(v) => v,
+        .Err(_) => req.machine_id == "primary",
+    }
+
+    let top_reply = dsw_run_git(db, rt, is_primary, req.machine_id, ["rev-parse", "--show-toplevel"], base_cwd, SWARM_GIT_PROBE_TIMEOUT_MS)
+    if !top_reply.ok {
+        if top_reply.refused {
+            return .Err(("not_a_repo", "$base_cwd is not in a git repository, so it has no working copy to share; leave --workspace off"))
+        }
+        return .Err(("git_failed", if !top_reply.stderr.is_empty() { top_reply.stderr } else { "failed to inspect git repository root" }))
+    }
+    let repo_root = top_reply.stdout.trim()
+    if repo_root.is_empty() {
+        return .Err(("not_a_repo", "$base_cwd is not in a git repository, so it has no working copy to share; leave --workspace off"))
+    }
+
+    let prefix_reply = dsw_run_git(db, rt, is_primary, req.machine_id, ["rev-parse", "--show-prefix"], base_cwd, SWARM_GIT_PROBE_TIMEOUT_MS)
+    if !prefix_reply.ok {
+        if prefix_reply.refused {
+            return .Err(("not_a_repo", "$base_cwd is not in a git repository"))
+        }
+        return .Err(("git_failed", if !prefix_reply.stderr.is_empty() { prefix_reply.stderr } else { "failed to inspect repository subdirectory" }))
+    }
+    let rel_segments = dsw_parse_repo_prefix(prefix_reply.stdout)
+
+    let work_parent = ""
+    let dest = ""
+    let remote_home = ""
+    if is_primary {
+        let base_data = if !req.data_dir.is_empty() { req.data_dir.clone() } else { rt.subs.data_dir.clone() }
+        work_parent = std.path.join(std.path.join(std.path.join(base_data, "swarms"), req.swarm_id), "work")
+        dest = std.path.join(work_parent, req.member_name)
+    } else {
+        match ssh_remote_open_for_machine(db, rt, req.machine_id, false) {
+            .Ok((client, spec)) => {
+                remote_home = if !client.hello.home.is_empty() { client.hello.home.clone() } else { spec.remote_home ?? "" }
+                client.close()
+            },
+            .Err(e) => return .Err(e),
+        }
+        if remote_home.trim().is_empty() {
+            return .Err(("git_failed", "remote machine home directory is unavailable"))
+        }
+        work_parent = "${dsw_strip_trailing_slashes(dsw_normalize_posix(remote_home))}/.yuki-remote/swarms/${req.swarm_id}/work"
+        dest = "$work_parent/${req.member_name}"
+    }
+
+    let effective_cwd = dest.clone()
+    for si in 0..rel_segments.len() {
+        effective_cwd = "$effective_cwd/${rel_segments[si]}"
+    }
+
+    // Reuse an existing checkout directory ONLY when it is itself a git work tree root with a valid HEAD.
+    let existing_top = dsw_run_git(db, rt, is_primary, req.machine_id, ["rev-parse", "--show-toplevel"], dest, SWARM_GIT_PROBE_TIMEOUT_MS)
+    if existing_top.ok && !existing_top.stdout.trim().is_empty() {
+        if dsw_canonical_compare(existing_top.stdout, is_primary) == dsw_canonical_compare(dest, is_primary) {
+            let ex_head = dsw_run_git(db, rt, is_primary, req.machine_id, ["rev-parse", "--verify", "HEAD"], dest, SWARM_GIT_PROBE_TIMEOUT_MS)
+            if ex_head.ok {
+                let ex_br = dsw_run_git(db, rt, is_primary, req.machine_id, ["symbolic-ref", "--short", "HEAD"], dest, SWARM_GIT_PROBE_TIMEOUT_MS)
+                let actual_branch = if ex_br.ok { ex_br.stdout.trim() } else { "" }
+                let pb = swarm_prompt_branch(actual_branch, req.swarm_id, req.member_name)
+                let dir_id: Option<SwarmDirIdentity> = if is_primary { swarm_read_dir_identity(effective_cwd) } else { .None }
+                return .Ok(SwarmWorkingCopyRes {
+                    cwd: effective_cwd.clone(),
+                    workdir: .Some(effective_cwd),
+                    branch: if actual_branch.is_empty() { .None } else { .Some(actual_branch) },
+                    prompt_branch: .Some(pb),
+                    repo_root,
+                    worktree_root: dest,
+                    created: false,
+                    dir_identity: dir_id,
+                })
+            }
+        }
+    }
+
+    let (_, generated) = swarm_branch_names(req.swarm_id, req.member_name)
+    let branch = match req.branch_prefix {
+        .Some(pref) if !pref.trim().is_empty() => "${pref.trim()}$generated",
+        _ => generated,
+    }
+    if host_starts_with(branch, "-") || host_str_has_nul(branch) || host_str_contains_byte(branch, ' ') {
+        return .Err(("git_failed", "invalid swarm branch name: $branch"))
+    }
+    let prompt_branch = swarm_prompt_branch(branch, req.swarm_id, req.member_name)
+
+    // Create parent directory and reserve `dest` with `(dev, ino)` identity before git runs!
+    let reserved_id: Option<SwarmDirIdentity> = .None
+    if is_primary {
+        if (try std.sys.Fs.make_dir_all(work_parent)) is .Err(err) {
+            return .Err(("git_failed", "failed to create working copy parent $work_parent: ${err.kind.message()}"))
+        }
+        // Fail if `dest` already exists so an unrelated directory never becomes ours.
+        if (try std.sys.Fs.create_dir(dest)) is .Err(err) {
+            return .Err(("git_failed", "failed to reserve working copy directory $dest: ${err.kind.message()}"))
+        }
+        let .Some(rid) = swarm_read_dir_identity(dest) else {
+            return .Err(("git_failed", "Cannot verify working copy directory"))
+        }
+        reserved_id = .Some(rid)
+    } else {
+        if dsw_remote_mkdir_segments(db, rt, req.machine_id, remote_home, [".yuki-remote", "swarms", req.swarm_id.clone(), "work", req.member_name.clone()]) is .Err(e) {
+            return .Err(e)
+        }
+    }
+
+    if req.workspace == .Share {
+        let add_reply = dsw_run_git(db, rt, is_primary, req.machine_id, ["worktree", "add", "-b", branch.clone(), "--", dest.clone(), "HEAD"], repo_root, SWARM_GIT_CREATE_TIMEOUT_MS)
+        if !add_reply.ok {
+            if is_primary {
+                if reserved_id is .Some(rid) { let _ = dsw_rollback_reserved_dir(dest, rid) }
+            }
+            return .Err(("git_failed", if !add_reply.stderr.is_empty() { add_reply.stderr } else { "failed to create git worktree" }))
+        }
+        let eff_id: Option<SwarmDirIdentity> = if is_primary { swarm_read_dir_identity(effective_cwd) } else { .None }
+        return .Ok(SwarmWorkingCopyRes {
+            cwd: effective_cwd.clone(),
+            workdir: .Some(effective_cwd),
+            branch: .Some(branch),
+            prompt_branch: .Some(prompt_branch),
+            repo_root,
+            worktree_root: dest,
+            created: true,
+            dir_identity: eff_id,
+        })
+    }
+
+    // `workspace == .Branch`: independent local clone (`--no-hardlinks`) + branch pinned to exact HEAD sha.
+    let head_reply = dsw_run_git(db, rt, is_primary, req.machine_id, ["rev-parse", "--verify", "HEAD"], repo_root, SWARM_GIT_PROBE_TIMEOUT_MS)
+    if !head_reply.ok || head_reply.stdout.trim().is_empty() {
+        if is_primary {
+            if reserved_id is .Some(rid) { let _ = dsw_rollback_reserved_dir(dest, rid) }
+        }
+        return .Err(("git_failed", if !head_reply.stderr.is_empty() { head_reply.stderr } else { "failed to resolve HEAD commit for working copy" }))
+    }
+    let head_sha = head_reply.stdout.trim()
+
+    let clone_reply = dsw_run_git(db, rt, is_primary, req.machine_id, ["clone", "--local", "--no-hardlinks", "--", repo_root.clone(), dest.clone()], work_parent, SWARM_GIT_CREATE_TIMEOUT_MS)
+    if !clone_reply.ok {
+        if is_primary {
+            if reserved_id is .Some(rid) { let _ = dsw_rollback_reserved_dir(dest, rid) }
+        }
+        return .Err(("git_failed", if !clone_reply.stderr.is_empty() { clone_reply.stderr } else { "failed to clone repository" }))
+    }
+
+    let co_reply = dsw_run_git(db, rt, is_primary, req.machine_id, ["checkout", "-b", branch.clone(), head_sha], dest, SWARM_GIT_CREATE_TIMEOUT_MS)
+    if !co_reply.ok {
+        if is_primary {
+            if reserved_id is .Some(rid) { let _ = dsw_rollback_reserved_dir(dest, rid) }
+        }
+        return .Err(("git_failed", if !co_reply.stderr.is_empty() { co_reply.stderr } else { "failed to create branch \"$branch\"" }))
+    }
+
+    let eff_id: Option<SwarmDirIdentity> = if is_primary { swarm_read_dir_identity(effective_cwd) } else { .None }
+    .Ok(SwarmWorkingCopyRes {
+        cwd: effective_cwd.clone(),
+        workdir: .Some(effective_cwd),
+        branch: .Some(branch),
+        prompt_branch: .Some(prompt_branch),
+        repo_root,
+        worktree_root: dest,
+        created: true,
+        dir_identity: eff_id,
+    })
+}
+
+/// Cleans up a swarm worker's `share` git worktree or `branch` clone when killed or rolled back.
+/// Verifies `(dev, ino)` identity before removing local directories so unrelated files are never deleted.
+pub fn domain_swarms_cleanup_working_copy(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    repo_root: str,
+    workdir: str,
+    branch_opt: Option<str>,
+    expected_id_opt: Option<SwarmDirIdentity>,
+) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let wd = workdir.trim()
+    if wd.is_empty() { return false }
+    let is_primary = machine_id.is_empty() || match try host_sql_is_primary_machine(db, machine_id) {
+        .Ok(v) => v,
+        .Err(_) => machine_id == "primary",
+    }
+    if is_primary {
+        // Resolve the worktree/clone root (`rev-parse --show-toplevel`) in case `workdir` is a subdir.
+        if expected_id_opt is .Some(exp) {
+            match swarm_read_dir_identity(wd) {
+                .Some(live) if live.dev == exp.dev && live.ino == exp.ino => (),
+                _ => return false,
+            }
+        }
+        let top_out = dsw_run_git_local(["rev-parse", "--show-toplevel"], wd, SWARM_GIT_PROBE_TIMEOUT_MS)
+        let target_root = if top_out.ok && !top_out.stdout.trim().is_empty() { top_out.stdout.trim() } else { wd }
+        // Only clean up directories strictly inside `<dataDir>/swarms/`!
+        let swarms_base = std.path.join(rt.subs.data_dir, "swarms")
+        let real_base = std.sys.Fs.resolve(swarms_base) ?? swarms_base
+        let real_target = std.sys.Fs.resolve(target_root) ?? target_root
+        if !domain_swarms_is_path_within(real_target, real_base) {
+            return false
+        }
+        // Try `git worktree remove --force` first (for `share` worktrees); fallback to `remove_tree` (for `branch` clones).
+        let eff_repo = if !repo_root.is_empty() { repo_root.clone() } else { target_root.clone() }
+        let rm_wt = dsw_run_git_local(["worktree", "remove", "--force", "--", target_root.clone()], eff_repo, SWARM_GIT_CREATE_TIMEOUT_MS)
+        if rm_wt.ok {
+            if branch_opt is .Some(br) && !br.is_empty() {
+                let _ = dsw_run_git_local(["branch", "-D", "--", br.clone()], eff_repo, SWARM_GIT_PROBE_TIMEOUT_MS)
+            }
+            return true
+        }
+        let .Some(live_id) = swarm_read_dir_identity(target_root) else { return false }
+        match try swarm_safe_rollback_dir(target_root, live_id) {
+            .Ok(.Removed) => true,
+            _ => false,
+        }
+    } else {
+        if !repo_root.is_empty() {
+            let rm_wt = dsw_run_git_remote(db, rt, machine_id, ["worktree", "remove", "--force", "--", wd], repo_root, SWARM_GIT_CREATE_TIMEOUT_MS)
+            if rm_wt.ok {
+                if branch_opt is .Some(br) && !br.is_empty() {
+                    let _ = dsw_run_git_remote(db, rt, machine_id, ["branch", "-D", "--", br.clone()], repo_root, SWARM_GIT_CREATE_TIMEOUT_MS)
+                }
+                return true
+            }
+        }
+        false
+    }
+}
+
+// ============================================================================
+// ISO-8601 UTC Parser & Legacy `<dataDir>/swarms/sw_*` Upgrade Migration (`M-080`)
+// ============================================================================
+
+priv fn dsw_parse_digits(s: str, pos: u64, count: u64) -> Option<i64> {
+    if pos + count > s.len() { return .None }
+    let val: i64 = 0
+    for i in pos..(pos + count) {
+        let b = s.byte(i)
+        if !host_is_ascii_digit(b) { return .None }
+        val = val * 10i64 + (b - '0').to_i64()
+    }
+    .Some(val)
+}
+
+/// Converts civil date `(y, m, d)` to days since Unix epoch 1970-01-01 (Howard Hinnant algorithm).
+priv fn dsw_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = month + (if month > 2 { -3 } else { 9 })
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Parses an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS(.sss)?(Z|+HH:MM|-HH:MM)`) to UTC epoch ms.
+/// Returns `0` when unparseable (matching `parseIsoMs` in `apps/host/src/swarms/core.ts`).
+pub fn swarm_parse_iso_ms(iso: str) -> i64 {
+    let s = iso.trim()
+    if s.len() < 19u64 { return 0 }
+    if s.byte(4) != '-' || s.byte(7) != '-' || (s.byte(10) != 'T' && s.byte(10) != 't' && s.byte(10) != ' ')
+        || s.byte(13) != ':' || s.byte(16) != ':'
+    {
+        return 0
+    }
+    let .Some(yr) = dsw_parse_digits(s, 0u64, 4u64) else { return 0 }
+    let .Some(mo) = dsw_parse_digits(s, 5u64, 2u64) else { return 0 }
+    let .Some(dy) = dsw_parse_digits(s, 8u64, 2u64) else { return 0 }
+    let .Some(hr) = dsw_parse_digits(s, 11u64, 2u64) else { return 0 }
+    let .Some(mi) = dsw_parse_digits(s, 14u64, 2u64) else { return 0 }
+    let .Some(sc) = dsw_parse_digits(s, 17u64, 2u64) else { return 0 }
+    if mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mi > 59 || sc > 60 { return 0 }
+
+    let pos: u64 = 19u64
+    let frac_ms: i64 = 0
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos += 1u64
+        let mult: i64 = 100
+        while pos < s.len() && host_is_ascii_digit(s.byte(pos)) {
+            if mult > 0 {
+                frac_ms += (s.byte(pos) - '0').to_i64() * mult
+                mult = mult / 10
+            }
+            pos += 1u64
+        }
+    }
+    let tz_offset_ms: i64 = 0
+    if pos < s.len() {
+        let tz = s.byte(pos)
+        if tz == '+' || tz == '-' {
+            let sign: i64 = if tz == '+' { 1 } else { -1 }
+            let .Some(tzh) = dsw_parse_digits(s, pos + 1u64, 2u64) else { return 0 }
+            let tzm: i64 = if pos + 6u64 <= s.len() && s.byte(pos + 3u64) == ':' {
+                dsw_parse_digits(s, pos + 4u64, 2u64) ?? 0
+            } else if pos + 5u64 <= s.len() {
+                dsw_parse_digits(s, pos + 3u64, 2u64) ?? 0
+            } else { 0 }
+            tz_offset_ms = sign * (tzh * 3600 + tzm * 60) * 1000
+        }
+    }
+    let days = dsw_days_from_civil(yr, mo, dy)
+    let secs = days * 86400 + hr * 3600 + mi * 60 + sc
+    secs * 1000 + frac_ms - tz_offset_ms
+}
+
+priv fn dsw_parse_legacy_swarm_json(dir_name: str, raw: str, fallback_ms: i64) -> Option<SwarmState> {
+    let parsed: Result<Option<SwarmState>, str> = host_json_with_object(raw, { doc =>
+        let none_res: Option<SwarmState> = .None
+        let id = acp_json_opt_str(doc, "id") ?? ""
+        if !swarm_is_valid_id(id) || id != dir_name { return none_res }
+        let .Some(members_cur) = acp_json_opt_field(doc, "members") else { return none_res }
+        if acp_json_kind_or_null(members_cur) != .Object { return none_res }
+
+        let title = match acp_json_opt_str(doc, "title") {
+            .Some(t) if !t.is_empty() => t,
+            _ => SWARM_DEFAULT_TITLE,
+        }
+        let task_id = acp_json_opt_str(doc, "taskId") ?? ""
+        let coord_skill = acp_json_bool_or(doc, "coordinatorSkillInjected", false)
+        let created_ms = match acp_json_opt_str(doc, "createdAt") { .Some(s) => swarm_parse_iso_ms(s), .None => fallback_ms }
+        let updated_ms = match acp_json_opt_str(doc, "updatedAt") { .Some(s) => swarm_parse_iso_ms(s), .None => created_ms }
+        let project_id = acp_json_opt_str(doc, "projectId") ?? ""
+        let machine_id = acp_json_opt_str(doc, "machineId") ?? ""
+        let cwd = acp_json_opt_str(doc, "cwd") ?? ""
+        let paused = acp_json_bool_or(doc, "paused", false)
+        let retired = acp_json_bool_or(doc, "retired", false)
+        let raw_next = acp_json_opt_i64(doc, "nextSeq") ?? 1
+        let next_seq = if raw_next > 0 { raw_next } else { 1 }
+
+        let done_seq: Option<i64> = .None
+        let done_at: Option<i64> = .None
+        let done_summary: Option<str> = .None
+        if acp_json_opt_field(doc, "done") is .Some(dc) && acp_json_kind_or_null(dc) == .Object {
+            done_seq = acp_json_opt_i64(dc, "seq")
+            if acp_json_opt_str(dc, "at") is .Some(at_s) { done_at = .Some(swarm_parse_iso_ms(at_s)) }
+            done_summary = acp_json_opt_str(dc, "summary")
+        }
+
+        let monitor = SwarmMonitorState {}
+        if acp_json_opt_field(doc, "monitor") is .Some(mc) && acp_json_kind_or_null(mc) == .Object {
+            monitor.alerts = acp_json_opt_i64(mc, "alerts") ?? 0
+            monitor.last_alert_at = acp_json_opt_i64(mc, "lastAlertAt")
+            monitor.quiet_since = acp_json_opt_i64(mc, "quietSince")
+        }
+
+        let channels: Vec<SwarmChannel> = []
+        if acp_json_opt_field(doc, "channels") is .Some(cc) && acp_json_kind_or_null(cc) == .Array {
+            let arr = cc
+            loop {
+                let .Some(el) = acp_json_next_elem(mut arr) else { break }
+                if acp_json_kind_or_null(el) != .Object { continue }
+                let cname = acp_json_opt_str(el, "name") ?? ""
+                if cname.is_empty() { continue }
+                channels.push(SwarmChannel {
+                    name: cname,
+                    archived: acp_json_bool_or(el, "archived", false),
+                    created_by: acp_json_opt_str(el, "createdBy"),
+                })
+            }
+        }
+        if channels.is_empty() { channels.push(SwarmChannel { name: SWARM_MAIN_CHANNEL }) }
+
+        let members: Vec<SwarmMember> = []
+        let mobj = members_cur
+        loop {
+            let .Some(mfield) = (mobj.next_field() ?? .None) else { break }
+            let mkey = mfield.key_str() ?? ""
+            let mcur = mfield.value
+            if acp_json_kind_or_null(mcur) != .Object { return none_res }
+            let role_s = acp_json_opt_str(mcur, "role") ?? ""
+            if role_s != "coordinator" && role_s != "worker" { return none_res }
+            let role = if role_s == "coordinator" { SwarmMemberRole.Coordinator } else { SwarmMemberRole.Worker }
+            let conv_id = acp_json_opt_str(mcur, "conversationId") ?? ""
+            let agent_id = acp_json_opt_str(mcur, "agentId") ?? ""
+            let runtime = acp_json_opt_str(mcur, "runtime") ?? "acp"
+            let m_chs = match host_json_str_array_or_empty(mcur, "channels") { .Ok(v) => v, .Err(_) => [] }
+            let intro_s = acp_json_opt_str(mcur, "intro")
+            let joined = match acp_json_opt_str(mcur, "joinedAt") { .Some(js) => swarm_parse_iso_ms(js), .None => created_ms }
+            members.push(SwarmMember {
+                name: mkey,
+                role,
+                conversation_id: conv_id,
+                agent_id,
+                cwd: acp_json_opt_str(mcur, "cwd") ?? cwd.clone(),
+                workdir: acp_json_opt_str(mcur, "workdir"),
+                killed: acp_json_bool_or(mcur, "killed", false),
+                done: acp_json_bool_or(mcur, "done", false),
+                last_read_seq: acp_json_opt_i64(mcur, "lastReadSeq") ?? 0,
+                woke_at: acp_json_opt_i64(mcur, "wokeAt") ?? 0,
+                nudged_at: acp_json_opt_i64(mcur, "nudgedAt") ?? 0,
+                has_intro: intro_s.is_some(),
+                intro_through: acp_json_opt_i64(mcur, "introThrough") ?? 0,
+                group: acp_json_opt_str(mcur, "group"),
+                parent: acp_json_opt_str(mcur, "parent"),
+                runtime: if runtime.is_empty() { "acp" } else { runtime },
+                model: acp_json_opt_str(mcur, "model"),
+                channels: if m_chs.is_empty() { [SWARM_MAIN_CHANNEL] } else { m_chs },
+                brief_seq: acp_json_opt_i64(mcur, "brief"),
+                intro_text: intro_s,
+                branch: acp_json_opt_str(mcur, "branch"),
+                joined_at: joined,
+                answered_seq: acp_json_opt_i64(mcur, "answered") ?? 0,
+            })
+        }
+
+        let res: Option<SwarmState> = .Some(SwarmState {
+            id,
+            task_id,
+            title,
+            project_cwd: cwd.clone(),
+            task_cwd: cwd,
+            paused,
+            retired,
+            done_seq,
+            next_seq,
+            stop_epoch: 0u64,
+            members,
+            posts: [],
+            project_id,
+            machine_id,
+            coordinator_skill_injected: coord_skill,
+            created_at: if created_ms > 0 { created_ms } else { fallback_ms },
+            updated_at: if updated_ms > 0 { updated_ms } else { fallback_ms },
+            done_at,
+            done_summary,
+            channels,
+            monitor,
+        })
+        res
+    })
+    match parsed { .Ok(v) => v, .Err(_) => .None }
+}
+
+priv fn dsw_parse_legacy_board_jsonl(raw: str, fallback_ms: i64) -> Vec<SwarmPost> {
+    let posts: Vec<SwarmPost> = []
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let end = host_str_find_byte(raw, '\n', i) ?? n
+        let line = swarm_trim_js(host_str_slice(raw, i, end))
+        i = if end < n { end + 1u64 } else { n }
+        if line.is_empty() { continue }
+        let parsed: Result<Option<SwarmPost>, str> = host_json_with_object(line, { doc =>
+            let none_p: Option<SwarmPost> = .None
+            let seq = acp_json_opt_i64(doc, "seq") ?? 0
+            let agent = acp_json_opt_str(doc, "agent") ?? ""
+            let .Some(text) = acp_json_opt_str(doc, "text") else { return none_p }
+            if seq <= 0 || agent.is_empty() { return none_p }
+            let to = match host_json_str_array_or_empty(doc, "to") { .Ok(v) => v, .Err(_) => [] }
+            let time_ms = match acp_json_opt_str(doc, "time") {
+                .Some(ts) => { let ms = swarm_parse_iso_ms(ts); if ms > 0 { ms } else { fallback_ms } },
+                .None => fallback_ms,
+            }
+            let ch_opt: Option<str> = match acp_json_opt_str(doc, "channel") {
+                .Some(c) if !c.is_empty() && c != SWARM_MAIN_CHANNEL => .Some(c),
+                _ => .None,
+            }
+            let kind = acp_json_opt_str(doc, "kind") ?? ""
+            let out_p: Option<SwarmPost> = .Some(SwarmPost {
+                seq,
+                agent,
+                text,
+                to,
+                kind,
+                time_ms,
+                all_flag: acp_json_bool_or(doc, "all", false),
+                channel: ch_opt,
+            })
+            out_p
+        })
+        if parsed is .Ok(.Some(p)) { posts.push(p) }
+    }
+    posts
+}
+
+priv fn dsw_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+/// Migrates existing legacy Node-Host `<dataDir>/swarms/sw_*/{swarm.json,board.jsonl,plan.json}`
+/// directories into the normalized `0085` `swarm`, `swarm_member`, `swarm_post` tables.
+/// Idempotent: skips already-present swarm IDs and silently ignores corrupt/torn files without
+/// overwriting anything on disk. Returns the number of newly migrated swarms.
+pub fn domain_swarms_migrate_legacy_files(
+    db: SqliteDb,
+    data_dir: str,
+    now_ms: i64,
+) -> i64 needs { SqliteFfi, std.sys.Fs } {
+    if data_dir.trim().is_empty() || !host_sql_has_table(db, "swarm") { return 0 }
+    let root = std.path.join(data_dir, "swarms")
+    let entries = try {
+        std.sys.Fs.list(root)?
+    } catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    swarm_ensure_extended_schema(db)
+    let migrated: i64 = 0
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !swarm_is_valid_id(name) { continue }
+        let already = match try host_sql_exists_1(db, "SELECT 1 FROM swarm WHERE id = ?1 LIMIT 1;", name) {
+            .Ok(v) => v,
+            .Err(_) => true,
+        }
+        if already { continue }
+
+        let dir = std.path.join(root, name)
+        let .Some(state_raw) = dsw_read_text_opt(std.path.join(dir, "swarm.json")) else { continue }
+        let .Some(state) = dsw_parse_legacy_swarm_json(name, state_raw, now_ms) else { continue }
+        if dsw_read_text_opt(std.path.join(dir, "board.jsonl")) is .Some(board_raw) {
+            let posts = dsw_parse_legacy_board_jsonl(board_raw, state.updated_at)
+            let last_valid_seq: i64 = 0
+            for pi in 0..posts.len() {
+                if posts[pi].seq > last_valid_seq { last_valid_seq = posts[pi].seq }
+            }
+            if last_valid_seq + 1 > state.next_seq { state.next_seq = last_valid_seq + 1 }
+            state.posts = posts
+        }
+        if dsw_read_text_opt(std.path.join(dir, "plan.json")) is .Some(plan_raw) {
+            if swarm_decode_plan_json(plan_raw) is .Some(plan) {
+                state.plan = .Some(swarm_sanitize_plan(plan))
+            }
+        }
+        if (try swarm_persist_state_tx(db, state, if state.updated_at > 0 { state.updated_at } else { now_ms })) is .Ok(_) {
+            migrated += 1
+        }
+    }
+    migrated
+}
+
+// ============================================================================
+// UTF-16 Accounting & ECMAScript Whitespace Helpers (`apps/host/src/swarms/utf16.ts`)
+// ============================================================================
+
+/// Decodes one UTF-8 scalar value starting at byte offset `pos`, returning `(codepoint, byte_len)`.
+priv fn sw_decode_utf8(s: str, pos: u64) -> (u32, u64) {
+    let n = s.len()
+    let b0 = s.byte(pos)
+    if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < n {
+        let b1 = s.byte(pos + 1u64)
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            return (cp, 2u64)
+        }
+    } else if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < n {
+        let b1 = s.byte(pos + 1u64)
+        let b2 = s.byte(pos + 2u64)
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12u32) | ((b1 & 0x3Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()
+            return (cp, 3u64)
+        }
+    } else if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < n {
+        let b1 = s.byte(pos + 1u64)
+        let b2 = s.byte(pos + 2u64)
+        let b3 = s.byte(pos + 3u64)
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x07u8).to_u32() << 18u32) | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32) | (b3 & 0x3Fu8).to_u32()
+            return (cp, 4u64)
+        }
+    }
+    (0xFFFDu32, 1u64)
+}
+
+priv fn sw_is_js_ws_cp(cp: u32) -> bool {
+    cp == 0x0009u32 || cp == 0x000Au32 || cp == 0x000Bu32 || cp == 0x000Cu32
+        || cp == 0x000Du32 || cp == 0x0020u32 || cp == 0x00A0u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x2028u32 || cp == 0x2029u32
+        || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 || cp == 0xFEFFu32
+}
+
+/// Count UTF-16 code units (BMP = 1, supplementary code points `>= 0x10000` = 2).
+pub fn swarm_len16(s: str) -> u64 {
+    let units: u64 = 0u64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let (cp, blen) = sw_decode_utf8(s, i)
+        units += if cp >= 0x1_0000u32 { 2u64 } else { 1u64 }
+        i += blen
+    }
+    units
+}
+
+/// Longest prefix of `s` with UTF-16 length `<= max_units` without splitting a codepoint/surrogate pair.
+pub fn swarm_slice16(s: str, max_units: u64) -> str {
+    if max_units == 0u64 || s.is_empty() { return "" }
+    let units: u64 = 0u64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let (cp, blen) = sw_decode_utf8(s, i)
+        let w: u64 = if cp >= 0x1_0000u32 { 2u64 } else { 1u64 }
+        if units + w > max_units { break }
+        units += w
+        i += blen
+    }
+    if i == n { return s.clone() }
+    host_str_slice(s, 0u64, i)
+}
+
+/// Truncate `s` to at most `max_units` UTF-16 code units, appending `"…"` (U+2026) when truncated.
+pub fn swarm_truncate16(s: str, max_units: u64) -> str {
+    if max_units == 0u64 { return "" }
+    if swarm_len16(s) <= max_units { return s.clone() }
+    if max_units == 1u64 { return "…" }
+    "${swarm_slice16(s, max_units - 1u64)}…"
+}
+
+/// Trim leading and trailing ECMAScript whitespace characters.
+pub fn swarm_trim_js(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    while start < n {
+        let (cp, blen) = sw_decode_utf8(s, start)
+        if !sw_is_js_ws_cp(cp) { break }
+        start += blen
+    }
+    if start == n { return "" }
+    let last_non_ws_end = start
+    let i = start
+    while i < n {
+        let (cp, blen) = sw_decode_utf8(s, i)
+        if !sw_is_js_ws_cp(cp) {
+            last_non_ws_end = i + blen
+        }
+        i += blen
+    }
+    host_str_slice(s, start, last_non_ws_end)
+}
+
+/// Collapse runs of ECMAScript whitespace to a single space, trim, and clip to `max_units` UTF-16 units.
+pub fn swarm_clip_line(s: str, max_units: u64) -> str {
+    let trimmed = swarm_trim_js(s)
+    if trimmed.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    let in_ws = false
+    while i < n {
+        let (cp, blen) = sw_decode_utf8(trimmed, i)
+        if sw_is_js_ws_cp(cp) {
+            if !in_ws {
+                out.push_byte(' ')
+                in_ws = true
+            }
+        } else {
+            for k in i..(i + blen) {
+                out.push_byte(trimmed.byte(k))
+            }
+            in_ws = false
+        }
+        i += blen
+    }
+    swarm_truncate16(out.into_str_lossy(), max_units)
+}
+
+/// Sanitizes and caps a Swarm plan according to Alma §1 & §2.3.
+pub fn swarm_sanitize_plan(plan: SwarmPlan) -> SwarmPlan {
+    let goal_opt: Option<SwarmPlanGoal> = match plan.goal {
+        .Some(g) => {
+            let t = match g.title { .Some(s) => swarm_slice16(swarm_trim_js(s), SWARM_PLAN_TITLE_MAX), .None => "" }
+            let l = match g.line { .Some(s) => swarm_slice16(swarm_trim_js(s), SWARM_PLAN_TEXT_MAX), .None => "" }
+            if t.is_empty() && l.is_empty() {
+                .None
+            } else {
+                .Some(SwarmPlanGoal {
+                    title: if t.is_empty() { .None } else { .Some(t) },
+                    line: if l.is_empty() { .None } else { .Some(l) },
+                })
+            }
+        },
+        .None => .None,
+    }
+    let tasks: Vec<SwarmPlanTaskEntry> = []
+    for i in 0..plan.tasks.len() {
+        let k = swarm_slice16(host_ascii_lower(swarm_trim_js(plan.tasks[i].key)), SWARM_PLAN_KEY_MAX)
+        if k.is_empty() { continue }
+        let v = swarm_slice16(swarm_trim_js(plan.tasks[i].text), SWARM_PLAN_TEXT_MAX)
+        let updated = for ti in 0..tasks.len() {
+            if tasks[ti].key == k { tasks[ti].text = v.clone(); break true }
+        } else { false }
+        if !updated && tasks.len() < SWARM_PLAN_TASKS_MAX {
+            tasks.push(SwarmPlanTaskEntry { key: k, text: v })
+        }
+    }
+    let threads: Vec<SwarmPlanThread> = []
+    let tlimit = if plan.threads.len() > SWARM_PLAN_THREADS_MAX { SWARM_PLAN_THREADS_MAX } else { plan.threads.len() }
+    for i in 0..tlimit {
+        let raw = plan.threads[i]
+        let rid = swarm_slice16(swarm_trim_js(raw.id), SWARM_PLAN_THREAD_ID_MAX)
+        let id = if rid.is_empty() { "t${i + 1}" } else { rid }
+        let title = swarm_slice16(swarm_trim_js(raw.title), SWARM_PLAN_TITLE_MAX)
+        let goal: Option<str> = match raw.goal {
+            .Some(gs) => {
+                let c = swarm_slice16(swarm_trim_js(gs), SWARM_PLAN_TEXT_MAX)
+                if c.is_empty() { .None } else { .Some(c) }
+            },
+            .None => .None,
+        }
+        let ttasks: Vec<str> = []
+        for j in 0..raw.tasks.len() {
+            if ttasks.len() >= SWARM_PLAN_THREAD_TASKS_MAX { break }
+            let clean = swarm_slice16(host_ascii_lower(swarm_trim_js(raw.tasks[j])), SWARM_PLAN_KEY_MAX)
+            if !clean.is_empty() { ttasks.push(clean) }
+        }
+        threads.push(SwarmPlanThread { id, title, goal, tasks: ttasks })
+    }
+    SwarmPlan { goal: goal_opt, tasks, threads }
+}
+
+pub fn swarm_encode_plan_json(plan: SwarmPlan) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if plan.goal is .Some(g) {
+        w.key("goal")
+        w.begin_object()
+        if g.title is .Some(t) { w.field_str("title", t) }
+        if g.line is .Some(l) { w.field_str("line", l) }
+        w.end_object()
+    }
+    if !plan.tasks.is_empty() {
+        w.key("tasks")
+        w.begin_object()
+        for i in 0..plan.tasks.len() {
+            w.field_str(plan.tasks[i].key, plan.tasks[i].text)
+        }
+        w.end_object()
+    }
+    if !plan.threads.is_empty() {
+        w.key("threads")
+        w.begin_array()
+        for i in 0..plan.threads.len() {
+            let th = plan.threads[i]
+            w.begin_object()
+            w.field_str("id", th.id)
+            w.field_str("title", th.title)
+            if th.goal is .Some(gl) { w.field_str("goal", gl) }
+            host_json_write_str_array(mut w, "tasks", th.tasks)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn swarm_decode_plan_json(raw: str) -> Option<SwarmPlan> {
+    if raw.trim().is_empty() { return .None }
+    let parsed: Result<SwarmPlan, str> = host_json_with_object(raw, { doc =>
+        let goal_opt: Option<SwarmPlanGoal> = match acp_json_opt_field(doc, "goal") {
+            .Some(gc) if acp_json_kind_or_null(gc) == .Object => {
+                let t = acp_json_opt_str(gc, "title")
+                let l = acp_json_opt_str(gc, "line")
+                if t.is_some() || l.is_some() { .Some(SwarmPlanGoal { title: t, line: l }) } else { .None }
+            },
+            _ => .None,
+        }
+        let tasks: Vec<SwarmPlanTaskEntry> = []
+        if acp_json_opt_field(doc, "tasks") is .Some(tc) && acp_json_kind_or_null(tc) == .Object {
+            let obj = tc
+            loop {
+                let .Some(field) = (obj.next_field() ?? .None) else { break }
+                let k = field.key_str() ?? ""
+                if acp_json_as_str_opt(field.value) is .Some(v) {
+                    tasks.push(SwarmPlanTaskEntry { key: k, text: v })
+                }
+            }
+        }
+        let threads: Vec<SwarmPlanThread> = []
+        if acp_json_opt_field(doc, "threads") is .Some(thc) && acp_json_kind_or_null(thc) == .Array {
+            let arr = thc
+            loop {
+                let .Some(el) = acp_json_next_elem(mut arr) else { break }
+                if acp_json_kind_or_null(el) != .Object { continue }
+                let id = acp_json_opt_str(el, "id") ?? ""
+                let title = acp_json_opt_str(el, "title") ?? ""
+                let goal = acp_json_opt_str(el, "goal")
+                let ttasks = match host_json_str_array_or_empty(el, "tasks") { .Ok(v) => v, .Err(_) => [] }
+                threads.push(SwarmPlanThread { id, title, goal, tasks: ttasks })
+            }
+        }
+        SwarmPlan { goal: goal_opt, tasks, threads }
+    })
+    match parsed { .Ok(p) => .Some(p), .Err(_) => .None }
+}
+
+pub fn swarm_encode_channels_json(channels: Vec<SwarmChannel>) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_array()
+    let has_main = false
+    for i in 0..channels.len() {
+        let ch = channels[i]
+        if ch.name == SWARM_MAIN_CHANNEL { has_main = true }
+        w.begin_object()
+        w.field_str("name", ch.name)
+        if ch.archived { w.field_bool("archived", true) }
+        if ch.created_by is .Some(cb) && !cb.is_empty() { w.field_str("createdBy", cb) }
+        w.end_object()
+    }
+    if !has_main {
+        w.begin_object()
+        w.field_str("name", SWARM_MAIN_CHANNEL)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn swarm_decode_channels_json(raw: str) -> Vec<SwarmChannel> {
+    let parsed = host_json_with_doc(raw, { doc =>
+        let out: Vec<SwarmChannel> = []
+        if acp_json_kind_or_null(doc) == .Array {
+            let arr = doc
+            loop {
+                let .Some(el) = acp_json_next_elem(mut arr) else { break }
+                if acp_json_kind_or_null(el) != .Object { continue }
+                let name = acp_json_opt_str(el, "name") ?? ""
+                if name.is_empty() { continue }
+                let archived = acp_json_bool_or(el, "archived", false)
+                let created_by = acp_json_opt_str(el, "createdBy")
+                out.push(SwarmChannel { name, archived, created_by })
+            }
+        }
+        out
+    })
+    let out = parsed ?? []
+    if out.is_empty() {
+        return [SwarmChannel { name: SWARM_MAIN_CHANNEL }]
+    }
+    out
+}
+
+@derive(Copy, std.Eq)
+pub struct SwarmDirIdentity {
+    pub dev: u64
+    pub ino: u64
+}
+
+@derive(Copy, std.Eq)
+pub enum SwarmRollbackResult {
+    Removed
+    PreservedIdentityMismatch
+    PreservedUnverifiable
+}
+
+priv fn swarm_normalize_dir_path(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == 47u8 { end -= 1 }
+    if end == 0 { return .None }
+    if end == path.len() { return .Some(path.clone()) }
+    .Some(host_str_slice(path, 0u64, end))
+}
+
+pub fn swarm_read_dir_identity(path: str) -> Option<SwarmDirIdentity> needs { std.sys.Fs } {
+    let .Some(norm) = swarm_normalize_dir_path(path) else { return .None }
+    let is_link = try { let _ = std.sys.Fs.read_link(norm)?; true } catch { std.sys.IoError { .. } => false }
+    if is_link { return .None }
+    let st = try { std.sys.Fs.stat(norm)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .Dir { return .None }
+    .Some(SwarmDirIdentity { dev: st.dev, ino: st.inode })
+}
+
+pub fn swarm_check_member_dir_health(state: SwarmState, member_name: str) -> SwarmDirHealth needs { std.sys.Fs } {
+    let m_idx: Option<u64> = .None
+    for i in 0..state.members.len() {
+        if state.members[i].name == member_name { m_idx = .Some(i); break }
+    }
+    let .Some(idx) = m_idx else { return .MissingPath }
+    let m = state.members[idx]
+    let eff_cwd = match m.workdir {
+        .Some(wd) if !wd.is_empty() => wd.clone(),
+        _ => if !m.cwd.is_empty() { m.cwd.clone() } else { state.task_cwd.clone() },
+    }
+    let .Some(norm) = swarm_normalize_dir_path(eff_cwd) else { return .MissingPath }
+    let is_link = try { let _ = std.sys.Fs.read_link(norm)?; true } catch { std.sys.IoError { .. } => false }
+    if is_link { return .SymlinkReplaced { path: eff_cwd } }
+    let .Some(live_id) = swarm_read_dir_identity(norm) else { return .MissingOrUnreadable { path: eff_cwd } }
+    if m.dir_identity is .Some(expected) {
+        if live_id.dev != expected.dev || live_id.ino != expected.ino {
+            return .IdentityChanged { path: eff_cwd, expected, actual: live_id }
+        }
+    }
+    .Valid { path: eff_cwd, identity: live_id }
+}
+
+pub fn swarm_format_lost_dir_reason(health: SwarmDirHealth) -> Option<str> {
+    match health {
+        .Valid { .. } => .None,
+        .MissingPath => .Some("working directory is unset"),
+        .MissingOrUnreadable { path } => .Some("working directory '$path' is missing or unreadable"),
+        .SymlinkReplaced { path } => .Some("working directory '$path' was replaced by a symlink"),
+        .IdentityChanged { path, expected, actual } =>
+            .Some("working directory '$path' changed identity (expected ${expected.dev}:${expected.ino}, got ${actual.dev}:${actual.ino})"),
+    }
+}
+
+pub fn swarm_report_lost_dir(mut state: SwarmState, member_name: str, health: SwarmDirHealth) -> Option<i64> {
+    let .Some(reason) = swarm_format_lost_dir_reason(health) else { return .None }
+    let m_idx: Option<u64> = .None
+    for i in 0..state.members.len() {
+        if state.members[i].name == member_name { m_idx = .Some(i); break }
+    }
+    let .Some(idx) = m_idx else { return .None }
+    let already_same = match state.members[idx].lost_dir_reason { .Some(prev) => prev == reason, .None => false }
+    state.members[idx].lost_dir_reason = .Some(reason.clone())
+    state.members[idx].running = false
+    state.members[idx].has_intro = false
+    state.members[idx].intro_through = 0
+    state.members[idx].intro_text = .None
+    if already_same { return .None }
+    let to: Vec<str> = []
+    for i in 0..state.members.len() {
+        if state.members[i].role is .Coordinator && !state.members[i].killed && state.members[i].name != member_name {
+            to.push(state.members[i].name.clone())
+            break
+        }
+    }
+    let prefix = if to.is_empty() { "" } else { "@${to[0]} " }
+    let text = "${prefix}[lost-dir] Worker @$member_name stopped: $reason."
+    let seq = swarm_append_post(mut state, "monitor", text, to, "system")
+    .Some(seq)
+}
+
+pub fn swarm_safe_rollback_dir(path: str, expected: SwarmDirIdentity) -> SwarmRollbackResult needs { std.sys.Fs } fails { ServerError } {
+    let .Some(norm) = swarm_normalize_dir_path(path) else { return .PreservedUnverifiable }
+    let .Some(live) = swarm_read_dir_identity(norm) else { return .PreservedUnverifiable }
+    if live.dev != expected.dev || live.ino != expected.ino { return .PreservedIdentityMismatch }
+    try { std.sys.Fs.remove_tree(norm)? } catch { err => fail io_err("swarm.rollback_remove_tree", err) }
+    .Removed
+}
