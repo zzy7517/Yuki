@@ -181,6 +181,75 @@ priv fn checkout_lookup_upstream_branch(db: SqliteDb, task_id: str, dir_id: str)
     }
 }
 
+/// Result of `checkout_prepare_git_remote_base` (`M-071` `prepareGitRemoteBase`).
+pub struct CheckoutRemoteBaseResult {
+    pub base_ref: str
+    pub commit_oid: str
+    pub base_gone: bool
+}
+
+/// Fetches an explicit remote branch or cross-machine upstream task branch into
+/// `refs/remotes/<remote>/<branch>`, handling shallow clones and detecting deleted
+/// remote refs (`base_gone: true`) without mutating the main checkout's `HEAD`.
+pub fn checkout_prepare_git_remote_base(
+    repo: str,
+    remote_name: str,
+    wanted_branch: str,
+) -> Result<CheckoutRemoteBaseResult, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !ws_is_valid_branch_ref(wanted_branch) || remote_name.is_empty() {
+        return .Err("invalid remote base branch '$wanted_branch'")
+    }
+    let target = "$remote_name/$wanted_branch"
+    let fetched = match try ws_git_run(
+        repo,
+        [
+            "fetch", "--quiet", "--no-tags", "--no-prune", "--no-write-fetch-head",
+            "--no-recurse-submodules", "--refmap=", "--", remote_name.clone(),
+            "refs/heads/$wanted_branch:refs/remotes/$target",
+        ],
+        25_000,
+    ) {
+        .Ok(r) => r,
+        .Err(err) => return .Err("git fetch failed: ${err.format()}"),
+    }
+    if !fetched.ok {
+        let lower = host_ascii_lower(fetched.stderr_retained)
+        if lower.contains("couldn't find remote ref")
+            || lower.contains("not found")
+            || lower.contains("no such ref")
+        {
+            return .Ok(CheckoutRemoteBaseResult {
+                base_ref: target,
+                commit_oid: "",
+                base_gone: true,
+            })
+        }
+        return .Err("Could not fetch remote base branch $target: ${fetched.stderr_retained.trim()}")
+    }
+    let oid = match try ws_git_run(repo, ["rev-parse", "--verify", "refs/remotes/$target^{commit}"], 15_000) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy().trim(),
+        _ => return .Err("Fetched $target but could not resolve commit"),
+    }
+    .Ok(CheckoutRemoteBaseResult {
+        base_ref: target,
+        commit_oid: oid,
+        base_gone: false,
+    })
+}
+
+/// Inspects `machine.deps` / `.deps` cache readiness for a worktree checkout (`M-071` `prepareDeps`).
+pub fn checkout_prepare_deps(worktree_path: str, repo_path: str) -> Option<str> needs { std.sys.Fs } {
+    if worktree_path.is_empty() || repo_path.is_empty() { return .None }
+    let src_nm = std.path.join(repo_path, "node_modules")
+    let dst_nm = std.path.join(worktree_path, "node_modules")
+    let has_src = match try std.sys.Fs.exists(src_nm) { .Ok(b) => b, .Err(_) => false }
+    let has_dst = match try std.sys.Fs.exists(dst_nm) { .Ok(b) => b, .Err(_) => false }
+    if has_src && !has_dst {
+        return .Some(src_nm)
+    }
+    .None
+}
+
 priv fn checkout_base(
     db: SqliteDb, plan: CheckoutPlan,
 ) -> (str, str, str) needs { SqliteFfi, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
@@ -188,6 +257,19 @@ priv fn checkout_base(
     let base = plan.explicit.clone()
     let status = "fixed"
     let ref = base.clone()
+    if !base.is_empty() {
+        let rname = if plan.bound.is_empty() { "origin" } else { plan.bound.clone() }
+        let pfx = "$rname/"
+        if host_starts_with(base, pfx) {
+            let wanted = host_str_slice(base, pfx.len(), base.len())
+            if checkout_prepare_git_remote_base(repo, rname, wanted) is .Ok(rb) {
+                if rb.base_gone {
+                    fail ServerError.InvalidArg { detail: "baseGone: remote branch $base no longer exists" }
+                }
+                return (rb.base_ref, rb.commit_oid, "fetched_explicit")
+            }
+        }
+    }
     if base.is_empty() {
         if checkout_lookup_upstream_branch(db, plan.task, plan.directory)? is .Some(up_br) {
             base = up_br
@@ -655,6 +737,7 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
                      AND NOT EXISTS(SELECT 1 FROM task_workspace WHERE task_id<>?1 AND path=?2);",
                 )?
                 defer write.finalize_quiet()
+                let _ = checkout_prepare_deps(path, repo)
                 write.bind_text(1, tid)?
                 write.bind_text(2, path)?
                 write.bind_text(3, branch)?
