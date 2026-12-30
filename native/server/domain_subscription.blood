@@ -588,12 +588,13 @@ priv fn dsub_handle_refresh(
         return .Err { message: "No such account profile", problem_code: .Some("unknown_profile") }
     }
     let changed = false
-    if (selected || profile_id.is_none()) && machine_id == machines[0] {
+    let is_primary = machine_id == machines[0]
+    if selected || profile_id.is_none() {
         let enabled = match try dsub_magpie_enabled(db, machine_id) {
             .Ok(on) => on,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         }
-        changed = match magpie_begin(mut rt.subs, machine_id, mut cache, enabled, wanted_source, profile_id, mut targets, force, now_ms) {
+        changed = match magpie_begin(db, mut rt, machine_id, is_primary, mut cache, enabled, wanted_source, profile_id, mut targets, force, now_ms) {
             .Pending => return dsub_response(db, machine_id, cache, now_ms),
             .Busy => return .Err { message: "Another Magpie refresh is in progress", problem_code: .Some("busy") },
             .Changed => true,
@@ -608,8 +609,12 @@ priv fn dsub_ask(
     move targets: Vec<DsubReading>, force: bool, now_ms: i64, changed: bool,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
     let mutated = changed
+    let use_magpie = cache.magpie_detected && match try dsub_magpie_enabled(db, machine_id) {
+        .Ok(on) => on,
+        .Err(_) => false,
+    }
     for next in move targets {
-        if next.profile_id.is_none() && magpie_default(cache, next.source).is_some() { continue }
+        if use_magpie && next.profile_id.is_none() && magpie_default(cache, next.source).is_some() { continue }
         let prev = dsub_find_cached(cache, next.source, next.profile_id)
         if dsub_should_reuse(prev, force, now_ms) { continue }
         let busy = for job in rt.subs.quota_probes {
@@ -690,8 +695,19 @@ priv fn dsub_handle_set_magpie(
     if save_res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    if !enabled && machine_id == machines[0] {
-        for job in move std.mem.take(mut rt.subs.magpie_probes) { job.child.abort() }
+    if !enabled {
+        for job in move std.mem.take(mut rt.subs.magpie_probes) {
+            if job.mid == machine_id {
+                job.child.abort()
+            } else {
+                rt.subs.magpie_probes.push(move job)
+            }
+        }
+        cache.magpie_accounts = []
+        cache.magpie_unread = false
+        if (try dsub_save_cache(db, machine_id, cache, now_ms)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
     }
     let request = "{\"machineId\":${std.json.encode<str>(machine_id)}}"
     dsub_handle_refresh(db, mut rt, std.json.Cursor.new(request), now_ms)

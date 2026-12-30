@@ -303,6 +303,322 @@ priv fn magpie_cards(raw: str, gateway: bool, now_ms: i64) -> Option<Vec<DsubRea
     .Some(results)
 }
 
+priv fn magpie_pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn magpie_pad3(n: i64) -> str {
+    if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+}
+
+priv fn magpie_pad4(n: i64) -> str {
+    if n < 10 { "000$n" } else if n < 100 { "00$n" } else if n < 1000 { "0$n" } else { "$n" }
+}
+
+priv fn magpie_format_rfc3339_ms(ms: i64) -> str {
+    let clamped = if ms < 0 { 0i64 } else { ms }
+    let total_secs = clamped / 1000i64
+    let rem_ms = clamped % 1000i64
+    let days = total_secs / 86_400i64
+    let day_secs = total_secs % 86_400i64
+    let hh = day_secs / 3600i64
+    let mm = (day_secs % 3600i64) / 60i64
+    let ss = day_secs % 60i64
+    let z = days + 719_468i64
+    let era = (if z >= 0 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    if m <= 2i64 { y += 1i64 }
+    "${magpie_pad4(y)}-${magpie_pad2(m)}-${magpie_pad2(d)}T${magpie_pad2(hh)}:${magpie_pad2(mm)}:${magpie_pad2(ss)}.${magpie_pad3(rem_ms)}Z"
+}
+
+priv fn magpie_parse_instant_ms(c: std.json.Cursor, key: str) -> Option<i64> {
+    if acp_json_opt_i64(c, key) is .Some(ms) && ms > 0 {
+        return .Some(ms)
+    }
+    if acp_json_opt_str(c, key) is .Some(raw) {
+        let parsed = magpie_time(raw)
+        if parsed > 0 { return .Some(parsed) }
+    }
+    .None
+}
+
+priv fn magpie_safe_window_id(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 96 { return "" }
+    if s.starts_with("window:") {
+        let rest = s[7..s.len()]
+        if !rest.is_empty() && rest.len() <= 16 {
+            let all_digits = for i in 0..rest.len() {
+                if !std.text.is_ascii_digit(rest.byte(i)) { break false }
+            } else { true }
+            if all_digits { return s }
+        }
+    }
+    let lbl = magpie_label(s)
+    if !lbl.is_empty() { return lbl }
+    dsub_display(s, "")
+}
+
+priv fn magpie_safe_text(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return "" }
+    let lbl = magpie_label(s)
+    if !lbl.is_empty() { return lbl }
+    dsub_display(s, "")
+}
+
+priv fn magpie_write_account_windows(mut w: std.json.Writer, pools_json: str) {
+    w.begin_array()
+    let pools = std.json.Cursor.new(pools_json)
+    loop {
+        let .Some(pool) = acp_json_next_elem(mut pools) else { break }
+        let scope_kind = ext_str(pool, "scope")
+        let scope_name = ext_str(pool, "name")
+        let .Some(wins) = acp_json_opt_field(pool, "windows") else { continue }
+        let iter = wins
+        loop {
+            let .Some(win) = acp_json_next_elem(mut iter) else { break }
+            let .Some(ratio_f) = acp_json_opt_field(win, "usedRatio") else { continue }
+            let ratio = ratio_f.as_f64() ?? -1.0
+            if !ratio.is_finite() || ratio < 0.0 { continue }
+            w.begin_object()
+            let id = ext_str(win, "id")
+            if !id.is_empty() { w.field_str("id", id) }
+            let label = ext_str(win, "label")
+            w.field_str("label", if label.is_empty() { "Limit" } else { label })
+            w.field_f64("usedRatio", if ratio > 1.0 { 1.0 } else { ratio })
+            if acp_json_opt_i64(win, "durationMs") is .Some(dur) && dur > 0 {
+                w.field_i64("durationMs", dur)
+            }
+            if acp_json_opt_i64(win, "resetsAt") is .Some(at) && at > 0 {
+                w.field_str("resetsAt", magpie_format_rfc3339_ms(at))
+            }
+            if scope_kind == "account" {
+                w.key("scope")
+                w.begin_object()
+                w.field_str("kind", "account")
+                w.end_object()
+            } else if (scope_kind == "models" || scope_kind == "model") && !scope_name.is_empty() {
+                w.key("scope")
+                w.begin_object()
+                w.field_str("kind", scope_kind)
+                w.field_str("name", scope_name)
+                w.end_object()
+            }
+            w.end_object()
+        }
+    }
+    w.end_array()
+}
+
+priv fn magpie_pools_from_account_windows(wins: std.json.Cursor) -> Option<str> {
+    if acp_json_kind_or_null(wins) != .Array { return .None }
+    let iter = wins
+    let pools: Vec<Vec<MagpieWindow>> = []
+    let indexes: Map<str, u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    let total = 0u64
+    loop {
+        let .Some(win) = acp_json_next_elem(mut iter) else { break }
+        if total >= 128 { return .None }
+        total += 1
+        let .Some(ratio_f) = acp_json_opt_field(win, "usedRatio") else { continue }
+        let raw_ratio = ratio_f.as_f64() ?? -1.0
+        if !raw_ratio.is_finite() || raw_ratio < 0.0 { continue }
+        let ratio = if raw_ratio > 1.0 { 1.0 } else { raw_ratio }
+        let scope = "unknown"
+        let name = ""
+        if acp_json_opt_field(win, "scope") is .Some(sc) {
+            let kind = ext_str(sc, "kind")
+            if kind == "account" {
+                scope = "account"
+            } else if kind == "models" || kind == "model" {
+                let sname = magpie_safe_text(ext_str(sc, "name"))
+                if !sname.is_empty() {
+                    scope = kind
+                    name = sname
+                }
+            }
+        }
+        let duration = acp_json_opt_i64(win, "durationMs") ?? 0i64
+        let own_id = magpie_safe_window_id(ext_str(win, "id"))
+        let safe_label = magpie_safe_text(ext_str(win, "label"))
+        let wid = if !own_id.is_empty() {
+            own_id
+        } else if duration > 0 {
+            "window:$duration"
+        } else {
+            "label:${std.text.lower(if safe_label.is_empty() { "limit" } else { safe_label })}"
+        }
+        let label = if safe_label.is_empty() { wid.clone() } else { safe_label }
+        let resets_at = magpie_parse_instant_ms(win, "resetsAt")
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_str("id", wid)
+        w.field_str("label", label)
+        w.field_f64("usedRatio", ratio)
+        if duration > 0 { w.field_i64("durationMs", duration) }
+        if resets_at is .Some(ms) && ms > 0 { w.field_i64("resetsAt", ms) }
+        w.end_object()
+        let pool_id = if name.is_empty() { scope.clone() } else { "$scope:$name" }
+        let idx = match indexes.lookup(pool_id) {
+            .Some(i) => i,
+            .None => {
+                if pools.len() >= 64 { return .None }
+                let i = pools.len()
+                indexes.insert(pool_id, i)
+                pools.push([])
+                i
+            },
+        }
+        let dedup = "$idx:$wid"
+        if seen.contains(dedup) { continue }
+        seen.insert(dedup)
+        pools[idx].push(MagpieWindow {
+            scope,
+            name,
+            id: wid,
+            duration: if duration > 0 { duration } else { 9_007_199_254_740_991i64 },
+            json: w.finish(),
+        })
+    }
+    if pools.is_empty() { return .None }
+    let out = std.json.Writer.with_capacity(256)
+    out.begin_array()
+    for i in 0..pools.len() {
+        pools[i].sort_by { a, b => a.duration.cmp(b.duration) }
+        let first = pools[i][0]
+        out.begin_object()
+        out.field_str("scope", first.scope)
+        if !first.name.is_empty() { out.field_str("name", first.name) }
+        out.field_str("id", if first.name.is_empty() { first.scope } else { "${first.scope}:${first.name}" })
+        out.key("windows")
+        out.begin_array()
+        for win in pools[i] { out.raw(win.json) ?? () }
+        out.end_array()
+        out.end_object()
+    }
+    out.end_array()
+    .Some(out.finish())
+}
+
+/// Encodes parsed Magpie readings into the canonical `@yuki/remote-protocol` `MagpieCards` JSON.
+priv fn magpie_encode_remote_cards(readings: Vec<DsubReading>) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    let extra_indices: Vec<u64> = []
+    for i in 0..readings.len() {
+        let r = readings[i]
+        if r.source == "magpie" {
+            extra_indices.push(i)
+            continue
+        }
+        if !dsub_is_native_source(r.source) { continue }
+        w.key(r.source)
+        w.begin_object()
+        w.field_i64("sampledAt", r.sampled_at ?? 0i64)
+        if r.profile_id is .Some(cid) && !cid.is_empty() {
+            w.field_str("cardId", cid)
+        }
+        w.key("windows")
+        magpie_write_account_windows(mut w, r.pools_json)
+        w.end_object()
+    }
+    if !extra_indices.is_empty() {
+        w.key("accounts")
+        w.begin_array()
+        for j in 0..extra_indices.len() {
+            let r = readings[extra_indices[j]]
+            w.begin_object()
+            w.field_str("cardId", r.profile_id ?? "")
+            w.field_str("label", r.profile_label ?? "")
+            if r.brand_id is .Some(bid) && !bid.is_empty() {
+                w.field_str("brandId", bid)
+            }
+            w.field_i64("sampledAt", r.sampled_at ?? 0i64)
+            w.key("windows")
+            magpie_write_account_windows(mut w, r.pools_json)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv enum MagpieRemoteResult {
+    NotDetected
+    Unread
+    Cards { readings: Vec<DsubReading> }
+}
+
+/// Decodes a `@yuki/remote-protocol` `runtime.magpieCards` result (`null` | `{unread:true}` | `MagpieCards`).
+priv fn magpie_decode_remote_cards(raw: str, now_ms: i64) -> Option<MagpieRemoteResult> {
+    let cursor = std.json.Cursor.new(raw)
+    let .Ok(.Some(root)) = try cursor.next_doc() else { return .None }
+    if !cursor.at_end() { return .None }
+    let kind = acp_json_kind_or_null(root)
+    if kind == .Null {
+        return .Some(.NotDetected)
+    }
+    if kind != .Object {
+        return .None
+    }
+    if acp_json_opt_bool(root, "unread") == .Some(true) {
+        return .Some(.Unread)
+    }
+    let out: Vec<DsubReading> = []
+    for src in dsub_native_sources() {
+        if src == "vibe" { continue }
+        let .Some(card) = acp_json_opt_field(root, src) else { continue }
+        if acp_json_kind_or_null(card) != .Object { continue }
+        let .Some(sampled_at) = acp_json_opt_i64(card, "sampledAt") else { continue }
+        let .Some(wins) = acp_json_opt_field(card, "windows") else { continue }
+        let .Some(pools) = magpie_pools_from_account_windows(wins) else { continue }
+        let r = dsub_idle_reading(src, .None, .None)
+        r.status = "ok"
+        r.via_magpie = true
+        r.read_at = .Some(now_ms)
+        r.sampled_at = .Some(sampled_at)
+        r.pools_json = pools
+        if acp_json_opt_str(card, "cardId") is .Some(cid) && domain_attachments_valid_id(cid) {
+            r.profile_id = .Some(cid)
+        }
+        out.push(r)
+    }
+    if acp_json_opt_field(root, "accounts") is .Some(accs) && acp_json_kind_or_null(accs) == .Array {
+        let iter = accs
+        loop {
+            let .Some(card) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_kind_or_null(card) != .Object { continue }
+            let .Some(cid) = acp_json_opt_str(card, "cardId") else { continue }
+            if !domain_attachments_valid_id(cid) { continue }
+            let label = magpie_label(ext_str(card, "label"))
+            if label.is_empty() { continue }
+            let .Some(sampled_at) = acp_json_opt_i64(card, "sampledAt") else { continue }
+            let .Some(wins) = acp_json_opt_field(card, "windows") else { continue }
+            let .Some(pools) = magpie_pools_from_account_windows(wins) else { continue }
+            let r = dsub_idle_reading("magpie", .Some(cid), .Some(label))
+            r.status = "ok"
+            r.via_magpie = true
+            r.read_at = .Some(now_ms)
+            r.sampled_at = .Some(sampled_at)
+            r.pools_json = pools
+            if acp_json_opt_str(card, "brandId") is .Some(bid) {
+                r.brand_id = magpie_brand_match(bid)
+            }
+            out.push(r)
+        }
+    }
+    .Some(.Cards { readings: move out })
+}
+
 
 test "Magpie file keeps native pools, distinct logins, original timestamps and zero" {
     let raw = r#"{

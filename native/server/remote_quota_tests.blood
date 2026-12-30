@@ -1,0 +1,271 @@
+namespace yuki_server
+
+// ============================================================================
+// P0 Bug #2 Regression Tests: Remote Subscription Quota & Remote Magpie Chain
+//
+// Isolated temp dirs only; NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+test "remote_quota: RFC3339 formatter & remote Magpie cards round-trip with zero usage and privacy redaction" {
+    let ts = 1_797_577_200_123i64
+    let iso = magpie_format_rfc3339_ms(ts)
+    assert iso == "2026-12-18T07:00:00.123Z"
+    assert magpie_time(iso) == ts
+
+    let raw = r#"{"data":[
+      {"provider":"codex","user":"secret-dev@invalid.test","asOf":"2026-12-18T06:59:00Z","windows":[
+        {"name":"5 hours","used":0,"resetsAt":"2026-12-18T11:59:00Z"}
+      ]},
+      {"provider":"zhipu","key":"sk-secret-key","user":"private@invalid.test","asOf":"2026-12-18T06:59:30Z","windows":[
+        {"name":"Weekly","used":37,"resetsAt":"2026-12-25T06:59:30Z"}
+      ]}
+    ]}"#
+    let now = 1_797_577_200_000i64
+    let .Some(parsed) = magpie_cards(raw, true, now) else { assert false; return }
+    assert parsed.len() == 2
+
+    let encoded = magpie_encode_remote_cards(parsed)
+    assert encoded.contains("\"codex\"")
+    assert encoded.contains("\"accounts\"")
+    assert encoded.contains("2026-12-18T11:59:00.000Z")
+    assert encoded.contains("2026-12-25T06:59:30.000Z")
+    assert !encoded.contains("secret-dev")
+    assert !encoded.contains("sk-secret-key")
+    assert !encoded.contains("private@invalid.test")
+
+    let .Some(.Cards { readings: decoded }) = magpie_decode_remote_cards(encoded, now + 500) else {
+        assert false
+        return
+    }
+    assert decoded.len() == 2
+    assert decoded[0].source == "codex"
+    assert decoded[0].via_magpie
+    assert decoded[0].status == "ok"
+    assert decoded[0].profile_id.is_some()
+    assert decoded[0].pools_json.contains("\"usedRatio\":0")
+    assert decoded[0].pools_json.contains("\"durationMs\":18000000")
+    assert decoded[0].pools_json.contains("\"resetsAt\":1797595140000")
+
+    assert decoded[1].source == "magpie"
+    assert decoded[1].profile_label == .Some("智谱 GLM")
+    assert decoded[1].brand_id == .Some("Zhipu")
+    assert decoded[1].pools_json.contains("\"usedRatio\":0.37")
+    assert decoded[1].pools_json.contains("\"resetsAt\":1798181970000")
+
+    assert magpie_decode_remote_cards("null", now) is .Some(.NotDetected)
+    assert magpie_decode_remote_cards("{\"unread\":true}", now) is .Some(.Unread)
+    assert magpie_decode_remote_cards("{bad", now).is_none()
+}
+
+test "remote_quota: AccountRead encode/apply preserves zero usage, reset times, plan, and explicit errors" {
+    let ok = dsub_idle_reading("codex", .Some("prof-1"), .Some("Devbox Profile"))
+    ok.status = "ok"
+    ok.plan = .Some("enterprise")
+    ok.rate_limited = false
+    ok.sampled_at = .Some(1_797_577_200_000i64)
+    ok.pools_json = r#"[{"scope":"account","id":"account","windows":[{"id":"window:18000000","label":"Limit","usedRatio":0,"durationMs":18000000,"resetsAt":1797595200000}]}]"#
+    let wire_ok = dsub_encode_account_read(ok, "")
+    assert wire_ok.contains("\"kind\":\"snapshot\"")
+    assert wire_ok.contains("\"plan\":\"enterprise\"")
+    assert wire_ok.contains("2026-12-18T12:00:00.000Z")
+
+    let dst = dsub_idle_reading("codex", .Some("prof-1"), .Some("Devbox Profile"))
+    assert dsub_apply_account_read(mut dst, wire_ok) == ""
+    assert dst.status == "ok"
+    assert dst.plan == .Some("enterprise")
+    assert dst.sampled_at == .Some(1_797_577_200_000i64)
+    assert dst.pools_json.contains("\"usedRatio\":0")
+    assert dst.pools_json.contains("\"durationMs\":18000000")
+    assert dst.pools_json.contains("\"resetsAt\":1797595200000")
+
+    // Empty windows on an available snapshot must fail as unreadable (never silent sign-out).
+    let empty_dst = dsub_idle_reading("codex", .None, .None)
+    assert dsub_apply_account_read(
+        mut empty_dst,
+        "{\"kind\":\"snapshot\",\"snapshot\":{\"kind\":\"available\",\"windows\":[],\"rateLimited\":false}}",
+    ) == "unreadable"
+
+    // Every error/unavailable reason round-trips explicitly.
+    for reason in [
+        "not_installed",
+        "usage_unsupported",
+        "no_subscription",
+        "credentials_expired",
+        "not_signed_in",
+        "credentials_missing",
+        "scope_missing",
+        "credentials_rejected",
+        "rate_limited",
+        "provider_error",
+        "unreadable",
+        "timeout",
+    ] {
+        let enc = dsub_encode_account_read(dsub_idle_reading("codex", .None, .None), reason)
+        let r = dsub_idle_reading("codex", .None, .None)
+        assert dsub_apply_account_read(mut r, enc) == reason
+    }
+}
+
+test "remote_quota: remote_daemon advertises quota/magpie RPCs and enforces isolated profile storage" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-rem-quota-rpc")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-rem-quota")
+        let now_ms = broker_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 2345u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        let cli = BrokerClient.new(1u64, 11i32, now_ms)
+
+        // 1. hello advertises remote quota & Magpie capabilities.
+        let b_hello = dssh_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli, b_hello.view_of())
+        let .Ready { frame: f1, consumed: c1 } = decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES)? else {
+            assert false
+            return
+        }
+        cli.outbox.consume(c1)
+        let hello_json = f1.payload.into_str_lossy()
+        assert hello_json.contains("\"runtime.magpieCards\"")
+        assert hello_json.contains("\"runtime.accountUsage\"")
+        assert hello_json.contains("\"runtime.profilePrepare\"")
+
+        // 2. Missing isolated profile fails closed with credentials_missing (never uses default home).
+        let b_missing = dssh_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.accountUsage\",\"params\":{\"runtimeId\":\"codex\",\"profile\":{\"id\":\"prof_absent\"}}}",
+        )
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli, b_missing.view_of())
+        let .Ready { frame: f2, consumed: c2 } = decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES)? else {
+            assert false
+            return
+        }
+        cli.outbox.consume(c2)
+        let missing_json = f2.payload.into_str_lossy()
+        assert missing_json.contains("\"reauth_required\"")
+        assert missing_json.contains("\"credentials_missing\"")
+
+        // 3. runtime.profilePrepare prepares private 0700 dirs and rejects invalid runtime/id.
+        let b_prep = dssh_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"runtime.profilePrepare\",\"params\":{\"runtimeId\":\"codex\",\"profileId\":\"prof_dev_1\"}}",
+        )
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli, b_prep.view_of())
+        let .Ready { frame: f3, consumed: c3 } = decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES)? else {
+            assert false
+            return
+        }
+        cli.outbox.consume(c3)
+        assert f3.payload.into_str_lossy().contains("\"ready\":true")
+
+        // Verify unreadable (mode 000) isolated profile fails explicitly with unreadable.
+        let prof_home = std.path.join(domain_runtime_profiles_dir(tmp.path(), "codex", "prof_dev_1"), "home")
+        std.sys.Fs.remove(prof_home)?
+        std.sys.Fs.create_dir_mode(prof_home, 0u32)?
+        let b_unread = dssh_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"runtime.accountUsage\",\"params\":{\"runtimeId\":\"codex\",\"profile\":{\"id\":\"prof_dev_1\"}}}",
+        )
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli, b_unread.view_of())
+        std.sys.Fs.remove(prof_home)?
+        let .Ready { frame: f4, consumed: c4 } = decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES)? else {
+            assert false
+            return
+        }
+        cli.outbox.consume(c4)
+        let unread_json = f4.payload.into_str_lossy()
+        assert unread_json.contains("\"kind\":\"failed\"")
+        assert unread_json.contains("\"reason\":\"unreadable\"")
+
+        // 4. Unknown subscription runtime rejected with invalid request error.
+        let b_bad = dssh_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"runtime.accountUsage\",\"params\":{\"runtimeId\":\"unknown-rt\"}}",
+        )
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli, b_bad.view_of())
+        let .Ready { frame: f5, consumed: c5 } = decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES)? else {
+            assert false
+            return
+        }
+        cli.outbox.consume(c5)
+        assert f5.payload.into_str_lossy().contains("\"error\"")
+    }
+}
+
+test "remote_quota: remote metadata parsing, offline isolated profile error, and per-machine Magpie disable" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-rem-quota-host")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_797_577_200_000i64)
+        let now = 1_797_577_200_000i64
+
+        let _ = domain_ssh_dispatch(db, mut rt, "sshHosts", "add", "{\"host\":\"devbox-a.invalid\"}", caller, now)
+        let hosts = dssh_list_hosts(db)?
+        assert hosts.len() == 1
+        let host_id = hosts[0].id
+        let mid = hosts[0].machine_id
+
+        // Remote daemon metadata parsing picks up runtime.magpieCards, runtime.accountUsage & runtime.profilePrepare capabilities.
+        let _ = host_db_set_setting(
+            db,
+            dssh_remote_meta_key(host_id),
+            "{\"socketPath\":\"/tmp/devbox.sock\",\"remoteRoot\":\"/home/dev/.yuki-remote\",\"binaryPath\":\"/home/dev/.yuki-remote/yuki-server\",\"daemonPid\":42,\"capabilities\":[\"hello\",\"runtime.magpieCards\",\"runtime.accountUsage\",\"runtime.profilePrepare\"]}",
+            now,
+        )?
+        let .Some(meta) = dsub_remote_meta(db, host_id)? else { assert false; return }
+        assert meta.socket_path == "/tmp/devbox.sock"
+        assert meta.has_magpie_rpc && meta.has_usage_rpc && meta.has_profile_prepare
+
+        // Insert isolated profile on the offline remote machine -> refresh returns machine_offline, never local quota.
+        {
+            let stmt = db.prepare(
+                "INSERT INTO runtime_profile (id, machine_id, runtime, label, shared_host_assets, created_at, updated_at)
+                 VALUES ('prof_rem_1', ?1, 'codex', 'Devbox Account', 0, ?2, ?2);",
+            )?
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, mid)?
+            stmt.bind_i64(2, now)?
+            let _ = stmt.step()?
+        }
+        let prof_res = domain_subscription_dispatch(
+            db,
+            mut rt,
+            "subscription",
+            "refresh",
+            "{\"machineId\":\"$mid\",\"source\":\"codex\",\"profileId\":\"prof_rem_1\",\"force\":true}",
+            caller,
+            now,
+        )
+        let .Some(.Ok { result_json: prof_json, .. }) = prof_res else { assert false; return }
+        assert prof_json.contains("\"profileId\":\"prof_rem_1\"")
+        assert prof_json.contains("\"status\":\"error\"")
+        assert prof_json.contains("\"reason\":\"machine_offline\"")
+
+        // Disabling Magpie on the remote machine clears cached remote Magpie accounts immediately.
+        let _ = host_db_set_setting(
+            db,
+            dsub_cache_setting_key(mid),
+            "{\"magpieDetected\":true,\"magpieUnread\":true,\"readings\":[],\"magpieAccounts\":[{\"source\":\"magpie\",\"profileId\":\"abc123\",\"profileLabel\":\"Grok\",\"viaMagpie\":true,\"status\":\"ok\",\"pools\":[{\"scope\":\"account\",\"id\":\"account\",\"windows\":[{\"id\":\"w\",\"label\":\"Week\",\"usedRatio\":0.5}]}],\"sampledAt\":1797577100000,\"readAt\":1797577100000,\"rateLimited\":false}]}",
+            now + 1000,
+        )?
+        let off_res = domain_subscription_dispatch(
+            db,
+            mut rt,
+            "subscription",
+            "setMagpie",
+            "{\"machineId\":\"$mid\",\"enabled\":false}",
+            caller,
+            now + 2000,
+        )
+        let .Some(.Ok { result_json: off_json, .. }) = off_res else { assert false; return }
+        assert off_json.contains("\"magpieDetected\":true")
+        assert off_json.contains("\"useMagpie\":false")
+        assert !off_json.contains("magpieUnread")
+        assert !off_json.contains("\"Grok\"")
+    }
+}

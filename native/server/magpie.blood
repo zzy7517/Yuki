@@ -1,9 +1,21 @@
 namespace yuki_server
 
-// Only the primary machine may read this gateway. Keep the projected cards
-// separate from native snapshots so profiles and opt-out never inherit them.
+// Read Magpie cards on the owning machine (local primary or remote SSH/Devbox).
+// Keep projected cards separate from native snapshots so isolated profiles and
+// opt-out never inherit them.
+@derive(Copy, Eq)
+priv enum MagpieProbeMode {
+    LocalGateway
+    RemoteDaemonRpc
+    RemoteSsh
+}
+
 priv struct MagpieProbe {
     mid: str
+    mode: MagpieProbeMode
+    connection_at: Option<i64>
+    enabled: bool
+    bridge_ready: bool
     file: str
     port: u64
     selector: Option<str>
@@ -127,32 +139,64 @@ priv fn magpie_file(path: str, now: i64) -> Option<Vec<DsubReading>> needs { std
     magpie_cards(bytes.into_str_lossy(), false, now)
 }
 
+priv fn magpie_remote_ssh_script(enabled: bool, targeted: bool) -> str {
+    let en = if enabled { "1" } else { "0" }
+    let tg = if targeted { "1" } else { "0" }
+    "CFG=\"$${XDG_CONFIG_HOME:-$$HOME/.config}\"; ROOT=\"$$CFG/magpie\"; GW=\"$$ROOT/gateway.json\"; QF=\"$$ROOT/quotas.json\"; SERVING=0; [ -f \"$$GW\" ] && [ ! -L \"$$GW\" ] && SERVING=1; SAVED=0; [ -f \"$$QF\" ] && [ ! -L \"$$QF\" ] && SAVED=1; BIN=0; command -v magpie >/dev/null 2>&1 && BIN=1; if [ \"$$SERVING\" = 0 ] && [ \"$$SAVED\" = 0 ] && [ \"$$BIN\" = 0 ]; then printf 'YUKI_MAGPIE_NONE\\n'; exit 0; fi; if [ $en = 0 ]; then printf 'YUKI_MAGPIE_DETECTED\\n'; exit 0; fi; if [ \"$$SERVING\" = 1 ]; then ADDR=$$(sed -n 's/.*\"addr\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$$GW\" 2>/dev/null | head -n 1); PORT=\"\"; case \"$$ADDR\" in 127.0.0.1:*|localhost:*|0.0.0.0:*|\\[::\\]:*) PORT=\"$${ADDR##*:}\" ;; esac; if [ -n \"$$PORT\" ]; then OUT=$$(curl -q --silent --fail --noproxy '*' --max-time 1.5 --max-filesize 4194304 -X GET \"http://127.0.0.1:$$PORT/v1/magpie/quotas/cards\" 2>/dev/null); if [ $$? -eq 0 ] && [ -n \"$$OUT\" ]; then printf 'YUKI_MAGPIE_GATEWAY %s\\n%s' \"$$PORT\" \"$$OUT\"; exit 0; fi; fi; if [ $tg = 1 ]; then printf 'YUKI_MAGPIE_UNREAD\\n'; exit 0; fi; fi; if [ \"$$SAVED\" = 1 ]; then SZ=$$(wc -c < \"$$QF\" 2>/dev/null | tr -d '[:space:]'); if [ -n \"$$SZ\" ] && [ \"$$SZ\" -le 4194304 ] 2>/dev/null; then printf 'YUKI_MAGPIE_FILE\\n'; cat \"$$QF\"; exit 0; fi; printf 'YUKI_MAGPIE_UNREAD\\n'; exit 0; fi; if [ \"$$SERVING\" = 1 ]; then printf 'YUKI_MAGPIE_UNREAD\\n'; exit 0; fi; printf 'YUKI_MAGPIE_DETECTED\\n'"
+}
+
+priv fn magpie_remote_ssh_post(
+    ssh_bin: str,
+    batch_args: Vec<str>,
+    port: u64,
+    query: str,
+) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(ssh_bin)
+    for arg in batch_args { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(
+        mut cmd,
+        "sh -c 'curl -q --silent --fail --noproxy \"*\" --max-time 30 --max-filesize 4194304 --write-out \"\\n%{http_code}\" -X POST -K -'",
+    )
+    cmd.env = .Some(dsub_ssh_env())
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch { std.sys.IoError { .. } => return .None }
+    if !acp_try_write_line(mut child, "url = \"http://127.0.0.1:$port/v1/magpie/quotas/refresh?$query\"") {
+        child.abort()
+        return .None
+    }
+    child.close_stdin()
+    .Some(move child)
+}
+
+priv fn magpie_parse_gateway_port(header: str) -> Option<u64> {
+    let .Ok(rest) = try header.strip_prefix("YUKI_MAGPIE_GATEWAY ") else { return .None }
+    let digits = rest.trim()
+    if digits.is_empty() || digits.len() > 5 { return .None }
+    for i in 0..digits.len() {
+        if digits.byte(i) < '0' || digits.byte(i) > '9' { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    if parsed is .Some(port) && port > 0 && port <= 65535 { .Some(port) } else { .None }
+}
+
+priv fn magpie_mark_selector_asked(mut cache: DsubMachineCache, selector: Option<str>, now: i64) {
+    if selector is .Some(id) {
+        for i in 0..cache.magpie_accounts.len() {
+            if cache.magpie_accounts[i].profile_id == .Some(id.clone()) {
+                cache.magpie_accounts[i].asked_at = .Some(now)
+            }
+        }
+    }
+}
+
 priv fn magpie_begin(
-    mut subs: HostSubsystemsState, mid: str, mut cache: DsubMachineCache, enabled: bool, source: Option<str>,
-    profile: Option<str>, mut targets: Vec<DsubReading>, force: bool, now: i64,
-) -> MagpieRequest needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
-    if config.is_empty() { config = std.path.join(std.sys.Env.var("HOME") ?? "", ".config") }
-    if !config.starts_with("/") {
-        cache.magpie_detected = false
-        cache.magpie_unread = false
-        cache.magpie_accounts = []
-        return .Changed
-    }
-    let root = std.path.join(config, "magpie")
-    let file = std.path.join(root, "quotas.json")
-    let gateway = std.path.join(root, "gateway.json")
-    let serving = (try std.sys.Fs.lstat(gateway)) is .Ok(s) && s.kind == .File
-    let saved = (try std.sys.Fs.lstat(file)) is .Ok(s) && s.kind == .File
-    let detected = serving || saved || places_find_in_path("magpie").is_some()
-    let changed = cache.magpie_detected != detected
-    cache.magpie_detected = detected
-    if !enabled || (!serving && !saved) {
-        if !changed && cache.magpie_accounts.is_empty() && !cache.magpie_unread { return .Unchanged }
-        cache.magpie_accounts = []
-        cache.magpie_unread = false
-        return .Changed
-    }
+    db: SqliteDb, mut rt: HostRuntimeState, mid: str, is_primary: bool, mut cache: DsubMachineCache,
+    enabled: bool, source: Option<str>, profile: Option<str>, mut targets: Vec<DsubReading>,
+    force: bool, now: i64,
+) -> MagpieRequest needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let selector: Option<str> = .None
     if force && source is .Some(src) {
         for card in cache.magpie_accounts {
@@ -163,28 +207,146 @@ priv fn magpie_begin(
             break
         }
     }
-    if !subs.magpie_probes.is_empty() {
+    let existing_idx: Option<u64> = for i in 0..rt.subs.magpie_probes.len() {
+        if rt.subs.magpie_probes[i].mid == mid { break .Some(i) }
+    } else { .None }
+    if existing_idx is .Some(idx) {
         if selector.is_some() {
-            if subs.magpie_probes[0].selector.is_some() && subs.magpie_probes[0].selector != selector { return .Busy }
-            subs.magpie_probes[0].selector = selector.clone()
+            if rt.subs.magpie_probes[idx].selector.is_some() && rt.subs.magpie_probes[idx].selector != selector {
+                return .Busy
+            }
+            rt.subs.magpie_probes[idx].selector = selector.clone()
         }
         for target in move std.mem.take(mut targets) {
-            if !subs.magpie_probes[0].targets.any(|r| r.source == target.source && r.profile_id == target.profile_id) {
-                subs.magpie_probes[0].targets.push(move target)
+            if !rt.subs.magpie_probes[idx].targets.any(|r| r.source == target.source && r.profile_id == target.profile_id) {
+                rt.subs.magpie_probes[idx].targets.push(move target)
             }
         }
-        subs.magpie_probes[0].force = subs.magpie_probes[0].force || force
+        rt.subs.magpie_probes[idx].force = rt.subs.magpie_probes[idx].force || force
         return .Pending
     }
-    if serving && magpie_port(gateway) is .Some(port) && magpie_http(port, "") is .Some(child) {
-        subs.magpie_probes.push(MagpieProbe {
-            mid: mid.clone(), file, port, selector, force, targets: move std.mem.take(mut targets), post: false,
-            child: move child, output: std.bytes.Bytes.with_capacity(4096), deadline: std.sys.Clock.now() + 2_000_000_000u64,
+    if rt.subs.magpie_probes.len() >= 16 { return .Busy }
+
+    if is_primary {
+        let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        if config.is_empty() { config = std.path.join(std.sys.Env.var("HOME") ?? "", ".config") }
+        if !config.starts_with("/") {
+            cache.magpie_detected = false
+            cache.magpie_unread = false
+            cache.magpie_accounts = []
+            return .Changed
+        }
+        let root = std.path.join(config, "magpie")
+        let file = std.path.join(root, "quotas.json")
+        let gateway = std.path.join(root, "gateway.json")
+        let serving = (try std.sys.Fs.lstat(gateway)) is .Ok(s) && s.kind == .File
+        let saved = (try std.sys.Fs.lstat(file)) is .Ok(s) && s.kind == .File
+        let detected = serving || saved || places_find_in_path("magpie").is_some()
+        let changed = cache.magpie_detected != detected
+        cache.magpie_detected = detected
+        if !enabled || (!serving && !saved) {
+            if !changed && cache.magpie_accounts.is_empty() && !cache.magpie_unread { return .Unchanged }
+            cache.magpie_accounts = []
+            cache.magpie_unread = false
+            return .Changed
+        }
+        if serving && magpie_port(gateway) is .Some(port) && magpie_http(port, "") is .Some(child) {
+            rt.subs.magpie_probes.push(MagpieProbe {
+                mid: mid.clone(),
+                mode: .LocalGateway,
+                connection_at: .None,
+                enabled,
+                bridge_ready: false,
+                file,
+                port,
+                selector,
+                force,
+                targets: move std.mem.take(mut targets),
+                post: false,
+                child: move child,
+                output: std.bytes.Bytes.with_capacity(4096),
+                deadline: std.sys.Clock.now() + 2_000_000_000u64,
+            })
+            return .Pending
+        }
+        magpie_store(mut cache, magpie_file(file, now))
+        return .Changed
+    }
+
+    // Remote SSH / Devbox machine: never read local files or local gateway!
+    let remote_opt = match try dsub_remote(db, mid) {
+        .Ok(v) => v,
+        .Err(_) => return .Unchanged,
+    }
+    let .Some((h, conn_at)) = move remote_opt else { return .Unchanged }
+    let .Some((ssh_bin, batch_args)) = dsub_ssh_batch_cmd(rt, h) else { return .Unchanged }
+    let meta_opt: Option<DsubRemoteMeta> = match try dsub_remote_meta(db, h.id) {
+        .Ok(m) => m,
+        .Err(_) => .None,
+    }
+    if meta_opt is .Some(meta) && !meta.socket_path.is_empty() && meta.has_magpie_rpc {
+        let pw = std.json.Writer.with_capacity(96)
+        pw.begin_object()
+        pw.field_bool("enabled", enabled)
+        if enabled && selector is .Some(sel) {
+            pw.field_str("refreshId", sel)
+        }
+        pw.end_object()
+        let .Some(child) = dsub_spawn_bridge_rpc(DsubBridgeRpcRequest {
+            ssh_bin,
+            batch_args,
+            binary_path: meta.binary_path.clone(),
+            socket_path: meta.socket_path.clone(),
+            method: "runtime.magpieCards",
+            params_json: pw.finish(),
+        }) else { return .Unchanged }
+        let timeout_ns = if enabled && selector.is_some() { 34_000_000_000u64 } else { 5_000_000_000u64 }
+        rt.subs.magpie_probes.push(MagpieProbe {
+            mid: mid.clone(),
+            mode: .RemoteDaemonRpc,
+            connection_at: .Some(conn_at),
+            enabled,
+            bridge_ready: false,
+            file: "",
+            port: 0,
+            selector,
+            force,
+            targets: move std.mem.take(mut targets),
+            post: false,
+            child: move child,
+            output: std.bytes.Bytes.with_capacity(4096),
+            deadline: std.sys.Clock.now() + timeout_ns,
         })
         return .Pending
     }
-    magpie_store(mut cache, magpie_file(file, now))
-    .Changed
+
+    // Fallback: direct SSH Magpie probe on connected SSH host without remote-daemon Magpie RPC.
+    let cmd = std.sys.command(ssh_bin)
+    for arg in batch_args { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(magpie_remote_ssh_script(enabled, selector.is_some()))}")
+    cmd.env = .Some(dsub_ssh_env())
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch { std.sys.IoError { .. } => return .Unchanged }
+    rt.subs.magpie_probes.push(MagpieProbe {
+        mid: mid.clone(),
+        mode: .RemoteSsh,
+        connection_at: .Some(conn_at),
+        enabled,
+        bridge_ready: false,
+        file: "",
+        port: 0,
+        selector,
+        force,
+        targets: move std.mem.take(mut targets),
+        post: false,
+        child: move child,
+        output: std.bytes.Bytes.with_capacity(4096),
+        deadline: std.sys.Clock.now() + 5_000_000_000u64,
+    })
+    .Pending
 }
 
 priv fn magpie_step(mut job: MagpieProbe) -> Option<bool> needs { std.sys.Clock } {
@@ -194,23 +356,175 @@ priv fn magpie_step(mut job: MagpieProbe) -> Option<bool> needs { std.sys.Clock 
             std.sys.IoError { kind: .TimedOut, .. } => return .None,
             std.sys.IoError { .. } => return .Some(false),
         }
-        if job.output.len() > 4194308 { return .Some(false) }
+        if job.output.len() > 4194368 { return .Some(false) }
         if got == 0 { return .Some(true) }
     }
     .None
+}
+
+priv fn magpie_connection_valid(db: SqliteDb, mid: str, connection_at: Option<i64>) -> bool needs { SqliteFfi } {
+    let .Some(at) = connection_at else { return true }
+    match try dsub_remote(db, mid) {
+        .Ok(.Some((_, ts))) => ts == at,
+        _ => false,
+    }
 }
 
 priv fn magpie_poll(
     db: SqliteDb, mut rt: HostRuntimeState, now: i64, mut completed: Vec<str>,
 ) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
     for job in move std.mem.take(mut rt.subs.magpie_probes) {
+        if job.mode == .RemoteDaemonRpc {
+            let timed_out = std.sys.Clock.now() >= job.deadline
+            let step = if timed_out {
+                DsubBridgeStep.Offline
+            } else {
+                dsub_bridge_step(mut job.child, mut job.output, mut job.bridge_ready)
+            }
+            if step is .Pending {
+                rt.subs.magpie_probes.push(move job)
+                continue
+            }
+            let MagpieProbe { child, mid, connection_at, enabled, selector, targets, force, .. } = move job
+            child.abort()
+            reg_push_unique(mut completed, mid)
+            let .Ok(cache) = try dsub_load_cache(db, mid) else { continue }
+            let changed = false
+            if magpie_connection_valid(db, mid, connection_at) {
+                if step is .Result { raw } {
+                    match magpie_decode_remote_cards(raw, now) {
+                        .Some(.NotDetected) => {
+                            cache.magpie_detected = false
+                            cache.magpie_unread = false
+                            cache.magpie_accounts = []
+                            changed = true
+                        },
+                        .Some(.Unread) => {
+                            cache.magpie_detected = true
+                            cache.magpie_unread = true
+                            changed = true
+                        },
+                        .Some(.Cards { readings }) => {
+                            cache.magpie_detected = true
+                            if enabled {
+                                magpie_store(mut cache, .Some(move readings))
+                                magpie_mark_selector_asked(mut cache, selector, now)
+                            } else {
+                                cache.magpie_accounts = []
+                                cache.magpie_unread = false
+                            }
+                            changed = true
+                        },
+                        .None => {
+                            cache.magpie_detected = true
+                            cache.magpie_unread = true
+                            changed = true
+                        },
+                    }
+                }
+            }
+            let _ = dsub_ask(db, mut rt, mid, mut cache, move targets, force, now, changed)
+            continue
+        }
+
         let .Some(done) = magpie_step(mut job) else {
             rt.subs.magpie_probes.push(move job)
             continue
         }
-        let MagpieProbe { child, mid, file, selector, port, post, output, targets, force, .. } = move job
+        let MagpieProbe { child, mid, mode, connection_at, enabled, file, selector, port, post, output, targets, force, .. } = move job
         child.abort()
         let body = output.into_str_lossy()
+
+        if mode == .RemoteSsh {
+            if !magpie_connection_valid(db, mid, connection_at) {
+                reg_push_unique(mut completed, mid)
+                if (try dsub_load_cache(db, mid)) is .Ok(cache) {
+                    let _ = dsub_ask(db, mut rt, mid, mut cache, move targets, force, now, false)
+                }
+                continue
+            }
+            if post {
+                reg_push_unique(mut completed, mid)
+                let .Ok(cache) = try dsub_load_cache(db, mid) else { continue }
+                let raw = body.strip_suffix("\n200") ?? ""
+                let cards: Option<Vec<DsubReading>> = if done && !raw.is_empty() { magpie_cards(raw, true, now) } else { .None }
+                cache.magpie_detected = true
+                magpie_store(mut cache, move cards)
+                magpie_mark_selector_asked(mut cache, selector, now)
+                let _ = dsub_ask(db, mut rt, mid, mut cache, move targets, force, now, true)
+                continue
+            }
+            let (header, rest) = match try body.split_once("\n") {
+                .Ok(parts) => (parts.before.trim(), parts.after),
+                .Err(_) => (body.trim(), ""),
+            }
+            if done && header.starts_with("YUKI_MAGPIE_GATEWAY ") {
+                let cards = magpie_cards(rest, true, now)
+                if cards.is_some() && selector is .Some(id) {
+                    let query = magpie_query(rest, id)
+                    let gw_port = magpie_parse_gateway_port(header)
+                    if !query.is_empty() && gw_port is .Some(p) {
+                        if (try dsub_remote(db, mid)) is .Ok(.Some((h, _))) {
+                            if dsub_ssh_batch_cmd(rt, h) is .Some((ssh_bin, batch_args)) {
+                                if magpie_remote_ssh_post(ssh_bin, batch_args, p, query) is .Some(next) {
+                                    rt.subs.magpie_probes.push(MagpieProbe {
+                                        mid,
+                                        mode: .RemoteSsh,
+                                        connection_at,
+                                        enabled,
+                                        bridge_ready: false,
+                                        file: "",
+                                        port: p,
+                                        selector,
+                                        post: true,
+                                        force,
+                                        targets,
+                                        child: move next,
+                                        output: std.bytes.Bytes.with_capacity(4096),
+                                        deadline: std.sys.Clock.now() + 31_000_000_000u64,
+                                    })
+                                    continue
+                                }
+                            }
+                        }
+                        cards = .None
+                    }
+                }
+                reg_push_unique(mut completed, mid)
+                let .Ok(cache) = try dsub_load_cache(db, mid) else { continue }
+                cache.magpie_detected = true
+                magpie_store(mut cache, move cards)
+                magpie_mark_selector_asked(mut cache, selector, now)
+                let _ = dsub_ask(db, mut rt, mid, mut cache, move targets, force, now, true)
+                continue
+            }
+            reg_push_unique(mut completed, mid)
+            let .Ok(cache) = try dsub_load_cache(db, mid) else { continue }
+            let changed = false
+            if done && header == "YUKI_MAGPIE_NONE" {
+                cache.magpie_detected = false
+                cache.magpie_unread = false
+                cache.magpie_accounts = []
+                changed = true
+            } else if done && header == "YUKI_MAGPIE_DETECTED" {
+                cache.magpie_detected = true
+                cache.magpie_unread = false
+                cache.magpie_accounts = []
+                changed = true
+            } else if done && header == "YUKI_MAGPIE_UNREAD" {
+                cache.magpie_detected = true
+                cache.magpie_unread = true
+                changed = true
+            } else if done && header == "YUKI_MAGPIE_FILE" {
+                cache.magpie_detected = true
+                magpie_store(mut cache, magpie_cards(rest, false, now))
+                changed = true
+            }
+            let _ = dsub_ask(db, mut rt, mid, mut cache, move targets, force, now, changed)
+            continue
+        }
+
+        // LocalGateway mode (primary machine)
         let raw = body.strip_suffix("\n200") ?? ""
         let cards: Option<Vec<DsubReading>> = if done && !raw.is_empty() { magpie_cards(raw, true, now) } else { Option.None }
         if cards.is_some() && !post && selector is .Some(id) {
@@ -218,8 +532,20 @@ priv fn magpie_poll(
             if !query.is_empty() {
                 if magpie_http(port, query) is .Some(next) {
                     rt.subs.magpie_probes.push(MagpieProbe {
-                        mid, file, selector, port, targets, force, post: true,
-                        child: move next, output: std.bytes.Bytes.with_capacity(4096), deadline: std.sys.Clock.now() + 31_000_000_000u64,
+                        mid,
+                        mode: .LocalGateway,
+                        connection_at: .None,
+                        enabled,
+                        bridge_ready: false,
+                        file,
+                        selector,
+                        port,
+                        targets,
+                        force,
+                        post: true,
+                        child: move next,
+                        output: std.bytes.Bytes.with_capacity(4096),
+                        deadline: std.sys.Clock.now() + 31_000_000_000u64,
                     })
                     continue
                 }
@@ -231,11 +557,7 @@ priv fn magpie_poll(
         if cards.is_none() && selector.is_none() { cards = magpie_file(file, now) }
         cache.magpie_detected = true
         magpie_store(mut cache, move cards)
-        if selector is .Some(id) {
-            for i in 0..cache.magpie_accounts.len() {
-                if cache.magpie_accounts[i].profile_id == .Some(id.clone()) { cache.magpie_accounts[i].asked_at = .Some(now) }
-            }
-        }
+        magpie_mark_selector_asked(mut cache, selector, now)
         let _ = dsub_ask(db, mut rt, mid, mut cache, move targets, force, now, true)
     }
 }
