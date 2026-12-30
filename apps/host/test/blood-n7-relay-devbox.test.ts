@@ -56,9 +56,9 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { request as httpRequest } from "node:http";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { readOffer } from "../src/devbox/offer";
 
 const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
@@ -343,6 +343,7 @@ describe.skipIf(process.platform === "win32")(
     const children: ChildProcess[] = [];
     const relays: RelayServer[] = [];
     const sockets: WebSocket[] = [];
+    const extraServers: Server[] = [];
 
     afterEach(async () => {
       for (const ws of sockets.splice(0)) {
@@ -360,6 +361,14 @@ describe.skipIf(process.platform === "win32")(
       }
       for (const relay of relays.splice(0)) {
         await relay.stop().catch(() => undefined);
+      }
+      for (const srv of extraServers.splice(0)) {
+        await new Promise<void>((resolve) => {
+          srv.close(() => {
+            resolve();
+          });
+          srv.closeAllConnections();
+        });
       }
       for (const dir of dirs.splice(0)) {
         rmSync(dir, { recursive: true, force: true });
@@ -1170,6 +1179,367 @@ describe.skipIf(process.platform === "win32")(
       expect(isPidAlive(hostPid)).toBe(false);
       expect(devbox.output()).not.toContain(devboxAuthToken);
       expect(devbox.output()).not.toContain(hostAuthToken);
+    });
+
+    test("4. relay-bridge recovers from both unauthenticated handshake stall and blackholed silent-timeout without deadlocking", async () => {
+      const bridgeDir = makeTempDir("yuki-w10-blackhole-");
+      const readyFile = `${bridgeDir}/ready.json`;
+      let controlAttempts = 0;
+
+      const wss = new WebSocketServer({ noServer: true });
+      const server = createServer();
+      extraServers.push(server);
+      server.on("upgrade", (req, sock, head) => {
+        wss.handleUpgrade(req, sock, head, (ws) => {
+          sockets.push(ws);
+          controlAttempts += 1;
+          const attempt = controlAttempts;
+          // Attempt 1: blackhole BEFORE hello-ack (never sends host-challenge or closes TCP).
+          if (attempt === 1) {
+            return;
+          }
+          // Attempt 2: complete handshake -> hello-ack, then blackhole all pings (never sends pong or closes TCP).
+          // Attempt 3+: complete handshake -> hello-ack and stay healthy!
+          ws.on("message", (raw) => {
+            const msg = parseJsonRecord(rawDataToBuffer(raw).toString("utf8"));
+            if (msg.type === "host-hello") {
+              ws.send(
+                JSON.stringify({
+                  type: "host-challenge",
+                  challengeId: `ch-${String(attempt)}`,
+                  nonceB64: randomTokenB64Url(16),
+                  relayEpoch: 1,
+                  expiresAt: Date.now() + 10_000,
+                }),
+              );
+            } else if (msg.type === "host-proof") {
+              ws.send(
+                JSON.stringify({
+                  type: "hello-ack",
+                  generation: attempt,
+                  relayEpoch: 1,
+                  controlResumeSecret: randomTokenB64Url(16),
+                  pingIntervalMs: 1000,
+                  silentTimeoutMs: 75_000,
+                  activeConnIds: [],
+                }),
+              );
+            } else if (msg.type === "ping" && attempt >= 3) {
+              ws.send(JSON.stringify({ type: "pong", ts: msg.ts }));
+            }
+          });
+        });
+      });
+
+      await new Promise<void>((resolve) => {
+        server.listen(0, "127.0.0.1", () => {
+          resolve();
+        });
+      });
+      const addr = server.address();
+      if (addr === null || typeof addr === "string") {
+        throw new Error("expected numeric port");
+      }
+
+      const bridge = spawnServer([
+        "relay-bridge",
+        "--relay",
+        `ws://127.0.0.1:${String(addr.port)}`,
+        "--data-dir",
+        bridgeDir,
+        "--host-ws",
+        "ws://127.0.0.1:9999/ws",
+        "--ready-file",
+        readyFile,
+        "--reconnect-base-ms",
+        "50",
+        "--handshake-timeout-ms",
+        "200",
+        "--silent-timeout-ms",
+        "300",
+      ]);
+
+      // Must recover from Attempt 1 (handshake stall) AND Attempt 2 (silent blackhole) to reach Attempt 3!
+      await vi.waitFor(
+        () => {
+          if (bridge.child.exitCode !== null) {
+            throw new Error(`relay-bridge exited early: ${bridge.output()}`);
+          }
+          expect(controlAttempts).toBeGreaterThanOrEqual(3);
+          expect(existsSync(readyFile)).toBe(true);
+          const ready = parseJsonRecord(readFileSync(readyFile, "utf8"));
+          expect(numberField(ready, "generation")).toBeGreaterThanOrEqual(3);
+          expect(numberField(ready, "reconnectCount")).toBeGreaterThanOrEqual(
+            1,
+          );
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+
+      bridge.child.kill("SIGTERM");
+      expect(await bridge.exited).toEqual({ code: 0, signal: null });
+    });
+
+    test("5. relay-bridge ignores stale credential-installed across closed Leg A and recycled-FD Leg B", async () => {
+      const hostDir = makeTempDir("yuki-w10-stale-host-");
+      const bridgeDir = makeTempDir("yuki-w10-stale-bridge-");
+      const hostAuthToken = "wave10-stale-host-tok";
+      const host = await bootBloodHost({
+        dataDir: hostDir,
+        authToken: hostAuthToken,
+      });
+
+      const readyFile = `${bridgeDir}/ready.json`;
+      const offerFile = `${bridgeDir}/offer.json`;
+
+      const ctrlState: { ws: WebSocket | undefined } = { ws: undefined };
+      let heldInstallReqId: string | undefined = undefined;
+      let heldInstallDeviceId: string | undefined = undefined;
+      const dataSockets = new Map<
+        string,
+        { ws: WebSocket; ready: E2eeReady; frames: Buffer[] }
+      >();
+
+      const wss = new WebSocketServer({ noServer: true });
+      const server = createServer();
+      extraServers.push(server);
+      server.on("upgrade", (req, sock, head) => {
+        const urlPath = (req.url ?? "/").split("?")[0] ?? "/";
+        wss.handleUpgrade(req, sock, head, (ws) => {
+          sockets.push(ws);
+          if (urlPath === "/v1/host/control") {
+            ctrlState.ws = ws;
+            ws.on("message", (raw) => {
+              const msg = parseJsonRecord(
+                rawDataToBuffer(raw).toString("utf8"),
+              );
+              if (msg.type === "host-hello") {
+                ws.send(
+                  JSON.stringify({
+                    type: "host-challenge",
+                    challengeId: "ch-stale",
+                    nonceB64: randomTokenB64Url(16),
+                    relayEpoch: 1,
+                    expiresAt: Date.now() + 10_000,
+                  }),
+                );
+              } else if (msg.type === "host-proof") {
+                ws.send(
+                  JSON.stringify({
+                    type: "hello-ack",
+                    generation: 1,
+                    relayEpoch: 1,
+                    controlResumeSecret: randomTokenB64Url(16),
+                    pingIntervalMs: 15_000,
+                    silentTimeoutMs: 75_000,
+                    activeConnIds: [],
+                  }),
+                );
+              } else if (msg.type === "invite-create") {
+                ws.send(
+                  JSON.stringify({
+                    type: "invite-created",
+                    reqId: msg.reqId,
+                    ok: true,
+                  }),
+                );
+              } else if (msg.type === "credential-install") {
+                // Intentionally HOLD the credential-installed reply!
+                heldInstallReqId = stringField(msg, "reqId");
+                heldInstallDeviceId = stringField(msg, "deviceId");
+              }
+            });
+          } else if (urlPath.startsWith("/v1/host/data/")) {
+            const connId = urlPath.slice("/v1/host/data/".length);
+            const readyHdr = req.headers["x-yuki-e2ee-ready"];
+            if (typeof readyHdr !== "string") {
+              ws.close();
+              return;
+            }
+            const ready = parseE2eeReady(
+              parseJsonRecord(
+                Buffer.from(readyHdr, "base64url").toString("utf8"),
+              ),
+            );
+            const frames: Buffer[] = [];
+            const entry = { ws, ready, frames };
+            dataSockets.set(connId, entry);
+            ws.on("message", (raw) => {
+              entry.frames.push(rawDataToBuffer(raw));
+            });
+          }
+        });
+      });
+
+      await new Promise<void>((resolve) => {
+        server.listen(0, "127.0.0.1", () => {
+          resolve();
+        });
+      });
+      const addr = server.address();
+      if (addr === null || typeof addr === "string") {
+        throw new Error("expected numeric port");
+      }
+
+      const bridge = spawnServer([
+        "relay-bridge",
+        "--relay",
+        `ws://127.0.0.1:${String(addr.port)}`,
+        "--data-dir",
+        bridgeDir,
+        "--host-ws",
+        `ws://127.0.0.1:${String(host.port)}/ws`,
+        "--host-auth-token",
+        hostAuthToken,
+        "--ready-file",
+        readyFile,
+        "--pair-offer-file",
+        offerFile,
+      ]);
+
+      await vi.waitFor(
+        () => {
+          expect(existsSync(readyFile)).toBe(true);
+          expect(existsSync(offerFile)).toBe(true);
+          expect(ctrlState.ws).toBeDefined();
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+
+      const ready = parseJsonRecord(readFileSync(readyFile, "utf8"));
+      const offer = parseJsonRecord(readFileSync(offerFile, "utf8"));
+      const relayHostId = stringField(ready, "relayHostId");
+      const hostX25519PubB64 = stringField(ready, "hostX25519PubB64");
+      const pairNonce = stringField(offer, "pairNonce");
+
+      // Open Leg A and send valid `mode: "pair"` e2ee-auth so relay-bridge sends `credential-install`.
+      const ephA = await generateX25519KeyPair();
+      const ephASer = await exportKeyPair(ephA);
+      const helloA: E2eeHello = {
+        v: E2EE_VERSION,
+        clientEphemeralPubB64: ephASer.publicKeyB64,
+        clientNonceB64: randomTokenB64Url(32),
+      };
+      const connIdA = `${relayHostId}.legA`;
+      ctrlState.ws?.send(
+        JSON.stringify({
+          type: "conn-open",
+          connId: connIdA,
+          connTicket: "ticket-a",
+          credentialKind: "invite",
+          attachDeadlineMs: 10_000,
+          e2eeHello: helloA,
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(dataSockets.has(connIdA)).toBe(true);
+      });
+      const legA = dataSockets.get(connIdA);
+      if (legA === undefined) {
+        throw new Error("missing legA");
+      }
+      const cipherA = await E2eeSession.forClient({
+        relayHostId,
+        hostX25519PubB64,
+        clientEphemeralPrivateKey: ephA.privateKey,
+        hello: helloA,
+        ready: legA.ready,
+      });
+      const devKeyA = await generateEd25519KeyPair();
+      const devKeyASer = await exportKeyPair(devKeyA);
+      const authMsgA = buildDeviceAuthMessage(
+        cipherA.transcriptHashB64,
+        "dev_stale_leg_a",
+        "pair",
+        pairNonce,
+      );
+      const sigA = await signEd25519(devKeyA.privateKey, authMsgA);
+      const resumeTokenHashA = await sha256B64Url(randomTokenB64Url(24));
+      const pairFrameA = await cipherA.encrypt(
+        E2eePayloadType.AuthJson,
+        JSON.stringify({
+          type: "e2ee-auth",
+          v: E2EE_VERSION,
+          mode: "pair",
+          transcriptHashB64: cipherA.transcriptHashB64,
+          pairNonce,
+          deviceId: "dev_stale_leg_a",
+          deviceName: "Leg A",
+          devicePubKeyB64: devKeyASer.publicKeyB64,
+          signatureB64: sigA,
+          resumeTokenHash: resumeTokenHashA,
+          installReqId: "req-stale-leg-a",
+        } satisfies E2eeAuth),
+      );
+      legA.ws.send(pairFrameA, { binary: true });
+
+      // Wait until relay-bridge sends `credential-install` for Leg A, then immediately close Leg A!
+      await vi.waitFor(() => {
+        expect(heldInstallReqId).toBe("req-stale-leg-a");
+      });
+      legA.ws.terminate();
+      await sleep(80);
+
+      // Now open unauthenticated Leg B (which recycles Leg A's closed POSIX FD!).
+      const ephB = await generateX25519KeyPair();
+      const ephBSer = await exportKeyPair(ephB);
+      const helloB: E2eeHello = {
+        v: E2EE_VERSION,
+        clientEphemeralPubB64: ephBSer.publicKeyB64,
+        clientNonceB64: randomTokenB64Url(32),
+      };
+      const connIdB = `${relayHostId}.legB`;
+      ctrlState.ws?.send(
+        JSON.stringify({
+          type: "conn-open",
+          connId: connIdB,
+          connTicket: "ticket-b",
+          credentialKind: "invite",
+          attachDeadlineMs: 10_000,
+          e2eeHello: helloB,
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(dataSockets.has(connIdB)).toBe(true);
+      });
+      const legB = dataSockets.get(connIdB);
+      if (legB === undefined) {
+        throw new Error("missing legB");
+      }
+      const cipherB = await E2eeSession.forClient({
+        relayHostId,
+        hostX25519PubB64,
+        clientEphemeralPrivateKey: ephB.privateKey,
+        hello: helloB,
+        ready: legB.ready,
+      });
+
+      // Now deliver the STALE `credential-installed` for Leg A's reqId!
+      ctrlState.ws?.send(
+        JSON.stringify({
+          type: "credential-installed",
+          reqId: heldInstallReqId,
+          deviceId: heldInstallDeviceId,
+          committed: true,
+          expiresAt: Date.now() + 60_000,
+        }),
+      );
+
+      // Also attempt to send an unauthenticated Wire `hello` on Leg B.
+      const wireHelloB = await cipherB.encrypt(
+        E2eePayloadType.WireText,
+        JSON.stringify({ op: "hello", protocolVersion: PROTOCOL_VERSION }),
+      );
+      legB.ws.send(wireHelloB, { binary: true });
+
+      await sleep(250);
+      // Leg B MUST NOT have received `e2ee-authenticated` OR any Wire `hello` reply!
+      expect(legB.frames).toHaveLength(0);
+
+      bridge.child.kill("SIGTERM");
+      expect(await bridge.exited).toEqual({ code: 0, signal: null });
+      host.proc.child.kill("SIGTERM");
+      expect(await host.proc.exited).toEqual({ code: 0, signal: null });
     });
   },
 );

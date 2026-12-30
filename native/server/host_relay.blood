@@ -141,6 +141,16 @@ priv fn relay_has_crlf_or_nul(s: str) -> bool {
     false
 }
 
+priv fn relay_has_ws_path_bad_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\r' || c == '\n' || c == 0u8 || c == ' ' || c == '\t' {
+            return true
+        }
+    }
+    false
+}
+
 /// Encodes raw bytes as RFC 4648 unpadded Base64URL.
 pub fn host_relay_b64url_encode(src: [u8]) -> str {
     let n = src.len
@@ -639,10 +649,10 @@ pub struct HostRelayE2eeSession {
     pub transcript_hash_b64: str
     priv c2h_key: [u8; 32]
     priv h2c_key: [u8; 32]
-    priv send_wire_ctr: u64
+    pub send_wire_ctr: u64
     priv send_auth_ctr: u64
     priv send_bin_ctr: u64
-    priv recv_wire_ctr: u64
+    pub recv_wire_ctr: u64
     priv recv_auth_ctr: u64
     priv recv_bin_ctr: u64
     pub consecutive_failures: u32
@@ -807,6 +817,7 @@ priv fn relay_e2ee_build_iv(direction: u8, payload_type: u8, counter: u64) -> [u
 }
 
 /// Seals a Host -> Client E2EE v1 frame (42-byte header AAD + AES-256-GCM ciphertext + 16-byte tag).
+/// Locks out before counter wrap-around (`u64::MAX`) to guarantee strict nonce uniqueness.
 pub fn HostRelayE2eeSession.encrypt(
     mut s: HostRelayE2eeSession,
     payload_type: u8,
@@ -816,14 +827,26 @@ pub fn HostRelayE2eeSession.encrypt(
         fail ServerError.InvalidArg { detail: "E2EE session locked out" }
     }
     let counter = if payload_type == HOST_RELAY_E2EE_TYPE_WIRE_TEXT {
+        if s.send_wire_ctr == std.u64.MAX {
+            s.locked_out = true
+            fail ServerError.Framing { detail: "E2EE send counter exhausted" }
+        }
         let c = s.send_wire_ctr
         s.send_wire_ctr += 1u64
         c
     } else if payload_type == HOST_RELAY_E2EE_TYPE_AUTH_JSON {
+        if s.send_auth_ctr == std.u64.MAX {
+            s.locked_out = true
+            fail ServerError.Framing { detail: "E2EE send counter exhausted" }
+        }
         let c = s.send_auth_ctr
         s.send_auth_ctr += 1u64
         c
     } else if payload_type == HOST_RELAY_E2EE_TYPE_BINARY {
+        if s.send_bin_ctr == std.u64.MAX {
+            s.locked_out = true
+            fail ServerError.Framing { detail: "E2EE send counter exhausted" }
+        }
         let c = s.send_bin_ctr
         s.send_bin_ctr += 1u64
         c
@@ -916,7 +939,9 @@ pub fn HostRelayE2eeSession.decrypt(
         relay_e2ee_record_fail(mut s, "E2EE authentication tag verification failed")?
     }
     s.consecutive_failures = 0u32
-    if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT {
+    if expected == std.u64.MAX {
+        s.locked_out = true
+    } else if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT {
         s.recv_wire_ctr += 1u64
     } else if ptype == HOST_RELAY_E2EE_TYPE_AUTH_JSON {
         s.recv_auth_ctr += 1u64
@@ -1153,7 +1178,7 @@ pub fn host_ws_client_build_upgrade_request(
     host_header: str,
     extra_headers: Vec<(str, str)>,
 ) -> (std.bytes.Bytes, str) needs { std.sys.Random } fails { ServerError } {
-    if path.is_empty() || path.byte(0) != '/' || relay_has_crlf_or_nul(path) || relay_has_crlf_or_nul(host_header) {
+    if path.is_empty() || path.byte(0) != '/' || relay_has_ws_path_bad_char(path) || relay_has_ws_path_bad_char(host_header) {
         fail ServerError.InvalidArg { detail: "invalid WebSocket request path or Host header" }
     }
     let key_raw = try {
@@ -1814,6 +1839,70 @@ pub struct HostRelayBridgeConfig {
     pub max_frame_bytes: u64 = HOST_RELAY_MAX_DATA_FRAME_BYTES
     pub max_outbox_bytes: u64 = HOST_WS_MAX_OUTBOX_BYTES
     pub reconnect_base_ms: u64 = 0
+    pub handshake_timeout_ms: u64 = HOST_RELAY_CHALLENGE_TIMEOUT_MS
+    pub silent_timeout_ms_override: u64 = 0
+}
+
+/// Control-plane liveness action evaluated on every poll tick.
+@derive(Copy, Eq)
+pub enum HostRelayLivenessAction {
+    KeepWaiting
+    SendPing
+    DropHandshakeTimeout
+    DropSilentTimeout
+}
+
+/// Evaluates whether the outbound Relay control socket must drop for handshake stall,
+/// drop for silence timeout, send a periodic keepalive ping, or keep waiting.
+priv fn host_relay_control_liveness_action(
+    authed: bool,
+    is_open: bool,
+    started_at_ms: i64,
+    last_heard_ms: i64,
+    last_ping_ms: i64,
+    now_ms: i64,
+    handshake_timeout_ms: u64,
+    ping_interval_ms: u64,
+    silent_timeout_ms: u64,
+) -> HostRelayLivenessAction {
+    if !authed {
+        let elapsed = if now_ms > started_at_ms { (now_ms - started_at_ms).to_u64() } else { 0u64 }
+        return if elapsed >= handshake_timeout_ms { .DropHandshakeTimeout } else { .KeepWaiting }
+    }
+    if !is_open {
+        return .KeepWaiting
+    }
+    let silent_elapsed = if now_ms > last_heard_ms { (now_ms - last_heard_ms).to_u64() } else { 0u64 }
+    if silent_elapsed > silent_timeout_ms {
+        return .DropSilentTimeout
+    }
+    let ping_elapsed = if now_ms > last_ping_ms { (now_ms - last_ping_ms).to_u64() } else { 0u64 }
+    if ping_elapsed >= ping_interval_ms {
+        return .SendPing
+    }
+    .KeepWaiting
+}
+
+/// Verifies that a `credential-installed` reply still matches the exact originating data leg
+/// (same `conn_id`, same E2EE `transcript_hash_b64`, and expected auth/upstream state) so
+/// recycled POSIX FDs or concurrent auth frames can never authenticate the wrong leg or leak FDs.
+priv fn host_relay_pending_install_matches(
+    leg_conn_id: str,
+    leg_transcript_hash_b64: str,
+    leg_authenticated: bool,
+    leg_auth_in_flight: bool,
+    leg_upstream_fd: i32,
+    pending_conn_id: str,
+    pending_transcript_hash_b64: str,
+    pending_is_rotation: bool,
+) -> bool {
+    if leg_conn_id != pending_conn_id || leg_transcript_hash_b64 != pending_transcript_hash_b64 {
+        return false
+    }
+    if pending_is_rotation {
+        return leg_authenticated
+    }
+    !leg_authenticated && leg_auth_in_flight && leg_upstream_fd < 0
 }
 
 @derive(Copy, Eq)
@@ -1934,6 +2023,7 @@ priv struct RelayControlSock {
     outbox: std.bytes.Bytes
     frag: RelayWsFragmenter
     authed: bool
+    started_at_ms: i64
     last_heard_ms: i64
     last_ping_ms: i64
     connected_since_ms: i64
@@ -1943,6 +2033,8 @@ priv struct RelayControlSock {
 priv struct PendingPairInstall {
     req_id: str
     leg_fd: i32
+    conn_id: str
+    transcript_hash_b64: str
     device_id: str
     device_name: str
     device_pub_key_b64: str
@@ -1969,6 +2061,7 @@ priv struct RelayDataLeg {
     data_frag: RelayWsFragmenter
     e2ee: HostRelayE2eeSession
     authenticated: bool
+    auth_in_flight: bool
     device_id: Option<str>
     opened_at_ms: i64
     upstream_fd: i32
@@ -2033,11 +2126,32 @@ priv fn relay_jitter_or_half() -> f64 needs { std.sys.Random } {
     }
 }
 
+priv fn relay_purge_pending_for_leg(
+    mut pending_installs: Map<str, PendingPairInstall>,
+    leg_fd: i32,
+    conn_id: str,
+) {
+    if pending_installs.is_empty() {
+        return
+    }
+    let keys = pending_installs.keys()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if pending_installs.remove(k) is .Some(pi) {
+            if pi.leg_fd != leg_fd && pi.conn_id != conn_id {
+                pending_installs.insert(k.clone(), move pi)
+            }
+        }
+    }
+}
+
 priv fn relay_close_leg_fds(
     mut poll: std.sys.Poller,
     move leg: RelayDataLeg,
     mut upstream_to_leg: Map<i32, i32>,
+    mut pending_installs: Map<str, PendingPairInstall>,
 ) needs { std.sys.Poll, std.sys.Net } {
+    relay_purge_pending_for_leg(mut pending_installs, leg.data_fd, leg.conn_id)
     std.sys.Poll.deregister(mut poll, leg.data_fd) ?? ()
     relay_close_fd(leg.data_fd)
     if leg.upstream_fd >= 0 {
@@ -2045,6 +2159,45 @@ priv fn relay_close_leg_fds(
         std.sys.Poll.deregister(mut poll, leg.upstream_fd) ?? ()
         relay_close_fd(leg.upstream_fd)
     }
+}
+
+priv fn relay_drop_control_and_schedule_reconnect(
+    mut poll: std.sys.Poller,
+    move cs: RelayControlSock,
+    mut legs: Map<i32, RelayDataLeg>,
+    mut upstream_to_leg: Map<i32, i32>,
+    mut pending_installs: Map<str, PendingPairInstall>,
+    mut pending_invite: Option<PendingInviteFile>,
+    mut last_close_code: u16,
+    mut reconnect_attempts: u32,
+    mut next_connect_at_ms: i64,
+    tick_ms: i64,
+    reconnect_base_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Random } {
+    last_close_code = cs.close_code
+    std.sys.Poll.deregister(mut poll, cs.fd) ?? ()
+    relay_close_fd(cs.fd)
+    // Fail any pending installs waiting on the closed control socket.
+    let pkeys = pending_installs.keys()
+    for pk_i in 0..pkeys.len() {
+        if pending_installs.remove(pkeys[pk_i]) is .Some(pi) {
+            if legs.remove(pi.leg_fd) is .Some(leg) {
+                if leg.conn_id == pi.conn_id {
+                    relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                } else {
+                    legs.insert(leg.data_fd, move leg)
+                }
+            }
+        }
+    }
+    pending_invite = .None
+    if cs.connected_since_ms > 0 && (tick_ms - cs.connected_since_ms) >= 60_000 {
+        reconnect_attempts = 0u32
+    }
+    reconnect_attempts += 1u32
+    let jit = relay_jitter_or_half()
+    let delay = host_relay_backoff_ms(reconnect_attempts, last_close_code, jit, reconnect_base_ms)
+    next_connect_at_ms = tick_ms + delay.to_i64()
 }
 
 priv fn relay_write_ready_file(
@@ -2243,7 +2396,11 @@ pub fn host_relay_run_bridge(
     let generation: i64 = 0
     let control_resume_secret: Option<str> = .None
     let ping_interval_ms: u64 = HOST_RELAY_PING_INTERVAL_MS
-    let silent_timeout_ms: u64 = HOST_RELAY_SILENT_TIMEOUT_MS
+    let silent_timeout_ms: u64 = if config.silent_timeout_ms_override > 0 {
+        config.silent_timeout_ms_override
+    } else {
+        HOST_RELAY_SILENT_TIMEOUT_MS
+    }
     let reconnect_attempts: u32 = 0u32
     let reconnect_count: u64 = 0u64
     let ever_connected = false
@@ -2287,6 +2444,7 @@ pub fn host_relay_run_bridge(
                         outbox: move cout,
                         frag: RelayWsFragmenter.new(),
                         authed: false,
+                        started_at_ms: now_ms,
                         last_heard_ms: now_ms,
                         last_ping_ms: now_ms,
                         connected_since_ms: 0,
@@ -2365,9 +2523,13 @@ pub fn host_relay_run_bridge(
                     let cs = move cs_val
                     let keep = !ev.error || ev.readable
                     if keep && cs.stage == .TcpConnecting {
-                        if ev.writable && relay_finish_tcp_connect(cs.fd) {
-                            cs.stage = .WsHandshaking
-                            keep = relay_flush_outbox(cs.fd, mut cs.outbox)
+                        if ev.writable {
+                            if relay_finish_tcp_connect(cs.fd) {
+                                cs.stage = .WsHandshaking
+                                keep = relay_flush_outbox(cs.fd, mut cs.outbox)
+                            } else {
+                                keep = false
+                            }
                         } else if ev.error || ev.hangup {
                             keep = false
                         }
@@ -2497,8 +2659,10 @@ pub fn host_relay_run_bridge(
                                                                 if acp_json_opt_u64(doc, "pingIntervalMs") is .Some(pi) {
                                                                     if pi >= 1000u64 { ping_interval_ms = pi }
                                                                 }
-                                                                if acp_json_opt_u64(doc, "silentTimeoutMs") is .Some(st) {
-                                                                    if st >= 2000u64 { silent_timeout_ms = st }
+                                                                if config.silent_timeout_ms_override == 0 {
+                                                                    if acp_json_opt_u64(doc, "silentTimeoutMs") is .Some(st) {
+                                                                        if st >= 2000u64 { silent_timeout_ms = st }
+                                                                    }
                                                                 }
                                                                 cs.authed = true
                                                                 cs.connected_since_ms = tick_ms
@@ -2615,6 +2779,21 @@ pub fn host_relay_run_bridge(
                                                                 let err_txt = acp_json_opt_str(doc, "error")
                                                                 if pending_installs.remove(rid) is .Some(pi) {
                                                                     if legs.remove(pi.leg_fd) is .Some(leg) {
+                                                                        if !host_relay_pending_install_matches(
+                                                                            leg.conn_id,
+                                                                            leg.e2ee.transcript_hash_b64,
+                                                                            leg.authenticated,
+                                                                            leg.auth_in_flight,
+                                                                            leg.upstream_fd,
+                                                                            pi.conn_id,
+                                                                            pi.transcript_hash_b64,
+                                                                            pi.is_rotation,
+                                                                        ) {
+                                                                            // Stale reply for a recycled FD or mismatched leg state:
+                                                                            // leave the current leg completely untouched!
+                                                                            legs.insert(leg.data_fd, move leg)
+                                                                            continue
+                                                                        }
                                                                         let keep_leg = true
                                                                         if pi.is_rotation {
                                                                             let rw = std.json.Writer.with_capacity(256)
@@ -2633,6 +2812,7 @@ pub fn host_relay_run_bridge(
                                                                                 keep_leg = false
                                                                             }
                                                                         } else if !committed {
+                                                                            leg.auth_in_flight = false
                                                                             // Restore nonce only on explicit Relay refusal when still unexpired.
                                                                             if pi.nonce_expires_at > tick_ms {
                                                                                 match try relay_nonce_issue(mut nonces, pi.pair_nonce, .Relay, pi.nonce_expires_at, tick_ms) {
@@ -2642,6 +2822,7 @@ pub fn host_relay_run_bridge(
                                                                             }
                                                                             relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "credential_install_failed")
                                                                         } else {
+                                                                            leg.auth_in_flight = false
                                                                             let reg_ok = (try host_relay_device_register(
                                                                                 db,
                                                                                 pi.device_id,
@@ -2682,14 +2863,14 @@ pub fn host_relay_run_bridge(
                                                                         if keep_leg {
                                                                             let want_w = leg.data_outbox.len() > 0
                                                                             if leg.data_stage == .Closing && !want_w {
-                                                                                relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg)
+                                                                                relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
                                                                             } else if relay_watch_fd(mut poll, leg.data_fd, want_w, leg.data_stage != .Closing) {
                                                                                 legs.insert(leg.data_fd, move leg)
                                                                             } else {
-                                                                                relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg)
+                                                                                relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
                                                                             }
                                                                         } else {
-                                                                            relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg)
+                                                                            relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
                                                                         }
                                                                     }
                                                                 }
@@ -2698,7 +2879,7 @@ pub fn host_relay_run_bridge(
                                                                     let conn_id = acp_json_opt_str(doc, "connId") ?? ""
                                                                     let conn_ticket = acp_json_opt_str(doc, "connTicket") ?? ""
                                                                     let opt_dev = acp_json_opt_str(doc, "deviceId")
-                                                                    if !conn_id.is_empty() && !conn_ticket.is_empty() && !relay_has_crlf_or_nul(conn_id) && !relay_has_crlf_or_nul(conn_ticket) {
+                                                                    if !conn_id.is_empty() && !conn_ticket.is_empty() && !relay_has_ws_path_bad_char(conn_id) && !relay_has_crlf_or_nul(conn_ticket) {
                                                                         if acp_json_opt_field(doc, "e2eeHello") is .Some(hc) {
                                                                             if host_relay_parse_e2ee_hello_cursor(hc) is .Some(hello) {
                                                                                 if (try host_relay_e2ee_prepare(identity, hello)) is .Ok((e2ee_sess, e2ee_ready)) {
@@ -2723,6 +2904,7 @@ pub fn host_relay_run_bridge(
                                                                                             data_frag: RelayWsFragmenter.new(),
                                                                                             e2ee: move e2ee_sess,
                                                                                             authenticated: false,
+                                                                                            auth_in_flight: false,
                                                                                             device_id: opt_dev,
                                                                                             opened_at_ms: tick_ms,
                                                                                             upstream_fd: -1,
@@ -2786,26 +2968,19 @@ pub fn host_relay_run_bridge(
                     if keep {
                         ctrl.push(move cs)
                     } else {
-                        last_close_code = cs.close_code
-                        std.sys.Poll.deregister(mut poll, cs.fd) ?? ()
-                        relay_close_fd(cs.fd)
-                        // Fail any pending installs waiting on the closed control socket.
-                        let pkeys = pending_installs.keys()
-                        for pk_i in 0..pkeys.len() {
-                            if pending_installs.remove(pkeys[pk_i]) is .Some(pi) {
-                                if legs.remove(pi.leg_fd) is .Some(leg) {
-                                    relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg)
-                                }
-                            }
-                        }
-                        pending_invite = .None
-                        if cs.connected_since_ms > 0 && (tick_ms - cs.connected_since_ms) >= 60_000 {
-                            reconnect_attempts = 0u32
-                        }
-                        reconnect_attempts += 1u32
-                        let jit = relay_jitter_or_half()
-                        let delay = host_relay_backoff_ms(reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
-                        next_connect_at_ms = tick_ms + delay.to_i64()
+                        relay_drop_control_and_schedule_reconnect(
+                            mut poll,
+                            move cs,
+                            mut legs,
+                            mut upstream_to_leg,
+                            mut pending_installs,
+                            mut pending_invite,
+                            mut last_close_code,
+                            mut reconnect_attempts,
+                            mut next_connect_at_ms,
+                            tick_ms,
+                            config.reconnect_base_ms,
+                        )
                     }
                 }
                 continue
@@ -2815,9 +2990,13 @@ pub fn host_relay_run_bridge(
             if legs.remove(fd) is .Some(leg) {
                 let keep = !ev.error || ev.readable
                 if keep && leg.data_stage == .TcpConnecting {
-                    if ev.writable && relay_finish_tcp_connect(leg.data_fd) {
-                        leg.data_stage = .WsHandshaking
-                        keep = relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+                    if ev.writable {
+                        if relay_finish_tcp_connect(leg.data_fd) {
+                            leg.data_stage = .WsHandshaking
+                            keep = relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+                        } else {
+                            keep = false
+                        }
                     } else if ev.error || ev.hangup {
                         keep = false
                     }
@@ -2898,6 +3077,9 @@ pub fn host_relay_run_bridge(
                                                                     if !leg.authenticated {
                                                                         continue
                                                                     }
+                                                                    if pending_installs.lookup(req_id).is_some() {
+                                                                        continue
+                                                                    }
                                                                     let .Some(dev_id) = leg.device_id else { continue }
                                                                     let dev_active = match try host_relay_device_get(db, dev_id) {
                                                                         .Ok(.Some(d)) => d.revoked_at.is_none(),
@@ -2924,6 +3106,8 @@ pub fn host_relay_run_bridge(
                                                                             pending_installs.insert(req_id.clone(), PendingPairInstall {
                                                                                 req_id,
                                                                                 leg_fd: leg.data_fd,
+                                                                                conn_id: leg.conn_id.clone(),
+                                                                                transcript_hash_b64: leg.e2ee.transcript_hash_b64.clone(),
                                                                                 device_id: dev_id.clone(),
                                                                                 device_name: "",
                                                                                 device_pub_key_b64: "",
@@ -2944,8 +3128,13 @@ pub fn host_relay_run_bridge(
                                                                     resume_token_hash,
                                                                     install_req_id,
                                                                 } => {
-                                                                    if leg.authenticated {
-                                                                        continue
+                                                                    if leg.authenticated || leg.auth_in_flight {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "unexpected_auth")
+                                                                        break
+                                                                    }
+                                                                    if pending_installs.lookup(install_req_id).is_some() {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "duplicate_req_id")
+                                                                        break
                                                                     }
                                                                     if transcript_hash_b64 != leg.e2ee.transcript_hash_b64 {
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "transcript_mismatch")
@@ -3001,9 +3190,12 @@ pub fn host_relay_run_bridge(
                                                                         let _ = relay_flush_outbox(ctrl[0].fd, mut ctrl[0].outbox)
                                                                         let _ = relay_watch_fd(mut poll, ctrl[0].fd, ctrl[0].outbox.len() > 0, true)
                                                                         let clean_name = device_name.trim()
+                                                                        leg.auth_in_flight = true
                                                                         pending_installs.insert(install_req_id.clone(), PendingPairInstall {
                                                                             req_id: install_req_id,
                                                                             leg_fd: leg.data_fd,
+                                                                            conn_id: leg.conn_id.clone(),
+                                                                            transcript_hash_b64: leg.e2ee.transcript_hash_b64.clone(),
                                                                             device_id,
                                                                             device_name: if clean_name.is_empty() { "Mobile device" } else { clean_name },
                                                                             device_pub_key_b64,
@@ -3021,8 +3213,9 @@ pub fn host_relay_run_bridge(
                                                                     device_id,
                                                                     signature_b64,
                                                                 } => {
-                                                                    if leg.authenticated {
-                                                                        continue
+                                                                    if leg.authenticated || leg.auth_in_flight {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "unexpected_auth")
+                                                                        break
                                                                     }
                                                                     if transcript_hash_b64 != leg.e2ee.transcript_hash_b64 {
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "transcript_mismatch")
@@ -3156,7 +3349,7 @@ pub fn host_relay_run_bridge(
                 if keep {
                     legs.insert(leg.data_fd, move leg)
                 } else {
-                    relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg)
+                    relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
                 }
                 continue
             }
@@ -3166,9 +3359,13 @@ pub fn host_relay_run_bridge(
                 if legs.remove(leg_fd) is .Some(leg) {
                     let keep = !ev.error || ev.readable
                     if keep && leg.upstream_stage == .TcpConnecting {
-                        if ev.writable && relay_finish_tcp_connect(leg.upstream_fd) {
-                            leg.upstream_stage = .WsHandshaking
-                            keep = relay_flush_outbox(leg.upstream_fd, mut leg.upstream_outbox)
+                        if ev.writable {
+                            if relay_finish_tcp_connect(leg.upstream_fd) {
+                                leg.upstream_stage = .WsHandshaking
+                                keep = relay_flush_outbox(leg.upstream_fd, mut leg.upstream_outbox)
+                            } else {
+                                keep = false
+                            }
                         } else if ev.error || ev.hangup {
                             keep = false
                         }
@@ -3276,25 +3473,29 @@ pub fn host_relay_run_bridge(
                     if keep {
                         legs.insert(leg.data_fd, move leg)
                     } else {
-                        relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg)
+                        relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
                     }
                 }
             }
         }
 
-        // Periodic liveness ping + silence timeout on Control WS.
+        // Periodic liveness ping, silence timeout, and unauthenticated handshake-stall timeout on Control WS.
         if !stopping {
             if ctrl.len() > 0 {
-                if ctrl[0].authed && ctrl[0].stage == .Open {
-                    let silent_elapsed = if tick_ms > ctrl[0].last_heard_ms { (tick_ms - ctrl[0].last_heard_ms).to_u64() } else { 0u64 }
-                    let ping_elapsed = if tick_ms > ctrl[0].last_ping_ms { (tick_ms - ctrl[0].last_ping_ms).to_u64() } else { 0u64 }
-                    if silent_elapsed > silent_timeout_ms {
-                        ctrl[0].close_code = RELAY_CLOSE_PEER_GONE.to_u16()
-                        host_ws_client_encode_close(mut ctrl[0].outbox, RELAY_CLOSE_PEER_GONE.to_u16(), "relay_silent")
-                        ctrl[0].stage = .Closing
-                        let _ = relay_flush_outbox(ctrl[0].fd, mut ctrl[0].outbox)
-                        let _ = relay_watch_fd(mut poll, ctrl[0].fd, ctrl[0].outbox.len() > 0, false)
-                    } else if ping_elapsed >= ping_interval_ms {
+                let action = host_relay_control_liveness_action(
+                    ctrl[0].authed,
+                    ctrl[0].stage == .Open,
+                    ctrl[0].started_at_ms,
+                    ctrl[0].last_heard_ms,
+                    ctrl[0].last_ping_ms,
+                    tick_ms,
+                    config.handshake_timeout_ms,
+                    ping_interval_ms,
+                    silent_timeout_ms,
+                )
+                match action {
+                    .KeepWaiting => (),
+                    .SendPing => {
                         ctrl[0].last_ping_ms = tick_ms
                         let pw = std.json.Writer.with_capacity(64)
                         pw.begin_object()
@@ -3305,7 +3506,36 @@ pub fn host_relay_run_bridge(
                             let _ = relay_flush_outbox(ctrl[0].fd, mut ctrl[0].outbox)
                             let _ = relay_watch_fd(mut poll, ctrl[0].fd, ctrl[0].outbox.len() > 0, true)
                         }
-                    }
+                    },
+                    .DropHandshakeTimeout | .DropSilentTimeout => {
+                        let cs_opt: Option<RelayControlSock> = try {
+                            .Some(ctrl.swap_remove(0)?)
+                        } catch {
+                            std.NotFound { .. } => .None,
+                        }
+                        if cs_opt is .Some(cs_val) {
+                            let cs = move cs_val
+                            cs.close_code = RELAY_CLOSE_PEER_GONE.to_u16()
+                            if cs.stage == .Open {
+                                let reason = if action == .DropSilentTimeout { "relay_silent" } else { "handshake_timeout" }
+                                host_ws_client_encode_close(mut cs.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), reason)
+                                let _ = relay_flush_outbox(cs.fd, mut cs.outbox)
+                            }
+                            relay_drop_control_and_schedule_reconnect(
+                                mut poll,
+                                move cs,
+                                mut legs,
+                                mut upstream_to_leg,
+                                mut pending_installs,
+                                mut pending_invite,
+                                mut last_close_code,
+                                mut reconnect_attempts,
+                                mut next_connect_at_ms,
+                                tick_ms,
+                                config.reconnect_base_ms,
+                            )
+                        }
+                    },
                 }
             }
 
@@ -3318,7 +3548,7 @@ pub fn host_relay_run_bridge(
                     if !leg.authenticated && age >= HOST_RELAY_CHALLENGE_TIMEOUT_MS {
                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "e2ee_auth_timeout")
                         let _ = relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
-                        relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg)
+                        relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
                     } else {
                         legs.insert(lfd, move leg)
                     }
@@ -3348,7 +3578,7 @@ pub fn host_relay_run_bridge(
                 host_ws_client_encode_close(mut leg.upstream_outbox, HOST_WS_CLOSE_GOING_AWAY, "host_shutdown")
                 let _ = relay_flush_outbox(leg.upstream_fd, mut leg.upstream_outbox)
             }
-            relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg)
+            relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
         }
     }
     match move sig_watcher_opt {
@@ -3382,6 +3612,8 @@ pub fn host_relay_run_cli(
     let ready_file: Option<str> = .None
     let pair_offer_file: Option<str> = .None
     let reconnect_base_ms: u64 = 0u64
+    let handshake_timeout_ms: u64 = HOST_RELAY_CHALLENGE_TIMEOUT_MS
+    let silent_timeout_ms_override: u64 = 0u64
 
     let parse_err: Option<ServerError> = try {
         let idx: u64 = 1
@@ -3449,6 +3681,40 @@ pub fn host_relay_run_cli(
                 }
                 reconnect_base_ms = ms
                 idx += 2
+            } else if a == "--handshake-timeout-ms" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--handshake-timeout-ms requires milliseconds" }
+                }
+                let raw_ms = args[idx + 1]
+                let ms = try {
+                    std.num.parse_u64(raw_ms)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --handshake-timeout-ms '$raw_ms'",
+                    },
+                }
+                if ms < 50u64 {
+                    fail ServerError.InvalidArg { detail: "--handshake-timeout-ms must be >= 50" }
+                }
+                handshake_timeout_ms = ms
+                idx += 2
+            } else if a == "--silent-timeout-ms" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--silent-timeout-ms requires milliseconds" }
+                }
+                let raw_ms = args[idx + 1]
+                let ms = try {
+                    std.num.parse_u64(raw_ms)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --silent-timeout-ms '$raw_ms'",
+                    },
+                }
+                if ms < 100u64 {
+                    fail ServerError.InvalidArg { detail: "--silent-timeout-ms must be >= 100" }
+                }
+                silent_timeout_ms_override = ms
+                idx += 2
             } else {
                 fail ServerError.InvalidArg { detail: "unknown relay-bridge argument '$a'" }
             }
@@ -3482,6 +3748,8 @@ pub fn host_relay_run_cli(
         ready_file,
         pair_offer_file,
         reconnect_base_ms,
+        handshake_timeout_ms,
+        silent_timeout_ms_override,
     }
     try {
         host_relay_run_bridge(cfg, move .None)?

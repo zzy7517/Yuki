@@ -55,10 +55,13 @@ test "RFC 6455 client handshake build and response verification" {
         let .Some(key_val) = key_opt else { assert false; return }
         assert host_ws_accept_key(key_val) == expected_accept
 
-        // CRLF header injection must fail closed.
+        // CRLF, space, and tab header/request-line injection must fail closed.
         let bad_hdrs: Vec<(str, str)> = [("X-Bad", "val\r\nInjected: yes")]
         assert (try host_ws_client_build_upgrade_request("/ws", "127.0.0.1", bad_hdrs)) is .Err(_)
         assert (try host_ws_client_build_upgrade_request("/ws\r\nHost: evil", "127.0.0.1", [])) is .Err(_)
+        assert (try host_ws_client_build_upgrade_request("/ws HTTP/1.1", "127.0.0.1", [])) is .Err(_)
+        assert (try host_ws_client_build_upgrade_request("/ws\tbad", "127.0.0.1", [])) is .Err(_)
+        assert (try host_ws_client_build_upgrade_request("/ws", "127.0.0.1 evil", [])) is .Err(_)
 
         // Partial response returns Incomplete.
         let resp = std.bytes.Bytes.new()
@@ -360,10 +363,11 @@ test "devbox directory permissions, socket path limits, stale non-socket refusal
         std.sys.Fs.create_dir_mode(pub_dir, 493u32)? // 0o755
         assert (try host_devbox_check_dir(pub_dir)) is .Err(_)
 
-        // 2. Socket path bounds (Linux 107 / macOS 103), traversal, and containment checks.
+        // 2. Socket path bounds (Linux 107 / macOS 103), traversal, nested-dir, and containment checks.
         let ok_sock = std.path.join(priv_dir, "host.sock")
         host_devbox_validate_socket_path(priv_dir, ok_sock, 107u64)?
         assert (try host_devbox_validate_socket_path(priv_dir, "$priv_dir/../escape.sock", 107u64)) is .Err(_)
+        assert (try host_devbox_validate_socket_path(priv_dir, "$priv_dir/sub/host.sock", 107u64)) is .Err(_)
         assert (try host_devbox_validate_socket_path(priv_dir, "/tmp/outside.sock", 107u64)) is .Err(_)
 
         // Exceeding macOS 103-byte sun_path limit is rejected cleanly.
@@ -397,5 +401,53 @@ test "devbox directory permissions, socket path limits, stale non-socket refusal
         std.sys.Net.close_quiet(move lf)
         unlink_owned_socket(ok_sock, sock_id)?
         assert !std.sys.Fs.exists(ok_sock)?
+    }
+}
+
+test "relay pending-install binding rejects recycled FD / mismatched transcript / duplicate upstream" {
+    // Exact pair match passes.
+    assert host_relay_pending_install_matches("c1", "th1", false, true, -1, "c1", "th1", false)
+    // Recycled FD with different conn_id or transcript_hash MUST be rejected!
+    assert !host_relay_pending_install_matches("c2", "th2", false, true, -1, "c1", "th1", false)
+    assert !host_relay_pending_install_matches("c1", "th2", false, true, -1, "c1", "th1", false)
+    // Already authenticated or existing upstream FD MUST be rejected for pair install!
+    assert !host_relay_pending_install_matches("c1", "th1", true, true, -1, "c1", "th1", false)
+    assert !host_relay_pending_install_matches("c1", "th1", false, false, -1, "c1", "th1", false)
+    assert !host_relay_pending_install_matches("c1", "th1", false, true, 42, "c1", "th1", false)
+    // Rotation requires authenticated leg with matching conn_id & transcript_hash.
+    assert host_relay_pending_install_matches("c1", "th1", true, false, 42, "c1", "th1", true)
+    assert !host_relay_pending_install_matches("c1", "th1", false, false, -1, "c1", "th1", true)
+    assert !host_relay_pending_install_matches("c2", "th1", true, false, 42, "c1", "th1", true)
+}
+
+test "relay control liveness detects unauthenticated handshake stall and silence timeout" {
+    // Unauthenticated stall past handshake_timeout_ms -> DropHandshakeTimeout.
+    assert host_relay_control_liveness_action(false, true, 1000, 1000, 1000, 10_999, 10_000u64, 15_000u64, 75_000u64) == .KeepWaiting
+    assert host_relay_control_liveness_action(false, true, 1000, 1000, 1000, 11_000, 10_000u64, 15_000u64, 75_000u64) == .DropHandshakeTimeout
+
+    // Authenticated exact silence boundary stays alive (SendPing); +1ms drops!
+    assert host_relay_control_liveness_action(true, true, 1000, 1000, 1000, 76_000, 10_000u64, 15_000u64, 75_000u64) == .SendPing
+    assert host_relay_control_liveness_action(true, true, 1000, 1000, 1000, 76_001, 10_000u64, 15_000u64, 75_000u64) == .DropSilentTimeout
+    assert host_relay_control_liveness_action(true, true, 1000, 50_000, 50_000, 55_000, 10_000u64, 15_000u64, 75_000u64) == .KeepWaiting
+}
+
+test "E2EE v1 session locks out before u64::MAX counter wrap-around" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-e2ee-max")?
+        defer tmp.close_quiet()
+
+        let identity = host_relay_load_or_create_identity(tmp.path())?
+        let cli_eph_priv: [u8; 32] = [0x22u8; 32]
+        let cli_eph_pub = std.crypto.x25519_public(cli_eph_priv)
+        let hello = HostRelayE2eeHello {
+            client_ephemeral_pub_b64: host_relay_b64url_encode(cli_eph_pub),
+            client_nonce_b64: host_relay_random_token(32u64)?,
+        }
+        let (sess, _) = host_relay_e2ee_prepare(identity, hello)?
+        sess.send_wire_ctr = std.u64.MAX
+        let payload = std.bytes.Bytes.new()
+        payload.push_str("overflow-guard")
+        assert (try sess.encrypt(HOST_RELAY_E2EE_TYPE_WIRE_TEXT, payload.view_of())) is .Err(_)
+        assert sess.locked_out
     }
 }
