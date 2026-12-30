@@ -1,5 +1,7 @@
 # Yuki Blood 原生服务端 N0 公共契约、文件清点与 54 文件归属台账
 
+> **Wave 13 开发入口**见 [T01 共享契约](blood-server-migration.md#w13-00)。本文记录 N0 历史基线。B.1 的双后端过渡已结束，Wave 9 已移除 OAR。
+
 > **基线 SHA**：`cdd21c5315b018264ba52d2526715f40462159b8`（`origin/blood-migration-guide`，已通过 `290ebbd4` 与 `d626e135` 同步 `#455–#459`，对应主线清点基线 `#459` `ce8eb4f512a813f3293e9f557cf7455176531855`）
 > **用途**：作为 N0 里程碑的公共接口、文件归属、状态边界与并行拆解单一事实来源，供 T01–T13 在 N0 落地后直接按契约并行推进，避免返工与跨模块双写。
 > **关联参考**：[迁移手册](blood-server-migration.md) · [会话引擎](subsystems/sessions.md) · [SSH 主机](subsystems/ssh-hosts.md) · [蜂群子系统](subsystems/swarms.md) · [OAR 接入](oar-coverage.md) · [ADR-0001](adr/0001-default-steer-while-running.md) · [ADR-0002](adr/0002-task-conversations.md) · [ADR-0012](adr/0012-client-protocol.md) · [ADR-0013](adr/0013-remote-schedule-changes.md) · 复盘 [083](../postmortem/083-stale-ssh-session-replay.md) / [094](../postmortem/094-daemon-startup-ownership.md) / [095](../postmortem/095-daemon-session-publication.md) / [099](../postmortem/099-local-daemon-lifetime.md) / [130](../postmortem/130-session-rejoin-reconcile-and-commit-rows.md) / [131](../postmortem/131-cleanup-lock-and-layerfs-ghost-recheck.md) / [132](../postmortem/132-task-swarm-ownership.md)

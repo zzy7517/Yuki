@@ -1,11 +1,12 @@
 # Yuki 服务端 Blood 迁移手册
 
-**Blood Host 运行服务端。Yuki 用 Blood 实现 ACP Client 和 Lody 扩展协议，直接复用 LodyAI 的厂商 Adapter。`@botiverse/oar` 已在 Wave 9 移除。** 接手新一轮开发时，先读[Wave 13–15 任务和验收](#waves-13-15)，再查[第三阶段分工](#native-parallel)。验收以生产入口、状态归属、旧实现退出和功能等价为准。第二阶段的 Wasm 规则和回放用例作为已有基础。
+**Blood Host 运行服务端。Yuki 用 Blood 实现 ACP Client 和 Lody 扩展协议，直接复用 LodyAI 的厂商 Adapter。`@botiverse/oar` 已在 Wave 9 移除。** 接手新一轮开发时，先读[Wave 13–15 任务和验收](#waves-13-15)，按 [T01 共享契约](#w13-00)核对本轮接口，再查[第三阶段分工](#native-parallel)。验收以生产入口、状态归属、旧实现退出和功能等价为准。第二阶段的 Wasm 规则和回放用例作为已有基础。
 
 **所有步骤以现有的 `blood-migration-guide` 为开发和集成分支。** 该分支已同步 #455–#459。开工时由 T01 按 N0 核验并发布实际开发基线 SHA。可直接在该分支开发，也可从这个 SHA 切出[临时 worktree](#native-branch) 并行开发。每项完成后都合回 `blood-migration-guide`，不单独向 `main` 交付。
 
 - [第三阶段 · 将 Yuki 服务端迁移到 Blood（N0–N7）](#native-server)
 - [Wave 13–15 · 补齐执行链路、实机验收与切换默认入口](#waves-13-15)
+- [W13-00 · T01 共享契约、分工与合入次序](#w13-00)
 - [后续待办 · Windows 原生 Blood Host](#windows-native-host)
 - [N2 · Blood ACP Client、Lody 扩展与 Adapter 接入](#native-acp)
 - [13 个任务与联合验收](#native-parallel) · [按任务生成文件清单](#native-files)
@@ -440,11 +441,11 @@ pnpm exec vitest run \
 
 ### Wave 13–15 · 从安装到独立 Blood Host 接管
 
-[Wave 13 开发](#wave-13) · [Wave 14 实机验收](#wave-14) · [Wave 15 切换与清理](#wave-15)
+[T01 共享契约](#w13-00) · [Wave 13 开发](#wave-13) · [Wave 14 实机验收](#wave-14) · [Wave 15 切换与清理](#wave-15)
 
 **先做 macOS 和 Linux。** 用户安装 Yuki，选择 Codex 或 Claude，按提示登录或配置凭据，就能开始聊天。内置路径无需用户安装 Node、npm、ACP 扩展或另填启动命令。用户仍能指定自己的 CLI，原生 ACP 和自定义 Agent 保留各自的入口。[Windows 原生支持](#windows-native-host)另行排期。
 
-**核对基线**为 [`66be2e38`](https://github.com/zzy7517/Yuki/tree/66be2e38cecb961c2784e9e94306bd73838528b1)。以下任务沿用 [T01–T13 分工](#native-parallel)和[分支约定](#native-branch)。每一步都从最新 `blood-migration-guide` 开发，可切临时 worktree，统一交回该分支。W 编号表示本轮交付，T 编号表示长期模块归属。
+**Wave 13 规划时的核对基线**为 [`66be2e38`](https://github.com/zzy7517/Yuki/tree/66be2e38cecb961c2784e9e94306bd73838528b1)。以下任务沿用 [T01–T13 分工](#native-parallel)和[分支约定](#native-branch)。每一步都从最新 `blood-migration-guide` 开发，可切临时 worktree，统一交回该分支。W 编号表示本轮交付，T 编号表示长期模块归属。
 
 #### 已验证的起点
 
@@ -456,9 +457,93 @@ pnpm exec vitest run \
 
 #### Wave 13 · 接通实际执行
 
-先由 T01 确认共用的启动参数、驱动回执和机器身份接口。各负责人可以用同一份离线夹具并行开发。各模块负责人交付调用方和测试，T01 统一合入 Host 入口，避免多人同时改 `host_api.blood`、`host_boot.blood` 和注册表。每项合回前都要从真实客户端或 Wire 入口复验，不能止于模块单测。
+先读 [W13-00](#w13-00)，按同一份接口和离线夹具并行开发。每项合回前都要从真实客户端或 Wire 入口复验。
 
 首个联合验收场景用空数据目录安装 Yuki。选择 Codex 后看到 CLI 安装进度，完成授权后给 Leader 发第一条消息。再建普通聊天，让工具在临时目录写一份文件，先拒绝再批准，核对落盘次数。退出并重开后确认历史保留，换 Claude 重跑。若安装、登录或请求失败，主机返回对应原因和可执行的下一步，客户端只显示主机声明的能力。
+
+<a id="w13-00"></a>
+
+##### W13-00 · T01 共享契约设计与交付
+
+**一个执行请求只交给一个执行端。** 聊天、任务、蜂群和计划共用同一条启动路径。T01 连接模块、安排事务和发布协议。运行资格由发起方决定，轮次归 T03，进程归 T02。T01 不维护第二份业务状态。
+
+- [x] **设计**。按 [`0bb89be9`](https://github.com/zzy7517/Yuki/tree/0bb89be9572875b1affabb1013ba1ebe7f836d7c) 核对现有接口，确定下述增量。沿用 [N0 契约](blood-n0-contracts.md) A 的 IPC 和提交规则、C 的单写约束。B.1 的双后端过渡已结束。
+- [ ] **可编译的共同起点**。T01 与 T02、T03、T06 合入最小 Blood 类型、调用方和离线测试，发布 `origin/blood-migration-guide` 的完整 SHA、变动文件和复现命令。此前可并行准备领域实现与夹具，不能各自复制公共类型。
+- [ ] **集成验收**。从真实 Wire 入口跑通本机和远端，核对启动次数、持久化结果和重启接回。移除被替换的入口后再跑一次。按 [Wave 14](#wave-14) 单列实机证据。
+
+**一、跨模块只传什么**
+
+下表是拟定的 Blood 内部接口。名称描述输入和结果，不新增同名客户端操作。T01 在 `native/server/execution_contracts.blood` 集中定义跨模块新增的值类型。已有类型从原模块引用，单个模块私有的安装进度、请求表和队列留在原处。
+
+| 调用方 → 提供方                          | 输入 → 结果                                                    | 谁做决定                                                                                                                                                                                                                                     |
+| ---------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| T10 聊天、T04 任务与蜂群、T12 计划 → T03 | `RunRef + 输入引用 → 接受或拒绝`                               | `RunRef` 包含 Yuki 的 `session_id` 和带类型的来源 `Reply(reply_id) / Task(task_run_id) / Schedule(schedule_run_id)`。同一运行内每轮主输入另带稳定的 `turn_id`。蜂群沿用任务运行，Worker 用自己的会话 ID。手动重跑创建新运行，重连沿用原 ID。 |
+| T03 → T06                                | `machine_id → ExecutionTarget`                                 | 目标取自已授权的项目或会话。T06 返回本机 Broker 或已核实机器身份、归属和连接代次的 SSH daemon。暂时离线与身份不符分开返回，均禁止换机器执行。                                                                                                |
+| T03 → T05、T09                           | `RunRef + ExecutionTarget + 项目与账号引用 → 工作区与工具授权` | T05 返回目标机上的工作目录、附加目录与占用凭据，T09 返回该机器和账号获准使用的工具引用。T04 保留任务锁。释放时核对原持有者，准备失败只撤销本次新取得的资源。                                                                                 |
+| T02 启动器 → T02 安装器                  | `机器、平台、架构、runtime_id、来源及版本 → RuntimeReady`      | 来源区分托管、显式路径和自定义命令。托管安装按机器与产物版本合并并发请求。`RuntimeReady` 固定本次进程使用的版本与执行端文件引用。取消一个等待者不影响其他等待者，旧版本在最后一个使用者退出后回收。                                          |
+| T03 → T02                                | `RunRef + 目标 + 授权结果 + 运行配置引用 → 打开结果`           | T02 在执行端构造 [DriverOpenRequest](../native/server/driver.blood)，`host_id` 取 Yuki 会话 ID。返回原生会话 ID、协商能力或失败原因。T03 据此绑定 [SessionIdentity](../native/server/session_types.blood)，随后才能发首轮输入。              |
+| T02 → T03 → 发起方                       | `已绑定的驱动事件 → 已提交的轮次结果`                          | T03 关联运行、轮次、连接和驱动实例，折叠 [DriverEvent](../native/server/driver.blood)。发起方只为仍拥有该运行的记录结算，T03 不写任务、计划或聊天业务表。                                                                                    |
+
+**边界上的身份不能混用。** [CallerContext](../native/server/host_tx.blood) 来自已认证连接，决定谁能请求。`host.writer_epoch` 限定当前数据库写者。[SSH 连接代次](../native/server/ssh_policy.blood)限定机器连接。`SessionIdentity.conn_gen / instance_id` 限定会话连接与实例。`turn_gen / run_token` 限定本次派发。各模块在异步返回时核对自己持有的标识。重连后可以接回同一运行，旧连接的回调不能结束、取消或释放新实例。
+
+Mac 直连 Devbox 优先 SSH。手机经 Relay 连接独立的 Devbox Host，权限限于该 Host 对设备授权的范围。已有 SSH 任务仍归原执行端。两个 Host 不能仅凭目录相同就接管、重发或同时写入。未核实归属时显示不可接管。T11 处理设备授权与撤销，T06 核实目标机器，T03 接回会话。
+
+**二、从一次点击到一次结算**
+
+1. **受理。** T01 鉴权。支持 `clientMutationId` 的写操作沿用[原有去重](../native/server/host_tx.blood)，有效期内同一调用者重发相同请求得到原结果，同键不同内容拒绝。按来源分别检查。T10 核对 `ConvTurnLease`，T04 复查依赖和任务锁，T12 复查计划归属与暂停状态。发起方与 T03 在一个短事务内保存输入引用、运行关系和待派发状态。回滚不得发帧、启动进程或推送成功。
+2. **准备。** 提交后由 `CommittedTxBundle.io_actions` 唤醒执行。`pending_replies`、`pending_schedules` 只用于唤醒，重启从库中恢复。用运行引用替换 `SpawnOrSteerAcpTurn.launch_json`，派发记录只存配置引用和版本，不存展开的命令或环境变量。运行配置固定机器、Agent、运行时、账号和角色，重启不得改用当前默认账号。下载、SSH、目录准备和登录检查均在写事务外进行。T02 在目标机解析账号、模型、受限 Leader 权限和 Adapter，凭据只交给本次进程。
+3. **派发。** 准备完成后重新核对授权、配置版本、机器、目录及运行资格。任一条件失效时停止派发，只释放本次取得的资源。通过后以运行 ID 和代次为条件，将待派发原子改为已认领，只有成功者可以发出请求。复用 [Broker 的打开与接回](../native/server/broker_rpc.blood)，本机和远端都按所属 Host、`RunRef` 和 `turn_id` 去重，换连接不换键。打开会话与投递输入分别记录结果，打开成功不代表输入已送达。
+4. **入库。** T03 按 [SessionCommitBatch](../native/server/session_types.blood) 校验归属和连续位置，提交转录、待答请求、用量及游标。最后一批由 T01 在同一事务内调用发起方的结算接口。提交后才返回 `SessionCommitAck(ok=true)`、推送变更并通知 T08。T08 依自己的索引游标补读。传输确认只能用于背压。重放已提交批次返回原确认，缺失批次先补读。
+5. **删旧。** 从 [host_api.blood](../native/server/host_api.blood) 的 `api_run_reply`、`api_run_task`、`api_run_schedule` 接入同一流程。对应场景通过后删掉 Host 直接创建第二条 ACP 执行路径的代码，合并 [host_db_commit_live_turn](../native/server/host_db.blood) 与 T03 重叠的记账逻辑。保留显式 ACP 命令作为运行配置，仍走同一驱动。
+
+**执行端查询接口。** T01 定义结果类型，W13-03 在 Broker 实现，W13-07 透传并核实归属。按原派发键和本次 `run_token` 查询，返回以下四种结果。执行端在投递前登记请求，重复请求返回已有进度。投递中尚未确认、执行端丢失记录或无法确认身份时，均不能推断请求未执行。
+
+- `NotAccepted` 确认未投递，且执行端已封住旧令牌，允许重新检查资格并认领。
+- `Running` 返回会话身份和可回放位置，原地接回。仅打开会话不能返回此结果。
+- `Finished` 返回终态与最后事件位置，补齐事件后结算。
+- `Unknown` 保留原运行与占用，允许再次查询或人工核实，不自动重发。
+
+**断点恢复示例。** 远端任务 `r7` 已发出输入，Mac 在收到回包前断线。重启后读取 `r7` 的原机器、会话和已提交位置，向原 Broker 查询。若返回 `Running`，用 `session.attach` 从已提交位置补读。若旧远端缺少查询能力，按 `Unknown` 处理。见[复盘 208](../postmortem/208-host-restart-remote-runs.md)和[复盘 212](../postmortem/212-host-turn-dispatch.md)。
+
+**三、控制回执与恢复规则**
+
+T03 从已绑定会话查找当前轮和待答请求，T02 核对活跃连接、实例和协商结果。用户答复还须通过当前调用者授权。沿用 [ACP 控制](../native/server/acp_controls.blood)和[驱动回执](../native/server/driver.blood)，插话另按输入 ID 去重，审批与表单按请求 ID 去重，同一轮可以有多次交互。
+
+| 输入               | 何时生效                                                                                                                           | 失败后怎么办                                                                                                        |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| 启动或接回         | 绑定原生会话与能力后才可发送输入，接回从 `committed_seq` 继续                                                                      | 明确未发出时给出缺包、需登录、权限或连接原因。外部动作可能已发出时，先查询，超时本身不能证明失败。                  |
+| 插话或排队         | 同一聊天当前轮按 [ADR-0001](adr/0001-default-steer-while-running.md) 处理。插话令牌只表示已接收，匹配 `SteerApplied` 才算应用      | 明确不支持时按既有队列规则处理。断线或换轮后不把结果未知的插话再投为普通消息。                                      |
+| 工具审批或输入表单 | 按会话、轮次、请求 ID 和请求类型匹配。审批用 `DriverApprovalReply`，表单走 `answerInput`，以对应回执更新待答项                     | 类型不符、撤回或过期均不发送。待答项重启后先与原驱动核实。迟到答复不能关闭新请求。                                  |
+| 停止或全停         | 先阻止被取消的运行继续派发，再取消当前轮。区分轮次结束与进程退出，按 [DriverCancelReceipt](../native/server/driver.blood) 核实回收 | 存在 `orphan_risk` 时保留占用并继续核实。蜂群在等待停止前保存 `stop_epoch` 与 `board_tail`，旧点名不得唤醒 Worker。 |
+
+对客户端沿用 [ADR-0012](adr/0012-client-protocol.md) 的协议版本、`hello.ops` 和能力更新机制。操作已注册、机器可达、当前 Agent 支持某动作分别检查。新增远端查询或去重能力先协商，旧端缺能力时拒绝依赖它的新动作，保留已有兼容路径。内部错误映射到现有 Wire 错误，日志只记阶段、关联 ID 和脱敏原因。
+
+**四、文件归属与合入次序**
+
+Blood 文件相对于 `native/server/`，省略 `.blood`。各项负责人交付自己的实现和真实调用方测试。T01 统一修改 `host_api`、`host_boot`、`host_registry`、`host_tx`、`host_db` 和公共构建入口。迁移由业务方提供，T01 注册后重新生成内嵌文件。共享签名变动先交最小差异、受影响的调用方和失败用例，合回并更新基线后再同步到各 worktree。
+
+| 交付项 | 主要修改范围                                                                                      | 联调依赖与验收点                                                                          |
+| ------ | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| W13-01 | 托管安装器、`domain_runtime_profiles`                                                             | 用本机下载源验证并发、取消与版本固定                                                      |
+| W13-02 | Adapter 资源定位、`domain_agents`、启动配置                                                       | 消费 01 的安装结果，交给 03 打开，验证受限 Leader                                         |
+| W13-03 | `driver`、`acp_*`、`broker_driver`、`broker_rpc`                                                  | 先用显式命令测控制与回执，再与 01、02 联测首条回复                                        |
+| W13-04 | `session_*`、`domain_sessions`、`domain_conversations`、`domain_channels`、`domain_collaboration` | 消费 03 的事件，提供提交、重放和接回入口                                                  |
+| W13-05 | `domain_tasks`、`tasks_engine`、`domain_schedules`、`schedules_engine`                            | 复用 04，接 07、09 验证远端计划及工作区                                                   |
+| W13-06 | `domain_swarms`、`swarms_engine`                                                                  | 复用 05 的任务执行会话做协调者，按 [ADR-0014](adr/0014-task-swarm-mode.md) 验收全停和恢复 |
+| W13-07 | `domain_ssh`、`ssh_policy`、`remote_daemon`、`domain_terminal`                                    | 独立验证机器身份和 PTY，再与 03、04 联测断线续跑                                          |
+| W13-08 | `domain_relay_devbox`、`host_devbox`、`host_relay`                                                | 07 完成首次部署后，断开 Mac，用手机发起新请求                                             |
+| W13-09 | `domain_workspace`、`workspace_engine`、`task_checkout`                                           | 本地先行，远端接 07，向 05 提供占用与清理结果                                             |
+| W13-10 | `domain_library`、`library_engine`、工具桥                                                        | 与 02、03 验证授权注入、实际调用和撤销                                                    |
+| W13-11 | `domain_memory`、`domain_usage`、`domain_subscription`、`subscription_probe`                      | 消费 04 的提交位置及 01、02 的账号解析，禁止再写会话账本                                  |
+| W13-12 | `apps/host/test/` 下的公共夹具、客户端差分和目录测试                                              | 第一天记录基线，逐项收集各模块用例，最后验证旧入口不可达                                  |
+
+**五、T01 如何发布共同起点**
+
+首次发布只要求本机显式命令经公共接口完成一轮，并通过受理回滚、重复投递和提交重放测试。其余用例随对应模块合入，全部通过才勾选集成验收。
+
+1. 先用现有 [Wire 回归](../apps/host/test/blood-n7-client-bootstrap.test.ts) 和 [ACP 夹具](../apps/host/test/fixtures/mock-acp-agent.mjs) 固定基线。每例记录初始库、输入序列、断点、预期帧数、持久化结果、订阅和释放结果。隔离临时 HOME 与数据目录，禁止访问真实账号。
+2. 至少覆盖同键重放与冲突、受理回滚、认领前取消、输入已投递但回包丢失、旧连接迟到、提交失败后重放、提交成功但确认丢失。分别断言未获准时零次投递，成功时一次投递一次记账，结果未知时零次自动重发。补一例 Worker 全停后旧消息重放，以及一例远端不可核实时拒绝变更计划。
+3. 核对现有表能否恢复运行、归属、投递阶段与去重结果。缺字段再做增量迁移，验证升级中断后可恢复。开发时用 `node scripts/native.mjs server:check`，发布前执行 `node scripts/native.mjs server:test` 和受影响的 Wire 测试。发布 SHA 时分别列出已通过和待接通的场景。共享接口至少有一个生产调用方和可失败的边界测试，禁止仅靠类型声明或恒成功替身放行。
 
 ##### W13-01 · Blood 管理厂商 CLI，T02 负责
 
@@ -494,7 +579,7 @@ pnpm exec vitest run \
 - [ ] **W13-11 记忆、记账和订阅 · T08、T03、T02**。用两项目同名内容验证授权召回、增量索引与预算。对照真实会话的用量、缓存、费用、额度和重置时间。验证回滚与重放不重计，远端独立账号不可读时明确报告，禁止使用本机默认账号代查。
 - [ ] **W13-12 客户端差分 · T01 组织，各模块提供场景**。按[协议目录](../packages/client-contracts/src/operation-catalog.ts)记录每项操作、订阅及拒绝行为。用独立临时库分别跑基线和候选，比较返回、事件、外部动作和重启结果。以[已有差分](../apps/host/test/blood-node-differential.test.ts)和[客户端对照](../apps/host/test/blood-n7-client-parity.test.ts)为起点，覆盖[插件隔离](../apps/host/test/blood-n7-plugins-s4.test.ts)、不可变工件、附件权限和[现有浏览器调用](../apps/host/test/blood-n7-browser-s3.test.ts)。逐项复核 13 个可选辅助操作和 20 个历史操作的调用方。
 
-**并行顺序**。W13-01、02、03 各自先交付离线测试，联合跑通首次安装到首条回复。W13-04、05、06 共用这一条启动路径。W13-07 向 08、09 提供远端部署和连接。10、11 独立准备资源与数据夹具。12 从第一天收集基线，逐批接入全部路径。T01 统一跑[验收及回滚](#native-acceptance)，未通过的场景保留未勾选状态。
+按 [W13-00 的联调依赖](#w13-00)逐项合回。T01 统一跑[验收及回滚](#native-acceptance)，未通过的场景保留未勾选状态。
 
 <a id="wave-14"></a>
 
@@ -547,7 +632,9 @@ pnpm exec vitest run \
 
 ```text
 你负责 Yuki Blood 原生服务端的 [Wave 交付项 / T 编号与名称]，交付 [用户操作 → 可观察结果]。
-阅读 docs/blood-server-migration.md 的 Wave 13–15、分工、分支约定、[N 阶段] 和统一验收。
+阅读 docs/blood-server-migration.md 的 Wave 13–15、W13-00 共享契约、分工、分支约定、[N 阶段] 和统一验收。
+核对 W13-00 设计与可编译基线的交付状态。基线发布前先准备独立实现与夹具，禁止复制公共类型。
+列出本项消费和提供的接口、状态写入方及联调依赖。共享签名改动附失败用例，先由 T01 合入再同步。
 先做 macOS 和 Linux。Windows 原生支持另行安排，保留现有 Windows 入口。
 blood-migration-guide 已同步 #455–#459。按 N0 核对 T01 发布的 [完整基线 SHA]，无需重复合并。
 所有步骤都在该分支开发，允许从该 SHA 切出独立临时分支和 worktree 并行开发。
