@@ -910,6 +910,17 @@ pub fn domain_collab_speak_for(
             events: [],
         }
     }
+    if req.status != "queued" {
+        return CollabSpeakOutcome {
+            started: false,
+            request_id: request_id.clone(),
+            session_id: .None,
+            prompt: "",
+            cwd: "",
+            failure_detail: .Some("request is already ${req.status}"),
+            events: [],
+        }
+    }
     let .Some(to_pid) = req.to_project_id else {
         let detail = "request has no target project"
         let _ = db.with_transaction() { domain_collab_fail_tx(db, request_id, detail, "failed", now_ms)? }?
@@ -993,44 +1004,59 @@ pub fn domain_collab_speak_for(
         .Some(c) if !c.is_empty() => .Some(c.clone()),
         _ => .None,
     }
-    let note_written = db.with_transaction() {
-        let _ = domain_collab_placed_tx(db, request_id, note_cid_opt, now_ms)?
-        let _ = host_db_ensure_session(db, HostEnsureSessionInput {
-            session_id: sess_id.clone(),
-            agent_id: .Some(req.to_agent_id.clone()),
-            conversation_id: match note_cid_opt { .Some(c) => .Some(c.clone()), .None => .None },
-            project_id: .Some(to_pid.clone()),
-            task_id: .None,
-            runtime: runtime.clone(),
-            cwd: cwd.clone(),
-            model: model.clone(),
-            purpose: "chat",
-            at: now_ms,
-        })?
-        let run_ref = RunRef {
-            session_id: sess_id.clone(),
-            source: .Reply { reply_id: turn_id.clone() },
-            turn_id: turn_id.clone(),
+    let (placed, note_written) = db.with_transaction() {
+        if !domain_collab_placed_tx(db, request_id, note_cid_opt, now_ms)? {
+            (false, false)
+        } else {
+            let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+                session_id: sess_id.clone(),
+                agent_id: .Some(req.to_agent_id.clone()),
+                conversation_id: match note_cid_opt { .Some(c) => .Some(c.clone()), .None => .None },
+                project_id: .Some(to_pid.clone()),
+                task_id: .None,
+                runtime: runtime.clone(),
+                cwd: cwd.clone(),
+                model: model.clone(),
+                purpose: "chat",
+                at: now_ms,
+            })?
+            let run_ref = RunRef {
+                session_id: sess_id.clone(),
+                source: .Reply { reply_id: turn_id.clone() },
+                turn_id: turn_id.clone(),
+            }
+            let cfg_ref = RuntimeConfigRef {
+                machine_id: eff_mid.clone(),
+                agent_id: req.to_agent_id.clone(),
+                runtime_id: runtime.clone(),
+                profile_id: match profile_id { .Some(p) => .Some(p.clone()), .None => .None },
+                model: model.clone(),
+                role: "chat",
+                config_version: cfg_ver,
+            }
+            let _ = host_db_dispatch_put_pending_tx(db, run_ref, cfg_ref, rt.writer_epoch, now_ms)?
+            let wrote_note = match note_cid_opt {
+                .Some(tcid) => {
+                    let clipped = domain_collab_clip(req.text, COLLAB_CLIP_MAX_CHARS)
+                    domain_collab_write_note_tx(db, tcid, "Request from $asker_name: $clipped", request_id, now_ms)?.is_some()
+                },
+                .None => false,
+            }
+            (true, wrote_note)
         }
-        let cfg_ref = RuntimeConfigRef {
-            machine_id: eff_mid.clone(),
-            agent_id: req.to_agent_id.clone(),
-            runtime_id: runtime.clone(),
-            profile_id: match profile_id { .Some(p) => .Some(p.clone()), .None => .None },
-            model: model.clone(),
-            role: "chat",
-            config_version: cfg_ver,
-        }
-        let _ = host_db_dispatch_put_pending_tx(db, run_ref, cfg_ref, rt.writer_epoch, now_ms)?
-        let wrote_note = match note_cid_opt {
-            .Some(tcid) => {
-                let clipped = domain_collab_clip(req.text, COLLAB_CLIP_MAX_CHARS)
-                domain_collab_write_note_tx(db, tcid, "Request from $asker_name: $clipped", request_id, now_ms)?.is_some()
-            },
-            .None => false,
-        }
-        wrote_note
     }?
+
+    if !placed {
+        return CollabSpeakOutcome {
+            started: false,
+            request_id: request_id.clone(),
+            session_id: .None,
+            prompt: "",
+            cwd: "",
+            failure_detail: .Some("request is no longer queued"),
+            events: [],
+        }
+    }
 
     let evs: Vec<HostWireOutboundEvent> = []
     if collab_db_get(db, request_id)? is .Some(updated) {

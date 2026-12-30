@@ -640,3 +640,131 @@ test "W3C-7 M-101: domain_collab_recover_on_boot fails working, delivers untold 
         assert domain_collab_clip(cjk, 8u64) == cjk
     }
 }
+
+// ============================================================================
+// Test 6: Verifier Regression Suite — Global Leader Eligibility, JSON-RPC
+//         Batch Routing, Double `speakFor` Idempotency & UUID-Primary `name@host`
+// ============================================================================
+
+test "W3C-7 M-101: Global-Leader door eligibility, JSON-RPC batch routing, double speakFor guard & UUID-primary name@host" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c7-reg")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c7_seed_world(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        // 1. Global Leader eligibility: task-workspace free chat, swarm chat, and non-group (`captain`) chat MUST be refused!
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, workspace_task_id, created_at, updated_at)
+               VALUES ('c-tw-free', 'p-home', 'group', 'Task WS Free', 'a-leader', 'free', 't-app-1', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, swarm_id, created_at, updated_at)
+               VALUES ('c-swarm-free', 'p-home', 'group', 'Swarm Free', 'a-leader', 'free', 'sw-1', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, created_at, updated_at)
+               VALUES ('c-cap-free', 'p-home', 'captain', 'Captain Free', 'a-leader', 'free', 100, 100);",
+        )?
+        let bad_doors: Vec<str> = ["c-tw-free", "c-swarm-free", "c-cap-free"]
+        for i in 0..bad_doors.len() {
+            let door_id = bad_doors[i]
+            let _ = host_db_set_setting(db, "leader.globalChat", std.json.encode<str>(door_id), 9000i64)?
+            let bad_ctx = CollabMcpContext {
+                agent_id: "a-leader", conversation_id: .Some(door_id.clone()),
+                project_id: .Some("p-home"), reply_id: .Some("rep-bad-$i"),
+                answering_request_id: .None, dedup_key: .None,
+            }
+            let .Some((res, _)) = domain_collab_handle_mcp_tool(
+                db, mut rt, bad_ctx, "request_agent",
+                "{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"AppProj\",\"text\":\"must fail\"}", 9010i64,
+            ) else { assert false; return }
+            assert res.is_error && res.content_json.contains("only the global Leader asks")
+        }
+        // Restore valid door `c-door`.
+        let _ = host_db_set_setting(db, "leader.globalChat", "\"c-door\"", 9020i64)?
+
+        // 2. JSON-RPC 2.0 batch `tools/call`: MUST execute real gating/handler, NEVER fall through to fake stub `{"ok":true,...}`!
+        let srv = HostMcpServer.with_role_defaults(.Yuki, .Some("Yuki tools"), "tok-batch")?
+        domain_collab_register_mcp_tools(mut srv)?
+        let non_leader_ctx = CollabMcpContext {
+            agent_id: "a-gamma", conversation_id: .Some("c-other-free"),
+            project_id: .Some("p-home"), reply_id: .Some("rep-b-nl"),
+            answering_request_id: .None, dedup_key: .None,
+        }
+        let batch_denied = "[{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"request_agent\",\"arguments\":{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"AppProj\",\"text\":\"bypass attempt\"}}}]"
+        let (bd_out, _) = domain_collab_route_mcp_jsonrpc(
+            mut srv, db, mut rt, non_leader_ctx, "br-batch", 0i64, batch_denied, 9100i64,
+        )
+        assert bd_out.status_code == 200u16 && bd_out.is_batch && bd_out.replies.len() == 2u64
+        assert bd_out.body.contains("\"isError\":true")
+        assert bd_out.body.contains("only the global Leader asks")
+        assert !bd_out.body.contains("\\\"ok\\\":true")
+        assert db.query_i64("SELECT COUNT(*) FROM agent_request;")? == 0i64
+
+        // Authorized batch `request_agent` creates the real `agent_request` row, returns real request id, and emits events!
+        let leader_ctx = CollabMcpContext {
+            agent_id: "a-leader", conversation_id: .Some("c-door"),
+            project_id: .Some("p-home"), reply_id: .Some("rep-b-ok"),
+            answering_request_id: .None, dedup_key: .Some("dk-batch-1"),
+        }
+        let batch_ok = "[{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"request_agent\",\"arguments\":{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"AppProj\",\"text\":\"Batch real call\"}}},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]"
+        let (bok_out, bok_evs) = domain_collab_route_mcp_jsonrpc(
+            mut srv, db, mut rt, leader_ctx, "br-batch", 0i64, batch_ok, 9110i64,
+        )
+        assert bok_out.status_code == 200u16 && bok_out.is_batch && bok_out.replies.len() == 1u64
+        assert !bok_out.body.contains("\"isError\":true") && bok_out.body.contains("Asked Beta")
+        assert bok_evs.len() >= 1u64
+        assert db.query_i64("SELECT COUNT(*) FROM agent_request;")? == 1i64
+
+        // 3. Double `domain_collab_speak_for` guard: calling `speakFor` twice on the same request returns `started: false` with ZERO duplicate dispatch/note!
+        let sub_dup = db.with_transaction() {
+            domain_collab_submit_request_tx(db, CollabSubmitInput {
+                kind: "consult", text: "Single placement", depth: 0i64,
+                from_agent_id: "a-leader", from_project_id: .None,
+                from_conversation_id: .Some("c-door"), from_reply_id: .Some("rep-sf-1"),
+                to_agent_id: "a-gamma", to_project_id: .Some("p-app"), dedup_key: .Some("dk-sf-1"),
+            }, 9200i64)?
+        }?
+        let sp1 = domain_collab_speak_for(db, mut rt, sub_dup.request_id, .Some("c-proj"), 9210i64)?
+        assert sp1.started
+        let notes_after_1 = db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-proj' AND kind = 'system';")?
+        let dispatches_after_1 = db.query_i64("SELECT COUNT(*) FROM execution_dispatch WHERE turn_id = 'collab-turn-${sub_dup.request_id}';")?
+        assert notes_after_1 == 1i64 && dispatches_after_1 == 1i64
+
+        let sp2 = domain_collab_speak_for(db, mut rt, sub_dup.request_id, .Some("c-proj"), 9220i64)?
+        assert !sp2.started && sp2.events.is_empty()
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-proj' AND kind = 'system';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM execution_dispatch WHERE turn_id = 'collab-turn-${sub_dup.request_id}';")? == 1i64
+
+        // 4. UUID-primary `'primary'` machine resolution in `name@host` (`PrimProj@local-mac` when `project.machine_id = 'primary'`)!
+        db.exec(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO project (id, project_mode, machine_id, name, kind, archived, created_at, updated_at)
+               VALUES ('p-lit-prim', 'local', 'primary', 'PrimProj', 'project', 0, 100, 100),
+                      ('p-lit-ssh', 'local', 'm-ssh-1', 'PrimProj', 'project', 0, 100, 100);
+             PRAGMA foreign_keys = ON;",
+        )?
+        // Ambiguous `PrimProj` error includes `@local-mac`!
+        let .Some((amb_res, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx, "request_agent",
+            "{\"agent\":\"Gamma\",\"kind\":\"consult\",\"project\":\"PrimProj\",\"text\":\"disambiguate\"}", 9300i64,
+        ) else { assert false; return }
+        assert amb_res.is_error && amb_res.content_json.contains("PrimProj@local-mac")
+
+        // Explicit `PrimProj@local-mac` resolves `'primary'` project on UUID-primary DB!
+        let leader_ctx_prim = CollabMcpContext {
+            agent_id: "a-leader", conversation_id: .Some("c-door"),
+            project_id: .Some("p-home"), reply_id: .Some("rep-prim-ok"),
+            answering_request_id: .None, dedup_key: .Some("dk-prim-1"),
+        }
+        let .Some((prim_ok, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx_prim, "request_agent",
+            "{\"agent\":\"Gamma\",\"kind\":\"consult\",\"project\":\"PrimProj@local-mac\",\"text\":\"check primary alias\"}", 9310i64,
+        ) else { assert false; return }
+        assert !prim_ok.is_error && prim_ok.content_json.contains("Asked Gamma")
+        let prim_req_id = w3c7_extract_req_id(prim_ok.content_json)
+        let .Some(prim_row) = domain_collab_get_request(db, prim_req_id)? else { assert false; return }
+        assert prim_row.to_project_id == .Some("p-lit-prim")
+    }
+}

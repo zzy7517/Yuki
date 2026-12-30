@@ -188,7 +188,11 @@ priv fn collab_mcp_unquote_setting(raw: str) -> str {
     t
 }
 
-/// Resolves the host's Global Leader `(conversation_id, agent_id)` from `setting('leader.globalChat')`.
+/// Resolves the host's Global Leader `(conversation_id, agent_id)` from `setting('leader.globalChat')`,
+/// matching TS `canBeGlobalLeader` (`apps/host/src/conversations/scope.ts:149-155` & `product.ts:345-351`):
+/// free group chat in an `agent_home` project, non-archived, non-deleted, non-swarm,
+/// non-task (`task_id IS NULL`), non-task-workspace (`workspace_task_id IS NULL`),
+/// non-bug-review (`bug_review_task_id IS NULL`), with a non-deleted, non-system steward agent.
 priv fn collab_mcp_global_leader(
     db: SqliteDb,
 ) -> Option<(str, str)> needs { SqliteFfi } fails { ServerError } {
@@ -198,15 +202,28 @@ priv fn collab_mcp_global_leader(
         return .None
     }
     let c_stmt = db.prepare(
-        "SELECT id, steward_id, archived, COALESCE(scope, 'project')
-         FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+        "SELECT c.id, c.steward_id
+         FROM conversation c
+         JOIN project p ON p.id = c.project_id
+         WHERE c.id = ?1
+           AND c.deleted_at IS NULL
+           AND c.archived = 0
+           AND c.kind = 'group'
+           AND COALESCE(c.scope, 'project') = 'free'
+           AND c.task_id IS NULL
+           AND c.workspace_task_id IS NULL
+           AND c.bug_review_task_id IS NULL
+           AND (c.swarm_id IS NULL OR c.swarm_id = '')
+           AND p.kind = 'agent_home'
+           AND p.deleted_at IS NULL
+         LIMIT 1;",
     )?
     defer c_stmt.finalize_quiet()
     c_stmt.bind_text(1, cid)?
     let .Row = c_stmt.step()? else { return .None }
     let conv_id = c_stmt.column_text(0)?
     let .Some(steward_id) = c_stmt.column_text_opt(1)? else { return .None }
-    if steward_id.is_empty() || c_stmt.column_bool(2) || c_stmt.column_text(3)? != "free" {
+    if steward_id.is_empty() {
         return .None
     }
     let a_stmt = db.prepare(
@@ -256,13 +273,33 @@ priv fn collab_mcp_clone_project(p: CollabResolvedProject) -> CollabResolvedProj
     }
 }
 
+priv fn collab_mcp_primary_machine_name(
+    db: SqliteDb,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT name FROM machine WHERE kind = 'primary' ORDER BY created_at ASC LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    match stmt.step()? {
+        .Row => stmt.column_text_opt(0)?,
+        .Done => .None,
+    }
+}
+
 priv fn collab_mcp_machine_name(
     db: SqliteDb,
     machine_id: Option<str>,
 ) -> Option<str> needs { SqliteFfi } fails { ServerError } {
-    let .Some(mid) = machine_id else { return .None }
-    if mid.is_empty() { return .None }
-    host_sql_query_opt_text_1(db, "SELECT name FROM machine WHERE id = ?1 LIMIT 1;", mid)?
+    match machine_id {
+        .Some(mid) if !mid.is_empty() => {
+            if host_sql_query_opt_text_1(db, "SELECT name FROM machine WHERE id = ?1 LIMIT 1;", mid)? is .Some(n) && !n.is_empty() {
+                return .Some(n)
+            }
+            if host_sql_is_primary_machine(db, mid)? {
+                return collab_mcp_primary_machine_name(db)?
+            }
+            .None
+        },
+        _ => collab_mcp_primary_machine_name(db)?,
+    }
 }
 
 priv fn collab_mcp_resolve_agent(
@@ -364,12 +401,20 @@ priv fn collab_mcp_machine_matches_host_label(
     machine_id: Option<str>,
     host_lower: str,
 ) -> bool needs { SqliteFfi } fails { ServerError } {
-    let .Some(mid) = machine_id else { return false }
-    if mid.is_empty() { return false }
-    if host_eq_ci(mid, host_lower) {
+    let primary_mid = host_sql_primary_machine_id(db)?
+    let eff_mid = match machine_id {
+        .Some(m) if !m.is_empty() => m,
+        _ => primary_mid.clone(),
+    }
+    if host_eq_ci(eff_mid, host_lower) {
         return true
     }
-    if collab_mcp_machine_name(db, .Some(mid.clone()))? is .Some(mname) && host_eq_ci(mname, host_lower) {
+    if host_sql_is_primary_machine(db, eff_mid)? {
+        if host_eq_ci("primary", host_lower) || host_eq_ci(primary_mid, host_lower) {
+            return true
+        }
+    }
+    if collab_mcp_machine_name(db, .Some(eff_mid.clone()))? is .Some(mname) && host_eq_ci(mname, host_lower) {
         return true
     }
     false
@@ -931,9 +976,98 @@ priv fn collab_mcp_rpc_id_raw(doc: std.json.Cursor) -> Option<str> {
     .None
 }
 
-/// Routes a JSON-RPC 2.0 MCP payload against `srv`, executing `request_agent`,
-/// `answer_request`, and `cancel_request` against SQLite + `HostRuntimeState` with
-/// `HostMcpServer` 10-minute `mcp_tool_idempotency` dedup, while delegating all other
+priv fn collab_mcp_dispatch_single_doc(
+    mut srv: HostMcpServer,
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    ctx: CollabMcpContext,
+    bridge_id: str,
+    shim_epoch: i64,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> (Option<str>, bool, Vec<HostWireOutboundEvent>) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if (acp_json_opt_str(doc, "method") ?? "") == "tools/call" {
+        if acp_json_opt_field(doc, "params") is .Some(params) {
+            let tname = acp_json_opt_str(params, "name") ?? ""
+            if (tname == "request_agent" || tname == "answer_request" || tname == "cancel_request")
+                && host_vec_contains_str(srv.visible_tool_names(), tname)
+            {
+                let .Some(id_raw) = collab_mcp_rpc_id_raw(doc) else {
+                    return (.None, false, [])
+                }
+                let args_json = match acp_json_opt_field(params, "arguments") {
+                    .None => "{}",
+                    .Some(ac) => {
+                        let k = acp_json_kind_or_null(ac)
+                        if k == .Null {
+                            "{}"
+                        } else if k == .Object {
+                            acp_cursor_raw_str(ac) ?? "{}"
+                        } else {
+                            let err_line = mcp_jsonrpc_error_line(id_raw, HOST_MCP_ERR_INVALID_PARAMS, "arguments must be an object")
+                            return (.Some(err_line), false, [])
+                        }
+                    },
+                }
+                let idem_key_opt = host_mcp_tool_call_idempotency_key(bridge_id, shim_epoch, doc)
+                if idem_key_opt is .Some(ikey) {
+                    let cached_opt: Option<str> = try {
+                        lib_mcp_idem_get(db, ikey, now_ms, srv.idempotency.ttl_ms)?
+                    } catch {
+                        ServerError.Sqlite { .. }
+                        | ServerError.Io { .. }
+                        | ServerError.Framing { .. }
+                        | ServerError.Timeout { .. }
+                        | ServerError.Cancelled { .. }
+                        | ServerError.Process { .. }
+                        | ServerError.InvalidArg { .. }
+                        | ServerError.Assertion { .. } => .None,
+                    }
+                    if cached_opt is .Some(cached_line) {
+                        srv.dedup_hits += 1u64
+                        return (.Some(cached_line), false, [])
+                    }
+                }
+                srv.tool_invocations += 1u64
+                if domain_collab_handle_mcp_tool(db, mut rt, ctx, tname, args_json, now_ms)
+                    is .Some((call_res, evs))
+                {
+                    let rw = std.json.Writer.with_capacity(call_res.content_json.len() + 64)
+                    rw.begin_object()
+                    rw.field_raw("content", call_res.content_json) ?? rw.field_raw("content", "[]") ?? ()
+                    if call_res.is_error {
+                        rw.field_bool("isError", true)
+                    }
+                    rw.end_object()
+                    let res_json = rw.finish()
+                    let lw = std.json.Writer.with_capacity(res_json.len() + id_raw.len() + 40)
+                    lw.begin_object()
+                    lw.field_str("jsonrpc", "2.0")
+                    lw.field_raw("id", id_raw) ?? lw.field_null("id")
+                    lw.field_raw("result", res_json) ?? lw.field_null("result")
+                    lw.end_object()
+                    let line = lw.finish()
+                    if !call_res.is_error {
+                        if idem_key_opt is .Some(ikey) {
+                            if (try lib_mcp_idem_set(db, ikey, line, now_ms)) is .Err(_) { () }
+                        }
+                    }
+                    return (.Some(line), false, move evs)
+                }
+            }
+        }
+    }
+    let raw_el = acp_cursor_raw_str(doc) ?? "{}"
+    let no_db: Option<SqliteDb> = .None
+    let out = srv.route_jsonrpc(no_db, bridge_id, shim_epoch, raw_el, now_ms)
+    match move no_db { .Some(d) => d.close_quiet(), .None => () }
+    let reply_opt: Option<str> = if out.replies.is_empty() { .None } else { .Some(out.replies[0].clone()) }
+    (reply_opt, out.initialized, [])
+}
+
+/// Routes a JSON-RPC 2.0 MCP payload (single object OR batch array) against `srv`, executing
+/// `request_agent`, `answer_request`, and `cancel_request` against SQLite + `HostRuntimeState`
+/// with `HostMcpServer` 10-minute `mcp_tool_idempotency` dedup, while delegating all other
 /// MCP methods (`initialize`, `ping`, `tools/list`, other tools) to `HostMcpServer.route_jsonrpc`.
 pub fn domain_collab_route_mcp_jsonrpc(
     mut srv: HostMcpServer,
@@ -947,105 +1081,81 @@ pub fn domain_collab_route_mcp_jsonrpc(
 ) -> (HostMcpRouteOutcome, Vec<HostWireOutboundEvent>) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let bytes = host_str_bytes(raw_json)
     let cur = std.json.Cursor.new(bytes.view_of())
-    if (try cur.next_doc()) is .Ok(.Some(doc)) && acp_json_kind_or_null(doc) == .Object {
-        if (acp_json_opt_str(doc, "method") ?? "") == "tools/call" {
-            if acp_json_opt_field(doc, "params") is .Some(params) {
-                let tname = acp_json_opt_str(params, "name") ?? ""
-                if (tname == "request_agent" || tname == "answer_request" || tname == "cancel_request")
-                    && host_vec_contains_str(srv.visible_tool_names(), tname)
-                {
-                    let .Some(id_raw) = collab_mcp_rpc_id_raw(doc) else {
-                        return (HostMcpRouteOutcome {
-                            status_code: 202u16,
-                            body: "",
-                            is_batch: false,
-                            replies: [],
-                            initialized: false,
-                        }, [])
-                    }
-                    let args_json = match acp_json_opt_field(params, "arguments") {
-                        .None => "{}",
-                        .Some(ac) => {
-                            let k = acp_json_kind_or_null(ac)
-                            if k == .Null {
-                                "{}"
-                            } else if k == .Object {
-                                acp_cursor_raw_str(ac) ?? "{}"
-                            } else {
-                                let err_line = mcp_jsonrpc_error_line(id_raw, HOST_MCP_ERR_INVALID_PARAMS, "arguments must be an object")
-                                return (HostMcpRouteOutcome {
-                                    status_code: 200u16,
-                                    body: err_line.clone(),
-                                    is_batch: false,
-                                    replies: [err_line],
-                                    initialized: false,
-                                }, [])
-                            }
-                        },
-                    }
-                    let idem_key_opt = host_mcp_tool_call_idempotency_key(bridge_id, shim_epoch, doc)
-                    if idem_key_opt is .Some(ikey) {
-                        let cached_opt: Option<str> = try {
-                            lib_mcp_idem_get(db, ikey, now_ms, srv.idempotency.ttl_ms)?
-                        } catch {
-                            ServerError.Sqlite { .. }
-                            | ServerError.Io { .. }
-                            | ServerError.Framing { .. }
-                            | ServerError.Timeout { .. }
-                            | ServerError.Cancelled { .. }
-                            | ServerError.Process { .. }
-                            | ServerError.InvalidArg { .. }
-                            | ServerError.Assertion { .. } => .None,
-                        }
-                        if cached_opt is .Some(cached_line) {
-                            srv.dedup_hits += 1u64
-                            return (HostMcpRouteOutcome {
-                                status_code: 200u16,
-                                body: cached_line.clone(),
-                                is_batch: false,
-                                replies: [cached_line],
-                                initialized: false,
-                            }, [])
-                        }
-                    }
-                    srv.tool_invocations += 1u64
-                    if domain_collab_handle_mcp_tool(db, mut rt, ctx, tname, args_json, now_ms)
-                        is .Some((call_res, evs))
-                    {
-                        let rw = std.json.Writer.with_capacity(call_res.content_json.len() + 64)
-                        rw.begin_object()
-                        rw.field_raw("content", call_res.content_json) ?? rw.field_raw("content", "[]") ?? ()
-                        if call_res.is_error {
-                            rw.field_bool("isError", true)
-                        }
-                        rw.end_object()
-                        let res_json = rw.finish()
-                        let lw = std.json.Writer.with_capacity(res_json.len() + id_raw.len() + 40)
-                        lw.begin_object()
-                        lw.field_str("jsonrpc", "2.0")
-                        lw.field_raw("id", id_raw) ?? lw.field_null("id")
-                        lw.field_raw("result", res_json) ?? lw.field_null("result")
-                        lw.end_object()
-                        let line = lw.finish()
-                        if !call_res.is_error {
-                            if idem_key_opt is .Some(ikey) {
-                                if (try lib_mcp_idem_set(db, ikey, line, now_ms)) is .Err(_) { () }
-                            }
-                        }
-                        return (HostMcpRouteOutcome {
-                            status_code: 200u16,
-                            body: line.clone(),
-                            is_batch: false,
-                            replies: [line],
-                            initialized: false,
-                        }, move evs)
-                    }
-                }
-            }
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => {
+            let err = mcp_jsonrpc_error_line("null", HOST_MCP_ERR_PARSE, "parse error")
+            return (HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: false, replies: [], initialized: false }, [])
+        },
+    }
+    let .Some(doc) = doc_opt else {
+        let err = mcp_jsonrpc_error_line("null", HOST_MCP_ERR_PARSE, "parse error")
+        return (HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: false, replies: [], initialized: false }, [])
+    }
+    let kind = acp_json_kind_or_null(doc)
+    if kind == .Object {
+        let (reply_opt, did_init, evs) = collab_mcp_dispatch_single_doc(
+            mut srv, db, mut rt, ctx, bridge_id, shim_epoch, doc, now_ms,
+        )
+        return match reply_opt {
+            .Some(line) => (HostMcpRouteOutcome {
+                status_code: 200u16,
+                body: line.clone(),
+                is_batch: false,
+                replies: [line],
+                initialized: did_init,
+            }, move evs),
+            .None => (HostMcpRouteOutcome {
+                status_code: 202u16,
+                body: "",
+                is_batch: false,
+                replies: [],
+                initialized: did_init,
+            }, move evs),
         }
     }
-    let no_db: Option<SqliteDb> = .None
-    let out = srv.route_jsonrpc(no_db, bridge_id, shim_epoch, raw_json, now_ms)
-    match move no_db { .Some(d) => d.close_quiet(), .None => () }
-    (out, [])
+    if kind == .Array {
+        let arr = doc
+        let replies: Vec<str> = []
+        let all_evs: Vec<HostWireOutboundEvent> = []
+        let count: u64 = 0u64
+        let did_init = false
+        loop {
+            let .Some(el) = acp_json_next_elem(mut arr) else { break }
+            if acp_json_kind_or_null(el) != .Object {
+                let err = mcp_jsonrpc_error_line("null", HOST_MCP_ERR_INVALID_REQUEST, "invalid request")
+                return (HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: true, replies: [], initialized: false }, [])
+            }
+            count += 1u64
+            let (r_opt, init_one, evs_one) = collab_mcp_dispatch_single_doc(
+                mut srv, db, mut rt, ctx, bridge_id, shim_epoch, el, now_ms,
+            )
+            if init_one { did_init = true }
+            if r_opt is .Some(line) { replies.push(line) }
+            for ev in move evs_one { all_evs.push(move ev) }
+        }
+        if count == 0u64 {
+            let err = mcp_jsonrpc_error_line("null", HOST_MCP_ERR_INVALID_REQUEST, "invalid request")
+            return (HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: true, replies: [], initialized: false }, [])
+        }
+        if replies.is_empty() {
+            return (HostMcpRouteOutcome { status_code: 202u16, body: "", is_batch: true, replies: [], initialized: did_init }, move all_evs)
+        }
+        let bw = std.json.Writer.with_capacity(256)
+        bw.begin_array()
+        for i in 0..replies.len() {
+            bw.raw(replies[i]) ?? ()
+        }
+        bw.end_array()
+        return (HostMcpRouteOutcome {
+            status_code: 200u16,
+            body: bw.finish(),
+            is_batch: true,
+            replies,
+            initialized: did_init,
+        }, move all_evs)
+    }
+    let err = mcp_jsonrpc_error_line("null", HOST_MCP_ERR_INVALID_REQUEST, "invalid request")
+    (HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: false, replies: [], initialized: false }, [])
 }
