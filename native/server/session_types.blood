@@ -385,16 +385,6 @@ pub enum SessionApprovalVerdict {
     UnknownRequest { request_id: str }
 }
 
-/// Outcome of applying W13-00 4-state `DispatchQueryResult` recovery to a `SessionEngine`.
-@derive(Eq)
-pub enum SessionDispatchRecoveryOutcome {
-    ReclaimAllowed { sealed_token: str }
-    Reattached { from_seq: i64, last_seq: i64, new_conn_gen: u64 }
-    DrainRequired { status: str, error: Option<str>, from_seq: i64, last_seq: i64 }
-    HeldUnknown { reason: str, external_actions_blocked: bool }
-    StaleOwner { detail: str }
-}
-
 /// Explicit fault-injection / safety verdict returned across ownership, cursor, replay, and scope checks.
 @derive(Eq)
 pub enum SessionFaultVerdict {

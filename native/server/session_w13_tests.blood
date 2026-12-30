@@ -509,63 +509,7 @@ test "W13-04 channel and collaboration inbound/outbound deduplication" {
     }
 }
 
-test "W13-04 4-state DispatchQueryResult recovery never re-issues on unknown" {
-    let eng_unk = w13_04_make_engine("s-rec", "nat-rec", "codex", 1u64, .Some(5i64), 1000i64)
-    assert eng_unk.enqueue_hold("hold-1", "do not run while unknown", 1005i64)
-    let o_unk = eng_unk.apply_dispatch_recovery(.Unknown { reason: "broker unreachable" }, 2u64, .Some("t-1"), 1010i64)
-    assert o_unk is .HeldUnknown { external_actions_blocked: true, .. }
-    assert eng_unk.uncommitted_turn
-    // Queued holds MUST NOT auto-dispatch while outcome is Unknown!
-    assert eng_unk.next_unstarted_hold() is .None
-
-    let eng_na = w13_04_make_engine("s-rec", "nat-rec", "codex", 1u64, .Some(5i64), 1000i64)
-    let o_na = eng_na.apply_dispatch_recovery(.NotAccepted { sealed_token: "tok-sealed-1" }, 2u64, .Some("t-1"), 1020i64)
-    assert o_na == .ReclaimAllowed { sealed_token: "tok-sealed-1" }
-
-    let eng_run = w13_04_make_engine("s-rec", "nat-rec", "codex", 1u64, .Some(5i64), 1000i64)
-    // Wrong identity MUST be rejected as StaleOwner!
-    let o_wrong = eng_run.apply_dispatch_recovery(
-        .Running {
-            identity: SessionIdentity { session_id: "s-other", native_id: "nat-rec", runtime: "codex", conn_gen: 1u64, instance_id: 1u64 },
-            replay_from_seq: 1i64,
-            last_seq: 9i64,
-        },
-        2u64,
-        .Some("t-1"),
-        1030i64,
-    )
-    assert o_wrong is .StaleOwner { .. }
-
-    // Matching identity reattaches strictly from committed_seq=5 with new conn_gen=2.
-    let o_run = eng_run.apply_dispatch_recovery(
-        .Running {
-            identity: SessionIdentity { session_id: "s-rec", native_id: "nat-rec", runtime: "codex", conn_gen: 1u64, instance_id: 1u64 },
-            replay_from_seq: 1i64,
-            last_seq: 9i64,
-        },
-        2u64,
-        .Some("t-1"),
-        1030i64,
-    )
-    assert o_run == .Reattached { from_seq: 5i64, last_seq: 9i64, new_conn_gen: 2u64 }
-    assert eng_run.identity.conn_gen == 2u64
-    assert eng_run.skip_before_seq == .Some(5i64)
-    // Events <= 5 are ignored as duplicates; seq 6 is accepted.
-    assert eng_run.ingest_event(2u64, "nat-rec", SessionEvent {
-        session_id: "nat-rec", agent_path: [], span_id: .None, seq: 5i64, received_at_ms: 1031i64,
-        kind: .TextDelta { text: "old", message_id: .None },
-    }) is .DuplicateIgnored { .. }
-    assert eng_run.ingest_event(2u64, "nat-rec", SessionEvent {
-        session_id: "nat-rec", agent_path: [], span_id: .None, seq: 6i64, received_at_ms: 1032i64,
-        kind: .TextDelta { text: "fresh", message_id: .None },
-    }) == .Ok
-
-    let eng_fin = w13_04_make_engine("s-rec", "nat-rec", "codex", 1u64, .Some(5i64), 1000i64)
-    let o_fin = eng_fin.apply_dispatch_recovery(.Finished { status: "completed", error: .None, last_seq: 9i64 }, 2u64, .Some("t-1"), 1040i64)
-    assert o_fin == .DrainRequired { status: "completed", error: .None, from_seq: 5i64, last_seq: 9i64 }
-}
-
-test "W13-04 sessions.resync reconciles NotAccepted/Finished, rejects mismatched Running identity, and reattach connGen unblocks answerAsk" {
+test "W13-04 sessions.resync cannot override execution state or consume pending asks" {
     provide { SqliteFfi, PtyFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-resync")?
         defer tmp.close_quiet()
@@ -602,77 +546,18 @@ test "W13-04 sessions.resync reconciles NotAccepted/Finished, rejects mismatched
         }?
         assert host_db_dispatch_mark_delivered(db, dk, fence, "nat-1", 1002i64)?
 
-        // 1. Mismatched Running `(sessionId, nativeId)` MUST fail closed with `stale_owner`!
-        let bad_run = domain_sessions_dispatch(
-            db, mut rt, "sessions", "resync",
-            "{\"session\":\"sess-1\",\"connGen\":6,\"dispatchQuery\":{\"status\":\"running\",\"sessionId\":\"sess-1\",\"nativeId\":\"nat-WRONG\",\"runtime\":\"codex\",\"connGen\":5,\"instanceId\":1,\"replayFromSeq\":1,\"lastSeq\":3}}",
-            caller, 1010i64,
-        )
-        let .Some(.Err { problem_code: .Some(bad_code), .. }) = bad_run else { assert false; return }
-        assert bad_code == "stale_owner"
-
-        // 2. Valid Running reattach advances `connGen` from 5 -> 6 on both ledger and `$.ask.connGen`,
-        //    and persists `session.pending_approvals.sess-1`!
-        let good_run = domain_sessions_dispatch(
-            db, mut rt, "sessions", "resync",
-            "{\"session\":\"sess-1\",\"connGen\":6,\"dispatchQuery\":{\"status\":\"running\",\"sessionId\":\"sess-1\",\"nativeId\":\"nat-1\",\"runtime\":\"codex\",\"connGen\":5,\"instanceId\":1,\"replayFromSeq\":1,\"lastSeq\":3}}",
-            caller, 1020i64,
-        )
-        assert good_run is .Some(.Ok { .. })
-        let saved_pa = host_db_get_setting(db, "session.pending_approvals.sess-1")?
-        assert saved_pa.is_some()
-        // Stale connGen=5 is now rejected, while reattached connGen=6 succeeds!
-        let stale_ans = domain_conversations_dispatch(
-            db, mut rt, "conversations", "answerAsk",
-            "{\"conversationId\":\"conv-1\",\"messageId\":\"ask-reattach\",\"requestId\":\"req-re-1\",\"requestKind\":\"input_form\",\"connGen\":5,\"sessionId\":\"sess-1\",\"turnId\":\"ask-reattach\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"no\"}}}}",
-            caller, 1025i64,
-        )
-        assert stale_ans is .Some(.Ok { result_json: "{\"answered\":false}", .. })
-        let reattached_ans = domain_conversations_dispatch(
-            db, mut rt, "conversations", "answerAsk",
-            "{\"conversationId\":\"conv-1\",\"messageId\":\"ask-reattach\",\"requestId\":\"req-re-1\",\"requestKind\":\"input_form\",\"connGen\":6,\"sessionId\":\"sess-1\",\"turnId\":\"ask-reattach\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"yes\"}}}}",
-            caller, 1026i64,
-        )
-        assert reattached_ans is .Some(.Ok { result_json: "{\"answered\":true}", .. })
-
-        // 3. `Finished` dispatchQuery settles Delivered ledger -> Committed, clearing `core.running`!
-        db.exec("UPDATE message SET status = 'done' WHERE id = 'ask-reattach';")?
-        let fin_res = domain_sessions_dispatch(
-            db, mut rt, "sessions", "resync",
-            "{\"session\":\"sess-1\",\"dispatchQuery\":{\"status\":\"finished\",\"runStatus\":\"completed\",\"lastSeq\":4}}",
-            caller, 1030i64,
-        )
-        assert fin_res is .Some(.Ok { .. })
-        let .Some(d_after_fin) = host_db_dispatch_get(db, dk)? else { assert false; return }
-        assert d_after_fin.phase == .Committed
-        let .Some(snap_fin) = domain_sessions_project_state(db, rt, "sessions.sess-1", false, 1035i64) else { assert false; return }
-        let core_fin = for s in snap_fin.sections { if s.name == "core" { break s.json.clone() } } else { "" }
-        assert core_fin.contains("\"running\":false")
-
-        // 4. `NotAccepted` dispatchQuery transitions Delivered ledger -> Failed so session is reclaimable!
-        let run_ref2 = RunRef { session_id: "sess-1", source: .Reply { reply_id: "turn-na-2" }, turn_id: "turn-na-2" }
-        let dk2 = db.with_transaction() {
-            host_db_dispatch_put_pending_tx(db, run_ref2, cfg_ref, 1i64, 1040i64)?
-        }?.dispatch_key
-        let fence2 = ExecutionFence {
-            turn: TurnFence { host_epoch: 1i64, session_id: "sess-1", turn_gen: 2u64, run_token: "rt-na-2" },
-            conn_gen: 6u64,
+        for status in ["running", "finished", "not_accepted"] {
+            let res = domain_sessions_dispatch(
+                db, mut rt, "sessions", "resync",
+                "{\"session\":\"sess-1\",\"dispatchQuery\":{\"status\":\"$status\",\"runStatus\":\"completed\",\"lastSeq\":7}}",
+                caller, 1005i64,
+            )
+            assert res is .Some(.Err { problem_code: .Some("invalid_args"), .. })
         }
-        let _ = db.with_transaction() {
-            host_db_dispatch_cas_claim_tx(db, dk2, 1i64, 1u64, 2u64, "rt-na-2", 6u64, 1041i64)?
-        }?
-        assert host_db_dispatch_mark_delivered(db, dk2, fence2, "nat-1", 1042i64)?
-        let na_res = domain_sessions_dispatch(
-            db, mut rt, "sessions", "resync",
-            "{\"session\":\"sess-1\",\"dispatchQuery\":{\"status\":\"not_accepted\",\"sealedToken\":\"seal-2\"}}",
-            caller, 1045i64,
-        )
-        assert na_res is .Some(.Ok { .. })
-        let .Some(d_after_na) = host_db_dispatch_get(db, dk2)? else { assert false; return }
-        assert d_after_na.phase == .Failed
-        let .Some(snap_na) = domain_sessions_project_state(db, rt, "sessions.sess-1", false, 1046i64) else { assert false; return }
-        let core_na = for s in snap_na.sections { if s.name == "core" { break s.json.clone() } } else { "" }
-        assert core_na.contains("\"running\":false")
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "resync", "{\"session\":\"sess-1\"}", caller, 1010i64) is .Some(.Ok { .. })
+        let .Some(rec) = host_db_dispatch_get(db, dk)? else { assert false; return }
+        assert rec.phase == .Delivered && rec.conn_gen == 5u64
+        assert db.query_i64("SELECT json_extract(data,'$.ask.connGen') FROM message WHERE id='ask-reattach';")? == 5
     }
 }
 
@@ -682,11 +567,10 @@ test "W13-04 PM180 5-tuple approval matching, pending approval across restart, a
         defer tmp.close_quiet()
         let db_path = std.path.join(tmp.path(), "yuki.sqlite")
 
-        // 1. PM 180 5-tuple fencing on SessionEngine + snapshot/restore across restart.
+        // 1. PM 180 5-tuple fencing on SessionEngine across generations.
         let eng1 = w13_04_make_engine("sess-1", "nat-1", "codex", 3u64, .Some(2i64), 1000i64)
         let _ = eng1.begin_turn(.Some("turn-ask-1"), .Some("run"), 1000i64)
         assert eng1.register_approval("req-form-1", "input_form", "Choose env", 1010i64)
-        let saved_json = eng1.snapshot_pending_approvals_json()
 
         // Wrong request_kind (tool_approval vs input_form) MUST NOT consume req-form-1!
         assert eng1.resolve_approval_fenced(SessionApprovalReplyFence {
@@ -694,11 +578,9 @@ test "W13-04 PM180 5-tuple approval matching, pending approval across restart, a
         }) is .StaleApproval { .. }
         assert eng1.pending_approvals.contains("req-form-1")
 
-        // Simulate restart: brand-new SessionEngine restores pending approvals & reattaches turn!
         let eng2 = w13_04_make_engine("sess-1", "nat-1", "codex", 4u64, .Some(2i64), 2000i64)
-        assert eng2.restore_pending_approvals_json(saved_json) == 1u64
-        eng2.reattach_turn("turn-ask-1", 2000i64)
-        assert eng2.pending_approvals.contains("req-form-1")
+        let _ = eng2.begin_turn(.Some("turn-ask-1"), .Some("run"), 2000i64)
+        assert eng2.register_approval("req-form-1", "input_form", "Choose env", 2010i64)
         // Stale conn_gen=3 rejected without consuming; matching conn_gen=4 + input_form succeeds once!
         assert eng2.resolve_approval_fenced(SessionApprovalReplyFence {
             conn_gen: 3u64, session_id: "sess-1", turn_id: "turn-ask-1", request_id: "req-form-1", request_kind: "input_form",
