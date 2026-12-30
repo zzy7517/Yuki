@@ -26,7 +26,9 @@ priv const HOST_PTY_WRITE_SLICE_BYTES: u64 = 1024
 priv const HOST_PTY_MAX_DRAIN_CHUNKS: u64 = 16
 priv const HOST_PTY_EXIT_DRAIN_NS: u64 = 150_000_000
 priv const HOST_MAX_OPEN_PTYS: u64 = 16
-priv const HOST_PTY_MAX_WRITE_BUF_BYTES: u64 = 262_144
+priv const HOST_PTY_MAX_WRITE_BUF_BYTES: u64 = 1_048_576
+priv const HOST_PTY_FLUSH_BYTES: u64 = 16_384
+priv const HOST_PTY_RESIZE_PREFLUSH_STEPS: u64 = 128
 priv const HOST_PAIRING_MIN_TTL_MS: u64 = 50
 priv const HOST_PAIRING_MAX_TTL_MS: u64 = 3_600_000
 priv const HOST_PAIRING_DEFAULT_TTL_MS: u64 = 300_000
@@ -38,6 +40,8 @@ priv struct HostLivePty {
     terminal_id: str
     pty: PtySession
     write_buf: std.bytes.Bytes
+    pending_out: std.bytes.Bytes
+    last_flush_ns: Option<u64>
     cwd: str
     cols: u16
     rows: u16
@@ -453,12 +457,29 @@ priv fn subs_take_pty(mut subs: HostSubsystemsState, terminal_id: str) -> Option
     move found
 }
 
-/// Drains up to `HOST_PTY_MAX_DRAIN_CHUNKS` readable chunks and writes <= 1 KiB non-blocking slices
+priv fn subs_flush_pty_pending(
+    mut entry: HostLivePty,
+    now_ns: u64,
+    at_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) {
+    entry.last_flush_ns = .Some(now_ns)
+    if entry.pending_out.len() == 0 {
+        return
+    }
+    subs_emit_pty_data(entry.terminal_id, entry.pending_out.view_of(), at_ms, mut out)
+    entry.pending_out.clear()
+}
+
+/// Drains up to `HOST_PTY_MAX_DRAIN_CHUNKS` readable chunks into the coalescing buffer
+/// (`16ms` leading-edge / `16 KiB` burst flush) and writes <= 1 KiB non-blocking slices
 /// between reads so kernel `n_tty` echo buffers never deadlock.
 /// Returns `true` if master fd hit EOF.
 priv fn subs_step_pty_io(
     mut entry: HostLivePty,
+    now_ns: u64,
     at_ms: i64,
+    force_flush: bool,
     mut out: Vec<HostWireOutboundEvent>,
 ) -> bool needs { PtyFfi } {
     let scratch = std.bytes.Bytes.with_capacity(4096)
@@ -480,7 +501,7 @@ priv fn subs_step_pty_io(
                 entry.write_buf.consume(wrote)
             }
         }
-        // 2. Non-blocking read from master fd.
+        // 2. Non-blocking read from master fd into coalescing buffer.
         scratch.clear()
         let step: PtyReadOutcome = match try entry.pty.read_within(mut scratch, 0) {
             .Ok(o) => o,
@@ -489,7 +510,10 @@ priv fn subs_step_pty_io(
         match step {
             .Data { n } => {
                 if n > 0 {
-                    subs_emit_pty_data(entry.terminal_id, scratch.view_of(), at_ms, mut out)
+                    entry.pending_out.push_bytes(scratch.view_of())
+                    if entry.pending_out.len() >= HOST_PTY_FLUSH_BYTES {
+                        subs_flush_pty_pending(mut entry, now_ns, at_ms, mut out)
+                    }
                 }
             },
             .Timeout => {
@@ -516,6 +540,14 @@ priv fn subs_step_pty_io(
             },
         }
     }
+    if entry.pending_out.len() > 0 {
+        let should_flush = force_flush
+            || hit_eof
+            || domain_terminal_should_flush_ns(entry.pending_out.len(), entry.last_flush_ns, now_ns)
+        if should_flush {
+            subs_flush_pty_pending(mut entry, now_ns, at_ms, mut out)
+        }
+    }
     hit_eof
 }
 
@@ -523,7 +555,7 @@ priv fn subs_handle_terminal_open(
     mut subs: HostSubsystemsState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { PtyFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
     if subs.ptys.len() >= HOST_MAX_OPEN_PTYS {
         return .Err {
             message: "maximum concurrent PTY terminals reached ($HOST_MAX_OPEN_PTYS)",
@@ -541,23 +573,27 @@ priv fn subs_handle_terminal_open(
         .Ok(values) => values,
         .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
     }
+    let env_pairs_opt: Option<Vec<str>> = match host_json_opt_str_array(doc, "envPairs") {
+        .Ok(opt) => opt,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
     let cwd = acp_json_opt_str(doc, "cwd") ?? subs.default_cwd.clone()
-    let cols_u64 = match subs_parse_bounded_u64(doc, "cols", .Some(80u64), 2u64, 500u64) {
+    let cols_u64 = match subs_parse_bounded_u64(doc, "cols", .Some(80u64), 1u64, 500u64) {
         .Ok(v) => v,
-        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
     }
-    let rows_u64 = match subs_parse_bounded_u64(doc, "rows", .Some(24u64), 1u64, 200u64) {
+    let rows_u64 = match subs_parse_bounded_u64(doc, "rows", .Some(24u64), 1u64, 500u64) {
         .Ok(v) => v,
-        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
     }
-    let .Some(cols) = pty_validate_cell(cols_u64.to_u32(), 2u32, 500u32) else {
+    let .Some(cols) = pty_validate_cell(cols_u64.to_u32(), 1u32, 500u32) else {
         return .Err { message: "invalid cols: $cols_u64", problem_code: .Some("invalid_args") }
     }
-    let .Some(rows) = pty_validate_cell(rows_u64.to_u32(), 1u32, 200u32) else {
+    let .Some(rows) = pty_validate_cell(rows_u64.to_u32(), 1u32, 500u32) else {
         return .Err { message: "invalid rows: $rows_u64", problem_code: .Some("invalid_args") }
     }
 
-    let pty = match try PtySession.spawn(command, args, cwd, cols, rows) {
+    let pty = match try PtySession.spawn_with_env(command, args, cwd, env_pairs_opt, cols, rows) {
         .Ok(p) => move p,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("spawn_failed") },
     }
@@ -566,6 +602,8 @@ priv fn subs_handle_terminal_open(
         terminal_id: tid.clone(),
         pty: move pty,
         write_buf: std.bytes.Bytes.with_capacity(2048),
+        pending_out: std.bytes.Bytes.with_capacity(4096),
+        last_flush_ns: .None,
         cwd: cwd.clone(),
         cols,
         rows,
@@ -573,7 +611,7 @@ priv fn subs_handle_terminal_open(
         exit_drain_deadline_ns: .None,
     }
     let out_events: Vec<HostWireOutboundEvent> = []
-    let _ = subs_step_pty_io(mut entry, now_ms, mut out_events)
+    let _ = subs_step_pty_io(mut entry, std.sys.Clock.now(), now_ms, false, mut out_events)
     subs.ptys.push(move entry)
 
     let w = std.json.Writer.with_capacity(192)
@@ -592,7 +630,7 @@ priv fn subs_handle_terminal_write(
     mut subs: HostSubsystemsState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { PtyFfi } {
+) -> HostApiCallResult needs { PtyFfi, std.sys.Clock } {
     let tid = acp_json_opt_str(doc, "terminalId") ?? ""
     if tid.is_empty() {
         return .Err { message: "terminal.write requires terminalId", problem_code: .Some("invalid_args") }
@@ -623,7 +661,7 @@ priv fn subs_handle_terminal_write(
     entry.write_buf.push_bytes(payload.view_of())
     let before = entry.write_buf.len()
     let out_events: Vec<HostWireOutboundEvent> = []
-    let _ = subs_step_pty_io(mut entry, now_ms, mut out_events)
+    let _ = subs_step_pty_io(mut entry, std.sys.Clock.now(), now_ms, false, mut out_events)
     let remaining = entry.write_buf.len()
     let written = if before >= remaining { before - remaining } else { 0u64 }
     subs.ptys.push(move entry)
@@ -638,31 +676,63 @@ priv fn subs_handle_terminal_write(
     .Ok { result_json: w.finish(), events: move out_events }
 }
 
+priv fn subs_handle_terminal_flush(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { PtyFfi, std.sys.Clock } {
+    let tid = acp_json_opt_str(doc, "terminalId") ?? ""
+    if tid.is_empty() {
+        return .Err { message: "terminal.flush requires terminalId", problem_code: .Some("invalid_args") }
+    }
+    let .Some(entry) = subs_take_pty(mut subs, tid) else {
+        return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
+    }
+    let out_events: Vec<HostWireOutboundEvent> = []
+    let _ = subs_step_pty_io(mut entry, std.sys.Clock.now(), now_ms, true, mut out_events)
+    subs.ptys.push(move entry)
+    .Ok { result_json: "{\"ok\":true}", events: move out_events }
+}
+
 priv fn subs_handle_terminal_resize(
     mut subs: HostSubsystemsState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { PtyFfi } {
+    now_ms: i64,
+) -> HostApiCallResult needs { PtyFfi, std.sys.Clock } {
     let tid = acp_json_opt_str(doc, "terminalId") ?? ""
     if tid.is_empty() {
         return .Err { message: "terminal.resize requires terminalId", problem_code: .Some("invalid_args") }
     }
-    let cols_u64 = match subs_parse_bounded_u64(doc, "cols", .None, 2u64, 500u64) {
+    let cols_u64 = match subs_parse_bounded_u64(doc, "cols", .None, 1u64, 500u64) {
         .Ok(v) => v,
         .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
     }
-    let rows_u64 = match subs_parse_bounded_u64(doc, "rows", .None, 1u64, 200u64) {
+    let rows_u64 = match subs_parse_bounded_u64(doc, "rows", .None, 1u64, 500u64) {
         .Ok(v) => v,
         .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
     }
-    let .Some(cols) = pty_validate_cell(cols_u64.to_u32(), 2u32, 500u32) else {
+    let .Some(cols) = pty_validate_cell(cols_u64.to_u32(), 1u32, 500u32) else {
         return .Err { message: "invalid cols: $cols_u64", problem_code: .Some("invalid_args") }
     }
-    let .Some(rows) = pty_validate_cell(rows_u64.to_u32(), 1u32, 200u32) else {
+    let .Some(rows) = pty_validate_cell(rows_u64.to_u32(), 1u32, 500u32) else {
         return .Err { message: "invalid rows: $rows_u64", problem_code: .Some("invalid_args") }
     }
     let .Some(entry) = subs_take_pty(mut subs, tid) else {
         return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
     }
+    // Pre-flush queued keystrokes and pending output BEFORE TIOCSWINSZ so resize never
+    // overtakes typed bytes or pre-resize output.
+    let now_ns = std.sys.Clock.now()
+    let out_events: Vec<HostWireOutboundEvent> = []
+    for _ in 0..HOST_PTY_RESIZE_PREFLUSH_STEPS {
+        let before_w = entry.write_buf.len()
+        let eof = subs_step_pty_io(mut entry, now_ns, now_ms, false, mut out_events)
+        if eof || entry.write_buf.len() == 0 || entry.write_buf.len() == before_w {
+            break
+        }
+    }
+    subs_flush_pty_pending(mut entry, now_ns, now_ms, mut out_events)
+
     let res = try entry.pty.resize(cols, rows)
     match res {
         .Ok(changed) => {
@@ -676,7 +746,7 @@ priv fn subs_handle_terminal_resize(
             w.field_u64("rows", rows.to_u64())
             w.field_bool("resized", changed)
             w.end_object()
-            .Ok { result_json: w.finish(), events: [] }
+            .Ok { result_json: w.finish(), events: move out_events }
         },
         .Err(err) => {
             subs.ptys.push(move entry)
@@ -698,7 +768,7 @@ priv fn subs_handle_terminal_close(
         return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
     }
     let out_events: Vec<HostWireOutboundEvent> = []
-    let _ = subs_step_pty_io(mut entry, now_ms, mut out_events)
+    let _ = subs_step_pty_io(mut entry, std.sys.Clock.now(), now_ms, true, mut out_events)
     let obs = entry.exited_code
     let HostLivePty { pty, .. } = move entry
     let rep = pty.cancel_and_close()
@@ -722,7 +792,7 @@ priv fn subs_handle_terminal_close(
     .Ok { result_json: w.finish(), events: move out_events }
 }
 
-/// Non-blocking poll of all live in-process PTY terminals (1 KiB write slices + read drain + PM 169 exit reap).
+/// Non-blocking poll of all live in-process PTY terminals (1 KiB write slices + coalesced read drain + PM 169 exit reap).
 pub fn host_subsystems_poll_ptys(
     mut subs: HostSubsystemsState,
 ) -> Vec<HostWireOutboundEvent> needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -734,7 +804,7 @@ pub fn host_subsystems_poll_ptys(
     let now_ns = std.sys.Clock.now()
     let active = std.mem.replace(mut subs.ptys, [])
     for entry in move active {
-        let eof = subs_step_pty_io(mut entry, now_ms, mut out)
+        let eof = subs_step_pty_io(mut entry, now_ns, now_ms, false, mut out)
         if entry.exited_code.is_none() {
             if entry.pty.try_exit() is .Some(code) {
                 entry.exited_code = .Some(code)
@@ -747,6 +817,7 @@ pub fn host_subsystems_poll_ptys(
             .None => false,
         }
         if eof || deadline_hit {
+            subs_flush_pty_pending(mut entry, now_ns, now_ms, mut out)
             let tid = entry.terminal_id.clone()
             let obs = entry.exited_code
             let HostLivePty { pty, .. } = move entry
@@ -1302,8 +1373,11 @@ pub fn host_subsystems_try_dispatch(
     if target == "terminal" && action == "write" {
         return .Some(subs_handle_terminal_write(mut subs, doc, now_ms))
     }
+    if target == "terminal" && action == "flush" {
+        return .Some(subs_handle_terminal_flush(mut subs, doc, now_ms))
+    }
     if target == "terminal" && action == "resize" {
-        return .Some(subs_handle_terminal_resize(mut subs, doc))
+        return .Some(subs_handle_terminal_resize(mut subs, doc, now_ms))
     }
     if target == "terminal" && action == "close" {
         return .Some(subs_handle_terminal_close(mut subs, doc, now_ms))

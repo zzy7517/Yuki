@@ -1,0 +1,657 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3C Track 12 (`w3c-3-terminal`) Revert-Fails Tests (`M-088`)
+//
+// Proves every requirement of `M-088` against real PTYs & isolated temp DBs
+// (ZERO `~/.yuki` or `~/.ssh` touches):
+// 1. Platform PTY gate & canonical 6-op catalog (`taskWorkspace.terminalList`).
+// 2. PTY security `keptEnvironment()`: host `YUKI_AUTH_TOKEN`, `YUKI_SUPERVISOR_TOKEN`,
+//    API keys, and ambient OS env (`YUKI_SQLITE_LIB`) NEVER leak into spawned PTYs.
+// 3. Login shell resolution (`YUKI_TERMINAL_SHELL`, `$SHELL`, NSS/`/etc/passwd`/`dscl`,
+//    known shells, `/nologin`/`/false` filter, `-l` login flag).
+// 4. `taskWorkspace.terminalList`, cross-workspace isolation, and `keepEnded = 1` pruning.
+// 5. `1..500` cols/rows dims, 1 MiB write buffer/input cap, resize pre-flush,
+//    `pty-serve` explicit env/dims, 16ms/16 KiB burst coalescing & exit-only dirtying.
+// 6. SSH `ControlPath` + `-i` key reuse & unified remote binding guards (`worktree` path,
+//    `agent_home` single-owner, remote `terminalList`).
+// ============================================================================
+
+priv fn w3c3_write_exec_file(path: str, body: str) needs { std.sys.Fs } fails { ServerError } {
+    let bytes = host_str_bytes(body)
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 493u32)?
+    } catch {
+        err => fail io_err("w3c3.open_exec", err),
+    }
+    let write_err: Option<ServerError> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        .None
+    } catch {
+        err => .Some(io_err("w3c3.write_exec", err)),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if write_err is .Some(e) {
+        fail e
+    }
+}
+
+priv fn w3c3_extract_str_field(json: str, key: str) -> str {
+    let b = host_str_bytes(if json.is_empty() { "{}" } else { json })
+    let cur = std.json.Cursor.new(b.view_of())
+    match host_json_parse_object(mut cur) {
+        .Ok(doc) => acp_json_opt_str(doc, key) ?? "",
+        .Err(_) => "",
+    }
+}
+
+priv fn w3c3_poll_attach_until(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    task_id: str,
+    tid: str,
+    caller: CallerContext,
+    needle: str,
+    timeout_ns: u64,
+) -> Option<str> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    while std.sys.Clock.now() < deadline {
+        let _ = domain_terminal_poll(db, mut rt, 40_010)
+        let r_att = domain_terminal_dispatch(
+            db,
+            mut rt,
+            "taskWorkspace",
+            "terminalAttach",
+            "{\"taskId\":${std.json.encode<str>(task_id)},\"terminalId\":${std.json.encode<str>(tid)}}",
+            caller,
+            40_011,
+        )
+        if r_att is .Some(.Ok { result_json: att_json, .. }) {
+            if dws_contains_substr(att_json, needle) {
+                return .Some(att_json)
+            }
+        }
+    }
+    .None
+}
+
+priv fn w3c3_poll_exit_until(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    tid: str,
+    expected_json: str,
+    timeout_ns: u64,
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    while std.sys.Clock.now() < deadline {
+        let _ = domain_terminal_poll(db, mut rt, 40_031)
+        if domain_terminal_project_state(db, rt, "taskWorkspace.terminals.$tid", false, 40_032) is .Some(s) {
+            if s.sections[0].json == expected_json {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "M-088 platform PTY gate & canonical 6-op catalog including taskWorkspace.terminalList" {
+    let gated_off = domain_terminal_ops_for_platform(false)
+    assert gated_off.is_empty()
+
+    let gated_on = domain_terminal_ops_for_platform(true)
+    assert gated_on.len() == 6u64
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..gated_on.len() {
+        let op = gated_on[i]
+        assert op.target == "taskWorkspace"
+        assert op.name == "taskWorkspace.${op.action}"
+        assert seen.lookup(op.name).is_none()
+        seen.insert(op.name.clone(), true)
+    }
+    assert seen.lookup("taskWorkspace.terminalOpen").is_some()
+    assert seen.lookup("taskWorkspace.terminalList").is_some()
+    assert seen.lookup("taskWorkspace.terminalAttach").is_some()
+    assert seen.lookup("taskWorkspace.terminalInput").is_some()
+    assert seen.lookup("taskWorkspace.terminalResize").is_some()
+    assert seen.lookup("taskWorkspace.terminalClose").is_some()
+
+    assert domain_terminal_platform_supported()
+    assert domain_terminal_ops().len() == 6u64
+}
+
+test "M-088 keptEnvironment whitelists login vars and strips host tokens & secrets" {
+    let src: Map<str, str> = Map.new()
+    src.insert("HOME", "/tmp/yuki-home")
+    src.insert("USER", "alice")
+    src.insert("LOGNAME", "alice")
+    src.insert("PATH", "/custom/bin:/usr/bin:/bin")
+    src.insert("LANG", "en_US.UTF-8")
+    src.insert("LC_CTYPE", "UTF-8")
+    src.insert("XDG_CONFIG_HOME", "/tmp/yuki-home/.config")
+    src.insert("SSH_AUTH_SOCK", "/tmp/agent.sock")
+    // Secrets that MUST NEVER leak:
+    src.insert("YUKI_AUTH_TOKEN", "host-secret-token-xyz")
+    src.insert("YUKI_SUPERVISOR_TOKEN", "sup-secret-token-abc")
+    src.insert("OPENAI_API_KEY", "sk-live-secret")
+    src.insert("AWS_SECRET_ACCESS_KEY", "aws-secret")
+
+    let local_pairs = domain_terminal_kept_env_pairs(src, .Some("/bin/zsh"))
+    let local_map: Map<str, str> = Map.new()
+    for i in 0..local_pairs.len() {
+        let p = local_pairs[i]
+        if host_str_find_byte(p, '=', 0u64) is .Some(eq) {
+            local_map.insert(host_str_slice(p, 0u64, eq), host_str_slice(p, eq + 1u64, p.len()))
+        }
+    }
+    assert local_map.lookup("HOME") == .Some("/tmp/yuki-home")
+    assert local_map.lookup("USER") == .Some("alice")
+    assert local_map.lookup("PATH") == .Some("/custom/bin:/usr/bin:/bin")
+    assert local_map.lookup("LANG") == .Some("en_US.UTF-8")
+    assert local_map.lookup("LC_CTYPE") == .Some("UTF-8")
+    assert local_map.lookup("XDG_CONFIG_HOME") == .Some("/tmp/yuki-home/.config")
+    assert local_map.lookup("SSH_AUTH_SOCK") == .Some("/tmp/agent.sock")
+    assert local_map.lookup("TERM") == .Some("xterm-256color")
+    assert local_map.lookup("COLORTERM") == .Some("truecolor")
+    assert local_map.lookup("SHELL") == .Some("/bin/zsh")
+    assert local_map.lookup("YUKI_AUTH_TOKEN").is_none()
+    assert local_map.lookup("YUKI_SUPERVISOR_TOKEN").is_none()
+    assert local_map.lookup("OPENAI_API_KEY").is_none()
+    assert local_map.lookup("AWS_SECRET_ACCESS_KEY").is_none()
+
+    // Empty source still gets default PATH, SHELL, TERM, COLORTERM for local shell
+    let empty_src: Map<str, str> = Map.new()
+    let defaults = domain_terminal_kept_env_pairs(empty_src, .Some("/bin/sh"))
+    let def_joined = host_json_encode_str_array(defaults)
+    assert def_joined.contains("PATH=/usr/local/bin:/usr/bin:/bin")
+    assert def_joined.contains("SHELL=/bin/sh")
+    assert def_joined.contains("TERM=xterm-256color")
+    assert def_joined.contains("COLORTERM=truecolor")
+
+    // SSH mode (`shell_path: .None`) does not force SHELL, still drops secrets
+    let ssh_pairs = domain_terminal_kept_env_pairs(src, .None)
+    let ssh_joined = host_json_encode_str_array(ssh_pairs)
+    assert ssh_joined.contains("SSH_AUTH_SOCK=/tmp/agent.sock")
+    assert ssh_joined.contains("TERM=xterm-256color")
+    assert !ssh_joined.contains("YUKI_AUTH_TOKEN")
+    assert !ssh_joined.contains("SHELL=")
+}
+
+test "M-088 login shell resolution: YUKI_TERMINAL_SHELL, SHELL, user DB, known shells, nologin/false filter, and -l flag" {
+    provide { std.sys.Host } {
+        // 1. Parsers for `/etc/passwd` / `getent passwd` and macOS `dscl`
+        let passwd = "root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\nalice:x:1001:1001:Alice:/home/alice:/usr/bin/zsh\n"
+        assert domain_terminal_parse_passwd_shell(passwd, "1001") == .Some("/usr/bin/zsh")
+        assert domain_terminal_parse_passwd_shell(passwd, "65534") == .Some("/usr/sbin/nologin")
+        assert domain_terminal_parse_passwd_shell(passwd, "9999").is_none()
+        assert domain_terminal_parse_dscl_shell("UserShell: /opt/homebrew/bin/zsh\n") == .Some("/opt/homebrew/bin/zsh")
+        assert domain_terminal_parse_dscl_shell("RecordName: alice\n").is_none()
+
+        // 2. Shell path allowlist & login args
+        assert domain_terminal_is_allowed_shell_path("/bin/bash")
+        assert domain_terminal_is_allowed_shell_path("/usr/bin/fish")
+        assert !domain_terminal_is_allowed_shell_path("bash")
+        assert !domain_terminal_is_allowed_shell_path("/usr/sbin/nologin")
+        assert !domain_terminal_is_allowed_shell_path("/sbin/nologin")
+        assert !domain_terminal_is_allowed_shell_path("/bin/false")
+        assert !domain_terminal_is_allowed_shell_path("/usr/bin/false")
+        assert domain_terminal_login_args("/bin/zsh") == ["-l"]
+        assert domain_terminal_login_args("/bin/bash") == ["-l"]
+        assert domain_terminal_login_args("/bin/sh") == ["-l"]
+        assert domain_terminal_login_args("/usr/bin/pwsh") == ["-NoLogo"]
+        assert domain_terminal_login_args("cmd") == []
+
+        // 3. Precedence: YUKI_TERMINAL_SHELL > SHELL > account_shell > KNOWN_SHELLS > /bin/sh
+        let runnable: Set<str> = Set.new()
+        let _ = runnable.insert("/opt/custom/fish")
+        let _ = runnable.insert("/usr/bin/zsh")
+        let _ = runnable.insert("/bin/bash")
+        let _ = runnable.insert("/bin/sh")
+
+        let env1: Map<str, str> = Map.new()
+        env1.insert("YUKI_TERMINAL_SHELL", "/opt/custom/fish")
+        env1.insert("SHELL", "/bin/bash")
+        let r1 = domain_terminal_resolve_shell_with_probe(env1, .Some("/usr/bin/zsh"), .Some(runnable.clone()))
+        assert r1.file == "/opt/custom/fish"
+        assert r1.args == ["-l"]
+
+        // Relative or nologin override & nologin SHELL are skipped -> falls through to account_shell
+        let env2: Map<str, str> = Map.new()
+        env2.insert("YUKI_TERMINAL_SHELL", "relative/bash")
+        env2.insert("SHELL", "/usr/sbin/nologin")
+        let r2 = domain_terminal_resolve_shell_with_probe(env2, .Some("/usr/bin/zsh"), .Some(runnable.clone()))
+        assert r2.file == "/usr/bin/zsh"
+        assert r2.args == ["-l"]
+
+        // `/bin/false` account shell is skipped -> falls through to KNOWN_SHELLS (`/usr/bin/zsh` before `/bin/bash`)
+        let env3: Map<str, str> = Map.new()
+        let r3 = domain_terminal_resolve_shell_with_probe(env3, .Some("/bin/false"), .Some(runnable.clone()))
+        assert r3.file == "/usr/bin/zsh"
+
+        // Empty runnable set falls back to `/bin/sh -l`
+        let none_runnable: Set<str> = Set.new()
+        let r4 = domain_terminal_resolve_shell_with_probe(env3, .Some("/usr/bin/zsh"), .Some(none_runnable))
+        assert r4.file == "/bin/sh"
+        assert r4.args == ["-l"]
+    }
+}
+
+test "M-088 real PTY: zero YUKI_AUTH_TOKEN/ambient secret leak, terminalList discovery, cross-scope isolation, and keepEnded=1 pruning" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c3-sec")?
+        defer tmp.close_quiet()
+
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        let fake_home = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+        std.sys.Fs.make_dir_all(fake_home)?
+        // Executable wrapper shell in temp dir so we inspect exact execve `argv` (`-l`) & `envp`
+        // BEFORE any distro `/etc/profile` / `/etc/bashrc` runs, then hand off to `/bin/sh`!
+        let mock_shell = std.path.join(tmp.path(), "mock-login-shell.sh")
+        let mock_body = "#!/bin/sh\nprintf 'ARG1=[%s]|AUTH=[%s]|SUP=[%s]|SQL=[%s]|TERM=[%s]|CT=[%s]|SH=[%s]|LC=[%s]\\n' \"$$1\" \"$$YUKI_AUTH_TOKEN\" \"$$YUKI_SUPERVISOR_TOKEN\" \"$$YUKI_SQLITE_LIB\" \"$$TERM\" \"$$COLORTERM\" \"$$SHELL\" \"$$LC_ALL\"\nexec /bin/sh\n"
+        w3c3_write_exec_file(mock_shell, mock_body)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dws_test_seed_db(db, ws1, .None, 40_000)?
+        let primary_id = host_sql_primary_machine_id(db)?
+        {
+            let ins_d2 = db.prepare(
+                "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+                 VALUES ('dir-2', ?1, ?2, 0, 1000, 1000);",
+            )?
+            defer ins_d2.finalize_quiet()
+            ins_d2.bind_text(1, primary_id)?
+            ins_d2.bind_text(2, ws2)?
+            let _ = ins_d2.step()?
+            db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-1', 'dir-2', 1);")?
+            db.exec(
+                "INSERT INTO task (id, title, description, status, project_id, assignee_agent, workspace_mode, created_at, updated_at)
+                 VALUES ('task-2', 'Other task', '', 'todo', 'proj-1', 'ag-1', 'local', 1000, 1000);",
+            )?
+            let ins_tw2 = db.prepare(
+                "INSERT INTO task_workspace (task_id, directory_id, position, path, branch)
+                 VALUES ('task-2', 'dir-2', 0, ?1, NULL);",
+            )?
+            defer ins_tw2.finalize_quiet()
+            ins_tw2.bind_text(1, ws2)?
+            let _ = ins_tw2.step()?
+        }
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1, 40_000)
+
+        // 1. Open PTY with YUKI_AUTH_TOKEN & YUKI_SUPERVISOR_TOKEN present in host Env -> MUST NOT leak into spawned shell!
+        let r_open1 = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("LC_ALL", "C")
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", std.path.join(fake_home, ".config"))
+            std.sys.Env.Test.set("YUKI_TERMINAL_SHELL", mock_shell)
+            std.sys.Env.Test.set("YUKI_AUTH_TOKEN", "SUPER_SECRET_HOST_TOKEN_999")
+            std.sys.Env.Test.set("YUKI_SUPERVISOR_TOKEN", "SUPER_SECRET_SUP_888")
+            domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\",\"cols\":80,\"rows\":24}", caller, 40_001)
+        }
+        let .Some(.Ok { result_json: open1_json, .. }) = r_open1 else {
+            fail ServerError.Assertion { detail: "terminalOpen 1 failed" }
+        }
+        let tid1 = w3c3_extract_str_field(open1_json, "terminalId")
+        assert !tid1.is_empty()
+
+        // Verify login flag `-l`, exact whitelisted env, and ZERO secret leak (neither Env.Test tokens nor OS ambient YUKI_SQLITE_LIB)!
+        let expected_banner = "ARG1=[-l]|AUTH=[]|SUP=[]|SQL=[]|TERM=[xterm-256color]|CT=[truecolor]|SH=[$mock_shell]|LC=[C]"
+        let .Some(att1) = w3c3_poll_attach_until(db, mut rt, "task-1", tid1, caller, expected_banner, 3_000_000_000u64) else {
+            fail ServerError.Assertion { detail: "PTY leaked host env or missed keptEnvironment/login flag" }
+        }
+        assert !dws_contains_substr(att1, "SUPER_SECRET_HOST_TOKEN_999")
+        assert !dws_contains_substr(att1, "SUPER_SECRET_SUP_888")
+
+        // 2. taskWorkspace.terminalList discovers tid1 on task-1 and returns [] on task-2!
+        let r_list1 = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"task-1\"}", caller, 40_020)
+        let .Some(.Ok { result_json: list1_json, .. }) = r_list1 else {
+            fail ServerError.Assertion { detail: "terminalList task-1 failed" }
+        }
+        assert list1_json.contains("\"terminalId\":\"$tid1\"")
+        assert list1_json.contains("\"open\":true")
+        assert list1_json.contains("\"code\":null")
+        assert list1_json.contains("\"kind\":\"local\"")
+        assert list1_json.contains("\"machineId\":${std.json.encode<str>(primary_id)}")
+
+        let r_list2 = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"task-2\"}", caller, 40_021)
+        assert r_list2 is .Some(.Ok { result_json: "{\"terminals\":[]}", .. })
+
+        // 3. Exit tid1 (`exit 11`), open & exit tid2 (`exit 22`) -> keepEnded=1 prunes tid1!
+        let _ = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalInput", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid1\",\"data\":\"exit 11\\n\"}", caller, 40_030)
+        assert w3c3_poll_exit_until(db, mut rt, tid1, "{\"open\":false,\"code\":11}", 3_000_000_000u64)
+
+        let r_open2 = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_TERMINAL_SHELL", "/bin/sh")
+            domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\"}", caller, 40_040)
+        }
+        let .Some(.Ok { result_json: open2_json, .. }) = r_open2 else {
+            fail ServerError.Assertion { detail: "terminalOpen 2 failed" }
+        }
+        let tid2 = w3c3_extract_str_field(open2_json, "terminalId")
+        let _ = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalInput", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\",\"data\":\"exit 22\\n\"}", caller, 40_041)
+        assert w3c3_poll_exit_until(db, mut rt, tid2, "{\"open\":false,\"code\":22}", 3_000_000_000u64)
+
+        // Verify keepEnded=1 pruned tid1 and retained ONLY tid2!
+        let r_list_pruned = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"task-1\"}", caller, 40_050)
+        let .Some(.Ok { result_json: pruned_json, .. }) = r_list_pruned else {
+            fail ServerError.Assertion { detail: "terminalList after prune failed" }
+        }
+        assert !pruned_json.contains(tid1)
+        assert pruned_json.contains("\"terminalId\":\"$tid2\"")
+        assert pruned_json.contains("\"open\":false")
+        assert pruned_json.contains("\"code\":22")
+        assert domain_terminal_project_state(db, rt, "taskWorkspace.terminals.$tid1", false, 40_051).is_none()
+        let r_att_pruned = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalAttach", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid1\"}", caller, 40_052)
+        assert r_att_pruned is .Some(.Err { problem_code: .Some("no_terminal"), .. })
+    }
+}
+
+test "M-088 1..500 dims, 1 MiB input buffer, resize pre-flush, burst coalescing (16ms/16 KiB) & exit-only dirtying" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        // 1. Burst coalescing logic: leading edge, <16ms hold, >=16 KiB immediate flush, >=16ms flush
+        assert !domain_terminal_should_flush_ns(0u64, .None, 1_000_000u64)
+        assert domain_terminal_should_flush_ns(1u64, .None, 1_000_000u64)
+        assert !domain_terminal_should_flush_ns(100u64, .Some(1_000_000u64), 16_999_999u64)
+        assert domain_terminal_should_flush_ns(16_384u64, .Some(1_000_000u64), 2_000_000u64)
+        assert domain_terminal_should_flush_ns(100u64, .Some(1_000_000u64), 17_000_000u64)
+
+        // 2. Exit-only dirty marking: `data` events NEVER dirty terminal state; only `exit` does!
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "taskWorkspace.terminals.t1", name: "data", data_json: "{\"text\":\"a\",\"end\":1}", at_ms: 1 },
+            HostWireOutboundEvent { target: "taskWorkspace.terminals.t1", name: "data", data_json: "{\"text\":\"b\",\"end\":2}", at_ms: 2 },
+            HostWireOutboundEvent { target: "taskWorkspace.terminals.t2", name: "data", data_json: "{\"text\":\"c\",\"end\":1}", at_ms: 3 },
+            HostWireOutboundEvent { target: "taskWorkspace.terminals.t2", name: "exit", data_json: "{\"code\":0}", at_ms: 4 },
+        ]
+        let dirty = domain_terminal_dirty_targets_for_events(evs)
+        assert dirty.len() == 1u64
+        assert dirty[0] == "taskWorkspace.terminals.t2"
+
+        // 3. pty_serve command parser: 1..500 dims + explicit env/envPairs (empty env never falls back to parent)
+        let sp_env = pty_serve_parse_cmd("{\"op\":\"spawn\",\"file\":\"/bin/sh\",\"cols\":1,\"rows\":500,\"env\":{\"PATH\":\"/usr/bin:/bin\"}}")?
+        match move sp_env {
+            .Spawn { env_pairs, cols, rows, .. } => {
+                assert cols == 1u16 && rows == 500u16
+                let .Some(ep) = env_pairs else { assert false; return }
+                assert ep.len() == 1u64 && ep[0] == "PATH=/usr/bin:/bin"
+            },
+            _ => assert false,
+        }
+        let sp_empty = pty_serve_parse_cmd("{\"op\":\"spawn\",\"file\":\"/bin/sh\",\"cols\":80,\"rows\":24,\"env\":{}}")?
+        match move sp_empty {
+            .Spawn { env_pairs, .. } => {
+                let .Some(ep) = env_pairs else { assert false; return }
+                assert ep.len() == 1u64 && ep[0] == "TERM=xterm-256color"
+            },
+            _ => assert false,
+        }
+        let over_500 = try {
+            let _ = pty_serve_parse_cmd("{\"op\":\"resize\",\"cols\":501,\"rows\":24}")?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            ServerError.Io { .. }
+            | ServerError.Process { .. }
+            | ServerError.Framing { .. }
+            | ServerError.Sqlite { .. }
+            | ServerError.Timeout { .. }
+            | ServerError.Cancelled { .. }
+            | ServerError.Assertion { .. } => false,
+        }
+        assert over_500
+
+        // 4. Real PTY: 1..500 dims on open & resize, resize pre-flush, and full 1 MiB write_buf acceptance!
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c3-dims")?
+        defer tmp.close_quiet()
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let fake_home = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(fake_home)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dws_test_seed_db(db, ws1, .None, 41_000)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1, 41_000)
+
+        // Reject out-of-range dims (0 and 501)
+        assert domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\",\"cols\":0,\"rows\":24}", caller, 41_001)
+            is .Some(.Err { problem_code: .Some("invalid_args"), .. })
+        assert domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\",\"cols\":80,\"rows\":501}", caller, 41_002)
+            is .Some(.Err { problem_code: .Some("invalid_args"), .. })
+
+        // Accept boundary dims cols=1, rows=500 (previously rejected by 2..500 / 1..200!)
+        let r_open = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_TERMINAL_SHELL", "/bin/sh")
+            domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\",\"cols\":1,\"rows\":500}", caller, 41_003)
+        }
+        let .Some(.Ok { result_json: open_json, .. }) = r_open else {
+            fail ServerError.Assertion { detail: "terminalOpen with 1x500 failed" }
+        }
+        let tid = w3c3_extract_str_field(open_json, "terminalId")
+
+        // Resize to 500x1 (also previously rejected!) and verify pre-resize input flushes cleanly
+        assert domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalResize", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"cols\":501,\"rows\":1}", caller, 41_004)
+            is .Some(.Err { problem_code: .Some("invalid_args"), .. })
+        let _ = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalInput", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"data\":\"echo PRE_RESIZE_OK\\n\"}", caller, 41_005)
+        let r_rsz = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalResize", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"cols\":500,\"rows\":1}", caller, 41_006)
+        assert r_rsz is .Some(.Ok { result_json: "{\"ok\":true}", .. })
+        assert w3c3_poll_attach_until(db, mut rt, "task-1", tid, caller, "PRE_RESIZE_OK", 3_000_000_000u64).is_some()
+
+        // 1 MiB input (`1_048_576` bytes) MUST be accepted into write_buf (previously failed > 256 KiB!);
+        // `1_048_577` bytes MUST be rejected with `invalid_args`.
+        let big = std.bytes.Bytes.with_capacity(1_048_576)
+        for _ in 0..1_048_576 { big.push_byte('a') }
+        let big_str = big.into_str_lossy()
+        let r_1m = domain_terminal_dispatch(
+            db,
+            mut rt,
+            "taskWorkspace",
+            "terminalInput",
+            "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"data\":${std.json.encode<str>(big_str)}}",
+            caller,
+            41_010,
+        )
+        assert r_1m is .Some(.Ok { result_json: "{\"ok\":true}", .. })
+
+        let too_big = std.bytes.Bytes.with_capacity(1_048_577)
+        for _ in 0..1_048_577 { too_big.push_byte('a') }
+        let r_over = domain_terminal_dispatch(
+            db,
+            mut rt,
+            "taskWorkspace",
+            "terminalInput",
+            "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"data\":${std.json.encode<str>(too_big.into_str_lossy())}}",
+            caller,
+            41_011,
+        )
+        assert r_over is .Some(.Err { problem_code: .Some("invalid_args"), .. })
+
+        let r_cls = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalClose", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\"}", caller, 41_012)
+        assert r_cls is .Some(.Ok { result_json: "{\"closed\":true}", .. })
+    }
+}
+
+test "M-088 SSH ControlPath + -i key reuse & unified remote binding guards (worktree path, agent_home, terminalList)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c3-ssh")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 42_000i64)
+        let now = 42_000i64
+
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        let key_file = std.path.join(tmp.path(), "id_w3c3")
+        std.sys.write_text(key_file, "DUMMY-KEY")?
+
+        let add_res = dssh_dispatch_with_config_dir(
+            db,
+            rt,
+            "sshHosts",
+            "add",
+            "{\"name\":\"Remote Dev\",\"host\":\"dev@remote.internal:2222\",\"identityFile\":${std.json.encode<str>(key_file)}}",
+            caller,
+            cfg_dir,
+            now,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
+        let add_b = host_str_bytes(add_json)
+        let add_c = std.json.Cursor.new(add_b.view_of())
+        let .Some(add_doc) = add_c.next_doc()? else { assert false; return }
+        let .Some(host_obj) = acp_json_opt_field(add_doc, "host") else { assert false; return }
+        let .Some(host_id) = acp_json_opt_str(host_obj, "id") else { assert false; return }
+        let .Some(machine_id) = acp_json_opt_str(host_obj, "machineId") else { assert false; return }
+
+        // Mark SSH host connected AND seed an active standing ControlMaster socket!
+        let ctrl_sock = std.path.join(tmp.path(), "m-w3c3.sock")
+        std.sys.write_text(ctrl_sock, "")?
+        let gen1 = db.with_transaction() { dssh_bump_conn_gen_tx(db, host_id, now + 1i64)? }?
+        assert domain_ssh_apply_connection_event(
+            db,
+            host_id,
+            gen1,
+            DsshConnectionEvent {
+                status: "connected",
+                stage: .None,
+                failure: .None,
+                remote: .None,
+                attempts: 0i64,
+                kept: true,
+                machine_status: .Some("online"),
+                machine_home: .Some("/remote/home"),
+                machine_os: .Some("linux"),
+                pin_fingerprint: .Some("fp-w3c3"),
+                log_line: "connected",
+            },
+            now + 2i64,
+        )?
+        {
+            let up = db.prepare(
+                "INSERT INTO ssh_host_runtime (host_id, remote_meta_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(host_id) DO UPDATE SET remote_meta_json = excluded.remote_meta_json, updated_at = excluded.updated_at;",
+            )?
+            defer up.finalize_quiet()
+            up.bind_text(1, host_id)?
+            up.bind_text(2, "{\"controlSocket\":${std.json.encode<str>(ctrl_sock)}}")?
+            up.bind_i64(3, now + 3i64)?
+            let _ = up.step()?
+        }
+
+        // 1. Verify `domain_ssh_terminal_launch` reuses ControlPath AND passes explicit `-i` identity key!
+        if places_find_in_path("ssh").is_some() {
+            let launch = domain_ssh_terminal_launch(db, rt, machine_id, "/remote/proj/app")
+            let .Ok((_, args, _, _)) = launch else { assert false; return }
+            let joined = host_json_encode_str_array(args)
+            assert joined.contains("ControlMaster=no")
+            assert joined.contains("ControlPath=$ctrl_sock")
+            assert joined.contains("\"-i\",${std.json.encode<str>(key_file)}")
+            assert !joined.contains("\"-S\",\"none\"")
+        }
+
+        // 2. Seed remote projects/tasks to test unified remote binding guards
+        {
+            let ins_a = db.prepare(
+                "INSERT INTO agent (id, name, instructions, persona, runtime, machine_id, created_at, updated_at)
+                 VALUES ('ag-rem', 'RemAgent', '', '', 'codex', ?1, ?2, ?2);",
+            )?
+            defer ins_a.finalize_quiet()
+            ins_a.bind_text(1, machine_id)?
+            ins_a.bind_i64(2, now)?
+            let _ = ins_a.step()?
+
+            let ins_p = db.prepare(
+                "INSERT INTO project (id, project_mode, machine_id, name, kind, archived, description, created_at, updated_at)
+                 VALUES ('proj-rem', 'local', ?1, 'RemProj', 'project', 0, '', ?2, ?2);",
+            )?
+            defer ins_p.finalize_quiet()
+            ins_p.bind_text(1, machine_id)?
+            ins_p.bind_i64(2, now)?
+            let _ = ins_p.step()?
+
+            let ins_d = db.prepare(
+                "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+                 VALUES ('dir-rem', ?1, '/remote/proj/app', 1, ?2, ?2);",
+            )?
+            defer ins_d.finalize_quiet()
+            ins_d.bind_text(1, machine_id)?
+            ins_d.bind_i64(2, now)?
+            let _ = ins_d.step()?
+            db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-rem', 'dir-rem', 0);")?
+
+            // Valid local-mode remote task -> terminalList succeeds with []
+            let ins_t1 = db.prepare(
+                "INSERT INTO task (id, project_id, machine_id, assignee_agent, title, description, status, workspace_mode, created_at, updated_at)
+                 VALUES ('t-rem-ok', 'proj-rem', ?1, 'ag-rem', 'Rem OK', '', 'in_progress', 'local', ?2, ?2);",
+            )?
+            defer ins_t1.finalize_quiet()
+            ins_t1.bind_text(1, machine_id)?
+            ins_t1.bind_i64(2, now)?
+            let _ = ins_t1.step()?
+
+            // Unallocated worktree-mode remote task (`task_workspace.path IS NULL`) -> MUST refuse with `no_workspace`!
+            let ins_t2 = db.prepare(
+                "INSERT INTO task (id, project_id, machine_id, assignee_agent, title, description, status, workspace_mode, created_at, updated_at)
+                 VALUES ('t-rem-wt-null', 'proj-rem', ?1, 'ag-rem', 'Rem WT Null', '', 'in_progress', 'worktree', ?2, ?2);",
+            )?
+            defer ins_t2.finalize_quiet()
+            ins_t2.bind_text(1, machine_id)?
+            ins_t2.bind_i64(2, now)?
+            let _ = ins_t2.step()?
+            db.exec("INSERT INTO task_workspace (task_id, directory_id, position, path, branch) VALUES ('t-rem-wt-null', 'dir-rem', 0, NULL, NULL);")?
+
+            // `agent_home` project owned by `ag-rem`, task assigned to a DIFFERENT agent -> MUST refuse with `no_workspace`!
+            let ins_a2 = db.prepare(
+                "INSERT INTO agent (id, name, instructions, persona, runtime, machine_id, created_at, updated_at)
+                 VALUES ('ag-other', 'OtherAgent', '', '', 'codex', ?1, ?2, ?2);",
+            )?
+            defer ins_a2.finalize_quiet()
+            ins_a2.bind_text(1, machine_id)?
+            ins_a2.bind_i64(2, now)?
+            let _ = ins_a2.step()?
+
+            let ins_ph = db.prepare(
+                "INSERT INTO project (id, project_mode, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at)
+                 VALUES ('proj-home', 'local', ?1, 'AgentHome', 'agent_home', 'ag-rem', 0, '', ?2, ?2);",
+            )?
+            defer ins_ph.finalize_quiet()
+            ins_ph.bind_text(1, machine_id)?
+            ins_ph.bind_i64(2, now)?
+            let _ = ins_ph.step()?
+            db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-home', 'dir-rem', 0);")?
+
+            let ins_t3 = db.prepare(
+                "INSERT INTO task (id, project_id, machine_id, assignee_agent, title, description, status, workspace_mode, created_at, updated_at)
+                 VALUES ('t-rem-home-bad', 'proj-home', ?1, 'ag-other', 'Wrong Owner', '', 'in_progress', 'local', ?2, ?2);",
+            )?
+            defer ins_t3.finalize_quiet()
+            ins_t3.bind_text(1, machine_id)?
+            ins_t3.bind_i64(2, now)?
+            let _ = ins_t3.step()?
+        }
+
+        let r_rem_ok = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"t-rem-ok\"}", caller, now + 10i64)
+        assert r_rem_ok is .Some(.Ok { result_json: "{\"terminals\":[]}", .. })
+
+        let r_rem_wt_null = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"t-rem-wt-null\"}", caller, now + 11i64)
+        assert r_rem_wt_null is .Some(.Err { problem_code: .Some("no_workspace"), .. })
+
+        let r_rem_home_bad = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"t-rem-home-bad\"}", caller, now + 12i64)
+        assert r_rem_home_bad is .Some(.Err { problem_code: .Some("no_workspace"), .. })
+    }
+}
