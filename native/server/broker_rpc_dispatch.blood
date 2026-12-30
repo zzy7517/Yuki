@@ -1,6 +1,871 @@
 namespace yuki_server
 
-// Broker RPC session.records, session.members, daemon.stop, queryDispatch, frame dispatch & ticks.
+// Broker RPC session.records, session.members, session.contextBreakdown, session.nativeUsage,
+// M-037 control helpers, MCP RPC handlers, daemon.stop, queryDispatch, frame dispatch & ticks.
+
+// ============================================================================
+// M-037 Helpers: ACP Prompt Images, Goal/StopTask Mapping & UserQuestionAnswer
+// ============================================================================
+
+/// Parses optional ACP image parts from `args.options.images` or `args.images`.
+/// Accepts both `{ mimeType, data }` and `{ mediaType, data }`, validating via `acp_validate_image_block`.
+pub fn broker_parse_prompt_images(args_opt: Option<std.json.Cursor>) -> Result<Vec<AcpImageBlock>, str> {
+    let out: Vec<AcpImageBlock> = []
+    let .Some(ac) = args_opt else { return .Ok(out) }
+    let imgs_opt: Option<std.json.Cursor> = match acp_json_opt_field(ac, "options") {
+        .Some(opts) => match acp_json_opt_field(opts, "images") {
+            .Some(im) => .Some(im),
+            .None => acp_json_opt_field(ac, "images"),
+        },
+        .None => acp_json_opt_field(ac, "images"),
+    }
+    let .Some(imgs_c) = imgs_opt else { return .Ok(out) }
+    let kind = acp_json_kind_or_null(imgs_c)
+    if kind == .Null {
+        return .Ok(out)
+    }
+    if kind != .Array {
+        return .Err("prompt images must be an array")
+    }
+    let arr = imgs_c
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        if acp_json_kind_or_null(item) != .Object {
+            return .Err("each image entry must be an object")
+        }
+        let mime_opt: Option<str> = match acp_json_opt_str(item, "mimeType") {
+            .Some(m) if !m.is_empty() => .Some(m),
+            _ => acp_json_opt_str(item, "mediaType"),
+        }
+        let .Some(mime_type) = mime_opt else {
+            return .Err("each image entry requires mimeType or mediaType")
+        }
+        let .Some(data) = acp_json_opt_str(item, "data") else {
+            return .Err("each image entry requires string data")
+        }
+        let blk = AcpImageBlock { mime_type, data }
+        if (try acp_validate_image_block(blk)) is .Err(err) {
+            return .Err(err.format())
+        }
+        out.push(blk)
+    }
+    .Ok(out)
+}
+
+/// Maps `goalSet` / `goalClear` TS schema (`{ options: { objective, status?, tokenBudget? } }`)
+/// into ACP `goal` control arguments (`{ action, objective?, turnId? }`).
+pub fn broker_map_goal_control_args(
+    op: str,
+    args_opt: Option<std.json.Cursor>,
+    active_turn_id: Option<str>,
+) -> Result<(str, Option<str>, Option<str>, Option<i64>), str> {
+    let explicit_turn: Option<str> = match args_opt {
+        .Some(ac) => acp_json_opt_str(ac, "turnId"),
+        .None => .None,
+    }
+    let eff_turn: Option<str> = match explicit_turn {
+        .Some(t) if !t.is_empty() => .Some(t),
+        _ => match active_turn_id { .Some(a) => .Some(a.clone()), .None => .None },
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    if eff_turn is .Some(tid) {
+        w.field_str("turnId", tid)
+    }
+    if op == "goalSet" {
+        let obj_opt: Option<str> = match args_opt {
+            .Some(ac) => match acp_json_opt_field(ac, "options") {
+                .Some(oc) => acp_json_opt_str(oc, "objective"),
+                .None => acp_json_opt_str(ac, "objective"),
+            },
+            .None => .None,
+        }
+        let objective = (obj_opt ?? "").trim()
+        if objective.is_empty() {
+            return .Err("goalSet requires non-empty options.objective")
+        }
+        let status_opt: Option<str> = match args_opt {
+            .Some(ac) => match acp_json_opt_field(ac, "options") {
+                .Some(oc) => match acp_json_opt_str(oc, "status") {
+                    .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+                    _ => .Some("active"),
+                },
+                .None => .Some("active"),
+            },
+            .None => .Some("active"),
+        }
+        let budget_opt: Option<i64> = match args_opt {
+            .Some(ac) => match acp_json_opt_field(ac, "options") {
+                .Some(oc) => match acp_json_opt_i64(oc, "tokenBudget") {
+                    .Some(b) if b > 0i64 => .Some(b),
+                    _ => .None,
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        w.field_str("action", "set")
+        w.field_str("objective", objective)
+        w.end_object()
+        return .Ok((w.finish(), .Some(objective), status_opt, budget_opt))
+    }
+    w.field_str("action", "clear")
+    w.end_object()
+    .Ok((w.finish(), .None, .None, .None))
+}
+
+/// Maps `stopTask` TS schema (`{ value }` / `{ taskId, reason?, turnId? }`) into ACP `cancelSubagent` args.
+pub fn broker_map_stop_task_args(
+    task_id: str,
+    args_opt: Option<std.json.Cursor>,
+    active_turn_id: Option<str>,
+) -> str {
+    let explicit_turn: Option<str> = match args_opt {
+        .Some(ac) => acp_json_opt_str(ac, "turnId"),
+        .None => .None,
+    }
+    let eff_turn: Option<str> = match explicit_turn {
+        .Some(t) if !t.is_empty() => .Some(t),
+        _ => match active_turn_id { .Some(a) => .Some(a.clone()), .None => .None },
+    }
+    let reason_opt: Option<str> = match args_opt {
+        .Some(ac) => acp_json_opt_str(ac, "reason"),
+        .None => .None,
+    }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("taskId", task_id)
+    if eff_turn is .Some(tid) {
+        w.field_str("turnId", tid)
+    }
+    if reason_opt is .Some(r) && !r.is_empty() {
+        w.field_str("reason", r)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Validates and translates a TS `UserQuestionAnswer` (`{ kind: "answered", answers }` |
+/// `{ kind: "declined", reason? }`) into ACP `answerInput` arguments against `form_schema_json`.
+pub fn broker_translate_user_question_to_input(
+    args_raw: str,
+    form_schema_json: str,
+    active_turn_id: Option<str>,
+) -> Result<str, str> {
+    let ac = std.json.Cursor.new(args_raw)
+    let req_id = acp_json_opt_str(ac, "requestId") ?? ""
+    if req_id.is_empty() {
+        return .Err("answerQuestion requires requestId")
+    }
+    let explicit_turn = acp_json_opt_str(ac, "turnId")
+    let eff_turn = match explicit_turn {
+        .Some(t) if !t.is_empty() => t,
+        _ => match active_turn_id { .Some(a) => a.clone(), .None => "" },
+    }
+    let .Some(answer) = acp_json_opt_field(ac, "answer") else {
+        return .Err("Invalid answer")
+    }
+    if acp_json_kind_or_null(answer) != .Object {
+        return .Err("Invalid answer")
+    }
+    let kind = acp_json_opt_str(answer, "kind") ?? ""
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("requestId", req_id)
+    if !eff_turn.is_empty() {
+        w.field_str("turnId", eff_turn)
+    }
+    if kind == "declined" {
+        if acp_json_opt_field(answer, "reason") is .Some(rc) {
+            let rk = acp_json_kind_or_null(rc)
+            if rk != .Null && rk != .Str {
+                return .Err("Invalid answer")
+            }
+        }
+        w.field_str("action", "decline")
+        w.end_object()
+        return .Ok(w.finish())
+    }
+    if kind != "answered" {
+        return .Err("Invalid answer")
+    }
+    let .Some(answers_cur) = acp_json_opt_field(answer, "answers") else {
+        return .Err("Invalid answer")
+    }
+    if acp_json_kind_or_null(answers_cur) != .Object {
+        return .Err("Invalid answer")
+    }
+    let props_opt: Option<std.json.Cursor> = match acp_json_opt_field(std.json.Cursor.new(form_schema_json), "requestedSchema") {
+        .Some(sc) => acp_json_opt_field(sc, "properties"),
+        .None => .None,
+    }
+    w.field_str("action", "accept")
+    w.key("content")
+    w.begin_object()
+    let obj = answers_cur
+    loop {
+        let .Some(entry) = (obj.next_field() ?? .None) else { break }
+        let key = entry.key_str() ?? ""
+        if acp_json_kind_or_null(entry.value) != .Object {
+            return .Err("Invalid answer")
+        }
+        let item = entry.value
+        let text_opt: Option<str> = match host_json_opt_str_checked(item, "text") {
+            .Ok(v) => v,
+            .Err(_) => return .Err("Invalid answer"),
+        }
+        let sel_opt: Option<Vec<str>> = match host_json_opt_str_array(item, "selected") {
+            .Ok(v) => v,
+            .Err(_) => return .Err("Invalid answer"),
+        }
+        let is_multi = match props_opt {
+            .Some(props) => match acp_json_opt_field(props, key) {
+                .Some(prop) => (acp_json_opt_str(prop, "type") ?? "") == "array",
+                .None => false,
+            },
+            .None => false,
+        }
+        if is_multi {
+            match sel_opt {
+                .Some(sel) => host_json_write_str_array(mut w, key, sel),
+                .None => match text_opt {
+                    .Some(t) => host_json_write_str_array(mut w, key, [t]),
+                    .None => host_json_write_str_array(mut w, key, []),
+                },
+            }
+        } else {
+            match text_opt {
+                .Some(t) => w.field_str(key, t),
+                .None => match sel_opt {
+                    .Some(sel) if !sel.is_empty() => w.field_str(key, sel[0]),
+                    _ => w.field_str(key, ""),
+                },
+            }
+        }
+    }
+    w.end_object()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+// ============================================================================
+// M-037: `session.nativeUsage` Codex Rollout JSONL Extraction
+// (Parity with `packages/runtimes/src/native-usage.ts`)
+// ============================================================================
+
+priv struct NativeUsageRow {
+    pub thread: str
+    pub parent: Option<str>
+    pub turn: Option<str>
+    pub key: str
+    pub checkpoint: Option<str>
+    pub source: str
+    pub at: i64
+    pub model: Option<str>
+    pub tokens: SessionTokenTotals
+    pub removed: bool
+}
+
+priv fn native_usage_parse_iso_ms(ts: str) -> Option<i64> {
+    // Parse ISO-8601 `YYYY-MM-DDTHH:MM:SS(.mmm)?Z` to Unix epoch milliseconds.
+    if ts.len() < 19u64 {
+        return .None
+    }
+    if ts.byte(4) != '-' || ts.byte(7) != '-' || (ts.byte(10) != 'T' && ts.byte(10) != ' ')
+        || ts.byte(13) != ':' || ts.byte(16) != ':'
+    {
+        return .None
+    }
+    let y = (std.num.parse_i64(host_str_slice(ts, 0u64, 4u64)) ?? -1i64)
+    let mo = (std.num.parse_i64(host_str_slice(ts, 5u64, 7u64)) ?? -1i64)
+    let d = (std.num.parse_i64(host_str_slice(ts, 8u64, 10u64)) ?? -1i64)
+    let hh = (std.num.parse_i64(host_str_slice(ts, 11u64, 13u64)) ?? -1i64)
+    let mm = (std.num.parse_i64(host_str_slice(ts, 14u64, 16u64)) ?? -1i64)
+    let ss = (std.num.parse_i64(host_str_slice(ts, 17u64, 19u64)) ?? -1i64)
+    if y < 1970i64 || mo < 1i64 || mo > 12i64 || d < 1i64 || d > 31i64
+        || hh < 0i64 || hh > 23i64 || mm < 0i64 || mm > 59i64 || ss < 0i64 || ss > 60i64
+    {
+        return .None
+    }
+    let ms: i64 = 0i64
+    if ts.len() > 20u64 && ts.byte(19) == '.' {
+        let end: u64 = 20u64
+        while end < ts.len() && host_is_ascii_digit(ts.byte(end)) && end < 23u64 {
+            ms = ms * 10i64 + (ts.byte(end) - '0').to_i64()
+            end += 1u64
+        }
+        let digits = end - 20u64
+        if digits == 1u64 {
+            ms = ms * 100i64
+        } else if digits == 2u64 {
+            ms = ms * 10i64
+        }
+    }
+    // Howard Hinnant civil-from-days algorithm (UTC days since 1970-01-01).
+    let yr = if mo <= 2i64 { y - 1i64 } else { y }
+    let era = if yr >= 0i64 { yr / 400i64 } else { (yr - 399i64) / 400i64 }
+    let yoe = yr - era * 400i64
+    let m_adj = if mo > 2i64 { mo - 3i64 } else { mo + 9i64 }
+    let doy = (153i64 * m_adj + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146_097i64 + doe - 719_468i64
+    let secs = days * 86_400i64 + hh * 3_600i64 + mm * 60i64 + ss
+    .Some(secs * 1_000i64 + ms)
+}
+
+priv fn native_usage_valid_name(c: std.json.Cursor, key: str) -> Option<str> {
+    match acp_json_opt_str(c, key) {
+        .Some(s) if !s.is_empty() && s.len() <= 512u64 => .Some(s),
+        _ => .None,
+    }
+}
+
+priv fn native_usage_parse_counts(c: std.json.Cursor) -> Option<SessionTokenTotals> {
+    if acp_json_kind_or_null(c) != .Object {
+        return .None
+    }
+    let .Some(input) = acp_json_opt_i64(c, "input_tokens") else { return .None }
+    let .Some(output) = acp_json_opt_i64(c, "output_tokens") else { return .None }
+    let cr = acp_json_opt_i64(c, "cached_input_tokens")
+    let cw = acp_json_opt_i64(c, "cache_write_input_tokens")
+    let reas = acp_json_opt_i64(c, "reasoning_output_tokens")
+    if input < 0i64 || output < 0i64 || (cr ?? 0i64) < 0i64 || (cw ?? 0i64) < 0i64 || (reas ?? 0i64) < 0i64 {
+        return .None
+    }
+    if (cr ?? 0i64) + (cw ?? 0i64) > input {
+        return .None
+    }
+    .Some(SessionTokenTotals { input, output, cache_read: cr, cache_write: cw, reasoning: reas })
+}
+
+priv fn native_usage_diff(a: SessionTokenTotals, b_opt: Option<SessionTokenTotals>) -> SessionTokenTotals {
+    let .Some(b) = b_opt else { return a }
+    let di = if a.input > b.input { a.input - b.input } else { 0i64 }
+    let do_ = if a.output > b.output { a.output - b.output } else { 0i64 }
+    let dcr: Option<i64> = match a.cache_read {
+        .Some(av) => .Some(if av > (b.cache_read ?? 0i64) { av - (b.cache_read ?? 0i64) } else { 0i64 }),
+        .None => .None,
+    }
+    let dcw: Option<i64> = match a.cache_write {
+        .Some(av) => .Some(if av > (b.cache_write ?? 0i64) { av - (b.cache_write ?? 0i64) } else { 0i64 }),
+        .None => .None,
+    }
+    let dr: Option<i64> = match a.reasoning {
+        .Some(av) => .Some(if av > (b.reasoning ?? 0i64) { av - (b.reasoning ?? 0i64) } else { 0i64 }),
+        .None => .None,
+    }
+    SessionTokenTotals { input: di, output: do_, cache_read: dcr, cache_write: dcw, reasoning: dr }
+}
+
+priv fn native_usage_same(a: SessionTokenTotals, b: SessionTokenTotals) -> bool {
+    if a.input != b.input || a.output != b.output {
+        return false
+    }
+    let cr_ok = match (a.cache_read, b.cache_read) { (.Some(x), .Some(y)) => x == y, _ => true }
+    let cw_ok = match (a.cache_write, b.cache_write) { (.Some(x), .Some(y)) => x == y, _ => true }
+    let r_ok = match (a.reasoning, b.reasoning) { (.Some(x), .Some(y)) => x == y, _ => true }
+    cr_ok && cw_ok && r_ok
+}
+
+/// Parses Codex rollout JSONL file into deduplicated `NativeUsageRow` entries (port of `codexRequests`).
+priv fn broker_parse_codex_jsonl_usage(
+    file_path: str,
+    thread: str,
+    parent: Option<str>,
+) -> Vec<NativeUsageRow> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(file_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return [] }
+    let responses: Vec<NativeUsageRow> = []
+    let seen_resp_ids: Set<str> = Set.new()
+    let compacted_ids: Set<str> = Set.new()
+    let checkpoints: Vec<NativeUsageRow> = []
+    let cp_idx_by_key: Map<str, u64> = Map.new()
+    let models_by_turn: Map<str, str> = Map.new()
+    let cur_turn: Option<str> = .None
+    let cur_model: Option<str> = .None
+    let prev_total: Option<SessionTokenTotals> = .None
+    let epoch: i64 = 0i64
+    let owned = false
+    let session_id = thread.clone()
+
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        let nl = host_str_find_byte(text, '\n', pos) ?? n
+        let line = host_str_slice(text, pos, nl).trim()
+        pos = if nl < n { nl + 1u64 } else { n }
+        if line.is_empty() {
+            continue
+        }
+        let lb = host_str_bytes(line)
+        let cur = std.json.Cursor.new(lb.view_of())
+        let row_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+        let .Some(row) = row_opt else { continue }
+        if acp_json_kind_or_null(row) != .Object {
+            continue
+        }
+        let row_type = acp_json_opt_str(row, "type") ?? ""
+        let .Some(p) = acp_json_opt_field(row, "payload") else { continue }
+        if row_type == "session_meta" {
+            if (acp_json_opt_str(p, "id") ?? "") != thread {
+                return []
+            }
+            let declared_parent: Option<str> = match acp_json_opt_field(p, "source") {
+                .Some(src) => match acp_json_opt_field(src, "subagent") {
+                    .Some(sub) => match acp_json_opt_field(sub, "thread_spawn") {
+                        .Some(sp) => native_usage_valid_name(sp, "parent_thread_id"),
+                        .None => native_usage_valid_name(p, "parent_thread_id"),
+                    },
+                    .None => native_usage_valid_name(p, "parent_thread_id"),
+                },
+                .None => native_usage_valid_name(p, "parent_thread_id"),
+            }
+            if parent is .Some(par) && !par.is_empty() {
+                if declared_parent is .Some(dp) && !dp.is_empty() && dp != par {
+                    return []
+                }
+            }
+            session_id = native_usage_valid_name(p, "session_id") ?? thread.clone()
+            owned = true
+            continue
+        }
+        if !owned {
+            continue
+        }
+        let p_type = acp_json_opt_str(p, "type") ?? ""
+        if row_type == "turn_context"
+            || (row_type == "event_msg" && (p_type == "task_started" || p_type == "thread_settings_applied"))
+        {
+            if native_usage_valid_name(p, "turn_id") is .Some(tid) {
+                cur_turn = .Some(tid)
+            }
+            let m_opt: Option<str> = match native_usage_valid_name(p, "model") {
+                .Some(m) => .Some(m),
+                .None => match acp_json_opt_field(p, "settings") {
+                    .Some(st) => native_usage_valid_name(st, "model"),
+                    .None => .None,
+                },
+            }
+            if m_opt is .Some(m) {
+                cur_model = .Some(m)
+            }
+            if cur_turn is .Some(t) && cur_model is .Some(m) {
+                models_by_turn.insert(t.clone(), m.clone())
+            }
+            continue
+        }
+        let ts_str = acp_json_opt_str(row, "timestamp") ?? ""
+        let .Some(at_ms) = native_usage_parse_iso_ms(ts_str) else { continue }
+        if row_type == "token_usage_record" || row_type == "compacted" {
+            let rec_c = if row_type == "compacted" {
+                match acp_json_opt_field(p, "latest_token_usage_record") {
+                    .Some(lr) => lr,
+                    .None => continue,
+                }
+            } else {
+                p
+            }
+            let .Some(resp_id) = native_usage_valid_name(rec_c, "response_id") else { continue }
+            let .Some(usage_c) = acp_json_opt_field(rec_c, "usage") else { continue }
+            let .Some(tokens) = native_usage_parse_counts(usage_c) else { continue }
+            let rec_tid = acp_json_opt_str(rec_c, "thread_id")
+            let rec_sid = acp_json_opt_str(rec_c, "session_id")
+            if rec_tid is .Some(rt) && !rt.is_empty() && rt != thread {
+                continue
+            }
+            if rec_tid.is_none() && rec_sid is .Some(rs) && !rs.is_empty() && rs != session_id {
+                continue
+            }
+            if row_type == "compacted" {
+                if (acp_json_opt_str(p, "compaction_response_id") ?? "") != resp_id {
+                    continue
+                }
+                compacted_ids.insert(resp_id.clone())
+            }
+            if seen_resp_ids.contains(resp_id) {
+                continue
+            }
+            seen_resp_ids.insert(resp_id.clone())
+            let turn_id: Option<str> = match native_usage_valid_name(rec_c, "turn_id") {
+                .Some(t) => .Some(t),
+                .None => cur_turn.clone(),
+            }
+            let row_model: Option<str> = match native_usage_valid_name(rec_c, "model") {
+                .Some(m) => .Some(m),
+                .None => match turn_id {
+                    .Some(tid) => match models_by_turn.lookup(tid) {
+                        .Some(tm) => .Some(tm),
+                        .None => cur_model.clone(),
+                    },
+                    .None => cur_model.clone(),
+                },
+            }
+            responses.push(NativeUsageRow {
+                thread: thread.clone(),
+                parent: match parent { .Some(s) => .Some(s.clone()), .None => .None },
+                turn: turn_id,
+                key: "response:$resp_id",
+                checkpoint: .None,
+                source: "response",
+                at: at_ms,
+                model: row_model,
+                tokens,
+                removed: false,
+            })
+            continue
+        }
+        if row_type != "event_msg" || p_type != "token_count" {
+            continue
+        }
+        let .Some(info) = acp_json_opt_field(p, "info") else { continue }
+        let total_opt: Option<SessionTokenTotals> = match acp_json_opt_field(info, "total_token_usage") {
+            .Some(tc) => native_usage_parse_counts(tc),
+            .None => .None,
+        }
+        let .Some(total) = total_opt else { continue }
+        let last_opt: Option<SessionTokenTotals> = match acp_json_opt_field(info, "last_token_usage") {
+            .Some(lc) => native_usage_parse_counts(lc),
+            .None => .None,
+        }
+        if prev_total is .Some(pt) && native_usage_same(pt, total) {
+            continue
+        }
+        if prev_total is .Some(pt) {
+            let reset = total.input < pt.input
+                || total.output < pt.output
+                || match last_opt {
+                    .Some(lt) => native_usage_same(lt, total) && lt.input + lt.output > 0i64,
+                    .None => false,
+                }
+            if reset {
+                epoch += 1i64
+                prev_total = .None
+            }
+        }
+        let tokens = match last_opt {
+            .Some(lt) => lt,
+            .None => native_usage_diff(total, prev_total),
+        }
+        prev_total = .Some(total)
+        if tokens.input + tokens.output == 0i64 {
+            continue
+        }
+        let kw = std.json.Writer.with_capacity(96)
+        kw.begin_array()
+        kw.str("count")
+        kw.i64(epoch)
+        match cur_turn {
+            .Some(t) => kw.str(t),
+            .None => kw.null(),
+        }
+        kw.i64(total.input)
+        kw.i64(total.output)
+        kw.end_array()
+        let cp_key = kw.finish()
+        let cp_row = NativeUsageRow {
+            thread: thread.clone(),
+            parent: match parent { .Some(s) => .Some(s.clone()), .None => .None },
+            turn: cur_turn.clone(),
+            key: cp_key.clone(),
+            checkpoint: .None,
+            source: if last_opt.is_some() { "last" } else { "delta" },
+            at: at_ms,
+            model: cur_model.clone(),
+            tokens,
+            removed: false,
+        }
+        match cp_idx_by_key.lookup(cp_key) {
+            .Some(existing_i) => {
+                checkpoints[existing_i] = move cp_row
+            },
+            .None => {
+                cp_idx_by_key.insert(cp_key, checkpoints.len())
+                checkpoints.push(move cp_row)
+            },
+        }
+    }
+
+    // 1. Pair responses 1-to-1 with matching checkpoints within the same turn.
+    for ri in 0..responses.len() {
+        let resp_id = host_str_slice(responses[ri].key, 9u64, responses[ri].key.len())
+        if compacted_ids.contains(resp_id) {
+            continue
+        }
+        for ci in 0..checkpoints.len() {
+            if checkpoints[ci].removed {
+                continue
+            }
+            if checkpoints[ci].turn == responses[ri].turn
+                && native_usage_same(responses[ri].tokens, checkpoints[ci].tokens)
+            {
+                responses[ri].checkpoint = .Some(checkpoints[ci].key.clone())
+                checkpoints[ci].removed = true
+                break
+            }
+        }
+    }
+    // 2. Subtract unpaired response totals from residual `"delta"` checkpoints in the same turn.
+    for ri in 0..responses.len() {
+        let resp_id = host_str_slice(responses[ri].key, 9u64, responses[ri].key.len())
+        if responses[ri].checkpoint.is_some() || compacted_ids.contains(resp_id) {
+            continue
+        }
+        let b = responses[ri].tokens
+        for ci in 0..checkpoints.len() {
+            if checkpoints[ci].removed || checkpoints[ci].source != "delta" || checkpoints[ci].turn != responses[ri].turn {
+                continue
+            }
+            let a = checkpoints[ci].tokens
+            if a.input < b.input || a.output < b.output
+                || (a.cache_read ?? 0i64) < (b.cache_read ?? 0i64)
+                || (a.cache_write ?? 0i64) < (b.cache_write ?? 0i64)
+            {
+                continue
+            }
+            let rest = native_usage_diff(a, .Some(b))
+            if (rest.cache_read ?? 0i64) + (rest.cache_write ?? 0i64) > rest.input {
+                continue
+            }
+            if rest.input == 0i64 && rest.output == 0i64 {
+                checkpoints[ci].removed = true
+            } else {
+                checkpoints[ci].tokens = rest
+            }
+            break
+        }
+    }
+
+    let combined: Vec<NativeUsageRow> = []
+    for ri in 0..responses.len() {
+        combined.push(NativeUsageRow {
+            thread: responses[ri].thread.clone(),
+            parent: match responses[ri].parent { .Some(s) => .Some(s.clone()), .None => .None },
+            turn: match responses[ri].turn { .Some(s) => .Some(s.clone()), .None => .None },
+            key: responses[ri].key.clone(),
+            checkpoint: match responses[ri].checkpoint { .Some(s) => .Some(s.clone()), .None => .None },
+            source: responses[ri].source.clone(),
+            at: responses[ri].at,
+            model: match responses[ri].model { .Some(s) => .Some(s.clone()), .None => .None },
+            tokens: responses[ri].tokens,
+            removed: false,
+        })
+    }
+    for ci in 0..checkpoints.len() {
+        if !checkpoints[ci].removed {
+            combined.push(NativeUsageRow {
+                thread: checkpoints[ci].thread.clone(),
+                parent: match checkpoints[ci].parent { .Some(s) => .Some(s.clone()), .None => .None },
+                turn: match checkpoints[ci].turn { .Some(s) => .Some(s.clone()), .None => .None },
+                key: checkpoints[ci].key.clone(),
+                checkpoint: .None,
+                source: checkpoints[ci].source.clone(),
+                at: checkpoints[ci].at,
+                model: match checkpoints[ci].model { .Some(s) => .Some(s.clone()), .None => .None },
+                tokens: checkpoints[ci].tokens,
+                removed: false,
+            })
+        }
+    }
+    // Stable insertion sort ascending by `at`.
+    for i in 1..combined.len() {
+        let j = i
+        while j > 0u64 && combined[j].at < combined[j - 1u64].at {
+            let tmp = NativeUsageRow {
+                thread: combined[j].thread.clone(),
+                parent: match combined[j].parent { .Some(s) => .Some(s.clone()), .None => .None },
+                turn: match combined[j].turn { .Some(s) => .Some(s.clone()), .None => .None },
+                key: combined[j].key.clone(),
+                checkpoint: match combined[j].checkpoint { .Some(s) => .Some(s.clone()), .None => .None },
+                source: combined[j].source.clone(),
+                at: combined[j].at,
+                model: match combined[j].model { .Some(s) => .Some(s.clone()), .None => .None },
+                tokens: combined[j].tokens,
+                removed: false,
+            }
+            combined[j] = NativeUsageRow {
+                thread: combined[j - 1u64].thread.clone(),
+                parent: match combined[j - 1u64].parent { .Some(s) => .Some(s.clone()), .None => .None },
+                turn: match combined[j - 1u64].turn { .Some(s) => .Some(s.clone()), .None => .None },
+                key: combined[j - 1u64].key.clone(),
+                checkpoint: match combined[j - 1u64].checkpoint { .Some(s) => .Some(s.clone()), .None => .None },
+                source: combined[j - 1u64].source.clone(),
+                at: combined[j - 1u64].at,
+                model: match combined[j - 1u64].model { .Some(s) => .Some(s.clone()), .None => .None },
+                tokens: combined[j - 1u64].tokens,
+                removed: false,
+            }
+            combined[j - 1u64] = move tmp
+            j -= 1u64
+        }
+    }
+    combined
+}
+
+priv fn broker_find_codex_jsonl_in_dir(dir: str, session_id: str, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    if depth > 4u64 || dir.is_empty() {
+        return .None
+    }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(e) => e,
+        .Err(_) => return .None,
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let full = std.path.join(dir, name)
+        if host_ends_with(name, ".jsonl") && name.contains(session_id) {
+            return .Some(full)
+        }
+        if depth < 4u64 {
+            if broker_find_codex_jsonl_in_dir(full, session_id, depth + 1u64) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+priv fn broker_handle_session_native_usage(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+) needs { std.sys.Fs } {
+    let session_id = acp_json_opt_str(params, "sessionId") ?? ""
+    if session_id.is_empty() {
+        broker_send_result(mut state, mut client, req_id, "[]")
+        return
+    }
+    let sess_runtime: Option<str> = match state.sessions.get_view(session_id) {
+        .Some(s) => .Some(s.runtime_id.clone()),
+        .None => .None,
+    }
+    let sess_file = state.session_native_files.lookup(session_id)
+    let runtime_id = acp_json_opt_str(params, "runtimeId") ?? (sess_runtime ?? "codex")
+    let explicit_file = acp_json_opt_str(params, "file")
+    if runtime_id != "codex" && explicit_file.is_none() && sess_file.is_none() {
+        broker_send_result(mut state, mut client, req_id, "[]")
+        return
+    }
+    let rollout_path: Option<str> = match explicit_file {
+        .Some(f) if !f.is_empty() => .Some(f),
+        _ => match sess_file {
+            .Some(f) if !f.is_empty() => .Some(f),
+            _ => {
+                let codex_home = match acp_json_opt_str(params, "codexHome") {
+                    .Some(h) if !h.is_empty() => h,
+                    _ => if !state.config.home.is_empty() { std.path.join(state.config.home, ".codex") } else { "" },
+                }
+                if codex_home.is_empty() {
+                    .None
+                } else {
+                    let sessions_dir = std.path.join(codex_home, "sessions")
+                    match broker_find_codex_jsonl_in_dir(sessions_dir, session_id, 0u64) {
+                        .Some(p) => .Some(p),
+                        .None => broker_find_codex_jsonl_in_dir(codex_home, session_id, 3u64),
+                    }
+                }
+            },
+        },
+    }
+    let .Some(path) = rollout_path else {
+        broker_send_result(mut state, mut client, req_id, "[]")
+        return
+    }
+    let rows = broker_parse_codex_jsonl_usage(path, session_id, .None)
+    let w = std.json.Writer.with_capacity(256u64 + rows.len() * 192u64)
+    w.begin_array()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        w.begin_object()
+        w.field_str("thread", r.thread)
+        host_json_write_opt_str(mut w, "parent", r.parent)
+        host_json_write_opt_str(mut w, "turn", r.turn)
+        w.field_str("key", r.key)
+        if r.checkpoint is .Some(cp) {
+            w.field_str("checkpoint", cp)
+        }
+        w.field_str("source", r.source)
+        w.field_i64("at", r.at)
+        host_json_write_opt_str(mut w, "model", r.model)
+        w.key("tokens")
+        w.begin_object()
+        w.field_i64("input", r.tokens.input)
+        w.field_i64("output", r.tokens.output)
+        if r.tokens.cache_read is .Some(cr) {
+            w.field_i64("cacheRead", cr)
+        }
+        if r.tokens.cache_write is .Some(cw) {
+            w.field_i64("cacheWrite", cw)
+        }
+        if r.tokens.reasoning is .Some(reas) {
+            w.field_i64("reasoning", reas)
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    broker_send_result(mut state, mut client, req_id, w.finish())
+}
+
+// ============================================================================
+// MCP Bridge Notification/RPC Dispatch (`mcp.{open,write,claim,close}`)
+// ============================================================================
+
+priv fn broker_handle_mcp_method(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    method: str,
+    params: std.json.Cursor,
+    now_ms: i64,
+) -> bool {
+    if method == "mcp.open" {
+        let bid = acp_json_opt_str(params, "bridgeId") ?? ""
+        if bid.is_empty() {
+            return true
+        }
+        client.kind = "shim"
+        let pid = acp_json_opt_i64(params, "pid")
+        let ppid = acp_json_opt_i64(params, "ppid")
+        if pid.is_some() {
+            client.pid = pid
+        }
+        if ppid.is_some() {
+            client.ppid = ppid
+        }
+        let (_, notifies) = state.mcp_bridges.open_shim(client.fd, client.id, bid, client.pid, client.ppid)
+        broker_deliver_mcp_notifies_with_active(mut state, mut client, notifies)
+        return true
+    }
+    if method == "mcp.write" {
+        let bid = acp_json_opt_str(params, "bridgeId") ?? ""
+        let data = acp_json_opt_str(params, "data") ?? ""
+        if !bid.is_empty() {
+            let notifies = state.mcp_bridges.write(client.fd, client.id, client.kind, bid, data, now_ms)
+            broker_deliver_mcp_notifies_with_active(mut state, mut client, notifies)
+        }
+        return true
+    }
+    if method == "mcp.claim" {
+        let ids = broker_parse_str_array_opt(params, "bridgeIds")
+        let notifies = state.mcp_bridges.claim(client.fd, client.id, ids)
+        broker_deliver_mcp_notifies_with_active(mut state, mut client, notifies)
+        return true
+    }
+    if method == "mcp.close" {
+        let bid = acp_json_opt_str(params, "bridgeId") ?? ""
+        let reason = acp_json_opt_str(params, "reason")
+        if !bid.is_empty() {
+            let notifies = state.mcp_bridges.close(client.id, client.kind, bid, reason)
+            broker_deliver_mcp_notifies_with_active(mut state, mut client, notifies)
+        }
+        return true
+    }
+    false
+}
 
 priv fn broker_handle_session_records(
     mut state: BrokerState,
@@ -80,7 +945,7 @@ priv fn broker_handle_session_members(
             return
         },
     }
-    let w = std.json.Writer.with_capacity(384)
+    let w = std.json.Writer.with_capacity(512)
     w.begin_object()
     w.field_str("sessionId", session.session_id)
     w.field_str("hostId", session.host_id)
@@ -98,17 +963,85 @@ priv fn broker_handle_session_members(
         .None => broker_session_capabilities_json(mut w),
     }
     w.field_str("placement", "isolated")
-    w.field_null("model")
-    w.field_null("effort")
-    w.field_null("usage")
-    w.field_null("contextUsage")
-    w.key("status")
-    w.begin_object()
-    w.key("value")
-    w.begin_object()
-    w.field_str("kind", if session.running { "running" } else { "idle" })
-    w.end_object()
-    w.end_object()
+    let sess_bids = state.mcp_bridges.bridge_ids_for_host(session.host_id)
+    let (shim_pid, shim_ppid) = state.mcp_bridges.shim_process(sess_bids)
+    if session.acp_child is .Some(cpid) {
+        w.key("resources")
+        w.begin_object()
+        w.field_u64("pid", cpid.pid.to_u64())
+        if shim_pid is .Some(spid) {
+            w.field_i64("shimPid", spid)
+        }
+        if shim_ppid is .Some(sppid) {
+            w.field_i64("shimPpid", sppid)
+        }
+        w.end_object()
+    }
+    if state.session_native_files.lookup(session.session_id) is .Some(nsf) {
+        w.field_str("nativeSessionFile", nsf)
+    }
+    let sess_effort: Option<str> = match state.session_efforts.lookup(session.session_id) {
+        .Some(e) => .Some(e),
+        .None => state.session_efforts.lookup(session.host_id),
+    }
+    match session.engine {
+        .Some(eng) => {
+            if eng.context.reading.model.is_empty() {
+                w.field_null("model")
+            } else {
+                w.field_str("model", eng.context.reading.model)
+            }
+            host_json_write_opt_str(mut w, "effort", sess_effort)
+            match eng.charged_baseline {
+                .Some(cb) => match cb.total {
+                    .Some(tot) => {
+                        w.key("usage")
+                        w.begin_object()
+                        w.field_i64("input", tot.input)
+                        w.field_i64("output", tot.output)
+                        w.field_i64("cacheRead", tot.cache_read ?? 0i64)
+                        w.field_i64("cacheWrite", tot.cache_write ?? 0i64)
+                        if tot.reasoning is .Some(r) {
+                            w.field_i64("reasoning", r)
+                        }
+                        w.field_i64("totalTokens", tot.input + tot.output)
+                        w.end_object()
+                    },
+                    .None => w.field_null("usage"),
+                },
+                .None => w.field_null("usage"),
+            }
+            w.key("contextUsage")
+            let ctx_json = eng.context.reading.to_json(session.runtime_id)
+            w.raw(ctx_json) ?? w.null()
+            w.key("status")
+            w.begin_object()
+            w.key("value")
+            w.begin_object()
+            let st_kind = if session.dead { "closed" } else if session.running || eng.phase == .Running { "running" } else { "idle" }
+            w.field_str("kind", st_kind)
+            if eng.active_turn_id is .Some(tid) {
+                w.field_str("activeTurnId", tid)
+            }
+            w.field_u64("pendingHolds", eng.holds.len())
+            w.field_u64("pendingApprovals", eng.pending_approvals.len())
+            w.end_object()
+            w.end_object()
+        },
+        .None => {
+            w.field_null("model")
+            host_json_write_opt_str(mut w, "effort", sess_effort)
+            w.field_null("usage")
+            w.field_null("contextUsage")
+            w.key("status")
+            w.begin_object()
+            w.key("value")
+            w.begin_object()
+            w.field_str("kind", if session.dead { "closed" } else if session.running { "running" } else { "idle" })
+            w.end_object()
+            w.end_object()
+        },
+    }
     w.end_object()
     let reply = w.finish()
     state.sessions.insert(session_id.clone(), move session)
@@ -386,6 +1319,7 @@ pub fn broker_dispatch_json_frame(
 ) needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     let now_ms = host_now_ms()
     let now_ns = std.sys.Clock.now()
+    state.last_now_ms = now_ms
 
     let c = std.json.Cursor.new(payload)
     let jsonrpc = try {
@@ -453,6 +1387,12 @@ pub fn broker_dispatch_json_frame(
                         broker_emit_commit_batch_to_client(mut state, mut client, sid, true)
                     }
                 }
+            } else if method == "mcp.open" || method == "mcp.write" || method == "mcp.claim" || method == "mcp.close" {
+                let p = match params_opt {
+                    .Some(pc) => pc,
+                    .None => std.json.Cursor.new("{}"),
+                }
+                let _ = broker_handle_mcp_method(mut state, mut client, method, p, now_ms)
             }
             return
         },
@@ -626,24 +1566,63 @@ pub fn broker_dispatch_json_frame(
                 )
             },
             .Some(s) => {
-                let w = std.json.Writer.with_capacity(256)
+                let w = std.json.Writer.with_capacity(512)
                 w.begin_object()
-                w.field_null("breakdown")
-                if s.engine is .Some(eng) {
-                    let rj = eng.context.reading.to_json(s.runtime_id)
-                    w.field_raw("reading", rj) ?? w.field_null("reading")
-                    let gj = broker_goal_json(eng.goal, eng.goal_status, eng.goal_token_budget)
-                    w.field_raw("goal", gj) ?? w.field_null("goal")
-                    if eng.context.title is .Some(t) {
-                        w.field_str("title", t)
-                    }
+                match s.engine {
+                    .Some(eng) => {
+                        w.key("breakdown")
+                        w.begin_object()
+                        w.field_str("sessionId", s.session_id)
+                        w.field_str("runtime", s.runtime_id)
+                        w.field_str("model", eng.context.reading.model)
+                        host_json_write_opt_i64(mut w, "used", eng.context.reading.used)
+                        host_json_write_opt_i64(mut w, "window", eng.context.reading.window)
+                        match (eng.context.reading.used, eng.context.reading.window) {
+                            (.Some(u), .Some(win)) if win > 0i64 => {
+                                w.field_i64("percent", (u * 100i64 + win / 2i64) / win)
+                            },
+                            _ => w.field_null("percent"),
+                        }
+                        w.field_i64("observedAt", eng.context.reading.observed_at_ms)
+                        host_json_write_opt_i64(mut w, "compactedAt", eng.context.reading.compacted_at_ms)
+                        let cmd_count: u64 = match eng.context.commands {
+                            .Some(cmds) => cmds.entries.len(),
+                            .None => 0u64,
+                        }
+                        w.field_u64("commandCount", cmd_count)
+                        w.field_u64("nativeChildrenCount", eng.children.snapshot_views().len())
+                        w.field_u64("pendingHolds", eng.holds.len())
+                        if eng.charged_baseline is .Some(cb) && cb.total is .Some(tot) {
+                            w.key("tokens")
+                            w.begin_object()
+                            w.field_i64("input", tot.input)
+                            w.field_i64("output", tot.output)
+                            w.field_i64("cacheRead", tot.cache_read ?? 0i64)
+                            w.field_i64("cacheWrite", tot.cache_write ?? 0i64)
+                            w.end_object()
+                        }
+                        w.end_object()
+                        let rj = eng.context.reading.to_json(s.runtime_id)
+                        w.field_raw("reading", rj) ?? w.field_null("reading")
+                        let gj = broker_goal_json(eng.goal, eng.goal_status, eng.goal_token_budget)
+                        w.field_raw("goal", gj) ?? w.field_null("goal")
+                        if eng.context.title is .Some(t) {
+                            w.field_str("title", t)
+                        }
+                    },
+                    .None => {
+                        w.field_null("breakdown")
+                    },
                 }
                 w.end_object()
                 broker_send_result(mut state, mut client, req_id, w.finish())
             },
         }
     } else if method == "session.nativeUsage" {
-        broker_send_result(mut state, mut client, req_id, "[]")
+        broker_handle_session_native_usage(mut state, mut client, req_id, params)
+    } else if method == "mcp.open" || method == "mcp.write" || method == "mcp.claim" || method == "mcp.close" {
+        let _ = broker_handle_mcp_method(mut state, mut client, method, params, now_ms)
+        broker_send_result(mut state, mut client, req_id, "{\"ok\":true}")
     } else if method == "machine.resources" && std.os.target() is .Linux {
         let snapshot = try {
             broker_resources(mut state.resources, state.sessions, now_ms, now_ns)?
@@ -736,6 +1715,8 @@ pub fn broker_tick_scheduled(mut state: BrokerState, now_ns: u64, now_ms: i64) -
 
 /// Runs 1-second maintenance checks: forget dead+read sessions, unattended reaper, and idle exit.
 pub fn broker_maintenance_tick(mut state: BrokerState, now_ms: i64) needs { std.sys.Fs } {
+    state.last_now_ms = now_ms
+    broker_expire_mcp_held(mut state, now_ms)
     if state.stopping {
         return
     }
@@ -774,6 +1755,11 @@ pub fn broker_maintenance_tick(mut state: BrokerState, now_ms: i64) needs { std.
                                 s.died_at_ms = .Some(now_ms)
                                 s.reason = .Some("unattended")
                                 broker_cancel_scheduled(mut state, sid)
+                                let u_bids = state.mcp_bridges.bridge_ids_for_host(s.host_id)
+                                if !u_bids.is_empty() {
+                                    let end_n = state.mcp_bridges.end_session(u_bids, .Some("unattended"))
+                                    broker_deliver_mcp_notifies(mut state, end_n)
+                                }
                             }
                         },
                     }

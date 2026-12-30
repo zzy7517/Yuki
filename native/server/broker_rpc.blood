@@ -44,6 +44,7 @@ pub struct BrokerConfig {
     pub segment_bytes: u64
     pub ack_window: u64
     pub ack_window_bytes: u64
+    pub mcp_hold_ms: u64
     pub exec_path: str
     pub home: str
     pub expected_peer_uid: Option<u32>
@@ -60,6 +61,7 @@ pub fn BrokerConfig.default_for(root: str, fingerprint: str) -> BrokerConfig {
         segment_bytes: BROKER_DEFAULT_SEGMENT_BYTES,
         ack_window: BROKER_DEFAULT_ACK_WINDOW,
         ack_window_bytes: BROKER_DEFAULT_ACK_WINDOW_BYTES,
+        mcp_hold_ms: BROKER_DEFAULT_MCP_HOLD_MS,
         exec_path: "yuki-server",
         home: "",
         expected_peer_uid: .None,
@@ -218,6 +220,7 @@ pub struct BrokerState {
     pub pid: u32
     pub started_at_ms: i64
     pub started_at_ns: u64
+    pub last_now_ms: i64
     pub conn_gen: u64
     pub next_frame_id: u32
     pub next_client_id: u64
@@ -225,6 +228,9 @@ pub struct BrokerState {
     pub sessions: Map<str, BrokerSession>
     pub starting_host_ids: Set<str>
     pub clients: Map<i32, BrokerClient>
+    pub mcp_bridges: BrokerMcpBridges
+    pub session_efforts: Map<str, str>
+    pub session_native_files: Map<str, str>
     pub scheduled: Vec<BrokerScheduledChunk>
     pub dispatches: Map<str, BrokerDispatchRecord>
     pub sealed_run_tokens: Set<str>
@@ -244,12 +250,14 @@ pub fn BrokerState.new(
     now_ms: i64,
     now_ns: u64,
 ) -> BrokerState {
+    let hold_ms = config.mcp_hold_ms
     BrokerState {
         config,
         paths,
         pid,
         started_at_ms: now_ms,
         started_at_ns: now_ns,
+        last_now_ms: now_ms,
         conn_gen: 0,
         next_frame_id: 0,
         next_client_id: 1,
@@ -257,6 +265,9 @@ pub fn BrokerState.new(
         sessions: Map.new(),
         starting_host_ids: Set.new(),
         clients: Map.new(),
+        mcp_bridges: BrokerMcpBridges.new(hold_ms),
+        session_efforts: Map.new(),
+        session_native_files: Map.new(),
         scheduled: [],
         dispatches: Map.new(),
         sealed_run_tokens: Set.new(),
@@ -440,10 +451,57 @@ pub fn broker_cleanup_disconnected_client(mut state: BrokerState, client_id: u64
     }
 }
 
+/// Delivers outbound MCP bridge notifications to connected clients in `state.clients`.
+pub fn broker_deliver_mcp_notifies(mut state: BrokerState, notifies: Vec<BrokerMcpNotify>) {
+    for i in 0..notifies.len() {
+        let n = notifies[i]
+        if state.clients.remove(n.target_fd) is .Some(cli) {
+            if !cli.closed && cli.id == n.target_client_id {
+                broker_send_notify(mut state, mut cli, n.method, n.params_json)
+            }
+            state.clients.insert(n.target_fd, move cli)
+        }
+    }
+}
+
+/// Delivers outbound MCP bridge notifications to either the active caller `client` or a peer in `state.clients`.
+pub fn broker_deliver_mcp_notifies_with_active(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    notifies: Vec<BrokerMcpNotify>,
+) {
+    for i in 0..notifies.len() {
+        let n = notifies[i]
+        if n.target_fd == client.fd && n.target_client_id == client.id {
+            if !client.closed {
+                broker_send_notify(mut state, mut client, n.method, n.params_json)
+            }
+        } else if state.clients.remove(n.target_fd) is .Some(peer) {
+            if !peer.closed && peer.id == n.target_client_id {
+                broker_send_notify(mut state, mut peer, n.method, n.params_json)
+            }
+            state.clients.insert(n.target_fd, move peer)
+        }
+    }
+}
+
+/// Expires held MCP bridge requests past `now_ms` and delivers error notifications to waiting shims.
+pub fn broker_expire_mcp_held(mut state: BrokerState, now_ms: i64) {
+    let notifies = state.mcp_bridges.expire_held(now_ms)
+    if !notifies.is_empty() {
+        broker_deliver_mcp_notifies(mut state, notifies)
+    }
+}
+
 /// Cleans up a disconnected client AND freezes unacknowledged `SessionEngine` commit batches
 /// owned by `client_conn_gen` so host reconnect replays cleanly (Postmortem 130).
+/// Also notifies peer MCP shims (`mcp.hostLost`) or hosts (`mcp.close`) via `BrokerMcpBridges`.
 pub fn broker_on_client_disconnected(mut state: BrokerState, client_id: u64, client_conn_gen: u64) {
     broker_cleanup_disconnected_client(mut state, client_id)
+    let mcp_notifies = state.mcp_bridges.disconnect_client(client_id, state.last_now_ms)
+    if !mcp_notifies.is_empty() {
+        broker_deliver_mcp_notifies(mut state, mcp_notifies)
+    }
     if client_conn_gen == 0 {
         return
     }
@@ -1086,6 +1144,10 @@ priv fn broker_capabilities_json(mut w: std.json.Writer) {
     w.str("session.queryDispatch")
     w.str(BROKER_CAP_QUERY_DISPATCH_V1)
     w.str("session.commands")
+    w.str("mcp.open")
+    w.str("mcp.write")
+    w.str("mcp.claim")
+    w.str("mcp.close")
     w.end_array()
 }
 
@@ -1104,7 +1166,7 @@ priv fn broker_engine_capabilities_json(
     supports_goal: bool,
 ) {
     w.begin_object()
-    w.field_bool("images", false)
+    w.field_bool("images", caps.images == .Some(true))
     w.field_bool("steer", caps.steer)
     w.field_bool("queue", caps.queue)
     w.field_bool("withdraw", caps.withdraw)
@@ -1130,9 +1192,10 @@ priv fn broker_engine_members_flags_json(
     w.field_bool("compactControl", supports_compact)
     w.field_bool("answerQuestion", true)
     w.field_bool("goal", supports_goal)
+    w.field_bool("goalControl", supports_goal)
     w.field_bool("nativeSessionFile", false)
-    w.field_bool("contextBreakdown", false)
-    w.field_bool("resources", false)
+    w.field_bool("contextBreakdown", true)
+    w.field_bool("resources", std.os.target() is .Linux)
     w.end_object()
 }
 
@@ -1292,6 +1355,14 @@ priv fn broker_status_result_json(state: BrokerState, active_client: BrokerClien
         if s.acp_child is .Some(cpid) {
             w.field_u64("childPid", cpid.pid.to_u64())
         }
+        let s_bids = state.mcp_bridges.bridge_ids_for_host(s.host_id)
+        let (shim_pid, shim_ppid) = state.mcp_bridges.shim_process(s_bids)
+        if shim_pid is .Some(spid) {
+            w.field_i64("shimPid", spid)
+        }
+        if shim_ppid is .Some(sppid) {
+            w.field_i64("shimPpid", sppid)
+        }
         if s.engine is .Some(eng) {
             if eng.cursors.committed_seq is .Some(cs) {
                 w.field_i64("committedSeq", cs)
@@ -1324,8 +1395,7 @@ priv fn broker_status_result_json(state: BrokerState, active_client: BrokerClien
     }
     w.end_array()
     w.key("bridges")
-    w.begin_array()
-    w.end_array()
+    state.mcp_bridges.write_status_json(mut w)
     w.key("clients")
     w.begin_array()
     // Active caller client (currently removed from state.clients map while dispatching).

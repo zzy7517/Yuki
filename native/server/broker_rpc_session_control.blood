@@ -394,19 +394,26 @@ priv fn broker_handle_session_control(
                 .Some(ac) => acp_json_opt_str(ac, "input") ?? "",
                 .None => "",
             }
-            let has_images = false
-            if args_opt is .Some(ac) && acp_json_opt_field(ac, "options") is .Some(opts)
-                && acp_json_opt_field(opts, "images") is .Some(images) {
-                let cur = images
-                has_images = try { cur.next_elem()?.is_some() } catch { std.json.Bad { .. } => true }
+            let prompt_images: Vec<AcpImageBlock> = match broker_parse_prompt_images(args_opt) {
+                .Ok(imgs) => imgs,
+                .Err(emsg) => {
+                    state.sessions.insert(session_id.clone(), move session)
+                    broker_send_error(
+                        mut state,
+                        mut client,
+                        req_id,
+                        BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: emsg, data_json: .None },
+                    )
+                    return
+                },
             }
-            if input.is_empty() || has_images {
+            if input.is_empty() && prompt_images.is_empty() {
                 state.sessions.insert(session_id.clone(), move session)
                 broker_send_error(
                     mut state,
                     mut client,
                     req_id,
-                    BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Expected non-empty text input without images", data_json: .None },
+                    BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Expected non-empty text input or image parts", data_json: .None },
                 )
                 return
             }
@@ -478,7 +485,7 @@ priv fn broker_handle_session_control(
             if dkind == .Acp {
                 let start_res: Result<Vec<DriverEvent>, ServerError> = match drivers.take_acp(session_id) {
                     .Some(acp) => {
-                        let r = try { .Ok(acp.start_prompt_with_images(turn_id,input,[],std.json.Cursor.new(args_raw))?) } catch { err => .Err(err) }
+                        let r = try { .Ok(acp.start_prompt_with_images(turn_id, input, prompt_images, std.json.Cursor.new(args_raw))?) } catch { err => .Err(err) }
                         drivers.insert_acp(session_id, move acp)
                         r
                     },
@@ -913,50 +920,159 @@ priv fn broker_handle_session_control(
                 },
             }
         } else if op == "compact" {
-            let rw = std.json.Writer.with_capacity(160)
-            rw.begin_object()
-            rw.field_str("kind", "rejected")
-            rw.field_str("code", "unsupported")
-            rw.field_str("requestId", ctrl_req_id)
-            rw.field_str("reason", "runtime does not support compact")
-            rw.end_object()
-            result_json = rw.finish()
+            let can_compact = match session.engine { .Some(eng) => eng.supports_compact, .None => false }
+            if dkind == .Acp && can_compact {
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    let _ = eng.context.compact_now(now_ms)
+                    session.engine = .Some(move eng)
+                }
+                let rseq = session.next_seq
+                session.next_seq += 1
+                let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", "compact", .None))
+                let resp_seq = session.next_seq
+                session.next_seq += 1
+                let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "compacted"))
+                target_seq = resp_seq
+                result_json = "{\"kind\":\"compacted\"}"
+            } else {
+                result_json = broker_told_outcome_json("rejected", target_seq, .Some(ctrl_req_id), .Some("unsupported"), .Some("runtime does not support compact"))
+            }
         } else if op == "goalSet" || op == "goalRead" || op == "goalClear" {
-            let rw = std.json.Writer.with_capacity(160)
-            rw.begin_object()
-            rw.field_str("kind", "rejected")
-            rw.field_str("code", "unsupported")
-            rw.field_str("requestId", ctrl_req_id)
-            rw.field_str("reason", "runtime does not support goals")
-            rw.end_object()
-            result_json = rw.finish()
+            let can_goal = match session.engine { .Some(eng) => eng.supports_goal, .None => false }
+            let active_tid: Option<str> = match session.engine { .Some(eng) => eng.active_turn_id.clone(), .None => .None }
+            if dkind == .Acp && can_goal && (op == "goalSet" || op == "goalClear") {
+                match broker_map_goal_control_args(op, args_opt, active_tid) {
+                    .Err(emsg) => {
+                        state.sessions.insert(session_id.clone(), move session)
+                        broker_send_error(mut state, mut client, req_id, BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: emsg, data_json: .None })
+                        return
+                    },
+                    .Ok((mapped_json, obj_opt, status_opt, budget_opt)) => {
+                        let gres: Result<(str, Vec<DriverEvent>), ServerError> = match drivers.take_acp(session_id) {
+                            .Some(acp) => {
+                                let r = try { .Ok(acp.control_fenced(client.conn_gen, "goal", std.json.Cursor.new(mapped_json))?) } catch { err => .Err(err) }
+                                drivers.insert_acp(session_id, move acp)
+                                r
+                            },
+                            .None => .Err(ServerError.Process { detail: "ACP client closed" }),
+                        }
+                        match move gres {
+                            .Ok((reply, evs)) => {
+                                if std.mem.take(mut session.engine) is .Some(eng) {
+                                    eng.goal = if op == "goalSet" { obj_opt } else { .None }
+                                    eng.goal_status = if op == "goalSet" { status_opt } else { .None }
+                                    eng.goal_token_budget = if op == "goalSet" { budget_opt } else { .None }
+                                    session.engine = .Some(move eng)
+                                }
+                                result_json = reply
+                                produced_driver_events = move evs
+                            },
+                            .Err(err) => {
+                                state.sessions.insert(session_id.clone(), move session)
+                                broker_send_error(mut state, mut client, req_id, BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: err.format(), data_json: .None })
+                                return
+                            },
+                        }
+                    },
+                }
+            } else {
+                result_json = broker_told_outcome_json("rejected", target_seq, .Some(ctrl_req_id), .Some("unsupported"), .Some("runtime does not support goals"))
+            }
         } else if op == "stopTask" {
             let task_id = match args_opt {
-                .Some(ac) => match acp_json_opt_str(ac, "value") {
-                    .Some(v) => v,
-                    .None => acp_json_opt_str(ac, "taskId") ?? "",
-                },
+                .Some(ac) => acp_json_opt_str(ac, "value") ?? (acp_json_opt_str(ac, "taskId") ?? ""),
                 .None => "",
             }
             if task_id.is_empty() {
                 state.sessions.insert(session_id.clone(), move session)
-                broker_send_error(
-                    mut state,
-                    mut client,
-                    req_id,
-                    BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Expected value string", data_json: .None },
-                )
+                broker_send_error(mut state, mut client, req_id, BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Expected value string", data_json: .None })
                 return
             }
-            let rw = std.json.Writer.with_capacity(160)
-            rw.begin_object()
-            rw.field_str("kind", "rejected")
-            rw.field_str("code", "unsupported")
-            rw.field_str("requestId", ctrl_req_id)
-            rw.field_str("reason", "runtime does not support stopTask")
-            rw.end_object()
-            result_json = rw.finish()
+            let can_stop = match session.engine { .Some(eng) => eng.capabilities.stop_task, .None => false }
+            let active_tid: Option<str> = match session.engine { .Some(eng) => eng.active_turn_id.clone(), .None => .None }
+            if dkind == .Acp && can_stop {
+                let mapped_stop = broker_map_stop_task_args(task_id, args_opt, active_tid)
+                let sres: Result<(str, Vec<DriverEvent>), ServerError> = match drivers.take_acp(session_id) {
+                    .Some(acp) => {
+                        let r = try { .Ok(acp.control_fenced(client.conn_gen, "cancelSubagent", std.json.Cursor.new(mapped_stop))?) } catch { err => .Err(err) }
+                        drivers.insert_acp(session_id, move acp)
+                        r
+                    },
+                    .None => .Err(ServerError.Process { detail: "ACP client closed" }),
+                }
+                match move sres {
+                    .Ok((reply, evs)) => { result_json = reply; produced_driver_events = move evs },
+                    .Err(err) => {
+                        state.sessions.insert(session_id.clone(), move session)
+                        broker_send_error(mut state, mut client, req_id, BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: err.format(), data_json: .None })
+                        return
+                    },
+                }
+            } else {
+                result_json = broker_told_outcome_json("rejected", target_seq, .Some(ctrl_req_id), .Some("unsupported"), .Some("runtime does not support stopTask"))
+            }
         } else if op == "answerApproval" || op == "answerQuestion" {
+            // M-037: Accept TS `UserQuestionAnswer` (`{ kind: "answered", answers }` | `{ kind: "declined", reason? }`)
+            // when answering a pending ACP elicitation form (`kind == "input"`).
+            let uqa_qid = ext_str(std.json.Cursor.new(args_raw), "requestId")
+            let is_pending_input_form = match session.engine {
+                .Some(eng) => match eng.pending_approvals.get_view(uqa_qid) {
+                    .Some(p) => dkind == .Acp && p.kind == "input",
+                    .None => false,
+                },
+                .None => false,
+            }
+            let uqa_active_turn: Option<str> = match session.engine {
+                .Some(eng) => eng.active_turn_id.clone(),
+                .None => .None,
+            }
+            if op == "answerQuestion" && is_pending_input_form && acp_json_opt_field(std.json.Cursor.new(args_raw), "answer").is_some() {
+                let form_schema: Option<str> = match drivers.take_acp(session_id) {
+                    .Some(acp) => {
+                        let fs = acp.machine.forms.lookup(uqa_qid)
+                        drivers.insert_acp(session_id, move acp)
+                        fs
+                    },
+                    .None => .None,
+                }
+                match broker_translate_user_question_to_input(args_raw, form_schema ?? "{}", uqa_active_turn) {
+                    .Err(emsg) => {
+                        state.sessions.insert(session_id.clone(), move session)
+                        broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                            code: BROKER_ERR_BAD_REQUEST, message: emsg, data_json: .None,
+                        })
+                        return
+                    },
+                    .Ok(translated_args) => {
+                        let fres: Result<(str, Vec<DriverEvent>), ServerError> = match drivers.take_acp(session_id) {
+                            .Some(acp) => {
+                                let r = try { .Ok(acp.control_fenced(client.conn_gen, "answerInput", std.json.Cursor.new(translated_args))?) } catch { err => .Err(err) }
+                                drivers.insert_acp(session_id, move acp)
+                                r
+                            },
+                            .None => .Err(ServerError.Process { detail: "ACP client closed" }),
+                        }
+                        match move fres {
+                            .Ok((reply, evs)) => {
+                                if std.mem.take(mut session.engine) is .Some(eng) {
+                                    let _ = eng.pending_approvals.remove(uqa_qid)
+                                    session.engine = .Some(move eng)
+                                }
+                                let _ = session.pending_requests.remove(uqa_qid)
+                                result_json = reply
+                                produced_driver_events = move evs
+                            },
+                            .Err(err) => {
+                                state.sessions.insert(session_id.clone(), move session)
+                                broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                                    code: BROKER_ERR_BAD_REQUEST, message: err.format(), data_json: .None,
+                                })
+                                return
+                            },
+                        }
+                    },
+                }
+            } else {
             let .Some(reply) = broker_approval_reply(host_id,op,std.json.Cursor.new(args_raw)) else {
                 state.sessions.insert(session_id.clone(), move session)
                 let rw = std.json.Writer.with_capacity(160)
@@ -1081,6 +1197,7 @@ priv fn broker_handle_session_control(
                 )
                 return
             }
+            }
         } else if op == "abort" {
             let kill_pg = match args_opt {
                 .Some(ac) => acp_json_bool_or(ac, "killProcessGroup", false),
@@ -1090,24 +1207,35 @@ priv fn broker_handle_session_control(
                 .Some(ac) => acp_json_opt_str(ac, "turnId"),
                 .None => .None,
             }
-            let active_matches = match session.engine {
-                .Some(eng) => req_turn_id.is_some() && eng.active_turn_id == req_turn_id,
-                .None => false,
+            // M-037: Default argless `abort` `turnId` to `eng.active_turn_id`, while strictly
+            // verifying any explicitly supplied `turnId` against the active turn.
+            let eng_active_tid: Option<str> = match session.engine {
+                .Some(eng) => eng.active_turn_id.clone(),
+                .None => .None,
             }
+            let effective_turn_id: Option<str> = match req_turn_id {
+                .Some(t) if !t.is_empty() => .Some(t.clone()),
+                _ => eng_active_tid.clone(),
+            }
+            let active_matches = effective_turn_id.is_some() && eng_active_tid == effective_turn_id
             if !active_matches {
-                state.sessions.insert(session_id.clone(), move session)
-                broker_send_error(
-                    mut state,
-                    mut client,
-                    req_id,
-                    BrokerRpcError {
-                        code: BROKER_ERR_BAD_REQUEST,
-                        message: "cancel does not match the active turn",
-                        data_json: .None,
-                    },
-                )
-                return
-            }
+                if req_turn_id.is_none() && eng_active_tid.is_none() {
+                    result_json = "{\"kind\":\"rejected\",\"code\":\"not_running\",\"reason\":\"no active turn to abort\"}"
+                } else {
+                    state.sessions.insert(session_id.clone(), move session)
+                    broker_send_error(
+                        mut state,
+                        mut client,
+                        req_id,
+                        BrokerRpcError {
+                            code: BROKER_ERR_BAD_REQUEST,
+                            message: "cancel does not match the active turn",
+                            data_json: .None,
+                        },
+                    )
+                    return
+                }
+            } else {
             if std.mem.take(mut session.engine) is .Some(eng) {
                 let _ = eng.cancel_active_turn()
                 session.engine = .Some(move eng)
@@ -1140,6 +1268,7 @@ priv fn broker_handle_session_control(
                 }
             } else {
                 result_json = "{\"kind\":\"accepted\"}"
+            }
             }
         } else if op == "dispose" {
             let said_before = session.ring.last_seq
@@ -1200,7 +1329,15 @@ priv fn broker_handle_session_control(
             broker_op_cache_put(mut session, op_id, fingerprint, result_json.clone())
         }
         let last_seq_after = session.ring.last_seq
+        let dispose_host_id = session.host_id.clone()
         state.sessions.insert(session_id.clone(), move session)
+        if disposed_now {
+            let dispose_bridge_ids = state.mcp_bridges.bridge_ids_for_host(dispose_host_id)
+            if !dispose_bridge_ids.is_empty() {
+                let end_n = state.mcp_bridges.end_session(dispose_bridge_ids, .Some("disposed"))
+                broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+            }
+        }
 
         if !produced_driver_events.is_empty() {
             broker_ingest_driver_events(mut state, session_id, produced_driver_events)
@@ -1563,7 +1700,15 @@ priv fn broker_handle_session_control(
         broker_op_cache_put(mut session, op_id, fingerprint, result_json.clone())
     }
     let last_seq_after = session.ring.last_seq
+    let synth_dispose_host = session.host_id.clone()
     state.sessions.insert(session_id.clone(), move session)
+    if disposed_now {
+        let synth_dispose_bridges = state.mcp_bridges.bridge_ids_for_host(synth_dispose_host)
+        if !synth_dispose_bridges.is_empty() {
+            let end_n = state.mcp_bridges.end_session(synth_dispose_bridges, .Some("disposed"))
+            broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+        }
+    }
 
     // Broadcast `session.record_left_out` notifications to attached hosts if any record exceeded RECORD_MAX.
     for i in 0..left_out_notifications.len() {
