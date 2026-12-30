@@ -253,18 +253,24 @@ priv fn dt_snapshot_board_list_filtered(
            JOIN task cur ON cur.id = anc.aid
            JOIN task p0 ON p0.id = cur.parent_id
            WHERE anc.depth < 32
+         ),
+         ranked AS (
+           SELECT p.id AS pid, p.number AS pnum, p.title AS ptitle, p.status AS pstatus,
+                  anc.owner_num AS via_num,
+                  ROW_NUMBER() OVER (PARTITION BY p.id ORDER BY anc.depth ASC) AS rn
+           FROM anc
+           JOIN task_dependency d ON d.task_id = anc.aid
+           JOIN task p ON p.id = d.depends_on_id
+           WHERE NOT (p.status = 'done' OR (p.status = 'in_review' AND d.require_done = 0))
          )
          SELECT json_object(
-           'taskId', p.id, 'number', p.number, 'title', p.title, 'status', p.status,
-           'state', CASE WHEN p.status = 'cancelled' THEN 'cancelled' ELSE 'waiting' END,
-           'via', MIN(anc.owner_num)
+           'taskId', pid, 'number', pnum, 'title', ptitle, 'status', pstatus,
+           'state', CASE WHEN pstatus = 'cancelled' THEN 'cancelled' ELSE 'waiting' END,
+           'via', via_num
          ) AS wedge
-         FROM anc
-         JOIN task_dependency d ON d.task_id = anc.aid
-         JOIN task p ON p.id = d.depends_on_id
-         WHERE NOT (p.status = 'done' OR (p.status = 'in_review' AND d.require_done = 0))
-         GROUP BY p.id
-         ORDER BY p.number ASC
+         FROM ranked
+         WHERE rn = 1
+         ORDER BY pnum ASC
        )))
      ) AS card
      FROM task t
@@ -1203,7 +1209,7 @@ pub fn domain_tasks_compute_usage_json(
     for ti in 0..task_ids.len() {
         let tid = task_ids[ti]
         let rs = db.prepare(
-            "SELECT r.id, r.task_id, r.agent_id, t.assignee_agent, r.status, r.started_at, r.finished_at
+            "SELECT r.id, r.task_id, r.agent_id, t.assignee_agent, r.status, r.started_at, r.finished_at, r.session_id
              FROM task_run r JOIN task t ON t.id = r.task_id
              WHERE r.task_id = ?1 AND r.session_id IS NOT NULL
              ORDER BY r.created_at ASC, r.id ASC;",
@@ -1219,6 +1225,7 @@ pub fn domain_tasks_compute_usage_json(
             let rstatus = rs.column_text(4)?
             let rstarted = rs.column_i64_opt(5)?
             let rfinished = rs.column_i64_opt(6)?
+            let rsess = rs.column_text_opt(7)?
             let mentioned = raid.is_some()
             let eff_agent = if mentioned { raid } else { rexe }
 
@@ -1239,16 +1246,27 @@ pub fn domain_tasks_compute_usage_json(
                             WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
                             ELSE 0.0
                         END), 0.0) AS TEXT)
-                 FROM usage
-                 WHERE task_run_id = ?1
-                    OR (task_run_id IS NULL AND (
-                        (session_id IS NOT NULL AND session_id = (SELECT session_id FROM task_run WHERE id = ?1))
-                        OR (session_id IS NULL AND task_id = ?2)
-                    ));",
+                 FROM usage u
+                 WHERE u.task_run_id = ?1
+                    OR (u.task_run_id IS NULL
+                        AND (u.task_id = ?2 OR (u.task_id IS NULL AND u.session_id = ?3))
+                        AND ?1 = COALESCE(
+                          (SELECT o.id FROM task_run o
+                           WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
+                             AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
+                             AND u.at >= COALESCE(o.started_at, o.created_at)
+                             AND (o.finished_at IS NULL OR u.at <= o.finished_at)
+                           ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1),
+                          (SELECT o.id FROM task_run o
+                           WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
+                             AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
+                           ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1)
+                        ));",
             )?
             defer us.finalize_quiet()
             us.bind_text(1, rid)?
             us.bind_text(2, rtid)?
+            us.bind_opt_text(3, rsess)?
             let r_has_data = false
             let r_in: i64 = 0
             let r_out: i64 = 0
@@ -1301,18 +1319,29 @@ pub fn domain_tasks_compute_usage_json(
                                 WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
                                 ELSE 0.0
                             END), 0.0) AS TEXT)
-                     FROM usage
-                     WHERE task_run_id = ?1
-                        OR (task_run_id IS NULL AND (
-                            (session_id IS NOT NULL AND session_id = (SELECT session_id FROM task_run WHERE id = ?1))
-                            OR (session_id IS NULL AND task_id = ?2)
-                        ))
-                     GROUP BY COALESCE(provider, ''), COALESCE(model, '')
-                     ORDER BY COALESCE(SUM(total), 0) DESC, COALESCE(provider, '') ASC, COALESCE(model, '') ASC;",
+                     FROM usage u
+                     WHERE u.task_run_id = ?1
+                        OR (u.task_run_id IS NULL
+                            AND (u.task_id = ?2 OR (u.task_id IS NULL AND u.session_id = ?3))
+                            AND ?1 = COALESCE(
+                              (SELECT o.id FROM task_run o
+                               WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
+                                 AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
+                                 AND u.at >= COALESCE(o.started_at, o.created_at)
+                                 AND (o.finished_at IS NULL OR u.at <= o.finished_at)
+                               ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1),
+                              (SELECT o.id FROM task_run o
+                               WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
+                                 AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
+                               ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1)
+                            ))
+                     GROUP BY COALESCE(u.provider, ''), COALESCE(u.model, '')
+                     ORDER BY COALESCE(SUM(u.total), 0) DESC, COALESCE(u.provider, '') ASC, COALESCE(u.model, '') ASC;",
                 )?
                 defer rms.finalize_quiet()
                 rms.bind_text(1, rid)?
                 rms.bind_text(2, rtid)?
+                rms.bind_opt_text(3, rsess)?
                 let rm_idx: u64 = 0
                 while rms.step()? is .Row {
                     if rm_idx > 0u64 { rmodels.push_byte(',') }
@@ -1424,7 +1453,7 @@ pub fn domain_tasks_compute_usage_json(
              WHERE u.task_run_id IN (SELECT r.id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
                 OR (u.task_run_id IS NULL AND (
                     u.task_id IN (SELECT id FROM tree)
-                    OR u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
+                    OR (u.task_id IS NULL AND u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL))
                 ));",
         )?
         defer tot_s.finalize_quiet()
@@ -1472,7 +1501,7 @@ pub fn domain_tasks_compute_usage_json(
              WHERE u.task_run_id IN (SELECT r.id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
                 OR (u.task_run_id IS NULL AND (
                     u.task_id IN (SELECT id FROM tree)
-                    OR u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
+                    OR (u.task_id IS NULL AND u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL))
                 ))
              GROUP BY COALESCE(u.provider, ''), COALESCE(u.model, '')
              ORDER BY COALESCE(SUM(u.total), 0) DESC, COALESCE(u.provider, '') ASC, COALESCE(u.model, '') ASC;",

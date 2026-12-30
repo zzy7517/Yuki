@@ -1568,7 +1568,10 @@ pub fn domain_tasks_dispatch(
     if target != "tasks" {
         return .None
     }
-    let is_internal = caller.device_id == .Some("__yuki_internal_tasks__")
+    let is_internal = caller.conn_id == 0u64
+        && caller.transport == .LocalLoopback
+        && caller.scopes.is_none()
+        && caller.device_id == .Some("__yuki_internal_tasks__")
         && (action == "_internal_finish_run"
             || action == "_internal_bug_review_maintenance"
             || action == "_internal_orchestration"

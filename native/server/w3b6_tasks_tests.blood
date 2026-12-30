@@ -956,3 +956,201 @@ test "W3B6 M-070 & M-071 update guards, setSettings validation/cascade, usage le
         assert checkout_prepare_deps(wt_fake, work_dir).is_some()
     }
 }
+
+
+// ============================================================================
+// Adversarial Audit Regressions (`#1088` — 5 Security/Correctness Fixes)
+// ============================================================================
+
+test "W3B6 #1088 regressions: internal gate auth, legacy usage no double-count, waitingOn.via precedence, remote/failing bug-review restore, MCP auth & inbox filters" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b6-1088")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let _ = try std.sys.Fs.make_dir_all(repo_dir)
+        w3b6_init_git_repo(repo_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at)
+               VALUES ('m1', 'primary', 'local', 'online', 100),
+                      ('m2', 'ssh', 'remote-ssh', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100),
+                      ('a-rem', 'RemDev', 'claude', 'm2', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d1', 'm1', '${repo_dir}', 1, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, created_at, updated_at)
+               VALUES ('c1', 'p1', 'group', 'Chat1', 'a1', 100, 100);",
+        )?
+
+        // 1. Spoofed paired/remote & non-zero local WS callers MUST get .None on tasks._internal_*!
+        let spoof_paired = CallerContext.paired(
+            1u64, "__yuki_internal_tasks__", .RelayE2ee, .Some(["*"]), .None, 1000i64,
+        )
+        assert domain_tasks_dispatch(db, mut rt, "tasks", "_internal_finish_run", "{}", spoof_paired, 1000i64).is_none()
+        assert domain_tasks_dispatch(db, mut rt, "tasks", "_internal_mcp", "{}", spoof_paired, 1000i64).is_none()
+        let ws_local = CallerContext.local(1u64, 1000i64)
+        assert domain_tasks_dispatch(db, mut rt, "tasks", "_internal_finish_run", "{}", ws_local, 1000i64).is_none()
+        assert domain_tasks_dispatch(db, mut rt, "tasks", "_internal_mcp", "{}", ws_local, 1000i64).is_none()
+
+        // 2. Legacy usage row attributed to ONLY 1 run (no double-counting) AND tasks.usage emits 0 events!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-u1', 10, 'UsageTask', '', 'in_progress', 'a1', 'p1', 'm1', 'local', 100, 100);
+             INSERT INTO session (id, agent_id, runtime, cwd, created_at, updated_at)
+               VALUES ('s-sh', 'a1', 'claude', '${repo_dir}', 100, 100);
+             INSERT INTO task_run (id, task_id, machine_id, status, session_id, role, created_at, started_at, finished_at)
+               VALUES ('run-1', 't-u1', 'm1', 'completed', 's-sh', 'executor', 1000, 1000, 2000),
+                      ('run-2', 't-u1', 'm1', 'completed', 's-sh', 'executor', 3000, 3000, 4000);
+             INSERT INTO usage (at, session_id, agent_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, total, cache_reported, cost, price_known, provider_cost, status)
+               VALUES (1500, 's-sh', 'a1', 't-u1', NULL, 'claude', 'claude-sonnet', 400, 100, 0, 0, 500, 0, 0.02, 1, 0.02, 'ok');",
+        )?
+        let r_use = domain_tasks_dispatch(db, mut rt, "tasks", "usage", "{\"taskId\":\"t-u1\"}", caller, 5000i64)
+        let (use_json, use_ev_cnt) = match r_use {
+            .Some(.Ok { result_json, events }) => (result_json, events.len()),
+            _ => ("", 99u64),
+        }
+        assert use_ev_cnt == 0u64
+        // Run 1 owns the legacy row (tokens.total == 500); Run 2 does NOT double-count it (tokens == null, runsWithoutData == 1)!
+        assert use_json.contains("\"runsWithoutData\":1")
+        assert use_json.contains("\"runId\":\"run-1\"") && use_json.contains("\"runId\":\"run-2\"")
+        assert use_json.contains("\"tokens\":null")
+        assert use_json.contains("\"total\":500") && !use_json.contains("\"total\":1000")
+
+        // 3. tasks.list waitingOn.via precedence:
+        //    (a) direct (#3 -> #1) + parent (#2 -> #1) yields via: null!
+        //    (b) parent (#20 -> #1) + grandparent (#5 -> #1) yields via: 20 (nearest ancestor, NOT 5)!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, parent_id, created_at, updated_at)
+               VALUES ('t-blk', 1, 'Blocker', '', 'todo', 'a1', 'p1', 'm1', 'local', NULL, 100, 100),
+                      ('t-p2',  2, 'Parent2', '', 'todo', 'a1', 'p1', 'm1', 'local', NULL, 100, 100),
+                      ('t-c3',  3, 'Child3',  '', 'todo', 'a1', 'p1', 'm1', 'local', 't-p2', 100, 100),
+                      ('t-gp5', 5, 'Grand5',  '', 'todo', 'a1', 'p1', 'm1', 'local', NULL, 100, 100),
+                      ('t-p20', 20, 'Parent20', '', 'todo', 'a1', 'p1', 'm1', 'local', 't-gp5', 100, 100),
+                      ('t-gc21', 21, 'GrandChild21', '', 'todo', 'a1', 'p1', 'm1', 'local', 't-p20', 100, 100);
+             INSERT INTO task_dependency (task_id, depends_on_id, require_done, created_at)
+               VALUES ('t-p2',  't-blk', 0, 100),
+                      ('t-c3',  't-blk', 0, 100),
+                      ('t-gp5', 't-blk', 0, 100),
+                      ('t-p20', 't-blk', 0, 100);",
+        )?
+        let list_res = domain_tasks_dispatch(db, mut rt, "tasks", "list", "{\"projectId\":\"p1\"}", caller, 5100i64)
+        let list_json = match list_res { .Some(.Ok { result_json, .. }) => result_json, _ => "" }
+        let lb = host_str_bytes(list_json)
+        let lc = std.json.Cursor.new(lb.view_of())
+        let .Ok(.Some(ldoc)) = try lc.next_doc() else { assert false; return }
+        let .Some(tarr_c) = acp_json_opt_field(ldoc, "tasks") else { assert false; return }
+        let tarr = tarr_c
+        let saw_c3_null_via = false
+        let saw_gc21_via_20 = false
+        loop {
+            let .Some(card) = acp_json_next_elem(mut tarr) else { break }
+            let cid = acp_json_opt_str(card, "id") ?? ""
+            if cid == "t-c3" || cid == "t-gc21" {
+                let .Some(warr_c) = acp_json_opt_field(card, "waitingOn") else { continue }
+                let warr = warr_c
+                let .Some(w0) = acp_json_next_elem(mut warr) else { continue }
+                let via_v = acp_json_opt_i64(w0, "via")
+                if cid == "t-c3" && via_v.is_none() { saw_c3_null_via = true }
+                if cid == "t-gc21" && via_v == .Some(20i64) { saw_gc21_via_20 = true }
+            }
+            continue
+        }
+        assert saw_c3_null_via
+        assert saw_gc21_via_20
+
+        // 4a. Remote SSH task fails closed in dt_br_prepare_review_tx & dt_br_verify_and_restore without touching local files!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-rem', 30, 'RemoteTask', '', 'in_progress', 'a-rem', 'p1', 'm2', 'worktree', 100, 100);
+             INSERT INTO task_workspace (task_id, directory_id, position, path)
+               VALUES ('t-rem', 'd1', 0, '${repo_dir}');
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, round, max_rounds, submission, updated_at)
+               VALUES ('t-rem', '{\"enabled\":true}', 'a-rem', 'reviewing', 1, 2, 'done', 100);",
+        )?
+        assert dt_br_prepare_review_tx(db, "t-rem", 5200i64)? is .Err(_)
+        assert host_sql_query_opt_text_1(db, "SELECT snapshot_json FROM task_bug_review WHERE task_id = ?1;", "t-rem")?.is_none()
+
+        // Pre-seed remote guard snapshot -> verify_and_restore MUST refuse & preserve snapshot_json and local file!
+        let a_path = std.path.join(repo_dir, "a.txt")
+        let _ = try std.sys.Fs.write(a_path, std.bytes.of_str("LOCAL-UNTOUCHED\n"))
+        let rem_guard = "{\"machineId\":\"m2\",\"paths\":[{\"path\":${std.json.encode<str>(repo_dir)},\"snapshot\":{\"indexPath\":\"\",\"headOid\":\"deadbeef\",\"branch\":\"main\",\"indexTreeOid\":\"deadbeef\",\"treeOid\":\"deadbeef\"}}]}"
+        let sg = db.prepare("UPDATE task_bug_review SET snapshot_json = ?1 WHERE task_id = 't-rem';")?
+        defer sg.finalize_quiet()
+        sg.bind_text(1, rem_guard)?
+        let _ = sg.step()?
+        assert dt_br_verify_and_restore(db, "t-rem", 5300i64)? is .Err(_)
+        assert host_sql_query_opt_text_1(db, "SELECT snapshot_json FROM task_bug_review WHERE task_id = ?1;", "t-rem")?.is_some()
+        let local_after = match try std.sys.Fs.read(a_path) { .Ok(b) => std.bytes.Bytes.from_vec(b).into_str_lossy(), .Err(_) => "" }
+        assert local_after == "LOCAL-UNTOUCHED\n"
+
+        // 4b. Non-zero git restore exit MUST fail closed and MUST NOT clear snapshot_json!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-badgit', 31, 'BadGit', '', 'in_progress', 'a1', 'p1', 'm1', 'worktree', 100, 100);
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, round, max_rounds, submission, snapshot_json, updated_at)
+               VALUES ('t-badgit', '{\"enabled\":true}', 'a1', 'reviewing', 1, 2, 'done',
+                       '{\"machineId\":\"m1\",\"paths\":[{\"path\":\"${repo_dir}\",\"snapshot\":{\"indexPath\":\"\",\"headOid\":\"\",\"branch\":\"main\",\"indexTreeOid\":\"0000000000000000000000000000000000000000\",\"treeOid\":\"0000000000000000000000000000000000000000\"}}]}', 100);",
+        )?
+        assert dt_br_verify_and_restore(db, "t-badgit", 5400i64)? is .Err(_)
+        assert host_sql_query_opt_text_1(db, "SELECT snapshot_json FROM task_bug_review WHERE task_id = ?1;", "t-badgit")?.is_some()
+
+        // 5. MCP Auth & Inbox fixes:
+        let guard = DtWorkerMessageGuard.new()
+        let budget = DtLeaderRoundBudget.new(DT_SURVEY_ROUND_THRESHOLD)
+        let ctx_w = DtTaskMcpContext {
+            role: .TaskWorker, conversation_id: "c1", agent_id: "a1",
+            task_id: .Some("t-c3"), run_id: .None, turn_id: "tw", wave_seq: .None,
+            chain_depth: 0i64, reverse_senders: [], now_ms: 5500i64,
+        }
+        // Worker cannot mutate another task!
+        let foreign_upd = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_w, "update_task", "{\"task\":\"t-blk\",\"title\":\"Hacked\"}")
+        assert foreign_upd.is_error
+        assert (host_sql_query_opt_text_1(db, "SELECT title FROM task WHERE id = ?1;", "t-blk")? ?? "") == "Blocker"
+        // Worker cannot set status="done", CAN set status="blocked" on its own task!
+        let bad_w_st = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_w, "update_task", "{\"status\":\"done\"}")
+        assert bad_w_st.is_error
+        let ok_w_st = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_w, "update_task", "{\"status\":\"blocked\"}")
+        assert !ok_w_st.is_error
+        assert (host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1;", "t-c3")? ?? "") == "blocked"
+
+        // ProjectChat rejected on update_task & link_pull_request; GlobalLeader rejected on link_pull_request!
+        let ctx_chat = DtTaskMcpContext {
+            role: .ProjectChat, conversation_id: "c1", agent_id: "a1",
+            task_id: .Some("t-p2"), run_id: .None, turn_id: "tc", wave_seq: .None,
+            chain_depth: 0i64, reverse_senders: [], now_ms: 5550i64,
+        }
+        assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_chat, "update_task", "{\"task\":\"t-p2\",\"title\":\"No\"}").is_error
+        assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_chat, "link_pull_request", "{\"url\":\"https://github.com/o/r/pull/1\"}").is_error
+
+        let ctx_gl = DtTaskMcpContext {
+            role: .GlobalLeader, conversation_id: "c1", agent_id: "a1",
+            task_id: .Some("t-p2"), run_id: .None, turn_id: "tg", wave_seq: .None,
+            chain_depth: 0i64, reverse_senders: [], now_ms: 5600i64,
+        }
+        assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_gl, "link_pull_request", "{\"url\":\"https://github.com/o/r/pull/1\"}").is_error
+
+        // list_inbox filters by `kind`, and mark_inbox_read/archive_inbox reject empty `id` with is_error == true!
+        db.exec(
+            "INSERT INTO inbox_item (id, task_id, kind, unread, archived, title, number, detail, status, at, surfaced_at)
+               VALUES ('inb-q1', 't-blk', 'question', 1, 0, 'Q1', 1, 'Need answer', 'todo', 100, 100),
+                      ('inb-r1', 't-blk', 'report',   1, 0, 'R1', 1, 'Done work',   'in_review', 101, 101);",
+        )?
+        let li_q = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_gl, "list_inbox", "{\"kind\":\"question\"}")
+        assert !li_q.is_error
+        assert li_q.content_json.contains("inb-q1")
+        assert !li_q.content_json.contains("inb-r1")
+        assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_gl, "mark_inbox_read", "{}").is_error
+        assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_gl, "archive_inbox", "{\"id\":\"\"}").is_error
+    }
+}

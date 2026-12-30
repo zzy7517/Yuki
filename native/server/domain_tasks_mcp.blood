@@ -768,9 +768,15 @@ priv fn dt_mcp_dispatch_non_reviewer(
         return dt_mcp_exec_comment_task(db, ctx, doc)
     }
     if tool_name == "update_task" {
+        if ctx.role != .GlobalLeader && ctx.role != .TaskWorker {
+            return HostMcpToolCallResult.err_text("update_task is not available in this chat.")
+        }
         return dt_mcp_exec_update_task(db, mut rt, ctx, doc)
     }
     if tool_name == "link_pull_request" {
+        if ctx.role != .TaskWorker {
+            return HostMcpToolCallResult.err_text("link_pull_request is only available to a task Worker.")
+        }
         return dt_mcp_exec_link_pr(db, mut rt, ctx, doc)
     }
     if tool_name == "enable_task_swarm" {
@@ -1219,9 +1225,25 @@ priv fn dt_mcp_exec_update_task(
     ctx: DtTaskMcpContext,
     doc: std.json.Cursor,
 ) -> HostMcpToolCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let tref = match host_json_opt_str_checked(doc, "task") {
-        .Ok(.Some(v)) if !v.trim().is_empty() => v.trim().clone(),
-        _ => match ctx.task_id { .Some(tid) => tid.clone(), .None => "" },
+    let tref = if ctx.role == .TaskWorker {
+        let .Some(own_tid) = ctx.task_id else {
+            return HostMcpToolCallResult.err_text("update_task requires an active task context.")
+        }
+        if dt_json_opt_str_ok(doc, "task") is .Some(asked) && !asked.trim().is_empty() {
+            let resolved = match try domain_tasks_find_id(db, asked.trim()) {
+                .Ok(.Some(id)) => id,
+                _ => "",
+            }
+            if resolved != own_tid {
+                return HostMcpToolCallResult.err_text("Task Worker may only update its own task.")
+            }
+        }
+        own_tid.clone()
+    } else {
+        match host_json_opt_str_checked(doc, "task") {
+            .Ok(.Some(v)) if !v.trim().is_empty() => v.trim().clone(),
+            _ => match ctx.task_id { .Some(tid) => tid.clone(), .None => "" },
+        }
     }
     if tref.is_empty() { return HostMcpToolCallResult.err_text("update_task requires 'task'") }
     let w = std.json.Writer.with_capacity(256)
@@ -1229,8 +1251,13 @@ priv fn dt_mcp_exec_update_task(
     w.field_str("taskId", tref)
     if dt_json_opt_str_ok(doc, "title") is .Some(t) { w.field_str("title", t) }
     if dt_json_opt_str_ok(doc, "description") is .Some(d) { w.field_str("description", d) }
-    if ctx.role == .GlobalLeader {
-        if dt_json_opt_str_ok(doc, "status") is .Some(s) { w.field_str("status", s) }
+    if dt_json_opt_str_ok(doc, "status") is .Some(s) {
+        if ctx.role == .TaskWorker {
+            if s != "backlog" && s != "todo" && s != "in_progress" && s != "blocked" {
+                return HostMcpToolCallResult.err_text("Task Worker cannot set status to '$s'; use finish_task instead.")
+            }
+        }
+        w.field_str("status", s)
     }
     w.end_object()
     let caller = CallerContext.local(0u64, ctx.now_ms)
@@ -1271,7 +1298,20 @@ priv fn dt_mcp_exec_link_pr(
 
 priv fn dt_mcp_exec_inbox_tool(db: SqliteDb, tool_name: str, doc: std.json.Cursor) -> HostMcpToolCallResult needs { SqliteFfi } {
     let unread_only = dt_json_opt_bool_ok(doc, "unread_only")
+    let kind_opt: Option<str> = match dt_json_opt_str_ok(doc, "kind") {
+        .Some(k) if !k.trim().is_empty() => .Some(k.trim()),
+        _ => .None,
+    }
     let id_opt = dt_json_opt_str_ok(doc, "id")
+    if tool_name == "mark_inbox_read" || tool_name == "archive_inbox" {
+        let valid_id = match id_opt {
+            .Some(v) if !v.trim().is_empty() => true,
+            _ => false,
+        }
+        if !valid_id {
+            return HostMcpToolCallResult.err_text("$tool_name requires non-empty 'id'")
+        }
+    }
     let res: Result<str, ServerError> = try {
         if tool_name == "inbox_unread" {
             let cnt = db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE archived = 0 AND unread = 1;")?
@@ -1279,11 +1319,12 @@ priv fn dt_mcp_exec_inbox_tool(db: SqliteDb, tool_name: str, doc: std.json.Curso
         } else if tool_name == "list_inbox" {
             let s = db.prepare(
                 "SELECT id, kind, title, detail, unread FROM inbox_item
-                 WHERE archived = 0 AND (?1 = 0 OR unread = 1)
+                 WHERE archived = 0 AND (?1 = 0 OR unread = 1) AND (?2 IS NULL OR kind = ?2)
                  ORDER BY surfaced_at DESC LIMIT 50;",
             )?
             defer s.finalize_quiet()
             s.bind_bool(1, unread_only)?
+            s.bind_opt_text(2, kind_opt)?
             let w = std.json.Writer.with_capacity(256)
             w.begin_array()
             while s.step()? is .Row {
@@ -1298,13 +1339,8 @@ priv fn dt_mcp_exec_inbox_tool(db: SqliteDb, tool_name: str, doc: std.json.Curso
             w.end_array()
             w.finish()
         } else {
-            let id = match id_opt {
-                .Some(v) if !v.trim().is_empty() => v.trim(),
-                _ => "",
-            }
-            if id.is_empty() {
-                "error: id is required"
-            } else if tool_name == "mark_inbox_read" {
+            let id = match id_opt { .Some(v) => v.trim(), .None => "" }
+            if tool_name == "mark_inbox_read" {
                 host_sql_exec_1_text(db, "UPDATE inbox_item SET unread = 0 WHERE id = ?1;", id)?
                 "{\"id\":${std.json.encode<str>(id)},\"read\":true}"
             } else {
@@ -1550,13 +1586,26 @@ priv fn dt_dispatch_internal_hook(
         let err = acp_json_opt_str(doc, "error")
         let sum = acp_json_opt_str(doc, "summary")
         let req = acp_json_opt_str(doc, "requestedStatus")
-        let res: Result<DtFinishRunOutcome, ServerError> = try db.with_transaction() {
-            dt_finish_task_run_tx(db, tid, rid, rst, err, sum, req, now_ms)?
+        let res: Result<(DtFinishRunOutcome, Vec<str>), ServerError> = try db.with_transaction() {
+            let o = dt_finish_task_run_tx(db, tid, rid, rst, err, sum, req, now_ms)?
+            let anc = dt_task_ancestor_ids(db, tid)?
+            (o, anc)
         }
         return match res {
-            .Ok(o) => .Ok {
-                result_json: "{\"runStatus\":${std.json.encode<str>(o.run_status)},\"nextStatus\":${std.json.encode<str>(o.next_task_status)},\"bugReviewStarted\":${if o.bug_review_started { "true" } else { "false" }}}",
-                events: [],
+            .Ok((o, anc)) => {
+                let evs: Vec<HostWireOutboundEvent> = []
+                for ai in 0..anc.len() {
+                    evs.push(HostWireOutboundEvent {
+                        target: "tasks.${anc[ai]}",
+                        name: "task:usageDirty",
+                        data_json: "{\"taskId\":${std.json.encode<str>(anc[ai])}}",
+                        at_ms: now_ms,
+                    })
+                }
+                .Ok {
+                    result_json: "{\"runStatus\":${std.json.encode<str>(o.run_status)},\"nextStatus\":${std.json.encode<str>(o.next_task_status)},\"bugReviewStarted\":${if o.bug_review_started { "true" } else { "false" }}}",
+                    events: move evs,
+                }
             },
             .Err(e) => .Err { message: e.format(), problem_code: .Some("db_error") },
         }

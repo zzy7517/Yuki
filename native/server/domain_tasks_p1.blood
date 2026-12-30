@@ -1464,20 +1464,7 @@ priv fn dt_handle_usage(
         .Ok(u) => u,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let anc_ids = match try dt_task_ancestor_ids(db, tid) {
-        .Ok(ids) => ids,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    let evs: Vec<HostWireOutboundEvent> = []
-    for ai in 0..anc_ids.len() {
-        evs.push(HostWireOutboundEvent {
-            target: "tasks.${anc_ids[ai]}",
-            name: "task:usageDirty",
-            data_json: "{\"taskId\":${std.json.encode<str>(anc_ids[ai])}}",
-            at_ms: 0i64,
-        })
-    }
-    .Ok { result_json: "{\"usage\":$usage_json}", events: move evs }
+    .Ok { result_json: "{\"usage\":$usage_json}", events: [] }
 }
 
 priv fn dt_handle_attachment(

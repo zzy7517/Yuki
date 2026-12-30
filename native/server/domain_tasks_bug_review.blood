@@ -1002,6 +1002,10 @@ pub fn dt_br_prepare_review_tx(
     if phase != "reviewing" || (existing_snap is .Some(s) && !s.is_empty()) {
         return .Err("Review is no longer ready")
     }
+    let primary_mid = host_sql_primary_machine_id(db)?
+    if !task_is_primary_machine(machine_id, primary_mid) {
+        return .Err("Workspace protection unavailable")
+    }
 
     let prev_trees = dt_br_parse_previous_trees(prev_json)
     let has_prev = prev_trees.len() > 0u64
@@ -1089,6 +1093,14 @@ pub fn dt_br_verify_and_restore(
     let bytes = host_str_bytes(raw)
     let cur = std.json.Cursor.new(bytes.view_of())
     let .Ok(.Some(doc)) = try cur.next_doc() else { return .Err("Invalid snapshot_json") }
+    let primary_mid = host_sql_primary_machine_id(db)?
+    let guard_mid = match acp_json_opt_str(doc, "machineId") {
+        .Some(m) if !m.is_empty() => m,
+        _ => host_sql_query_opt_text_1(db, "SELECT COALESCE(machine_id, 'primary') FROM task WHERE id = ?1 LIMIT 1;", parent_tid)? ?? "primary",
+    }
+    if !task_is_primary_machine(guard_mid, primary_mid) {
+        return .Err("Workspace verification unavailable")
+    }
     let .Some(pc) = acp_json_opt_field(doc, "paths") else { return .Err("Invalid snapshot_json paths") }
     if acp_json_kind_or_null(pc) != .Array { return .Err("Invalid snapshot_json paths") }
 
@@ -1121,19 +1133,27 @@ pub fn dt_br_verify_and_restore(
                     .Some(br) if !br.is_empty() => try ws_git_run(wpath, ["checkout", "-B", br, expected_head.clone()], 15_000),
                     _ => try ws_git_run(wpath, ["checkout", "--detach", expected_head.clone()], 15_000),
                 }
-                if checkout_res is .Err(err) {
-                    return .Err("Bug Review checkout restore failed: ${err.format()}")
+                match checkout_res {
+                    .Ok(r) if r.ok => (),
+                    .Ok(r) => return .Err("Bug Review checkout restore failed: ${r.stderr_retained.trim()}"),
+                    .Err(err) => return .Err("Bug Review checkout restore failed: ${err.format()}"),
                 }
             }
-            if (try ws_git_run(wpath, ["read-tree", "--reset", "-u", expected_wt_tree.clone()], 15_000)) is .Err(err) {
-                return .Err("Bug Review worktree restore failed: ${err.format()}")
+            match try ws_git_run(wpath, ["read-tree", "--reset", "-u", expected_wt_tree.clone()], 15_000) {
+                .Ok(r) if r.ok => (),
+                .Ok(r) => return .Err("Bug Review worktree restore failed: ${r.stderr_retained.trim()}"),
+                .Err(err) => return .Err("Bug Review worktree restore failed: ${err.format()}"),
             }
-            if (try ws_git_run(wpath, ["clean", "-fd"], 15_000)) is .Err(err) {
-                return .Err("Bug Review clean restore failed: ${err.format()}")
+            match try ws_git_run(wpath, ["clean", "-fd"], 15_000) {
+                .Ok(r) if r.ok => (),
+                .Ok(r) => return .Err("Bug Review clean restore failed: ${r.stderr_retained.trim()}"),
+                .Err(err) => return .Err("Bug Review clean restore failed: ${err.format()}"),
             }
             if !expected_idx_tree.is_empty() {
-                if (try ws_git_run(wpath, ["read-tree", expected_idx_tree], 15_000)) is .Err(err) {
-                    return .Err("Bug Review index restore failed: ${err.format()}")
+                match try ws_git_run(wpath, ["read-tree", expected_idx_tree], 15_000) {
+                    .Ok(r) if r.ok => (),
+                    .Ok(r) => return .Err("Bug Review index restore failed: ${r.stderr_retained.trim()}"),
+                    .Err(err) => return .Err("Bug Review index restore failed: ${err.format()}"),
                 }
             }
         }
