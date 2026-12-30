@@ -7,8 +7,9 @@
  *   nsh/yuki-bootstrap         launcher the client starts
  *   host/bin/yuki-server       optional Universal (arm64 + x86_64) Blood server
  *   host/bin/libsqlite3.dylib  optional Universal SQLite >= 3.51.3 beside yuki-server
+ *   host/assets/               relocated Blood runtime assets (`native/server/assets/`)
  *   host/node/<arch>/          official Node 24.22.3 for that Mac architecture
- *   host/runtime/              deployed @yuki/host tree, run by that Node
+ *   host/runtime/              deployed @yuki/host tree + @yuki/browser-engine companion
  *   host/apps/remote/dist/     prebuilt @yuki/remote bundle for SSH deploys
  */
 import { execFileSync } from "node:child_process";
@@ -19,6 +20,7 @@ import {
   chmodSync,
   closeSync,
   copyFileSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -71,6 +73,23 @@ export const REMOTE_BUNDLE_FILES = {
   relay: "yuki-remote-relay.cjs",
 };
 
+export const SERVER_ASSET_PATHS = {
+  artifactsLibs: "artifacts-libs",
+  artifactsTemplates: "artifacts-templates",
+  bundledPrices: "bundled-prices.json.gz",
+};
+
+export const REQUIRED_ARTIFACT_TEMPLATES = [
+  "3d.html",
+  "data.html",
+  "design.html",
+  "docs.html",
+  "motion.html",
+  "sheets.html",
+  "slides.html",
+  "whiteboard.html",
+];
+
 const SHA256_HEX = /^[0-9a-f]{64}$/u;
 
 export function hostLayout(resources) {
@@ -82,6 +101,7 @@ export function hostLayout(resources) {
     bin,
     bloodServer: join(bin, "yuki-server"),
     bloodSqlite: join(bin, "libsqlite3.dylib"),
+    assets: join(host, "assets"),
     runtime: join(host, "runtime"),
     remoteDist: join(host, "apps", "remote", "dist"),
     node: (arch) => join(host, "node", arch, "bin", "node"),
@@ -357,7 +377,7 @@ export function deployHost(root, dest) {
   );
   chmodSync(join(dest, "desktop-launch.mjs"), 0o755);
   copyFileSync(
-    join(root, "apps/host/browser-agent.mjs"),
+    join(root, "packages/browser-engine/bin/browser-agent.mjs"),
     join(dest, "browser-agent.mjs"),
   );
   chmodSync(join(dest, "browser-agent.mjs"), 0o755);
@@ -595,6 +615,74 @@ export function assertEmbeddedBloodBinaries(
   };
 }
 
+/**
+ * Copy relocated server runtime assets (`native/server/assets/`) into
+ * `Contents/Resources/host/assets/` so packaged Blood builds carry offline
+ * artifact libraries, HTML templates, and bundled model prices without
+ * depending on legacy `apps/host/src/` paths.
+ */
+export function embedServerAssets(root, dest) {
+  const srcRoot = join(root, "native", "server", "assets");
+  const libsSrc = join(srcRoot, SERVER_ASSET_PATHS.artifactsLibs);
+  const templatesSrc = join(srcRoot, SERVER_ASSET_PATHS.artifactsTemplates);
+  const pricesSrc = join(srcRoot, SERVER_ASSET_PATHS.bundledPrices);
+  for (const path of [libsSrc, templatesSrc, pricesSrc]) {
+    if (!existsSync(path)) {
+      throw new Error(`Missing server runtime asset source: ${path}`);
+    }
+  }
+  rmSync(dest, { recursive: true, force: true });
+  mkdirSync(dest, { recursive: true });
+  cpSync(libsSrc, join(dest, SERVER_ASSET_PATHS.artifactsLibs), {
+    recursive: true,
+  });
+  cpSync(templatesSrc, join(dest, SERVER_ASSET_PATHS.artifactsTemplates), {
+    recursive: true,
+  });
+  copyFileSync(pricesSrc, join(dest, SERVER_ASSET_PATHS.bundledPrices));
+  return dest;
+}
+
+/**
+ * Verify `Contents/Resources/host/assets/` carries non-empty artifact libs,
+ * all 8 HTML artifact templates, and `bundled-prices.json.gz`.
+ */
+export function assertEmbeddedAssets(hostDir) {
+  const assetsDir = join(hostDir, "assets");
+  const libsDir = join(assetsDir, SERVER_ASSET_PATHS.artifactsLibs);
+  const templatesDir = join(assetsDir, SERVER_ASSET_PATHS.artifactsTemplates);
+  const pricesPath = join(assetsDir, SERVER_ASSET_PATHS.bundledPrices);
+  if (!existsSync(libsDir) || !statSync(libsDir).isDirectory()) {
+    throw new Error(`Packaged host is missing ${libsDir}`);
+  }
+  if (readdirSync(libsDir).length === 0) {
+    throw new Error(
+      `Packaged host artifact libs directory is empty: ${libsDir}`,
+    );
+  }
+  if (!existsSync(templatesDir) || !statSync(templatesDir).isDirectory()) {
+    throw new Error(`Packaged host is missing ${templatesDir}`);
+  }
+  for (const template of REQUIRED_ARTIFACT_TEMPLATES) {
+    const file = join(templatesDir, template);
+    if (
+      !existsSync(file) ||
+      !statSync(file).isFile() ||
+      statSync(file).size === 0
+    ) {
+      throw new Error(`Packaged host is missing artifact template ${file}`);
+    }
+  }
+  if (
+    !existsSync(pricesPath) ||
+    !statSync(pricesPath).isFile() ||
+    statSync(pricesPath).size === 0
+  ) {
+    throw new Error(`Packaged host is missing ${pricesPath}`);
+  }
+  return assetsDir;
+}
+
 export async function embedDesktopHost({
   root,
   bundle,
@@ -627,6 +715,7 @@ export async function embedDesktopHost({
     chmodSync(layout.node(arch), 0o755);
   }
   deployHost(root, layout.runtime);
+  embedServerAssets(root, layout.assets);
   buildEmbeddedRemote(root, layout.remoteDist);
   embedBloodBinaries({
     resources,
@@ -648,12 +737,14 @@ export function assertEmbedded(bundle, options = {}) {
     layout.node("x64"),
     join(layout.runtime, "supervisor.mjs"),
     join(layout.runtime, "desktop-launch.mjs"),
+    join(layout.runtime, "browser-agent.mjs"),
   ]) {
     if (!existsSync(path)) {
       throw new Error(`Packaged host is missing ${path}`);
     }
   }
   assertUniversalRuntime(layout.runtime);
+  assertEmbeddedAssets(layout.host);
   assertEmbeddedRemote(layout.host);
   assertEmbeddedBloodBinaries(bundle, options);
   return layout;

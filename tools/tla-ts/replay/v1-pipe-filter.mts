@@ -2,7 +2,7 @@
 // Replays, on the real pipe code under plain Node, the two traces TLA-ts found.
 // In-memory only: no socket, no database, no files.
 import { clientHello } from "../../../packages/client-wire-proto/src/index.ts";
-import { createConnection } from "../../../apps/host/src/pipe/connection.ts";
+import { createConnection } from "../lib/pipe-connection.ts";
 import { createWire } from "../../../packages/host-core/src/pipe/wire-service.ts";
 
 const wire = createWire({ warn: () => undefined, warnOnMissingState: false });

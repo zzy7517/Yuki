@@ -7,7 +7,7 @@
 //
 // Modeled rather than checked: the socket, serve.ts's sink (copied) and hello's op listing.
 import { clientHello } from "../../../packages/client-wire-proto/src/index.ts";
-import { createConnection } from "../../../apps/host/src/pipe/connection.ts";
+import { createConnection } from "../lib/pipe-connection.ts";
 import { createWire } from "../../../packages/host-core/src/pipe/wire-service.ts";
 
 let outbox: string[] = [];

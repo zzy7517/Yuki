@@ -32,7 +32,6 @@
  * 1 a check did not run, did not finish, or (with `--expect-clean`) still shows its finding; 2 nothing
  * was run. A violated invariant is otherwise reported, not counted as a failure.
  */
-import { stripTypeScriptTypes } from "node:module";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -87,17 +86,6 @@ const PACKAGES = [
   },
 ];
 
-/** Node's `Buffer.byteLength(text, "utf8")`, which the checker's realm leaves out. */
-const UTF8_LENGTH = `/** Stand-in for Node's \`Buffer.byteLength(text, "utf8")\`, which the checker's realm leaves out: the UTF-8 length of the string. */
-function utf8ByteLength(text: string, _encoding: "utf8"): number {
-  let total = 0;
-  for (const char of text) {
-    const point = char.codePointAt(0) ?? 0;
-    total += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
-  }
-  return total;
-}`;
-
 /**
  * The copies in `.scratch/`, and what makes each differ from its original (`from`, relative to the
  * repository root). Every `find` must be in the original at least
@@ -110,75 +98,6 @@ const COPIES = [
       {
         from: "apps/client/src/pages/chat/stick-to-bottom.ts",
         to: "client/stick-to-bottom.ts",
-      },
-    ],
-  },
-  {
-    why: "the file weighs text with `Buffer.byteLength`, which the checker's realm leaves out",
-    files: [
-      { from: "apps/host/src/redact.ts", to: "native/redact.ts" },
-      { from: "packages/host-core/src/text.ts", to: "native/text.ts" },
-      {
-        from: "apps/host/src/sessions/native-child-steps.ts",
-        to: "native/native-child-steps.ts",
-        edits: [
-          { find: 'from "../redact";', replace: 'from "./redact.ts";' },
-          {
-            find: "function utf8Bytes(value: unknown): number {",
-            replace: `${UTF8_LENGTH}\n\nfunction utf8Bytes(value: unknown): number {`,
-          },
-          { find: "Buffer.byteLength(", replace: "utf8ByteLength(" },
-        ],
-        // A use the edits did not reach would be one the checker cannot run.
-        noneLeft: /\bBuffer\b/u,
-      },
-      {
-        from: "apps/host/src/sessions/native-children.ts",
-        to: "native/native-children.ts",
-        edits: [
-          { find: 'from "../redact";', replace: 'from "./redact.ts";' },
-          {
-            find: 'from "@yuki/host-core/text";',
-            replace: 'from "./text.ts";',
-          },
-          {
-            find: 'from "./native-child-steps";',
-            replace: 'from "./native-child-steps.ts";',
-          },
-        ],
-        noneLeft: /\bBuffer\b/u,
-      },
-    ],
-  },
-  {
-    why: "The wire entry point imports node:crypto. Load the same argument readers directly, erasing conditional types the checker cannot parse.",
-    files: [
-      {
-        from: "apps/host/src/plugins/manager.ts",
-        to: "plugins/manager.ts",
-        edits: [
-          {
-            find: 'import { Args, Refusal } from "@yuki/host-core/wire";',
-            replace:
-              'import { Args } from "./args.ts";\nimport { RefusalError as Refusal } from "./refusal.ts";',
-          },
-        ],
-      },
-      {
-        from: "packages/host-core/src/refusal.ts",
-        to: "plugins/refusal.ts",
-        stripTypes: true,
-      },
-      {
-        from: "packages/host-core/src/args.ts",
-        to: "plugins/args.ts",
-        edits: [{ find: 'from "@yuki/json";', replace: 'from "./json.ts";' }],
-        stripTypes: true,
-      },
-      {
-        from: "packages/json/src/index.ts",
-        to: "plugins/json.ts",
-        stripTypes: true,
       },
     ],
   },
@@ -246,7 +165,7 @@ const MODELS = [
   {
     name: "steer-gate",
     checks:
-      "Running, the steer gate of one turn (apps/host/src/conversations/execution.ts)",
+      "Running, the steer gate of one turn (tools/tla-ts/lib/steer-gate.ts)",
     baseline: "pass, 947 states",
   },
   {
@@ -261,29 +180,10 @@ const MODELS = [
     baseline: "pass, 18,607 states",
   },
   {
-    name: "plugins",
-    checks:
-      "HostPluginManager (apps/host/src/plugins/manager.ts), up to four calls",
-    baseline: "pass, 4688 states",
-  },
-  {
-    name: "v2-native-children-budget",
-    checks:
-      "NativeChildren: the serialized steps payload stays within its budget",
-    finding: "V2",
-    baseline: "violates payloadWithinBudget, 44 states",
-  },
-  {
     name: "bug-review-gate",
     checks:
       "Bug Review workspace exclusion, bounded repair, tool scope, restoration, steer and stop",
     baseline: "pass, 153 states",
-  },
-  {
-    name: "native-children-rules",
-    checks:
-      "NativeChildren: the rules beside the budget (dropped text is declared)",
-    baseline: "pass, 899 states",
   },
   {
     name: "v3-stick-to-bottom-first-event",
@@ -314,28 +214,6 @@ const REPLAYS = [
     name: "v1-pipe-filter",
     finding: "V1",
     reproduces: /emit threw: TypeError/u,
-  },
-  {
-    name: "v2-native-children-budget",
-    finding: "V2",
-    reproduces: /OVER BUDGET by/u,
-  },
-  {
-    name: "v4-stuck-agent-control",
-    finding: "V4",
-    reproduces:
-      /\(4\) after the node rejected the takeover\s+list\(\) -> \[tab-1: control=agent label=Worker/u,
-  },
-  {
-    name: "v5-tab-cap-race",
-    finding: "V5",
-    reproduces: /\(3\) after both settled\s+list\(\) -> 2 tab\(s\)/u,
-  },
-  {
-    name: "v6-duplicate-tab-id",
-    finding: "V6",
-    reproduces:
-      /\(2\) after the second open was refused\s+host table: [^\n]*\n\s+daemon really has open:\s+\["tab-1\(https:\/\/a\.test\)","tab-1\(https:\/\/b\.test\)"\]/u,
   },
   {
     name: "v7-context-release",
@@ -378,26 +256,6 @@ const REPLAYS = [
     reproduces:
       /=== emulation: answer ===[\s\S]*?popups emitted after navigation # 1 = 1/u,
   },
-  {
-    name: "v14-ssh-rename",
-    finding: "V14",
-    reproduces:
-      /2\. after rename \+ onChange\s+host table: \[\]\n\s+daemon still has open:\s+\["tab-1","tab-2"\]/u,
-  },
-  {
-    name: "v15-label-shadow",
-    finding: "V15",
-    reproduces:
-      /=== B\.[^\n]*\n[\s\S]*?open\(\{ node: "MacBook-Pro-96" \}\) -> resolved "tab desk-tab-1 on node desktop-1/u,
-  },
-  {
-    name: "v16-state-revision-key",
-    finding: "V16",
-    reproduces:
-      /\(2\) tick T1 again \(same millisecond\): title -> "Title 2"\n\s+wire -> socket 1: \[[^\]\n]*\]\n\s+socket 1 holds:\s+section\.title=Title 1 /u,
-  },
-  // V17 was found by grep: the host-side sweep has no caller. This run only shows what the method does.
-  { name: "v17-idle-sweep", finding: "V17", reproduces: null },
 ];
 
 const here = import.meta.dirname;
@@ -409,9 +267,9 @@ const replayDir = join(here, "replay");
 /** Replay scripts that are not a run of their own: the fakes the others share. */
 const HELPERS = ["_fakes.mts", "helpers.mts"];
 
-// Each replay's script, by its area: at the root, or with the host or engine fakes it imports.
+// Each replay's script, by its area: at the root, or with the browser-engine fakes it imports.
 for (const entry of REPLAYS) {
-  entry.file = ["", "host-browser/", "browser-engine/"]
+  entry.file = ["", "browser-engine/"]
     .map((area) => `${area}${entry.name}.mts`)
     .find((file) => existsSync(join(replayDir, file)));
   if (entry.file === undefined) {
@@ -586,9 +444,6 @@ function rebuildScratch() {
           throw new Error(
             `${copy.from} still has what its copy for the checker replaces: update COPIES in run.mjs`,
           );
-      }
-      if (copy.stripTypes === true) {
-        text = stripTypeScriptTypes(text);
       }
       writeFileSync(to, text);
       made.push(copy.to);

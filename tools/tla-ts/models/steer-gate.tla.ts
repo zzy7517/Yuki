@@ -1,4 +1,4 @@
-// The steer gate of one turn — REAL code: apps/host/src/conversations/execution.ts (class `Running`),
+// The steer gate of one turn — reference `Running` state machine (`tools/tla-ts/lib/steer-gate.ts`),
 // the readiness gate merge e547e1be added so that a steer sent while the runtime is still opening
 // the turn waits for the first prompt to be accepted instead of falling back to a queued turn.
 //
@@ -9,7 +9,7 @@
 //
 // `conversations/engine.ts` (who calls these, and in which order) is not checkable as real code:
 // its methods await sqlite and runtime I/O. The rules below are the ones `Running` itself claims.
-import { Running } from "../../../apps/host/src/conversations/execution.ts";
+import { Running } from "../lib/steer-gate.ts";
 
 /** `<sessionId>:<text>` for every steer the fake runtime was asked for, in call order. */
 let sent: string[] = [];

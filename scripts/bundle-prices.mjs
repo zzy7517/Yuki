@@ -1,5 +1,7 @@
 // pnpm exec node scripts/bundle-prices.mjs [~/.cache/magpie/models.json]
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 const source = process.argv[2];
@@ -23,7 +25,8 @@ for (const [id, provider] of Object.entries(data)) {
 if (Object.keys(catalog).length === 0) {
   throw new Error("No model prices found");
 }
-writeFileSync(
-  new URL("../apps/host/src/usage/bundled-prices.json.gz", import.meta.url),
-  gzipSync(JSON.stringify(catalog), { level: 9 }),
+const outputPath = fileURLToPath(
+  new URL("../native/server/assets/bundled-prices.json.gz", import.meta.url),
 );
+mkdirSync(dirname(outputPath), { recursive: true });
+writeFileSync(outputPath, gzipSync(JSON.stringify(catalog), { level: 9 }));

@@ -6,7 +6,12 @@
   "description": "Zero-Electron Node 24 Chromium CDP browser engine with managed/attach modes, ARIA snapshots, EMBRACE security guardrails, and ack-gated screencast.",
   "license": "Apache-2.0",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./companion": "./src/companion.ts",
+    "./browser-agent": "./bin/browser-agent.mjs"
+  },
+  "bin": {
+    "yuki-browser-agent": "./bin/browser-agent.mjs"
   },
   "main": "./src/index.ts",
   "types": "./src/index.ts",
