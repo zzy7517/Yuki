@@ -884,7 +884,17 @@ pub fn domain_attachments_put_chunk(
                 return .Err(("chunk $idx of this file did not arrive; send it again", "missing_chunks"))
             },
         }
-        let part_buf = std.bytes.Bytes.new()
+        let part_st = match try std.sys.Fs.lstat(part_full) {
+            .Ok(st) => st,
+            .Err(_) => return .Err(("chunk $idx of this file did not arrive; send it again", "missing_chunks")),
+        }
+        if part_st.kind != .File || part_st.nlink != 1 {
+            return .Err(("refusing symlink or hard-linked staged chunk", "symlink_blocked"))
+        }
+        if part_st.len > DOMAIN_ATTACH_CHUNK_BYTES {
+            return .Err(("staged chunk exceeds maximum chunk size", "chunk_too_large"))
+        }
+        let part_buf = std.bytes.Bytes.with_capacity(part_st.len)
         match try std.sys.Fs.read_into(part_full, mut part_buf) {
             .Ok(_) => (),
             .Err(_) => return .Err(("chunk $idx of this file did not arrive; send it again", "missing_chunks")),
@@ -1282,6 +1292,26 @@ test "D09 attachments.readChunk chunked upload, bounded read, HTTP GET, MIME and
         assert domain_attachments_drop(db, tmp.path(), DomainAttachmentRef { owner_kind: "conversation", owner_id: "conv-att", attachment_id: "att-txt-1" }) is .Ok(false)
         domain_attachments_unclaim_in_tx(db, "conversation", "conv-att", ["att-txt-1"])?
         assert domain_attachments_drop(db, tmp.path(), DomainAttachmentRef { owner_kind: "conversation", owner_id: "conv-att", attachment_id: "att-txt-1" }) is .Ok(true)
+        // 7. Symlink at staged chunk leaf is refused (`symlink_blocked`) during assembly.
+        let secret_path = std.path.join(tmp.path(), "outside-secret.txt")
+        let secret_b = std.bytes.Bytes.new()
+        secret_b.push_str("TOP-SECRET")
+        host_publish_new(secret_path, secret_b.view_of())?
+        let sym_dir = std.path.join(std.path.join(std.path.join(tmp.path(), "attachments"), ".incoming"), "att-sym-1")
+        std.sys.Fs.make_dir_all(sym_dir)?
+        std.sys.Fs.symlink(secret_path, std.path.join(sym_dir, "0"))?
+        let sym_res = domain_attachments_put_chunk(db, tmp.path(), DomainAttachmentChunkInput {
+            owner_kind: "conversation",
+            owner_id: "conv-att",
+            upload_id: "att-sym-1",
+            name: "leak.txt",
+            content_type: .Some("text/plain"),
+            index: 1i64,
+            last: true,
+            data_b64: host_base64_encode(p1.view_of()),
+        }, true, 2029i64)
+        assert sym_res is .Err((_, "symlink_blocked"))
+
         assert domain_attachments_project_state(db, rt, "attachments", false, 2030i64).is_none()
     }
 }

@@ -681,6 +681,16 @@ priv fn domain_sess_project_usage_and_spend(
     (u.into_str_lossy(), sp.into_str_lossy())
 }
 
+priv fn domain_sess_scoped_model_id(runtime: str, model_opt: Option<str>) -> str {
+    let prefix = "$runtime:"
+    match model_opt {
+        .Some(m) if !m.is_empty() => {
+            if m.starts_with(prefix) { m.clone() } else { "$prefix$m" }
+        },
+        _ => "${prefix}default",
+    }
+}
+
 priv fn domain_sess_project_model_json(
     db: SqliteDb,
     rec: DomainSessionRecord,
@@ -694,11 +704,7 @@ priv fn domain_sess_project_model_json(
             .Done => .None,
         }
     }
-    let model_part = match rec.model {
-        .Some(m) if !m.is_empty() => m,
-        _ => "default",
-    }
-    let full_id = "${rec.runtime}:$model_part"
+    let full_id = domain_sess_scoped_model_id(rec.runtime, rec.model)
     let level = match asked {
         .Some(tl) if !tl.is_empty() => tl.clone(),
         _ => "off",
@@ -717,12 +723,8 @@ priv fn domain_sess_project_model_json(
 
 priv fn domain_sess_project_context_json(
     rec: DomainSessionRecord,
-    now_ms: i64,
 ) -> str {
-    let fallback_model = match rec.model {
-        .Some(m) if !m.is_empty() => "${rec.runtime}:$m",
-        _ => "${rec.runtime}:default",
-    }
+    let fallback_model = domain_sess_scoped_model_id(rec.runtime, rec.model)
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     w.field_str("session", rec.id)
@@ -751,7 +753,9 @@ priv fn domain_sess_project_context_json(
             }
         },
         .None => {
-            w.field_i64("observedAt", now_ms)
+            // Stable persisted timestamp (never `now_ms`) so `context` section SHA-256 revision
+            // never churns across repeated snapshots when no reading has been observed yet.
+            w.field_i64("observedAt", rec.created_at)
             w.field_null("compactedAt")
             w.field_null("used")
             w.field_null("window")
@@ -1018,7 +1022,7 @@ priv fn domain_sess_project_session(
     let transcript_json = domain_sess_project_transcript_json(db, rec.id)?
     let (usage_json, spend_json) = domain_sess_project_usage_and_spend(db, rec.id)?
     let model_json = domain_sess_project_model_json(db, rec)?
-    let context_json = domain_sess_project_context_json(rec, now_ms)
+    let context_json = domain_sess_project_context_json(rec)
     let native_children_json = domain_sess_project_native_children_json(db, rec.id)?
     let subagents_json = domain_sess_project_subagents_json(db, rec.id)?
     let native_goal_json = domain_sess_project_native_goal_json(db, rec.id)?
@@ -1227,11 +1231,27 @@ priv fn domain_sess_handle_native_child_detail(
         }
     }
     if acp_json_opt_str(doc, "conversationId") is .Some(want_cid) {
-        let matches = match rec.conversation_id {
+        let direct_match = match rec.conversation_id {
             .Some(actual) => actual == want_cid,
             .None => false,
         }
-        if !matches {
+        let participant_match = if direct_match {
+            true
+        } else {
+            match try {
+                let ps = db.prepare(
+                    "SELECT 1 FROM participant WHERE conversation_id = ?1 AND session_id = ?2 LIMIT 1;",
+                )?
+                defer ps.finalize_quiet()
+                ps.bind_text(1, want_cid)?
+                ps.bind_text(2, sid)?
+                ps.step()? is .Row
+            } {
+                .Ok(v) => v,
+                .Err(_) => false,
+            }
+        }
+        if !participant_match {
             return .Err {
                 message: "Session does not belong to this conversation",
                 problem_code: .Some("forbidden"),
@@ -1301,6 +1321,91 @@ priv fn domain_sess_handle_breakdown(
         .Err(_) => 0i64,
     }
 
+    // Parse persisted `context_sources_json` (`StoredSessionContextSources`) when available.
+    let basis = "configured"
+    let obs_at = now_ms
+    let total_chars = instr_chars
+    let launch_supports_bd: Option<bool> = .None
+    let sources_buf = std.bytes.Bytes.with_capacity(256)
+    sources_buf.push_byte('[')
+    let src_count: u64 = 0
+
+    let used_persisted = false
+    if rec.context_sources_json is .Some(raw_cs) && !raw_cs.is_empty() {
+        let cs_bytes = domain_sess_str_bytes(raw_cs)
+        let cs_cur = std.json.Cursor.new(cs_bytes.view_of())
+        if (try cs_cur.next_doc()) is .Ok(.Some(cs_doc)) {
+            if acp_json_opt_field(cs_doc, "launch") is .Some(launch) {
+                used_persisted = true
+                basis = "observed"
+                obs_at = acp_json_opt_i64(launch, "observedAt") ?? now_ms
+                launch_supports_bd = acp_json_opt_bool(launch, "supportsBreakdown")
+                let li_chars = acp_json_opt_i64(launch, "instructionsChars") ?? 0i64
+                total_chars = li_chars
+                if li_chars > 0i64 {
+                    sources_buf.push_str("{\"kind\":\"instructions\",\"status\":\"injected\",\"chars\":")
+                    sources_buf.push_i64(li_chars)
+                    sources_buf.push_byte('}')
+                    src_count += 1
+                }
+                if acp_json_opt_field(launch, "mcpServers") is .Some(mcps) && acp_json_kind_or_null(mcps) == .Array {
+                    let it = mcps
+                    let n_mcp: i64 = 0
+                    while acp_json_next_elem(mut it) is .Some(_) { n_mcp += 1i64 }
+                    if n_mcp > 0i64 {
+                        if src_count > 0 { sources_buf.push_byte(',') }
+                        sources_buf.push_str("{\"kind\":\"mcp_servers\",\"status\":\"injected\",\"count\":")
+                        sources_buf.push_i64(n_mcp)
+                        sources_buf.push_byte('}')
+                        src_count += 1
+                    }
+                }
+                if acp_json_opt_field(launch, "additionalDirectories") is .Some(dirs) && acp_json_kind_or_null(dirs) == .Array {
+                    let it = dirs
+                    let n_dir: i64 = 0
+                    while acp_json_next_elem(mut it) is .Some(_) { n_dir += 1i64 }
+                    if n_dir > 0i64 {
+                        if src_count > 0 { sources_buf.push_byte(',') }
+                        sources_buf.push_str("{\"kind\":\"additional_directories\",\"status\":\"injected\",\"count\":")
+                        sources_buf.push_i64(n_dir)
+                        sources_buf.push_byte('}')
+                        src_count += 1
+                    }
+                }
+            }
+            if acp_json_opt_field(cs_doc, "lastTurn") is .Some(lt) {
+                used_persisted = true
+                basis = "observed"
+                let lt_obs = acp_json_opt_i64(lt, "observedAt")
+                if lt_obs is .Some(t) && t > obs_at { obs_at = t }
+                let mem_chars = acp_json_opt_i64(lt, "memoryChars") ?? 0i64
+                if mem_chars > 0i64 {
+                    total_chars += mem_chars
+                    if src_count > 0 { sources_buf.push_byte(',') }
+                    sources_buf.push_str("{\"kind\":\"memory\",\"status\":\"injected\",\"chars\":")
+                    sources_buf.push_i64(mem_chars)
+                    sources_buf.push_byte('}')
+                    src_count += 1
+                }
+                let brief_chars = acp_json_opt_i64(lt, "briefingChars") ?? 0i64
+                if brief_chars > 0i64 {
+                    total_chars += brief_chars
+                    if src_count > 0 { sources_buf.push_byte(',') }
+                    sources_buf.push_str("{\"kind\":\"briefing\",\"status\":\"injected\",\"chars\":")
+                    sources_buf.push_i64(brief_chars)
+                    sources_buf.push_byte('}')
+                    src_count += 1
+                }
+            }
+        }
+    }
+    if !used_persisted && instr_chars > 0i64 {
+        sources_buf.push_str("{\"kind\":\"instructions\",\"status\":\"configured\",\"chars\":")
+        sources_buf.push_i64(instr_chars)
+        sources_buf.push_byte('}')
+    }
+    sources_buf.push_byte(']')
+
     let has_cache = match rec.context_breakdown_json {
         .Some(raw) if !raw.is_empty() => true,
         _ => false,
@@ -1309,7 +1414,7 @@ priv fn domain_sess_handle_breakdown(
         .Some(raw) if !raw.is_empty() => raw,
         _ => "null",
     }
-    let supports = rec.runtime == "claude" || has_cache
+    let supports = launch_supports_bd ?? (rec.runtime == "claude" || has_cache)
     let rb_status = if has_cache {
         "cached"
     } else if supports {
@@ -1318,22 +1423,20 @@ priv fn domain_sess_handle_breakdown(
         "unsupported"
     }
 
-    let out = std.bytes.Bytes.with_capacity(512 + breakdown_json.len())
+    let out = std.bytes.Bytes.with_capacity(512 + breakdown_json.len() + sources_buf.len())
     out.push_str("{\"breakdown\":")
     out.push_str(breakdown_json)
-    out.push_str(",\"hostSources\":{\"basis\":\"configured\",\"runtime\":")
+    out.push_str(",\"hostSources\":{\"basis\":")
+    out.push_str(std.json.encode<str>(basis))
+    out.push_str(",\"runtime\":")
     out.push_str(std.json.encode<str>(rec.runtime))
     out.push_str(",\"observedAt\":")
-    out.push_i64(now_ms)
+    out.push_i64(obs_at)
     out.push_str(",\"totalChars\":")
-    out.push_i64(instr_chars)
-    out.push_str(",\"sources\":[")
-    if instr_chars > 0i64 {
-        out.push_str("{\"kind\":\"instructions\",\"status\":\"configured\",\"chars\":")
-        out.push_i64(instr_chars)
-        out.push_byte('}')
-    }
-    out.push_str("]},\"runtimeBreakdown\":{\"status\":")
+    out.push_i64(total_chars)
+    out.push_str(",\"sources\":")
+    out.push_bytes(sources_buf.view_of())
+    out.push_str("},\"runtimeBreakdown\":{\"status\":")
     out.push_str(std.json.encode<str>(rb_status))
     out.push_str(",\"live\":false,\"supported\":")
     out.push_str(if supports { "true" } else { "false" })
@@ -1366,8 +1469,35 @@ priv fn domain_sess_handle_stop_task(
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if rec_opt.is_none() {
+    let .Some(rec) = rec_opt else {
         return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+
+    // Verify `(session, taskId)` ownership BEFORE touching any live ACP process or `task_run`!
+    let (persisted_any, persisted_open) = match try {
+        let chk = db.prepare(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN status IN ('queued', 'starting', 'running') THEN 1 ELSE 0 END), 0)
+             FROM task_run
+             WHERE session_id = ?1 AND task_id = ?2;",
+        )?
+        defer chk.finalize_quiet()
+        chk.bind_text(1, sid)?
+        chk.bind_text(2, tid)?
+        match chk.step()? {
+            .Row => (chk.column_i64(0), chk.column_i64(1)),
+            .Done => (0i64, 0i64),
+        }
+    } {
+        .Ok(pair) => pair,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let owns_task = (rec.task_id is .Some(actual_tid) && actual_tid == tid) || persisted_any > 0i64
+    if !owns_task {
+        return .Err {
+            message: "Session does not belong to this task",
+            problem_code: .Some("forbidden"),
+        }
     }
 
     let stopped = false
@@ -1386,23 +1516,6 @@ priv fn domain_sess_handle_stop_task(
         .NotLive => (),
     }
 
-    // Also settle any open persisted task_run bound to `(session_id, task_id)`.
-    let persisted_open = match try {
-        let chk = db.prepare(
-            "SELECT COUNT(*) FROM task_run
-             WHERE session_id = ?1 AND task_id = ?2 AND status IN ('queued', 'starting', 'running');",
-        )?
-        defer chk.finalize_quiet()
-        chk.bind_text(1, sid)?
-        chk.bind_text(2, tid)?
-        match chk.step()? {
-            .Row => chk.column_i64(0),
-            .Done => 0i64,
-        }
-    } {
-        .Ok(n) => n,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
     if persisted_open > 0i64 {
         let upd_res: Result<(), ServerError> = try {
             let u = db.prepare(
@@ -1796,7 +1909,14 @@ test "D13 sessions cold SQLite rehydration (all 13 sections), nativeChild (3 sec
         let cg2 = domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-cold-1\"}", caller, 2019i64)
         assert cg2 is .Some(.Ok { result_json: "{\"cleared\":false}", .. })
 
-        // 8. `sessions.stopTask`
+        // 8. `sessions.stopTask`: mismatching taskId MUST be refused (`forbidden`) without cancelling `task-1`!
+        let st_bad = domain_sessions_dispatch(
+            db, mut rt, "sessions", "stopTask",
+            "{\"session\":\"sess-cold-1\",\"taskId\":\"unrelated-task\"}",
+            caller, 2019i64,
+        )
+        assert st_bad is .Some(.Err { problem_code: .Some("forbidden"), .. })
+
         let st = domain_sessions_dispatch(
             db, mut rt, "sessions", "stopTask",
             "{\"session\":\"sess-cold-1\",\"taskId\":\"task-1\"}",
@@ -1809,5 +1929,57 @@ test "D13 sessions cold SQLite rehydration (all 13 sections), nativeChild (3 sec
             caller, 2021i64,
         )
         assert st2 is .Some(.Ok { result_json: "{\"stopped\":false}", .. })
+
+        // 9. P2 regression tests:
+        //    - `context.observedAt` revision stability when `context_observed_at IS NULL`
+        //    - `model.id` does NOT double-prefix `runtime:` when `session.model` already has `claude:`
+        //    - `nativeChildDetail` `conversationId` matches via `participant.session_id` fallback
+        //    - `sessions.breakdown` uses persisted `context_sources_json` (`basis: "observed"`)
+        let _ = host_db_create_conversation(db, "conv-shared", "proj-1", "Shared", 1000i64)?
+        let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "sess-p2",
+            agent_id: .Some("agent-1"),
+            conversation_id: .None,
+            project_id: .Some("proj-1"),
+            task_id: .None,
+            runtime: "claude",
+            cwd: tmp.path().clone(),
+            model: "claude:opus-4",
+            purpose: "chat",
+            at: 1000i64,
+        })?
+        db.exec(
+            "INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+             VALUES ('conv-shared', 'agent-1', 'sess-p2', 0, 1000);
+             UPDATE session SET context_sources_json = '{\"launch\":{\"observedAt\":1600,\"instructionsChars\":42,\"mcpServers\":[\"git\"],\"supportsBreakdown\":true}}'
+             WHERE id = 'sess-p2';
+             INSERT INTO session_native_child (session_id, child_key, parent_key, depth, name, status, background, model, runtime, capability, no_terminal_event, summary, output, rounds, step_count, seq, source_seq, truncated, truncation_reasons, steps_json, address, started_at, updated_at)
+             VALUES ('sess-p2', 'child-p2', NULL, 0, 'Worker', 'completed', 0, NULL, 'claude', 'live_stream', 0, NULL, NULL, 1, 0, 1, 1, 0, '[]', '[]', 'a', 1600, 1600);",
+        )?
+        let s_t1 = domain_sessions_project_state(db, rt, "sessions.sess-p2", false, 3000i64)
+        let s_t2 = domain_sessions_project_state(db, rt, "sessions.sess-p2", false, 9999i64)
+        let (.Some(p1), .Some(p2)) = (s_t1, s_t2) else { fail ServerError.Assertion { detail: "missing p2 snap" } }
+        // `context` (index 4) revision MUST stay identical across different `now_ms`!
+        assert p1.sections[4].revision == p2.sections[4].revision
+        // `model.id` (index 3) MUST NOT double-prefix `claude:claude:opus-4`!
+        assert domain_sess_test_contains(p1.sections[3].json, "\"id\":\"claude:opus-4\"")
+        assert !domain_sess_test_contains(p1.sections[3].json, "claude:claude:")
+        // `nativeChildDetail` accepts `conv-shared` via `participant.session_id`!
+        let ncd_shared = domain_sessions_dispatch(
+            db, mut rt, "sessions", "nativeChildDetail",
+            "{\"session\":\"sess-p2\",\"childKey\":\"child-p2\",\"conversationId\":\"conv-shared\"}",
+            caller, 3001i64,
+        )
+        assert ncd_shared is .Some(.Ok { .. })
+        // `sessions.breakdown` uses persisted `context_sources_json` (`basis: "observed"`, `totalChars: 42`, `mcp_servers`)!
+        let bd_obs = domain_sessions_dispatch(
+            db, mut rt, "sessions", "breakdown",
+            "{\"session\":\"sess-p2\",\"includeRuntime\":false}",
+            caller, 3002i64,
+        )
+        let .Some(.Ok { result_json: bd_obs_j, .. }) = bd_obs else { fail ServerError.Assertion { detail: "observed breakdown failed" } }
+        assert domain_sess_test_contains(bd_obs_j, "\"basis\":\"observed\"")
+        assert domain_sess_test_contains(bd_obs_j, "\"totalChars\":42")
+        assert domain_sess_test_contains(bd_obs_j, "\"kind\":\"mcp_servers\"")
     }
 }
