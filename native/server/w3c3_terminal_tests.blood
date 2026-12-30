@@ -790,6 +790,22 @@ test "M-088 subsystem hardening: explicit empty envPairs never inherits host env
         let wr_out_doc = match host_json_parse_object(mut wr_out_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
         assert (acp_json_opt_u64(wr_out_doc, "pendingBytes") ?? 0u64) > 0u64
 
+        // `terminal.flush` (used by `terminalAttach`) MUST preserve queued `write_buf` (never drop user input)!
+        let flb = host_str_bytes("{\"terminalId\":\"t-drop-close\"}")
+        let flcur = std.json.Cursor.new(flb.view_of())
+        let fldoc = match host_json_parse_object(mut flcur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        assert host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "flush", fldoc, 43_011i64) is .Some(.Ok { .. })
+        let chk_b = host_str_bytes("{\"terminalId\":\"t-drop-close\",\"data\":\"\"}")
+        let chk_cur = std.json.Cursor.new(chk_b.view_of())
+        let chk_doc = match host_json_parse_object(mut chk_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let .Some(.Ok { result_json: chk_out, .. }) = host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "write", chk_doc, 43_011i64) else {
+            fail ServerError.Assertion { detail: "terminal.write check after flush failed" }
+        }
+        let chk_out_b = host_str_bytes(chk_out)
+        let chk_out_cur = std.json.Cursor.new(chk_out_b.view_of())
+        let chk_out_doc = match host_json_parse_object(mut chk_out_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        assert (acp_json_opt_u64(chk_out_doc, "pendingBytes") ?? 0u64) > 0u64
+
         let clb = host_str_bytes("{\"terminalId\":\"t-drop-close\"}")
         let clcur = std.json.Cursor.new(clb.view_of())
         let cldoc = match host_json_parse_object(mut clcur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }

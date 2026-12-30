@@ -698,8 +698,6 @@ priv fn subs_handle_terminal_flush(
         return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
     }
     let out_events: Vec<HostWireOutboundEvent> = []
-    // Keys that have not reached the program are dropped on close, not delivered (`set.ts` parity).
-    entry.write_buf.clear()
     let _ = subs_step_pty_io(mut entry, std.sys.Clock.now(), now_ms, true, mut out_events)
     subs.ptys.push(move entry)
     .Ok { result_json: "{\"ok\":true}", events: move out_events }
