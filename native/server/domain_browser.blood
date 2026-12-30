@@ -328,6 +328,150 @@ priv fn dbrow_parse_obfuscated_ipv4(host: str) -> Option<u64> {
     .Some((vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3])
 }
 
+priv fn dbrow_is_blocked_ipv4_u32(ip: u64) -> bool {
+    // `169.254.0.0/16` (AWS/GCP/Azure link-local IMDS) & `100.100.100.200` (Alibaba Cloud IMDS)
+    ((ip >> 16) & 0xFFFFu64) == 0xA9FEu64 || ip == 0x6464_64C8u64
+}
+
+/// Strictly parses a canonical dotted decimal IPv4 literal `a.b.c.d` (each `0..=255`, no leading zeros
+/// except `"0"`) into a 32-bit integer, used for IPv6 embedded IPv4 tails.
+priv fn dbrow_parse_strict_dotted_ipv4(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '.' {
+            parts.push(dbrow_slice(s, start, i))
+            start = i + 1
+        }
+    }
+    parts.push(dbrow_slice(s, start, s.len()))
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let octets: Vec<u64> = Vec.with_capacity(4)
+    for i in 0..4u64 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3u64 {
+            return .None
+        }
+        if p.len() > 1u64 && p.byte(0) == '0' {
+            return .None
+        }
+        let .Some(v) = dbrow_parse_u64_digits(p) else { return .None }
+        if v > 255u64 {
+            return .None
+        }
+        octets.push(v)
+    }
+    .Some((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3])
+}
+
+/// Parses one side of an IPv6 literal (before or after `::`) into `u16` groups (`0..=0xFFFF`).
+priv fn dbrow_parse_ipv6_side(side: str, allow_ipv4_tail: bool) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if side.is_empty() {
+        return .Some(out)
+    }
+    let tokens: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..side.len() {
+        if side.byte(i) == ':' {
+            tokens.push(dbrow_slice(side, start, i))
+            start = i + 1
+        }
+    }
+    tokens.push(dbrow_slice(side, start, side.len()))
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if tok.is_empty() {
+            return .None
+        }
+        let has_dot = for j in 0..tok.len() {
+            if tok.byte(j) == '.' { break true }
+        } else {
+            false
+        }
+        if has_dot {
+            if !allow_ipv4_tail || i + 1u64 != tokens.len() {
+                return .None
+            }
+            let .Some(ip4) = dbrow_parse_strict_dotted_ipv4(tok) else { return .None }
+            out.push((ip4 >> 16) & 0xFFFFu64)
+            out.push(ip4 & 0xFFFFu64)
+        } else {
+            if tok.len() > 4u64 {
+                return .None
+            }
+            let acc: u64 = 0
+            for j in 0..tok.len() {
+                let hv = dbrow_hex_val(tok.byte(j))
+                if hv < 0 {
+                    return .None
+                }
+                acc = (acc << 4) | hv.to_u64()
+            }
+            out.push(acc)
+        }
+    }
+    .Some(out)
+}
+
+/// Strictly parses an RFC 4291 / WHATWG IPv6 literal (without brackets) into 8x`u16` groups,
+/// supporting `::` compression, leading zeros, and dotted IPv4 tails, and rejecting malformed inputs.
+priv fn dbrow_parse_ipv6_groups(inner: str) -> Option<Vec<u64>> {
+    if inner.is_empty() || inner.len() > 45u64 {
+        return .None
+    }
+    // Find `::` (at most one allowed)
+    let dc_pos: Option<u64> = .None
+    let i: u64 = 0
+    while i + 1u64 < inner.len() {
+        if inner.byte(i) == ':' && inner.byte(i + 1u64) == ':' {
+            if dc_pos.is_some() {
+                return .None
+            }
+            dc_pos = .Some(i)
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    match dc_pos {
+        .None => {
+            let .Some(groups) = dbrow_parse_ipv6_side(inner, true) else { return .None }
+            if groups.len() != 8u64 {
+                return .None
+            }
+            .Some(groups)
+        },
+        .Some(pos) => {
+            let left_s = dbrow_slice(inner, 0, pos)
+            let right_s = dbrow_slice(inner, pos + 2u64, inner.len())
+            // Leading or trailing triple-colon `:::` is invalid
+            if !left_s.is_empty() && left_s.byte(left_s.len() - 1u64) == ':' {
+                return .None
+            }
+            if !right_s.is_empty() && right_s.byte(0) == ':' {
+                return .None
+            }
+            let .Some(left) = dbrow_parse_ipv6_side(left_s, false) else { return .None }
+            let .Some(right) = dbrow_parse_ipv6_side(right_s, true) else { return .None }
+            if left.len() + right.len() >= 8u64 {
+                return .None
+            }
+            let zeros = 8u64 - (left.len() + right.len())
+            let groups: Vec<u64> = Vec.with_capacity(8)
+            for k in 0..left.len() { groups.push(left[k]) }
+            for _ in 0..zeros { groups.push(0u64) }
+            for k in 0..right.len() { groups.push(right[k]) }
+            .Some(groups)
+        },
+    }
+}
+
 priv fn dbrow_is_blocked_metadata_host(raw_host: str) -> bool {
     let h = dbrow_ascii_lower(raw_host)
     // Strip trailing DNS root dot(s)
@@ -337,31 +481,28 @@ priv fn dbrow_is_blocked_metadata_host(raw_host: str) -> bool {
     if h.is_empty() {
         return true
     }
-    // Strip IPv6 brackets `[...]`
-    if h.len() >= 2 && h.byte(0) == '[' && h.byte(h.len() - 1) == ']' {
+    // Strictly parse bracketed IPv6 literals into 8x`u16` groups (reject malformed `[not-an-ipv6]`!)
+    if h.byte(0) == '[' || h.byte(h.len() - 1) == ']' {
+        if h.len() < 3u64 || h.byte(0) != '[' || h.byte(h.len() - 1) != ']' {
+            return true
+        }
         let inner = dbrow_slice(h, 1, h.len() - 1)
-        if inner.is_empty() {
+        let .Some(g) = dbrow_parse_ipv6_groups(inner) else {
             return true
         }
-        // AWS IPv6 IMDS (`fd00:ec2::254`)
-        if inner == "fd00:ec2::254" || dbrow_starts_with(inner, "fd00:ec2:") {
+        // AWS IPv6 IMDS prefix: `fd00:ec2::/32`
+        if g[0] == 0xFD00u64 && g[1] == 0x0EC2u64 {
             return true
         }
-        // IPv4-mapped IPv6 forms of `169.254.0.0/16` or `100.100.100.200`
-        if dbrow_starts_with(inner, "::ffff:") || dbrow_starts_with(inner, "0:0:0:0:0:ffff:") {
-            let tail = if dbrow_starts_with(inner, "::ffff:") {
-                dbrow_slice(inner, 7, inner.len())
-            } else {
-                dbrow_slice(inner, 15, inner.len())
-            }
-            if dbrow_starts_with(tail, "a9fe:") || dbrow_starts_with(tail, "169.254.") || tail == "100.100.100.200" || tail == "6464:64c8" {
-                return true
-            }
-            if dbrow_parse_obfuscated_ipv4(tail) is .Some(ip) {
-                if ((ip >> 16) & 0xFFFFu64) == 0xA9FEu64 || ip == 0x6464_64C8u64 {
-                    return true
-                }
-            }
+        let embedded_ip4 = (g[6] << 16) | g[7]
+        let is_v4_mapped = g[0] == 0u64 && g[1] == 0u64 && g[2] == 0u64 && g[3] == 0u64 && g[4] == 0u64 && g[5] == 0xFFFFu64
+        let is_v4_compat = g[0] == 0u64 && g[1] == 0u64 && g[2] == 0u64 && g[3] == 0u64 && g[4] == 0u64 && g[5] == 0u64
+        let is_v4_translated = g[0] == 0u64 && g[1] == 0u64 && g[2] == 0u64 && g[3] == 0u64 && g[4] == 0xFFFFu64 && g[5] == 0u64
+        let is_nat64_wkp = g[0] == 0x0064u64 && g[1] == 0xFF9Bu64 && g[2] == 0u64 && g[3] == 0u64 && g[4] == 0u64 && g[5] == 0u64
+        if (is_v4_mapped || is_v4_compat || is_v4_translated || is_nat64_wkp)
+            && dbrow_is_blocked_ipv4_u32(embedded_ip4)
+        {
+            return true
         }
         return false
     }
@@ -377,10 +518,7 @@ priv fn dbrow_is_blocked_metadata_host(raw_host: str) -> bool {
     }
     // Standard and obfuscated IPv4 (`169.254.0.0/16` link-local IMDS & `100.100.100.200` Alibaba IMDS)
     if dbrow_parse_obfuscated_ipv4(h) is .Some(ip) {
-        if ((ip >> 16) & 0xFFFFu64) == 0xA9FEu64 {
-            return true
-        }
-        if ip == 0x6464_64C8u64 {
+        if dbrow_is_blocked_ipv4_u32(ip) {
             return true
         }
     }
@@ -1564,6 +1702,95 @@ priv fn dbrow_pick_lru_victim(candidates: Vec<DbrowTab>) -> Option<DbrowTab> {
     }
 }
 
+priv fn dbrow_is_finite_json_number_token(raw_tok: str) -> bool {
+    let s = raw_tok.trim()
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    if s.byte(i) == '-' {
+        i += 1u64
+        if i >= s.len() {
+            return false
+        }
+    }
+    if s.byte(i) == '0' {
+        i += 1u64
+    } else if s.byte(i) >= '1' && s.byte(i) <= '9' {
+        while i < s.len() && dbrow_is_ascii_digit(s.byte(i)) {
+            i += 1u64
+        }
+    } else {
+        return false
+    }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1u64
+        if i >= s.len() || !dbrow_is_ascii_digit(s.byte(i)) {
+            return false
+        }
+        while i < s.len() && dbrow_is_ascii_digit(s.byte(i)) {
+            i += 1u64
+        }
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1u64
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1u64
+        }
+        if i >= s.len() || !dbrow_is_ascii_digit(s.byte(i)) {
+            return false
+        }
+        while i < s.len() && dbrow_is_ascii_digit(s.byte(i)) {
+            i += 1u64
+        }
+    }
+    i == s.len()
+}
+
+priv fn dbrow_has_finite_number_field(obj: std.json.Cursor, key: str) -> bool {
+    let .Some(f) = acp_json_opt_field(obj, key) else {
+        return false
+    }
+    if acp_json_kind_or_null(f) != .Number {
+        return false
+    }
+    match dbrow_raw_str(f) {
+        .Ok(r) => dbrow_is_finite_json_number_token(r),
+        .Err(_) => false,
+    }
+}
+
+priv fn dbrow_raw_field(obj: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        .Some(obj.field(key)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn dbrow_opt_strict_str_field(obj: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let .Some(f) = dbrow_raw_field(obj, key) else {
+        return .Ok(.None)
+    }
+    if acp_json_kind_or_null(f) != .Str {
+        return .Err("'$key' must be a string")
+    }
+    match acp_json_as_str_opt(f) {
+        .Some(s) => .Ok(.Some(s)),
+        .None => .Err("'$key' must be a string"),
+    }
+}
+
+priv fn dbrow_remove_tab_from_vec(tabs: Vec<DbrowTab>, bid: str) -> Vec<DbrowTab> {
+    let kept: Vec<DbrowTab> = Vec.with_capacity(tabs.len())
+    for i in 0..tabs.len() {
+        if tabs[i].browser_id != bid {
+            kept.push(dbrow_clone_tab(tabs[i]))
+        }
+    }
+    kept
+}
+
 priv fn dbrow_enforce_quotas(
     db: SqliteDb,
     scope: str,
@@ -1572,30 +1799,33 @@ priv fn dbrow_enforce_quotas(
 ) -> Result<Vec<HostWireOutboundEvent>, (str, str)> needs { SqliteFfi } {
     let (_, events) = domain_browser_sweep_idle_tabs(db, now_ms)
 
+    // Atomic victim planning: validate ALL 3 quotas (scope=5, host=16, node.maxTabs) BEFORE
+    // closing any tab so `browser_limit_reached` never partially deletes tabs or drops `closed` events!
+    let remaining = dbrow_list_open_tabs(db)
+    let victims: Vec<DbrowTab> = []
+
     // 1. Per-workspace scope quota (`5` tabs max)
-    let all_tabs = dbrow_list_open_tabs(db)
     let scope_tabs: Vec<DbrowTab> = []
-    for i in 0..all_tabs.len() {
-        if all_tabs[i].scope == scope {
-            scope_tabs.push(dbrow_clone_tab(all_tabs[i]))
+    for i in 0..remaining.len() {
+        if remaining[i].scope == scope {
+            scope_tabs.push(dbrow_clone_tab(remaining[i]))
         }
     }
     if scope_tabs.len() >= DOMAIN_BROWSER_MAX_TABS_PER_SCOPE {
         let .Some(victim) = dbrow_pick_lru_victim(scope_tabs) else {
             return .Err(("browser_limit_reached", "Workspace already has $DOMAIN_BROWSER_MAX_TABS_PER_SCOPE active browser tabs"))
         }
-        let evs = dbrow_close_tab_internal(db, victim, "evicted_lru", .None, now_ms, true)
-        for ev in move evs { events.push(move ev) }
+        remaining = dbrow_remove_tab_from_vec(remaining, victim.browser_id)
+        victims.push(move victim)
     }
 
     // 2. Host-wide quota (`16` tabs max)
-    let host_tabs = dbrow_list_open_tabs(db)
-    if host_tabs.len() >= DOMAIN_BROWSER_MAX_TOTAL_TABS {
-        let .Some(victim) = dbrow_pick_lru_victim(host_tabs) else {
+    if remaining.len() >= DOMAIN_BROWSER_MAX_TOTAL_TABS {
+        let .Some(victim) = dbrow_pick_lru_victim(remaining) else {
             return .Err(("browser_limit_reached", "Host already has $DOMAIN_BROWSER_MAX_TOTAL_TABS active browser tabs"))
         }
-        let evs = dbrow_close_tab_internal(db, victim, "evicted_lru", .None, now_ms, true)
-        for ev in move evs { events.push(move ev) }
+        remaining = dbrow_remove_tab_from_vec(remaining, victim.browser_id)
+        victims.push(move victim)
     }
 
     // 3. Per-node quota (`min(16, node.cap_max_tabs)`)
@@ -1604,18 +1834,22 @@ priv fn dbrow_enforce_quotas(
     } else {
         DOMAIN_BROWSER_MAX_TOTAL_TABS
     }
-    let after_tabs = dbrow_list_open_tabs(db)
     let node_tabs: Vec<DbrowTab> = []
-    for i in 0..after_tabs.len() {
-        if after_tabs[i].node_id == node.node_id {
-            node_tabs.push(dbrow_clone_tab(after_tabs[i]))
+    for i in 0..remaining.len() {
+        if remaining[i].node_id == node.node_id {
+            node_tabs.push(dbrow_clone_tab(remaining[i]))
         }
     }
     if node_tabs.len() >= node_cap {
         let .Some(victim) = dbrow_pick_lru_victim(node_tabs) else {
             return .Err(("browser_limit_reached", "Browser node '${node.label}' already has $node_cap active tabs"))
         }
-        let evs = dbrow_close_tab_internal(db, victim, "evicted_lru", .None, now_ms, true)
+        victims.push(move victim)
+    }
+
+    // All quotas satisfiable -> now commit evictions and collect their `closed` events!
+    for i in 0..victims.len() {
+        let evs = dbrow_close_tab_internal(db, victims[i], "evicted_lru", .None, now_ms, true)
         for ev in move evs { events.push(move ev) }
     }
 
@@ -1935,6 +2169,7 @@ priv fn dbrow_handle_host_register(
     let modes_w = std.json.Writer.with_capacity(32)
     modes_w.begin_array()
     let mode_count: u64 = 0
+    let default_in_supported = false
     loop {
         let .Some(item) = acp_json_next_elem(mut modes_iter) else { break }
         let ms = match acp_json_as_str_opt(item) {
@@ -1944,12 +2179,21 @@ priv fn dbrow_handle_host_register(
         if !dbrow_is_valid_mode(ms) {
             return .Err { message: "supportedModes entries must be 'managed' or 'attach'", problem_code: .Some("bad_request") }
         }
+        if ms == default_mode {
+            default_in_supported = true
+        }
         modes_w.raw(std.json.encode<str>(ms)) ?? ()
         mode_count += 1
     }
     modes_w.end_array()
     if mode_count == 0u64 {
         return .Err { message: "supportedModes must be a non-empty array", problem_code: .Some("bad_request") }
+    }
+    if !default_in_supported {
+        return .Err {
+            message: "defaultMode '$default_mode' must be included in supportedModes",
+            problem_code: .Some("bad_request"),
+        }
     }
     let supported_modes_json = modes_w.finish()
 
@@ -2031,13 +2275,21 @@ priv fn dbrow_handle_host_register(
                 problem_code: .Some("forbidden"),
             }
         }
-        // Same connection re-registering: close stale tabs from prior registration
+        // Same connection re-registering: close stale tabs and clear stale pending commands!
         let all_tabs = dbrow_list_open_tabs(db)
         for i in 0..all_tabs.len() {
             if all_tabs[i].node_id == node_id {
                 let evs = dbrow_close_tab_internal(db, all_tabs[i], "node_disconnected", .Some("Client node re-registered"), now_ms, false)
                 for ev in move evs { events.push(move ev) }
             }
+        }
+        if (try {
+            let dp = db.prepare("DELETE FROM _domain_browser_pending_cmds WHERE node_id = ?1;")?
+            defer dp.finalize_quiet()
+            dp.bind_text(1, node_id)?
+            let _ = dp.step()?
+        }) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
         }
     }
 
@@ -2274,6 +2526,19 @@ priv fn dbrow_handle_host_reply(
             .Ok(v) => v,
             .Err(m) => return .Err { message: m, problem_code: .Some("bad_request") },
         }
+        let f_width = match dbrow_parse_strict_u64_field(ev_field, "width") {
+            .Ok(v) if v >= 1u64 => v,
+            _ => return .Err { message: "frame event width must be a positive integer", problem_code: .Some("bad_request") },
+        }
+        let f_height = match dbrow_parse_strict_u64_field(ev_field, "height") {
+            .Ok(v) if v >= 1u64 => v,
+            _ => return .Err { message: "frame event height must be a positive integer", problem_code: .Some("bad_request") },
+        }
+        let _ = f_width
+        let _ = f_height
+        if !dbrow_has_finite_number_field(ev_field, "timestamp") {
+            return .Err { message: "frame event requires finite numeric timestamp", problem_code: .Some("bad_request") }
+        }
         if viewer_id.is_empty() {
             return .Err { message: "frame event requires viewerId", problem_code: .Some("bad_request") }
         }
@@ -2282,6 +2547,29 @@ priv fn dbrow_handle_host_reply(
                 message: "Screencast frame exceeds budget or is invalid JPEG",
                 problem_code: .Some("bad_request"),
             }
+        }
+        // Only deliver frames for an actively attached viewer (prevents global/unattached leak;
+        // auto-ack dropped frame on the node command target so screencast never deadlocks).
+        let viewer_attached = match try {
+            let chk = db.prepare("SELECT 1 FROM _domain_browser_viewers WHERE browser_id = ?1 AND viewer_id = ?2 LIMIT 1;")?
+            defer chk.finalize_quiet()
+            chk.bind_text(1, bid)?
+            chk.bind_text(2, viewer_id)?
+            chk.step()? is .Row
+        } {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if !viewer_attached {
+            let cw = std.json.Writer.with_capacity(128)
+            cw.begin_object()
+            cw.field_str("kind", "streamAck")
+            cw.field_str("browserId", bid)
+            cw.field_str("viewerId", viewer_id)
+            cw.field_u64("seq", seq)
+            cw.end_object()
+            let ack_ev = dbrow_record_reverse_cmd(db, node_id, .Some(bid.clone()), "streamAck", cw.finish(), now_ms)
+            return .Ok { result_json: "{\"accepted\":true}", events: [move ack_ev] }
         }
         if (try {
             let u = db.prepare("UPDATE _domain_browser_viewers SET last_seq = MAX(last_seq, ?1) WHERE browser_id = ?2 AND viewer_id = ?3;")?
@@ -2359,10 +2647,92 @@ priv fn dbrow_handle_host_reply(
         return .Ok { result_json: "{\"accepted\":true}", events: move events }
     }
 
-    if ev_kind == "dialog" || ev_kind == "selectPopup" || ev_kind == "download" {
+    if ev_kind == "dialog" {
+        let dialog_id = (acp_json_opt_str(ev_field, "dialogId") ?? "").trim()
+        let dialog_type = acp_json_opt_str(ev_field, "dialogType") ?? ""
+        if dialog_id.is_empty() {
+            return .Err { message: "dialog event requires non-empty dialogId", problem_code: .Some("bad_request") }
+        }
+        if dialog_type != "alert" && dialog_type != "confirm" && dialog_type != "prompt" && dialog_type != "beforeunload" {
+            return .Err { message: "dialogType must be alert, confirm, prompt, or beforeunload", problem_code: .Some("bad_request") }
+        }
+        if acp_json_opt_str(ev_field, "message").is_none() {
+            return .Err { message: "dialog event requires string message", problem_code: .Some("bad_request") }
+        }
         let events: Vec<HostWireOutboundEvent> = [HostWireOutboundEvent {
             target: dbrow_tab_target(bid),
-            name: ev_kind,
+            name: "dialog",
+            data_json: ev_raw,
+            at_ms: now_ms,
+        }]
+        return .Ok { result_json: "{\"accepted\":true}", events: move events }
+    }
+
+    if ev_kind == "selectPopup" {
+        let popup_id = (acp_json_opt_str(ev_field, "popupId") ?? "").trim()
+        if popup_id.is_empty() {
+            return .Err { message: "selectPopup event requires non-empty popupId", problem_code: .Some("bad_request") }
+        }
+        let .Some(bf) = acp_json_opt_field(ev_field, "bounds") else {
+            return .Err { message: "selectPopup event requires bounds object", problem_code: .Some("bad_request") }
+        }
+        if acp_json_kind_or_null(bf) != .Object
+            || !dbrow_has_finite_number_field(bf, "x")
+            || !dbrow_has_finite_number_field(bf, "y")
+            || !dbrow_has_finite_number_field(bf, "width")
+            || !dbrow_has_finite_number_field(bf, "height")
+        {
+            return .Err { message: "selectPopup bounds requires finite x, y, width, height", problem_code: .Some("bad_request") }
+        }
+        if acp_json_opt_bool(ev_field, "multiple").is_none() {
+            return .Err { message: "selectPopup event requires boolean multiple", problem_code: .Some("bad_request") }
+        }
+        let .Some(of) = acp_json_opt_field(ev_field, "options") else {
+            return .Err { message: "selectPopup event requires options array", problem_code: .Some("bad_request") }
+        }
+        if acp_json_kind_or_null(of) != .Array {
+            return .Err { message: "selectPopup options must be an array", problem_code: .Some("bad_request") }
+        }
+        let opt_iter = of
+        loop {
+            let .Some(opt_item) = acp_json_next_elem(mut opt_iter) else { break }
+            if acp_json_kind_or_null(opt_item) != .Object
+                || dbrow_parse_strict_u64_field(opt_item, "index").is_err()
+                || acp_json_opt_str(opt_item, "label").is_none()
+            {
+                return .Err { message: "selectPopup option requires integer index and string label", problem_code: .Some("bad_request") }
+            }
+        }
+        let events: Vec<HostWireOutboundEvent> = [HostWireOutboundEvent {
+            target: dbrow_tab_target(bid),
+            name: "selectPopup",
+            data_json: ev_raw,
+            at_ms: now_ms,
+        }]
+        return .Ok { result_json: "{\"accepted\":true}", events: move events }
+    }
+
+    if ev_kind == "download" {
+        // Security invariant (`allowAttachment: false` in `browser-ops.ts:91` & `browser-parse.ts:2272`):
+        // Client-originated download events MUST NEVER supply a forged host `attachment`!
+        if dbrow_raw_field(ev_field, "attachment").is_some() {
+            return .Err {
+                message: "Client browser download events must not include attachment",
+                problem_code: .Some("bad_request"),
+            }
+        }
+        let dl_id = (acp_json_opt_str(ev_field, "downloadId") ?? "").trim()
+        let filename = (acp_json_opt_str(ev_field, "filename") ?? "").trim()
+        let dl_state = acp_json_opt_str(ev_field, "state") ?? ""
+        if dl_id.is_empty() || filename.is_empty() {
+            return .Err { message: "download event requires non-empty downloadId and filename", problem_code: .Some("bad_request") }
+        }
+        if dl_state != "started" && dl_state != "completed" && dl_state != "canceled" && dl_state != "failed" {
+            return .Err { message: "download state must be started, completed, canceled, or failed", problem_code: .Some("bad_request") }
+        }
+        let events: Vec<HostWireOutboundEvent> = [HostWireOutboundEvent {
+            target: dbrow_tab_target(bid),
+            name: "download",
             data_json: ev_raw,
             at_ms: now_ms,
         }]
@@ -2370,7 +2740,18 @@ priv fn dbrow_handle_host_reply(
     }
 
     if ev_kind == "closed" {
-        let reason = acp_json_opt_str(ev_field, "reason") ?? "process_exited"
+        let reason = acp_json_opt_str(ev_field, "reason") ?? ""
+        if reason != "user_closed"
+            && reason != "agent_closed"
+            && reason != "idle_timeout"
+            && reason != "evicted_lru"
+            && reason != "node_disconnected"
+            && reason != "process_exited"
+            && reason != "workspace_closed"
+            && reason != "error"
+        {
+            return .Err { message: "invalid browser close reason", problem_code: .Some("bad_request") }
+        }
         let msg = acp_json_opt_str(ev_field, "message")
         let events = dbrow_close_tab_internal(db, tab, reason, msg, now_ms, false)
         return .Ok { result_json: "{\"accepted\":true}", events: move events }
@@ -2479,8 +2860,12 @@ priv fn dbrow_handle_open(
         return .Err { message: e.format(), problem_code: .Some("db_error") }
     }
 
-    // 1. Validate URL (EMBRACE allowlist + cloud metadata blocklist)
-    let url = match acp_json_opt_str(doc, "url") {
+    // 1. Validate URL (EMBRACE allowlist + cloud metadata blocklist; reject non-string `url`!)
+    let url_opt = match dbrow_opt_strict_str_field(doc, "url") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_request") },
+    }
+    let url = match url_opt {
         .Some(u) => {
             if !domain_browser_is_allowed_url(u) {
                 return .Err {
@@ -2493,7 +2878,7 @@ priv fn dbrow_handle_open(
         .None => "about:blank",
     }
 
-    // 2. Validate profile (`named` defaulting to `"default"`, or `incognito`)
+    // 2. Validate profile (`named` defaulting to `"default"`, or `incognito`; reject non-string `name`!)
     let (profile_kind, profile_name) = match acp_json_opt_field(doc, "profile") {
         .None => ("named", DOMAIN_BROWSER_DEFAULT_PROFILE),
         .Some(pf) => {
@@ -2505,7 +2890,11 @@ priv fn dbrow_handle_open(
             if pkind == "incognito" {
                 ("incognito", "")
             } else if pkind == "named" {
-                let pname = match acp_json_opt_str(pf, "name") {
+                let pname_opt = match dbrow_opt_strict_str_field(pf, "name") {
+                    .Ok(v) => v,
+                    .Err(m) => return .Err { message: m, problem_code: .Some("bad_request") },
+                }
+                let pname = match pname_opt {
                     .Some(n) => {
                         if !domain_browser_is_valid_profile_name(n) {
                             return .Err { message: "Invalid browser profile name", problem_code: .Some("bad_request") }
@@ -2548,12 +2937,20 @@ priv fn dbrow_handle_open(
         },
     }
 
-    // 5. Resolve target node and validate mode
-    let node = match dbrow_resolve_node(db, where, acp_json_opt_str(doc, "node")) {
+    // 5. Resolve target node and validate mode (reject non-string `node`/`mode`!)
+    let node_sel = match dbrow_opt_strict_str_field(doc, "node") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_request") },
+    }
+    let node = match dbrow_resolve_node(db, where, node_sel) {
         .Ok(n) => n,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let mode = match acp_json_opt_str(doc, "mode") {
+    let mode_opt = match dbrow_opt_strict_str_field(doc, "mode") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_request") },
+    }
+    let mode = match mode_opt {
         .Some(m) => {
             if !dbrow_is_valid_mode(m) {
                 return .Err { message: "mode must be 'managed' or 'attach'", problem_code: .Some("bad_request") }
@@ -3026,21 +3423,21 @@ priv fn dbrow_handle_input(
     let ekind = acp_json_opt_str(ef, "kind") ?? ""
     let eaction = acp_json_opt_str(ef, "action") ?? ""
     let ekey = acp_json_opt_str(ef, "key") ?? ""
-    // Validate input event kind & required fields
+    // Validate input event kind & required field types strictly
     if ekind == "mouse" {
         if eaction != "move" && eaction != "down" && eaction != "up" {
             return .Err { message: "mouse action must be 'move', 'down', or 'up'", problem_code: .Some("bad_request") }
         }
-        if acp_json_opt_field(ef, "x").is_none() || acp_json_opt_field(ef, "y").is_none() {
-            return .Err { message: "mouse x and y are required", problem_code: .Some("bad_request") }
+        if !dbrow_has_finite_number_field(ef, "x") || !dbrow_has_finite_number_field(ef, "y") {
+            return .Err { message: "mouse x and y must be finite numbers", problem_code: .Some("bad_request") }
         }
     } else if ekind == "wheel" {
-        if acp_json_opt_field(ef, "x").is_none()
-            || acp_json_opt_field(ef, "y").is_none()
-            || acp_json_opt_field(ef, "deltaX").is_none()
-            || acp_json_opt_field(ef, "deltaY").is_none()
+        if !dbrow_has_finite_number_field(ef, "x")
+            || !dbrow_has_finite_number_field(ef, "y")
+            || !dbrow_has_finite_number_field(ef, "deltaX")
+            || !dbrow_has_finite_number_field(ef, "deltaY")
         {
-            return .Err { message: "wheel requires x, y, deltaX, deltaY", problem_code: .Some("bad_request") }
+            return .Err { message: "wheel x, y, deltaX, deltaY must be finite numbers", problem_code: .Some("bad_request") }
         }
     } else if ekind == "key" {
         if (eaction != "down" && eaction != "up") || ekey.is_empty() {
@@ -3059,8 +3456,28 @@ priv fn dbrow_handle_input(
             return .Err { message: "dialogResponse requires dialogId and boolean accept", problem_code: .Some("bad_request") }
         }
     } else if ekind == "selectPopupResponse" {
-        if (acp_json_opt_str(ef, "popupId") ?? "").is_empty() || acp_json_opt_field(ef, "selectedIndices").is_none() {
-            return .Err { message: "selectPopupResponse requires popupId and selectedIndices", problem_code: .Some("bad_request") }
+        if (acp_json_opt_str(ef, "popupId") ?? "").is_empty() {
+            return .Err { message: "selectPopupResponse requires popupId", problem_code: .Some("bad_request") }
+        }
+        let .Some(sif) = dbrow_raw_field(ef, "selectedIndices") else {
+            return .Err { message: "selectPopupResponse requires selectedIndices", problem_code: .Some("bad_request") }
+        }
+        let sik = acp_json_kind_or_null(sif)
+        if sik != .Null {
+            if sik != .Array {
+                return .Err { message: "selectedIndices must be an array of integers or null", problem_code: .Some("bad_request") }
+            }
+            let si_iter = sif
+            loop {
+                let .Some(si_item) = acp_json_next_elem(mut si_iter) else { break }
+                let raw_tok = match dbrow_raw_str(si_item) {
+                    .Ok(r) => r.trim(),
+                    .Err(_) => return .Err { message: "selectedIndices entries must be non-negative integers", problem_code: .Some("bad_request") },
+                }
+                if dbrow_parse_u64_digits(raw_tok).is_none() {
+                    return .Err { message: "selectedIndices entries must be non-negative integers", problem_code: .Some("bad_request") }
+                }
+            }
         }
     } else {
         return .Err { message: "invalid browser input event kind '$ekind'", problem_code: .Some("bad_request") }
@@ -3171,18 +3588,28 @@ priv fn dbrow_handle_control(
         .Err(_) => return .Err { message: "invalid control action", problem_code: .Some("bad_request") },
     }
 
+    let next_agent_label: Option<str> = if next_ctrl == "agent" {
+        dbrow_clone_opt_str(tab.active_agent_label)
+    } else {
+        .None
+    }
+
     if (try {
         let u = db.prepare(
             "UPDATE _domain_browser_tabs
-             SET control = ?1, secret_taint = ?2, active_agent_label = NULL,
-                 state_rev = state_rev + 1, updated_at = ?3, last_activity_at = ?3
-             WHERE browser_id = ?4;",
+             SET control = ?1, secret_taint = ?2, active_agent_label = ?3,
+                 state_rev = state_rev + 1, updated_at = ?4, last_activity_at = ?4
+             WHERE browser_id = ?5;",
         )?
         defer u.finalize_quiet()
         u.bind_text(1, next_ctrl)?
         u.bind_i64(2, if next_taint { 1 } else { 0 })?
-        u.bind_i64(3, now_ms)?
-        u.bind_text(4, tab.browser_id)?
+        match next_agent_label {
+            .Some(lbl) => u.bind_text(3, lbl)?,
+            .None => u.bind_null(3)?,
+        }
+        u.bind_i64(4, now_ms)?
+        u.bind_text(5, tab.browser_id)?
         let _ = u.step()?
     }) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
@@ -4828,4 +5255,149 @@ test "domain_browser all remaining op paths: unregister happy path, reply events
         assert domain_browser_project_state(db, rt, "taskWorkspace.browsers.$lbid", false, 40_025).is_none()
     }
 }
+
+test "domain_browser adversarial #737 regressions: strict IPv6 IMDS parser, forged download.attachment, unattached frame drop, atomic quota eviction, control label & strict types" {
+    // 1. Strict 8x u16 IPv6 SSRF / IMDS parser: EVERY repro URL from #737 MUST be rejected!
+    assert !domain_browser_is_allowed_url("http://[0::ffff:169.254.169.254]/")
+    assert !domain_browser_is_allowed_url("http://[0000:0000:0000:0000:0000:ffff:a9fe:a9fe]/")
+    assert !domain_browser_is_allowed_url("http://[0:0::ffff:a9fe:a9fe]/")
+    assert !domain_browser_is_allowed_url("http://[::0:ffff:169.254.169.254]/")
+    assert !domain_browser_is_allowed_url("http://[fd00:0ec2::254]/")
+    assert !domain_browser_is_allowed_url("http://[fd00:0ec2:0:0:0:0:0:254]/")
+    assert !domain_browser_is_allowed_url("http://[0::ffff:100.100.100.200]/")
+    assert !domain_browser_is_allowed_url("http://[::169.254.169.254]/")
+    assert !domain_browser_is_allowed_url("http://[::ffff:0:169.254.169.254]/")
+    assert !domain_browser_is_allowed_url("http://[64:ff9b::169.254.169.254]/")
+    assert !domain_browser_is_allowed_url("http://[not-an-ipv6]/")
+    assert !domain_browser_is_allowed_url("http://[1:2:3:4:5:6:7:8:9]/")
+    assert !domain_browser_is_allowed_url("http://[1::2::3]/")
+    // Legitimate IPv6 loopback & public literals MUST remain allowed
+    assert domain_browser_is_allowed_url("http://[::1]:8080/app")
+    assert domain_browser_is_allowed_url("https://[2001:db8::1]/page")
+
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dbrow-737")?
+        defer tmp.close_quiet()
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dbrow_test_seed_two_workspaces(db, ws1, ws2, 60_000)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(88u64, 60_000)
+
+        // 4a. Reject `defaultMode` absent from `supportedModes`!
+        let bad_modes_reg = "{\"nodeId\":\"cli-bad\",\"label\":\"Bad\",\"platform\":\"darwin\",\"arch\":\"arm64\",\"defaultMode\":\"attach\",\"supportedModes\":[\"managed\"],\"capabilities\":{\"managed\":true,\"attach\":false,\"headless\":false,\"persistentProfiles\":true,\"maxTabs\":4,\"maxFrameBytes\":262144}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "register", bad_modes_reg, caller, 60_001)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+
+        // Register valid client node with `maxTabs: 4`
+        let cli_reg = "{\"nodeId\":\"cli-cap4\",\"label\":\"Cap4\",\"platform\":\"darwin\",\"arch\":\"arm64\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\",\"attach\"],\"capabilities\":{\"managed\":true,\"attach\":true,\"headless\":false,\"persistentProfiles\":true,\"maxTabs\":4,\"maxFrameBytes\":262144}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "register", cli_reg, caller, 60_002) is .Some(.Ok { .. })
+
+        // Open 1 tab on `cli-cap4` to test #2 (reply security) and #4b (re-register clears pending cmds)
+        let r_o1 = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"node\":\"cli-cap4\"}", caller, 60_003)
+        let .Some(.Ok { result_json: o1j, events: o1_evs }) = r_o1 else { fail ServerError.Assertion { detail: "o1 failed" } }
+        let bid1 = dbrow_test_extract_browser_id(o1j)
+        let stale_cmd_id = ""
+        for i in 0..o1_evs.len() {
+            if o1_evs[i].name == "command" {
+                let eb = dbrow_str_bytes(o1_evs[i].data_json)
+                let ecur = std.json.Cursor.new(eb.view_of())
+                if dbrow_parse_json_obj(mut ecur) is .Ok(edoc) {
+                    stale_cmd_id = acp_json_opt_str(edoc, "commandId") ?? ""
+                }
+            }
+        }
+        assert !stale_cmd_id.is_empty()
+
+        // 2a. Reject forged `attachment` on client-originated `download` event!
+        let forged_dl = "{\"kind\":\"event\",\"nodeId\":\"cli-cap4\",\"event\":{\"kind\":\"download\",\"browserId\":\"$bid1\",\"downloadId\":\"dl1\",\"filename\":\"x.txt\",\"state\":\"completed\",\"attachment\":{\"id\":\"stolen-att-id\"}}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", forged_dl, caller, 60_004)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+
+        // 2b. Reject missing/invalid required fields on dialog, selectPopup, download, frame!
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", "{\"kind\":\"event\",\"nodeId\":\"cli-cap4\",\"event\":{\"kind\":\"dialog\",\"browserId\":\"$bid1\",\"dialogId\":\"d1\",\"dialogType\":\"bogus\",\"message\":\"hi\"}}", caller, 60_005)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", "{\"kind\":\"event\",\"nodeId\":\"cli-cap4\",\"event\":{\"kind\":\"selectPopup\",\"browserId\":\"$bid1\",\"popupId\":\"p1\"}}", caller, 60_005)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", "{\"kind\":\"event\",\"nodeId\":\"cli-cap4\",\"event\":{\"kind\":\"download\",\"browserId\":\"$bid1\",\"downloadId\":\"dl1\",\"filename\":\"x\",\"state\":\"bogus\"}}", caller, 60_005)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", "{\"kind\":\"event\",\"nodeId\":\"cli-cap4\",\"event\":{\"kind\":\"frame\",\"browserId\":\"$bid1\",\"viewerId\":\"v1\",\"seq\":1,\"jpegBase64\":\"/9j/4AAQSkZJRgABAQAAAQAB/9k=\",\"width\":0,\"height\":800,\"timestamp\":1}}", caller, 60_005)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+
+        // 2c. Unattached viewer frame MUST NOT broadcast `frame` event on `taskWorkspace.browsers.<bid1>`!
+        let unattached_frame = "{\"kind\":\"event\",\"nodeId\":\"cli-cap4\",\"event\":{\"kind\":\"frame\",\"browserId\":\"$bid1\",\"viewerId\":\"ghost-viewer\",\"seq\":1,\"jpegBase64\":\"/9j/4AAQSkZJRgABAQAAAQAB/9k=\",\"width\":1280,\"height\":800,\"timestamp\":60006}}"
+        let r_uf = domain_browser_dispatch(db, mut rt, "browserHost", "reply", unattached_frame, caller, 60_006)
+        let .Some(.Ok { result_json: ufj, events: uf_evs }) = r_uf else { fail ServerError.Assertion { detail: "unattached frame failed" } }
+        assert ufj == "{\"accepted\":true}"
+        for i in 0..uf_evs.len() {
+            assert uf_evs[i].name != "frame"
+            assert uf_evs[i].target != "taskWorkspace.browsers.$bid1"
+        }
+
+        // 4b. Same-conn re-register clears stale `_domain_browser_pending_cmds`!
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "register", cli_reg, caller, 60_007) is .Some(.Ok { .. })
+        let r_stale = domain_browser_dispatch(db, mut rt, "browserHost", "reply", "{\"kind\":\"result\",\"nodeId\":\"cli-cap4\",\"commandId\":\"$stale_cmd_id\",\"ok\":true,\"result\":{\"closed\":true}}", caller, 60_008)
+        assert r_stale is .Some(.Ok { result_json: "{\"accepted\":false}", .. })
+
+        // 3. Atomic quota planning (#737 exact repro):
+        //    Scope has 5 tabs: 1 idle on `host` + 4 pinned on `cli-cap4` (`maxTabs: 4`).
+        //    Opening another tab on `cli-cap4` MUST fail with `browser_limit_reached`
+        //    AND leave the idle `host` tab intact (ZERO partial deletion)!
+        let r_host = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"url\":\"https://host-idle.test\"}", caller, 60_010)
+        let .Some(.Ok { result_json: host_j, .. }) = r_host else { fail ServerError.Assertion { detail: "host open failed" } }
+        let host_idle_bid = dbrow_test_extract_browser_id(host_j)
+        for k in 0u64..4u64 {
+            let r_c = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"node\":\"cli-cap4\"}", caller, 60_020 + k.to_i64())
+            let .Some(.Ok { result_json: cj, .. }) = r_c else { fail ServerError.Assertion { detail: "cli open $k failed" } }
+            let cbid = dbrow_test_extract_browser_id(cj)
+            let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-1\",\"browserId\":\"$cbid\",\"action\":{\"kind\":\"takeover\"}}", caller, 60_020 + k.to_i64())
+        }
+        assert dbrow_list_open_tabs(db).len() == 5u64
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"node\":\"cli-cap4\"}", caller, 60_030)
+            is .Some(.Err { problem_code: .Some("browser_limit_reached"), .. })
+        // Idle host tab MUST STILL BE OPEN!
+        assert dbrow_list_open_tabs(db).len() == 5u64
+        assert domain_browser_project_state(db, rt, "taskWorkspace.browsers.$host_idle_bid", false, 60_031).is_some()
+
+        // 4c. `browserControl(secretTaint: false)` while in `control == "agent"` preserves `activeAgentLabel`!
+        let host_scope = (dbrow_get_tab(db, host_idle_bid) ?? fail ServerError.Assertion { detail: "missing host tab" }).scope
+        let (counted, _) = match domain_browser_agent_begin(db, host_scope, host_idle_bid, "click", .Some("Architect"), 60_032) {
+            .Ok(v) => v,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert counted
+        let r_st_off = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-1\",\"browserId\":\"$host_idle_bid\",\"action\":{\"kind\":\"secretTaint\",\"enabled\":false}}", caller, 60_033)
+        let .Some(.Ok { result_json: st_off_j, .. }) = r_st_off else { fail ServerError.Assertion { detail: "secretTaint off failed" } }
+        assert st_off_j.contains("\"control\":\"agent\"")
+        assert st_off_j.contains("\"activeAgentLabel\":\"Architect\"")
+        let _ = domain_browser_agent_end(db, host_idle_bid, counted, 60_034)
+
+        // 5. Strict JSON input type validation in `browserOpen` and `browserInput`!
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-2\",\"url\":123}", caller, 60_040)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-2\",\"mode\":42}", caller, 60_040)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-2\",\"profile\":{\"kind\":\"named\",\"name\":99}}", caller, 60_040)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-2\",\"node\":true}", caller, 60_040)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$host_idle_bid\",\"event\":{\"kind\":\"mouse\",\"action\":\"move\",\"x\":\"abc\",\"y\":10}}", caller, 60_041)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$host_idle_bid\",\"event\":{\"kind\":\"wheel\",\"x\":1,\"y\":1,\"deltaX\":0,\"deltaY\":\"10\"}}", caller, 60_041)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$host_idle_bid\",\"event\":{\"kind\":\"selectPopupResponse\",\"popupId\":\"p1\",\"selectedIndices\":[\"0\"]}}", caller, 60_041)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        // Valid null `selectedIndices` MUST still pass!
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$host_idle_bid\",\"event\":{\"kind\":\"selectPopupResponse\",\"popupId\":\"p1\",\"selectedIndices\":null}}", caller, 60_042)
+            is .Some(.Ok { .. })
+    }
+}
+
 
