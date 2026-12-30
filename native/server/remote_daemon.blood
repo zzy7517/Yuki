@@ -148,11 +148,15 @@ priv fn remote_dispatch_json_frame(
             client.conn_gen = state.conn_gen
         }
         let reported_conn_gen = if is_probe { state.conn_gen } else { client.conn_gen }
+        // W3B-1A
+        let hello_json = remote_w3b1a_patch_hello(
+            remote_hello_result_json(mut state, remote, reported_conn_gen, now_ms, now_ns),
+        )
         remote_send_result(
             mut state,
             mut client,
             req_id,
-            remote_hello_result_json(mut state, remote, reported_conn_gen, now_ms, now_ns),
+            hello_json,
         )
         return
     }
@@ -335,10 +339,20 @@ priv fn remote_dispatch_json_frame(
             }
         }
         let before_ids = state.sessions.keys()
-        let injected_opt = login_env_inject_acp_session_start(payload, remote.login_env)
+        // W3B-1A
+        let rust_injected_opt = remote_rust_inject_session_start(state.paths.root, remote.login_env, payload)
+        let start_payload_buf = match rust_injected_opt {
+            .Some(rb) => move rb,
+            .None => {
+                let b = std.bytes.Bytes.with_capacity(payload.len)
+                b.push_bytes(payload)
+                b
+            },
+        }
+        let injected_opt = login_env_inject_acp_session_start(start_payload_buf.view_of(), remote.login_env)
         match injected_opt {
             .Some(rewritten) => broker_dispatch_json_frame(mut state, mut drivers, mut client, rewritten.view_of()),
-            .None => broker_dispatch_json_frame(mut state, mut drivers, mut client, payload),
+            .None => broker_dispatch_json_frame(mut state, mut drivers, mut client, start_payload_buf.view_of()),
         }
         let after_ids = state.sessions.keys()
         let owner_gen = if client.conn_gen > 0 { client.conn_gen } else { state.conn_gen }
@@ -524,6 +538,11 @@ priv fn remote_dispatch_json_frame(
         }
     }
 
+    // W3B-1A
+    if remote_w3b1a_dispatch_sync(mut state, remote, mut client, payload) {
+        return
+    }
+
     broker_dispatch_json_frame(mut state, mut drivers, mut client, payload)
 }
 
@@ -581,6 +600,8 @@ priv fn remote_process_client_frames(
     mut state: BrokerState,
     mut drivers: BrokerDrivers,
     mut remote: RemoteDaemonExt,
+    // W3B-1A
+    mut ws_state: RemoteWsState,
     mut client: BrokerClient,
 ) -> bool needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     if client.inbox.len() > WIRE_MAX_RETAINED_BYTES {
@@ -617,7 +638,10 @@ priv fn remote_process_client_frames(
                     continue
                 }
                 if frame.kind == FRAME_TYPE_REGULAR || frame.kind == FRAME_TYPE_HANDSHAKE {
-                    remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut client, frame.payload.view_of())
+                    // W3B-1A
+                    if !remote_w3b1a_try_dispatch(mut state, remote, mut ws_state, mut client, frame.payload.view_of()) {
+                        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut client, frame.payload.view_of())
+                    }
                     broker_pump_client(mut state, mut client)
                 }
                 continue
@@ -911,13 +935,16 @@ priv fn remote_run_server(
     remote.mcp_hold_ms = server_opts.mcp_hold_ms
     remote.browser_idle_ms = server_opts.browser_idle_ms
     remote.browser_unattended_ms = server_opts.browser_unattended_ms
+    // W3B-1A
+    let ws_state = remote_ws_state_new()
+    remote_wt_maybe_tidy_deps(mut ws_state, state.paths.root, remote.log_file, started_at_ms)
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
 
     loop {
         if state.stopping {
             break
         }
-        let poll_timeout_ns = if drivers.has_live() || remote_has_live_ptys(remote) || remote_has_pending_rpcs(remote) {
+        let poll_timeout_ns = if drivers.has_live() || remote_has_live_ptys(remote) || remote_has_pending_rpcs(remote) || remote_ws_has_pending(ws_state) {
             10_000_000u64
         } else {
             100_000_000u64
@@ -978,6 +1005,8 @@ priv fn remote_run_server(
                             remote_has_live_ptys(remote),
                         )
                         remote_prune_forgotten_sessions(mut remote, state)
+                        // W3B-1A
+                        remote_wt_maybe_tidy_deps(mut ws_state, state.paths.root, remote.log_file, now_ms)
                         remote_tick_resource_push(mut state, mut remote, now_ms, now_ns)
                         remote_flush_all_clients(mut poll, mut state, mut remote)
                         if !state.stopping && remote.draining && remote.stop_when_idle {
@@ -1049,6 +1078,8 @@ priv fn remote_run_server(
                 if ev.error && !ev.readable {
                     if state.clients.remove(cfd) is .Some(dead_cli) {
                         let _ = remote.client_wire_kinds.remove(dead_cli.id)
+                        // W3B-1A
+                        remote_ws_on_client_disconnect(mut ws_state, dead_cli.id)
                         broker_on_client_disconnected(mut state, dead_cli.id, dead_cli.conn_gen)
                     }
                     std.sys.Poll.deregister(mut poll, cfd) ?? ()
@@ -1061,7 +1092,7 @@ priv fn remote_run_server(
                             match host_fd_read(cfd, mut cli.inbox) {
                                 .Done { n } => {
                                     cli.bytes_in += n
-                                    if !remote_process_client_frames(mut state, mut drivers, mut remote, mut cli) {
+                                    if !remote_process_client_frames(mut state, mut drivers, mut remote, mut ws_state, mut cli) {
                                         keep_open = false
                                         break
                                     }
@@ -1079,7 +1110,7 @@ priv fn remote_run_server(
                             }
                         }
                     }
-                    let keep_pending = remote_client_has_pending_rpc(remote, cli.id)
+                    let keep_pending = remote_client_has_pending_rpc(remote, cli.id) || remote_ws_client_has_pending(ws_state, cli.id)
                     if keep_open && (ev.writable || cli.outbox.len() > 0) {
                         keep_open = remote_flush_client(mut poll, mut state, mut cli, keep_pending)
                     } else if keep_open && ((cli.peer_eof && !keep_pending) || ev.hangup || ev.error) {
@@ -1098,6 +1129,8 @@ priv fn remote_run_server(
                         std.sys.Poll.deregister(mut poll, cfd) ?? ()
                         host_fd_close(cfd)
                         let _ = remote.client_wire_kinds.remove(disconnected_id)
+                        // W3B-1A
+                        remote_ws_on_client_disconnect(mut ws_state, disconnected_id)
                         broker_on_client_disconnected(mut state, disconnected_id, disconnected_gen)
                         remote_reset_idle_timers(mut state)
                     }
@@ -1131,6 +1164,11 @@ priv fn remote_run_server(
         }
         if !remote.pending_quota.is_empty() {
             remote_poll_quota(mut state, mut remote)
+            remote_flush_all_clients(mut poll, mut state, mut remote)
+        }
+        // W3B-1A
+        if remote_ws_has_pending(ws_state) {
+            remote_ws_poll_places(mut state, mut ws_state)
             remote_flush_all_clients(mut poll, mut state, mut remote)
         }
         if !state.stopping && remote.draining && remote.stop_when_idle {
@@ -1173,6 +1211,8 @@ priv fn remote_run_server(
         }
     }
 
+    // W3B-1A
+    remote_ws_shutdown_all(move ws_state)
     remote_shutdown_all_ptys(move remote)
     drivers.shutdown_all(mut state.driver_registry)
     let sids = state.sessions.keys()
