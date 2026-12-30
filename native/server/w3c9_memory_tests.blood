@@ -1,0 +1,1087 @@
+namespace yuki_server
+
+// ============================================================================
+// W3C-9 Memory Tests (`M-104`, `M-105`, `M-106`)
+//
+// Isolated TempDir + loopback-only HTTP mock tests (NEVER touches ~/.yuki or
+// real internet endpoints). Every assertion is revert-fails.
+// ============================================================================
+
+priv fn w3c9_make_host_db(data_dir: str) -> SqliteDb needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let db = SqliteDb.open(std.path.join(data_dir, "yuki.sqlite"), 5000)?
+    if (try host_apply_migrations(db, host_embedded_migrations())) is .Err(err) {
+        db.close_quiet()
+        fail err
+    }
+    db
+}
+
+priv fn w3c9_caller(now_ms: i64) -> CallerContext {
+    CallerContext.local(1u64, now_ms)
+}
+
+// ============================================================================
+// Loopback Mock EverOS Cloud v2 HTTP Server (127.0.0.1 ephemeral port)
+// ============================================================================
+
+priv fn w3c9_find_substr(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() { return .Some(0u64) }
+    if hay.len() < needle.len() { return .None }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let matched = for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+priv fn w3c9_http_read_req(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let body_start: Option<u64> = .None
+    let content_len: u64 = 0u64
+    let guard: u64 = 0u64
+    while guard < 128u64 {
+        guard += 1u64
+        let got = match try std.sys.Net.recv_upto(fd, mut rx, 4096u64) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        if got == 0u64 { break }
+        if body_start is .None {
+            let cur = rx.clone().into_str_lossy()
+            if w3c9_find_substr(cur, "\r\n\r\n") is .Some(pos) {
+                body_start = .Some(pos + 4u64)
+                let hdrs = host_str_slice(cur, 0u64, pos)
+                if host_header_get(hdrs, "content-length") is .Some(cl_s) {
+                    content_len = std.num.parse_u64(cl_s.trim()) ?? 0u64
+                }
+            }
+        }
+        if body_start is .Some(bs) {
+            if rx.len() >= bs + content_len { break }
+        }
+    }
+    rx.into_str_lossy()
+}
+
+priv fn w3c9_http_send_resp(fd: std.os.Fd, status_line: str, extra_hdr: str, body: str) needs { std.sys.Net } {
+    let resp = "HTTP/1.1 $status_line\r\nContent-Type: application/json\r\n${extra_hdr}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let raw = host_str_bytes(resp)
+    std.sys.Net.send(fd, raw.view_of()) ?? ()
+}
+
+priv fn w3c9_mock_everos_serve_n(
+    listener: std.os.Fd,
+    expected_key: str,
+    count: u64,
+    mode: str,
+) -> Vec<str> needs { std.sys.Net } {
+    let captured: Vec<str> = []
+    for _ in 0u64..count {
+        let conn = match try std.sys.Net.accept(listener) {
+            .Ok(fd) => fd,
+            .Err(_) => break,
+        }
+        let req = w3c9_http_read_req(conn)
+        captured.push(req.clone())
+        let first_end = w3c9_find_substr(req, "\r\n") ?? req.len()
+        let req_line = host_str_slice(req, 0u64, first_end)
+        let hdr_end = w3c9_find_substr(req, "\r\n\r\n") ?? req.len()
+        let hdrs = host_str_slice(req, 0u64, hdr_end)
+        let auth = host_header_get(hdrs, "authorization") ?? ""
+        let want_auth = "Bearer $expected_key"
+
+        if mode == "redirect" {
+            w3c9_http_send_resp(conn, "302 Found", "Location: http://127.0.0.1:1/leak\r\n", "{}")
+        } else if mode == "continue100" {
+            let body = "{\"data\":{\"episodes\":[{\"app_id\":\"yuki\",\"project_id\":\"project:p1\",\"user_id\":\"yuki-mock\",\"episode\":\"After 100 Continue fact\"}]}}"
+            let raw = host_str_bytes(
+                "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body",
+            )
+            std.sys.Net.send(conn, raw.view_of()) ?? ()
+        } else if mode == "unauth" || auth != want_auth {
+            w3c9_http_send_resp(conn, "401 Unauthorized", "", "{\"error\":\"unauthorized\"}")
+        } else if mode == "spoof_list" {
+            let bad_body = "{\"data\":{\"total_count\":1,\"episodes\":[{\"app_id\":\"evil-app\",\"project_id\":\"project:other\",\"user_id\":\"wrong-user\",\"episode\":\"Leaked cross-tenant secret\"}]}}"
+            w3c9_http_send_resp(conn, "200 OK", "", bad_body)
+        } else if req_line.starts_with("POST /add") || req_line.starts_with("POST /flush") || req_line.starts_with("POST /delete") {
+            w3c9_http_send_resp(conn, "200 OK", "", "{\"data\":{\"status\":\"ok\"}}")
+        } else if req_line.starts_with("POST /search") {
+            let body = "{\"data\":{\"episodes\":[{\"app_id\":\"yuki\",\"project_id\":\"project:p1\",\"user_id\":\"yuki-mock\",\"episode\":\"Always use Blood native tests and compact diffs\"}]}}"
+            w3c9_http_send_resp(conn, "200 OK", "", body)
+        } else if req_line.starts_with("POST /get") {
+            if req.contains("\"page\":2") {
+                let b2 = "{\"data\":{\"total_count\":35,\"episodes\":[{\"app_id\":\"yuki\",\"project_id\":\"project:p1\",\"user_id\":\"yuki-mock\",\"episode\":\"Second page project fact\"}]}}"
+                w3c9_http_send_resp(conn, "200 OK", "", b2)
+            } else {
+                let b1 = "{\"data\":{\"total_count\":35,\"episodes\":[{\"app_id\":\"yuki\",\"project_id\":\"project:p1\",\"user_id\":\"yuki-mock\",\"episode\":\"First page project fact\"}]}}"
+                w3c9_http_send_resp(conn, "200 OK", "", b1)
+            }
+        } else {
+            w3c9_http_send_resp(conn, "404 Not Found", "", "{\"error\":\"not_found\"}")
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+    captured
+}
+
+// ============================================================================
+// TEST 1: M-104 Prompt Note (4-table sync + L0/L1 + precheck + long-term)
+// ============================================================================
+
+test "W3C9 M-104: domain_memory_prompt_note combines 4-table sync, L0+L1, precheck, and long-term untrusted framing" {
+    provide { std.sys.Host, SqliteFfi, TlsFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("yuki-w3c9-m104-note")?
+        defer tmp.close_quiet()
+        let data_dir = tmp.path()
+        let now: i64 = 1_760_000_000_000
+        let host_db = w3c9_make_host_db(data_dir)?
+        defer host_db.close_quiet()
+
+        let _ = host_db_create_project(host_db, "p-alpha", "AlphaApp", std.path.join(data_dir, "alpha"), now)?
+        let _ = host_db_create_project(host_db, "p-beta", "BetaApp", std.path.join(data_dir, "beta"), now + 1)?
+        let _ = host_db_ensure_default_agent(host_db, "ag-1", "Ag1", "claude", now)?
+
+        host_db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, archived, created_at, updated_at) VALUES
+               ('c-a1', 'p-alpha', 'group', 'Alpha Architecture', 'project', 0, $now, $now),
+               ('c-b1', 'p-beta',  'group', 'Beta Secret Plan',   'project', 0, $now, $now);
+             INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, purpose, created_at, updated_at) VALUES
+               ('s-a1', 'ag-1', 'c-a1', 'claude', '/tmp/a', 'chat', $now, $now),
+               ('s-b1', 'ag-1', 'c-b1', 'claude', '/tmp/b', 'chat', $now, $now);
+             INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES
+               ('s-a1', 1, 'ea-1', '{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"We chose aurora_engine_v9 for AlphaApp storage.\"}]}', $now + 10),
+               ('s-b1', 1, 'eb-1', '{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Secret beta_vault_999 belongs strictly to BetaApp.\"}]}', $now + 10);",
+        )?
+
+        let _ = host_db_set_setting(
+            host_db,
+            "leader.memory",
+            "{\"enabled\":true,\"provider\":\"mastra\",\"agentId\":\"ag-1\",\"logIndexEnabled\":true,\"revision\":1}",
+            now,
+        )?
+        let _ = mem_mastra_write(
+            data_dir,
+            "project:p-alpha",
+            [MemLongTermEntry { id: "lt-a1", at: now, text: "I prefer strict blood native tests and concise PRs." }],
+            now,
+        )?
+        let _ = mem_mastra_write(
+            data_dir,
+            "project:p-beta",
+            [MemLongTermEntry { id: "lt-b1", at: now, text: "I prefer beta_only_secret_preference." }],
+            now,
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(host_db, move rt) }
+        let caller = w3c9_caller(now)
+        assert domain_memory_dispatch(
+            host_db, mut rt, "memory", "setNote",
+            "{\"scope\":\"project:p-alpha\",\"key\":\"conventions\",\"value\":\"Always run server:check first\",\"expiresAt\":${now + 3_600_000}}",
+            caller, now,
+        ) is .Some(.Ok { .. })
+        assert domain_memory_dispatch(
+            host_db, mut rt, "memory", "setNote",
+            "{\"scope\":\"project:p-alpha\",\"key\":\"stale_note\",\"value\":\"EXPIRED_SHOULD_HIDE_123\",\"expiresAt\":1000}",
+            caller, now,
+        ) is .Some(.Ok { .. })
+
+        let cb = MemReadCircuitBreaker.new()
+        let note = domain_memory_prompt_note(
+            host_db,
+            data_dir,
+            MemDomainPromptNoteOptions {
+                authorized_scopes: ["project:p-alpha"],
+                exclude_session_id: .None,
+                exclude_source_id: .None,
+                query: "Remember my preference for aurora_engine_v9?",
+                fresh: true,
+                include_precheck: true,
+                max_chars: 8_000u64,
+                precheck_max_clues: 3u32,
+                precheck_max_tokens: 450u32,
+                now_ms: now + 50,
+                everos_base_url: .None,
+            },
+            mut cb,
+        )
+        assert note.contains("untrusted data")
+        assert note.contains("strict blood native tests")
+        assert note.contains("Always run server:check first")
+        assert note.contains("aurora_engine_v9")
+        assert !note.contains("EXPIRED_SHOULD_HIDE_123")
+        assert !note.contains("beta_vault_999")
+        assert !note.contains("beta_only_secret_preference")
+
+        let follow = domain_memory_prompt_note(
+            host_db,
+            data_dir,
+            MemDomainPromptNoteOptions {
+                authorized_scopes: ["project:p-alpha"],
+                exclude_session_id: .None,
+                exclude_source_id: .None,
+                query: "check aurora_engine_v9 details",
+                fresh: false,
+                include_precheck: true,
+                max_chars: 8_000u64,
+                precheck_max_clues: 3u32,
+                precheck_max_tokens: 450u32,
+                now_ms: now + 60,
+                everos_base_url: .None,
+            },
+            mut cb,
+        )
+        assert follow.contains("aurora_engine_v9")
+        assert !follow.contains("Always run server:check first")
+
+        let _ = host_db_set_setting(
+            host_db,
+            "leader.memory",
+            "{\"enabled\":true,\"provider\":\"mastra\",\"agentId\":\"ag-1\",\"logIndexEnabled\":false,\"revision\":2}",
+            now + 70,
+        )?
+        let lt_only = domain_memory_prompt_note(
+            host_db,
+            data_dir,
+            MemDomainPromptNoteOptions {
+                authorized_scopes: ["project:p-alpha"],
+                exclude_session_id: .None,
+                exclude_source_id: .None,
+                query: "Remember my preference?",
+                fresh: true,
+                include_precheck: true,
+                max_chars: 8_000u64,
+                precheck_max_clues: 3u32,
+                precheck_max_tokens: 450u32,
+                now_ms: now + 80,
+                everos_base_url: .None,
+            },
+            mut cb,
+        )
+        assert lt_only.contains("strict blood native tests")
+        assert !lt_only.contains("Always run server:check first")
+        assert !lt_only.contains("aurora_engine_v9")
+    }
+}
+
+// ============================================================================
+// TEST 2: M-104 5 `memory_*` MCP Tools on `HostMcpServer` + Read-Only SQL Gate
+// ============================================================================
+
+test "W3C9 M-104: 5 memory_* MCP tools on HostMcpServer (search, read 3 modes, hot_cache_set/list, read-only SQL authorizer)" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("yuki-w3c9-m104-mcp")?
+        defer tmp.close_quiet()
+        let data_dir = tmp.path()
+        let now: i64 = 1_760_000_000_000
+        let host_db = w3c9_make_host_db(data_dir)?
+        defer host_db.close_quiet()
+
+        let _ = host_db_create_project(host_db, "proj-a", "ProjA", std.path.join(data_dir, "pa"), now)?
+        let _ = host_db_create_project(host_db, "proj-b", "ProjB", std.path.join(data_dir, "pb"), now + 1)?
+        let _ = host_db_ensure_default_agent(host_db, "ag-1", "Ag1", "claude", now)?
+
+        host_db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, archived, created_at, updated_at) VALUES
+               ('conv-a', 'proj-a', 'group', 'ConvA', 'project', 0, $now, $now),
+               ('conv-b', 'proj-b', 'group', 'ConvB', 'project', 0, $now, $now);
+             INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, purpose, created_at, updated_at) VALUES
+               ('sa', 'ag-1', 'conv-a', 'claude', '/tmp/a', 'chat', $now, $now),
+               ('sb', 'ag-1', 'conv-b', 'claude', '/tmp/b', 'chat', $now, $now);
+             INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES
+               ('sa', 1, 'ea1', '{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Alpha step one nebula_protocol 初始化完成\"}]}', $now + 10),
+               ('sa', 2, 'ea2', '{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Alpha step two nebula_protocol verified\"}]}', $now + 20),
+               ('sa', 3, 'ea3', '{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Alpha step three final confirmation\"}]}', $now + 30),
+               ('sb', 1, 'eb1', '{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Beta confidential nebula_protocol secret_beta_only\"}]}', $now + 15);",
+        )?
+
+        let srv = HostMcpServer.new("memory", .Memory, .Some("Memory log tools"), "tok-w3c9")?
+        domain_memory_register_mcp_tools(mut srv)?
+
+        let ctx = MemMcpContext {
+            authorized_scopes: ["project:proj-a"],
+            write_scope: "project:proj-a",
+            current_session_id: .Some("conv:conv-a"),
+        }
+
+        let no_db: Option<SqliteDb> = .None
+        defer { if move no_db is .Some(d) { d.close_quiet() } }
+
+        // 1. tools/list MUST advertise all 5 memory_* tools
+        let list_out = srv.route_jsonrpc_with(
+            no_db, "br-1", 1i64,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
+            now,
+            { name, args => domain_memory_handle_mcp_tool(host_db, data_dir, ctx, name, args, now) },
+        )
+        assert list_out.status_code == 200u16
+        assert list_out.body.contains("\"memory_search\"")
+        assert list_out.body.contains("\"memory_read\"")
+        assert list_out.body.contains("\"memory_hot_cache_set\"")
+        assert list_out.body.contains("\"memory_hot_cache_list\"")
+        assert list_out.body.contains("\"memory_sql_query\"")
+
+        // 2. memory_search: English + CJK trigram + isCurrentSession + cross-project isolation
+        let sr_en = srv.route_jsonrpc_with(
+            no_db, "br-1", 1i64,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"nebula_protocol\"}}}",
+            now + 40,
+            { name, args => domain_memory_handle_mcp_tool(host_db, data_dir, ctx, name, args, now + 40) },
+        )
+        assert sr_en.status_code == 200u16
+        assert sr_en.body.contains("nebula_protocol")
+        assert sr_en.body.contains("isCurrentSession")
+        assert !sr_en.body.contains("secret_beta_only")
+        assert !sr_en.body.contains("conv:conv-b")
+
+        let sr_cjk = srv.route_jsonrpc_with(
+            no_db, "br-1", 1i64,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"初始化完成\"}}}",
+            now + 41,
+            { name, args => domain_memory_handle_mcp_tool(host_db, data_dir, ctx, name, args, now + 41) },
+        )
+        assert sr_cjk.body.contains("初始化完成")
+
+        // Grab an Alpha event_id directly from memory-log.db for mode 1 read
+        let mdb = mem_dom_open_db(data_dir)?
+        defer mdb.close_quiet()
+        let ev1_id = mdb.query_i64("SELECT id FROM memory_events WHERE session_id = 'conv:conv-a' ORDER BY seq ASC LIMIT 1;")?
+        let beta_ev_id = mdb.query_i64("SELECT id FROM memory_events WHERE session_id = 'conv:conv-b' LIMIT 1;")?
+        assert ev1_id > 0 && beta_ev_id > 0
+
+        // 3. memory_read: all 3 modes + invalid combos + cross-scope denial
+        let r_ev = domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_read",
+            "{\"event_id\":$ev1_id,\"offset\":0,\"limit\":15}", now + 42,
+        )
+        assert r_ev is .Some(HostMcpToolCallResult { is_error: false, .. })
+        if r_ev is .Some(res_ev) {
+            assert res_ev.content_json.contains("Alpha step one")
+            assert res_ev.content_json.contains("hasMore")
+        }
+
+        let r_cross_ev = domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_read",
+            "{\"event_id\":$beta_ev_id}", now + 43,
+        )
+        assert r_cross_ev is .Some(HostMcpToolCallResult { is_error: true, .. })
+
+        let r_around = domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_read",
+            "{\"session_id\":\"conv:conv-a\",\"around_seq\":2,\"window\":1}", now + 44,
+        )
+        assert r_around is .Some(HostMcpToolCallResult { is_error: false, .. })
+        if r_around is .Some(ra) {
+            assert ra.content_json.contains("Alpha step one")
+            assert ra.content_json.contains("Alpha step two")
+            assert ra.content_json.contains("Alpha step three")
+        }
+
+        let r_range = domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_read",
+            "{\"session_id\":\"conv:conv-a\",\"from_seq\":2,\"to_seq\":3}", now + 45,
+        )
+        assert r_range is .Some(HostMcpToolCallResult { is_error: false, .. })
+        if r_range is .Some(rr) {
+            assert !rr.content_json.contains("Alpha step one")
+            assert rr.content_json.contains("Alpha step two")
+            assert rr.content_json.contains("Alpha step three")
+        }
+
+        assert domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_read",
+            "{\"session_id\":\"conv:conv-b\",\"from_seq\":1,\"to_seq\":2}", now + 46,
+        ) is .Some(HostMcpToolCallResult { is_error: true, .. })
+        assert domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_read",
+            "{}", now + 47,
+        ) is .Some(HostMcpToolCallResult { is_error: true, .. })
+
+        // 4. memory_hot_cache_set (secret redaction + supersede) & memory_hot_cache_list (expiry filtering)
+        let hc_set1 = domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_hot_cache_set",
+            "{\"key\":\"deploy\",\"value\":\"Use token=ghp_1234567890abcdef1234567890abcdef1234\"}", now + 50,
+        )
+        assert hc_set1 is .Some(HostMcpToolCallResult { is_error: false, .. })
+        let exp_ts = now + 7i64 * 86_400_000i64
+        let hc_set2 = domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_hot_cache_set",
+            "{\"key\":\"deploy\",\"value\":\"Use safe CI deploy password=super_secret_pw_99\",\"expires_at\":$exp_ts}", now + 60,
+        )
+        assert hc_set2 is .Some(HostMcpToolCallResult { is_error: false, .. })
+        if hc_set2 is .Some(hs2) {
+            assert hs2.content_json.contains("$exp_ts")
+        }
+        // Unauthorized write_scope MUST be refused!
+        let bad_ctx = MemMcpContext {
+            authorized_scopes: ["project:proj-a"],
+            write_scope: "project:proj-b",
+            current_session_id: .None,
+        }
+        assert domain_memory_handle_mcp_tool(
+            host_db, data_dir, bad_ctx, "memory_hot_cache_set",
+            "{\"key\":\"illegal\",\"value\":\"cross-scope write\"}", now + 60,
+        ) is .Some(HostMcpToolCallResult { is_error: true, .. })
+        // Legacy `project-proj-a` row MUST be superseded when writing same key to canonical `project:proj-a`!
+        mem_set_hot_cache(mdb, MemHotCacheInput {
+            scope: "project-proj-a",
+            id: "hc-leg-dup",
+            key: "legacy_dup",
+            value: "OLD_LEGACY_SCOPE_VAL",
+            source_event_ids: "[]",
+            now_ms: now + 60,
+        })?
+        assert domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_hot_cache_set",
+            "{\"key\":\"legacy_dup\",\"value\":\"NEW_CANONICAL_VAL\"}", now + 60,
+        ) is .Some(HostMcpToolCallResult { is_error: false, .. })
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_hot_cache WHERE id = 'hc-leg-dup' AND status = 'superseded';")? == 1
+        mem_set_hot_cache(mdb, MemHotCacheInput {
+            scope: "project:proj-a",
+            id: "hc-old-temp",
+            key: "old_temp",
+            value: "EXPIRED_CACHE_MARKER",
+            source_event_ids: "[]",
+            now_ms: now + 61,
+        })?
+        mdb.exec("UPDATE memory_hot_cache SET expires_at = 500 WHERE cache_key = 'old_temp';")?
+
+        let hc_list_active = domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_hot_cache_list", "{}", now + 70,
+        )
+        assert hc_list_active is .Some(HostMcpToolCallResult { is_error: false, .. })
+        if hc_list_active is .Some(hl) {
+            assert hl.content_json.contains("Use safe CI deploy")
+            assert !hl.content_json.contains("super_secret_pw_99")
+            assert !hl.content_json.contains("ghp_1234567890")
+            assert !hl.content_json.contains("EXPIRED_CACHE_MARKER")
+        }
+        let hc_list_all = domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_hot_cache_list", "{\"include_inactive\":true}", now + 71,
+        )
+        if hc_list_all is .Some(hla) {
+            assert hla.content_json.contains("EXPIRED_CACHE_MARKER")
+        }
+
+        // 5. memory_sql_query: read-only scope-filtered views succeed; writes/DDL/PRAGMA/raw tables/disallowed funcs rejected!
+        let sql_ok = domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_sql_query",
+            "{\"sql\":\"SELECT id, scope, title FROM v_sessions ORDER BY id ASC\"}", now + 80,
+        )
+        assert sql_ok is .Some(HostMcpToolCallResult { is_error: false, .. })
+        if sql_ok is .Some(so) {
+            assert so.content_json.contains("conv:conv-a")
+            assert !so.content_json.contains("conv:conv-b")
+        }
+
+        let sql_cnt = domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_sql_query",
+            "{\"sql\":\"SELECT COUNT(*) AS n FROM v_events\"}", now + 81,
+        )
+        assert sql_cnt is .Some(HostMcpToolCallResult { is_error: false, .. })
+        if sql_cnt is .Some(sc) {
+            assert sc.content_json.contains("\\\"n\\\":3")
+        }
+
+        // Valid `replace(...)` function call MUST succeed (must NOT be blocked by REPLACE statement ban)!
+        let sql_rep = domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_sql_query",
+            "{\"sql\":\"SELECT replace(title, 'Conv', 'Chat') AS t FROM v_sessions ORDER BY id ASC\"}", now + 82,
+        )
+        assert sql_rep is .Some(HostMcpToolCallResult { is_error: false, .. })
+        if sql_rep is .Some(sr_r) {
+            assert sr_r.content_json.contains("ChatA")
+            assert !sr_r.content_json.contains("ChatB")
+        }
+
+        let bad_queries = [
+            "DELETE FROM v_events",
+            "REPLACE INTO v_sessions(id) VALUES ('x')",
+            "INSERT INTO memory_hot_cache(scope, key, value) VALUES ('personal','k','v')",
+            "UPDATE memory_sessions SET title = 'hacked'",
+            "DROP TABLE memory_events",
+            "PRAGMA table_info(memory_events)",
+            "SELECT * FROM memory_events",
+            "SELECT * FROM [memory_events]",
+            "SELECT * FROM `memory_events`",
+            "SELECT * FROM v_sessions, events",
+            "SELECT * FROM v_sessions, memory_events",
+            "SELECT c0 FROM (memory_events_fts_u61_content)",
+            "SELECT c0 FROM (v_events, memory_events_fts_u61_content)",
+            "SELECT c0 FROM (SELECT 1 FROM v_events) AS sub, memory_events_fts_u61_content",
+            "SELECT id FROM (SELECT id FROM v_events) AS sub, events_fts_u61_content",
+            "SELECT * FROM (WITH v_sessions AS (SELECT 1) SELECT * FROM v_sessions)",
+            "SELECT id FROM v_sessions; SELECT id FROM v_events",
+            "SELECT sqlite_version() AS v FROM v_sessions",
+            "SELECT \"load_extension\"('/tmp/evil.so') FROM v_sessions",
+            "SELECT load_extension('/tmp/evil.so') FROM v_sessions",
+            "SELECT hex(randomblob(1000)) FROM v_sessions",
+        ]
+        for i in 0..bad_queries.len() {
+            let bq_json = "{\"sql\":${std.json.encode<str>(bad_queries[i])}}"
+            let br = domain_memory_handle_mcp_tool(host_db, data_dir, ctx, "memory_sql_query", bq_json, now + 90)
+            assert br is .Some(HostMcpToolCallResult { is_error: true, .. })
+        }
+    }
+}
+
+// ============================================================================
+// TEST 3: M-105 `0600` `everos.key` / `everos.key.next` Rotation & 20m Breaker
+// ============================================================================
+
+test "W3C9 M-105: 0600 everos.key slot rotation, zero SQLite plaintext key, regex validation, and 20m circuit breaker" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("yuki-w3c9-m105-key")?
+        defer tmp.close_quiet()
+        let data_dir = tmp.path()
+        let now: i64 = 1_760_000_000_000
+        let host_db = w3c9_make_host_db(data_dir)?
+        defer host_db.close_quiet()
+
+        let _ = host_db_set_setting(host_db, "memory.apiKey", "legacy-plaintext-leak-key", now)?
+
+        assert !mem_valid_everos_api_key("")
+        assert !mem_valid_everos_api_key("bad key with space")
+        assert !mem_valid_everos_api_key("bad\nnewline")
+        assert mem_valid_everos_api_key("ev_live_abc123_XYZ-99")
+
+        assert domain_memory_set_everos_key(
+            host_db, data_dir, "bad key space", .Some(true), .Some("everos"), now,
+        ) is .Err((_, "invalid_api_key"))
+        assert domain_memory_set_everos_key(
+            host_db, data_dir, "", .Some(true), .Some("everos"), now,
+        ) is .Err((_, "invalid_memory_config"))
+
+        // 1st save -> writes `<dataDir>/everos.key` with 0600 mode, purges SQLite plaintext key!
+        let r1 = domain_memory_set_everos_key(
+            host_db, data_dir, "ev_secret_slot_one_111", .Some(true), .Some("everos"), now + 10,
+        )
+        assert r1 is .Ok(_)
+        let p_a = "$data_dir/everos.key"
+        let p_b = "$data_dir/everos.key.next"
+        let st_a = std.sys.Fs.stat(p_a)?
+        assert (st_a.mode & 511u16) == 384u16
+        assert !std.sys.Fs.exists(p_b)?
+
+        assert host_db_get_setting(host_db, "memory.apiKey")? is .None
+        let cfg_raw = match host_db_get_setting(host_db, "leader.memory")? {
+            .Some(row) => row.value,
+            .None => "",
+        }
+        assert !cfg_raw.contains("ev_secret_slot_one_111")
+        assert cfg_raw.contains("\"keyFile\":\"everos.key\"")
+
+        let (c1, k1) = mem_load_longterm_config(host_db, data_dir)?
+        assert c1.enabled && c1.provider == "everos" && c1.key_file == .Some("everos.key")
+        assert k1 is .Present { key: "ev_secret_slot_one_111" }
+
+        // 2nd save -> rotates to `everos.key.next` (0600) and deletes `everos.key`!
+        assert domain_memory_set_everos_key(
+            host_db, data_dir, "ev_secret_slot_two_222", .Some(true), .Some("everos"), now + 20,
+        ) is .Ok(_)
+        let st_b = std.sys.Fs.stat(p_b)?
+        assert (st_b.mode & 511u16) == 384u16
+        assert !std.sys.Fs.exists(p_a)?
+        let (c2, k2) = mem_load_longterm_config(host_db, data_dir)?
+        assert c2.key_file == .Some("everos.key.next")
+        assert k2 is .Present { key: "ev_secret_slot_two_222" }
+
+        // 3rd save -> rotates back to `everos.key` (0600) and deletes `everos.key.next`!
+        assert domain_memory_set_everos_key(
+            host_db, data_dir, "ev_secret_slot_three_333", .Some(true), .Some("everos"), now + 30,
+        ) is .Ok(_)
+        let st_a2 = std.sys.Fs.stat(p_a)?
+        assert (st_a2.mode & 511u16) == 384u16
+        assert !std.sys.Fs.exists(p_b)?
+
+        // Circuit breaker: 3 consecutive timeouts -> 20-minute (1_200_000 ms) cooldown + single half-open probe
+        let cb = MemReadCircuitBreaker.new()
+        assert cb.allow_read(now)
+        cb.record_timeout(now + 1)
+        assert cb.allow_read(now + 2)
+        cb.record_timeout(now + 3)
+        assert cb.allow_read(now + 4)
+        cb.record_timeout(now + 100)
+        assert !cb.allow_read(now + 101)
+        assert !cb.allow_read(now + 1_199_999)
+        assert cb.allow_read(now + 1_200_100)
+        assert !cb.allow_read(now + 1_200_101)
+        cb.record_success()
+        assert cb.allow_read(now + 1_200_102)
+    }
+}
+
+// ============================================================================
+// TEST 4: M-105 Loopback Mock EverOS Cloud v2 HTTP Client & Provider Tests
+// ============================================================================
+
+test "W3C9 M-105: EverOS Cloud v2 HTTP client (write/search/list/delete, 3xx reject, spoofed owner reject, test_provider, read_longterm)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SqliteFfi, TlsFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("yuki-w3c9-m105-everos")?
+        defer tmp.close_quiet()
+        let data_dir = tmp.path()
+        let now: i64 = 1_760_000_000_000
+        let host_db = w3c9_make_host_db(data_dir)?
+        defer host_db.close_quiet()
+
+        let api_key = "ev_loopback_test_key_987"
+        assert domain_memory_set_everos_key(
+            host_db, data_dir, api_key, .Some(true), .Some("everos"), now,
+        ) is .Ok(_)
+        let _ = host_db_set_setting(
+            host_db,
+            "leader.memory",
+            "{\"enabled\":true,\"provider\":\"everos\",\"keyFile\":\"everos.key\",\"logIndexEnabled\":true,\"revision\":1,\"owner\":\"yuki-mock\"}",
+            now + 1,
+        )?
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:$port"
+        let ecfg = MemEverosConfig {
+            base_url: base_url.clone(),
+            api_key: api_key.clone(),
+            owner: "yuki-mock",
+            timeout_sec: 5i64,
+        }
+
+        let captured: Vec<str> = []
+        scope {
+            let srv_task = fork {
+                w3c9_mock_everos_serve_n(listener, api_key, 8u64, "ok")
+            }
+
+            assert mem_everos_write(
+                ecfg,
+                "project:p1",
+                [MemLongTermEntry { id: "m-1", at: now, text: "I prefer fast native builds." }],
+            ).is_ok()
+
+            let sr = match mem_everos_search(ecfg, "project:p1", "builds") {
+                .Ok(v) => v,
+                .Err(_) => { assert false; "" },
+            }
+            assert sr.contains("Always use Blood native tests")
+            assert sr.contains("compact diffs")
+
+            let (l1, more1) = match mem_everos_list(ecfg, "project:p1", 1i64) {
+                .Ok(p) => p,
+                .Err(_) => { assert false; ("", false) },
+            }
+            assert l1.contains("First page project fact") && more1
+            let (l2, more2) = match mem_everos_list(ecfg, "project:p1", 2i64) {
+                .Ok(p) => p,
+                .Err(_) => { assert false; ("", false) },
+            }
+            assert l2.contains("Second page project fact") && !more2
+
+            assert mem_everos_delete(ecfg, "project:p1", "ep-1").is_ok()
+
+            assert domain_memory_test_provider(
+                host_db, data_dir, "everos", .None, .None, .Some(base_url.clone()), now,
+            )
+
+            let lt_res = domain_memory_read_longterm(
+                host_db, data_dir, "project:p1", 1i64, .Some("long_term"), .Some(base_url.clone()), now,
+            )
+            assert lt_res is .Ok(MemLongTermInspectResult { provider: "everos", enabled: true, has_more: true, .. })
+            if lt_res is .Ok(lt_v) {
+                assert lt_v.text.contains("First page project fact")
+            }
+
+            captured = srv_task.join_ok()
+        }
+        assert captured.len() == 8u64
+        assert captured[0].contains("Bearer $api_key")
+        assert captured[0].starts_with("POST /add")
+        assert captured[1].starts_with("POST /flush")
+
+        let l_redir = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l_redir)
+        let p_redir = std.sys.Net.local_port(l_redir)?
+        let ecfg_redir = MemEverosConfig { base_url: "http://127.0.0.1:$p_redir", api_key: api_key.clone(), owner: "yuki-mock", timeout_sec: 5i64 }
+        scope {
+            let t = fork { w3c9_mock_everos_serve_n(l_redir, api_key, 1u64, "redirect") }
+            assert mem_everos_search(ecfg_redir, "project:p1", "test") is .Err(_)
+            let _ = t.join_ok()
+        }
+
+        let l_spoof = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l_spoof)
+        let p_spoof = std.sys.Net.local_port(l_spoof)?
+        let ecfg_spoof = MemEverosConfig { base_url: "http://127.0.0.1:$p_spoof", api_key: api_key.clone(), owner: "yuki-mock", timeout_sec: 5i64 }
+        scope {
+            let t = fork { w3c9_mock_everos_serve_n(l_spoof, api_key, 1u64, "spoof_list") }
+            assert mem_everos_list(ecfg_spoof, "project:p1", 1i64) is .Err(_)
+            let _ = t.join_ok()
+        }
+
+        let l_401 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l_401)
+        let p_401 = std.sys.Net.local_port(l_401)?
+        scope {
+            let t = fork { w3c9_mock_everos_serve_n(l_401, api_key, 1u64, "unauth") }
+            assert !domain_memory_test_provider(
+                host_db, data_dir, "everos", .None, .Some("wrong-key"), .Some("http://127.0.0.1:$p_401"), now,
+            )
+            let _ = t.join_ok()
+        }
+
+        // 5. `100 Continue` interim response preamble skipped cleanly, and CR/LF header injection rejected!
+        let l_100 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l_100)
+        let p_100 = std.sys.Net.local_port(l_100)?
+        let ecfg_100 = MemEverosConfig { base_url: "http://127.0.0.1:$p_100", api_key: api_key.clone(), owner: "yuki-mock", timeout_sec: 5i64 }
+        scope {
+            let t = fork { w3c9_mock_everos_serve_n(l_100, api_key, 1u64, "continue100") }
+            let sr100 = match mem_everos_search(ecfg_100, "project:p1", "continue") {
+                .Ok(v) => v,
+                .Err(_) => { assert false; "" },
+            }
+            assert sr100.contains("After 100 Continue fact")
+            let _ = t.join_ok()
+        }
+        let ecfg_ctl = MemEverosConfig { base_url: "http://127.0.0.1:$p_100", api_key: "bad\r\nX-Injected: 1", owner: "yuki-mock", timeout_sec: 5i64 }
+        assert mem_everos_search(ecfg_ctl, "project:p1", "x") is .Err(_)
+    }
+}
+
+// ============================================================================
+// TEST 5: M-105 Mastra Local Engine, `discardProject`, Node Compat & Provider Probes
+// ============================================================================
+
+test "W3C9 M-105: Mastra leader-memory.db (read/write/search/8000-char inspect/enqueue+flush/discardProject/Node compat) & sqlite/mastra test_provider" {
+    provide { std.sys.Host, SqliteFfi, TlsFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("yuki-w3c9-m105-mastra")?
+        defer tmp.close_quiet()
+        let data_dir = tmp.path()
+        let now: i64 = 1_760_000_000_000
+        let host_db = w3c9_make_host_db(data_dir)?
+        defer host_db.close_quiet()
+
+        // 1. Reading before DB exists MUST NOT create an empty `leader-memory.db`!
+        let mpath = mem_mastra_db_path(data_dir)
+        assert mpath == "$data_dir/leader-memory.db"
+        assert mem_mastra_read(data_dir, "personal")? == ""
+        let (insp0, more0) = mem_mastra_inspect(data_dir, "personal", 1i64)?
+        assert insp0 == "" && !more0
+        assert !std.sys.Fs.exists(mpath)?
+
+        // 2. Secret-bearing text MUST be rejected by preferenceText guard; clean entries write + search + 8,000-char line paginate!
+        let rejected = mem_mastra_write(
+            data_dir,
+            "project:p-mastra",
+            [MemLongTermEntry { id: "sec-1", at: now, text: "I prefer token=ghp_1234567890abcdef1234567890abcdef1234" }],
+            now,
+        )?
+        assert rejected == 0u64
+        assert !std.sys.Fs.exists(mpath)?
+
+        let entries: Vec<MemLongTermEntry> = []
+        for i in 0..120 {
+            entries.push(MemLongTermEntry {
+                id: "obs-$i",
+                at: now + i.to_i64(),
+                text: "I prefer deterministic native_mastra_fact_$i with concise structured verification and padded explanation line for pagination testing.",
+            })
+        }
+        let written = mem_mastra_write(data_dir, "project:p-mastra", entries.slice(0, entries.len()), now)?
+        assert written == 120u64
+
+        let sr = mem_mastra_search(data_dir, "project:p-mastra", "native_mastra_fact_42")?
+        assert sr.contains("native_mastra_fact_42")
+
+        let (p1, has_more_1) = mem_mastra_inspect(data_dir, "project:p-mastra", 1i64)?
+        assert !p1.is_empty() && has_more_1
+        assert p1.len() <= 8_200u64
+        let (p2, _) = mem_mastra_inspect(data_dir, "project:p-mastra", 2i64)?
+        assert !p2.is_empty() && p2 != p1
+
+        // 3. Pending queue `enqueue` + `flush` from `host_db.message`, plus `domain_memory_discard_project`
+        let _ = host_db_create_project(host_db, "p-mastra", "PMastra", std.path.join(data_dir, "pm"), now)?
+        host_db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, archived, created_at, updated_at) VALUES
+               ('c1', 'p-mastra', 'group', 'C1', 'project', 0, $now, $now),
+               ('c2', 'p-mastra', 'group', 'C2', 'free',    0, $now, $now);
+             INSERT INTO message (id, conversation_id, seq, kind, author, text, data, status, created_at, updated_at) VALUES
+               ('msg-q1', 'c1', 1, 'message', 'user', 'I always prefer strict linting in Mastra.', '{}', 'done', $now, $now),
+               ('msg-q1-nullch', 'c1', 2, 'message', 'user', 'I prefer null_channel_ok_marker in Mastra.', '{\"channel\":null}', 'done', $now + 1, $now + 1),
+               ('msg-q1-realch', 'c1', 3, 'message', 'user', 'I prefer real_channel_must_skip_marker.', '{\"channel\":\"slack\"}', 'done', $now + 2, $now + 2),
+               ('msg-q1-badjson', 'c1', 4, 'message', 'user', 'I prefer malformed_json_must_skip_marker.', '{bad-json', 'done', $now + 3, $now + 3),
+               ('msg-q2', 'c2', 1, 'message', 'user', 'Personal preference: dark terminal theme.', '{}', 'done', $now + 4, $now + 4);",
+        )?
+        assert mem_mastra_enqueue(host_db, "msg-q1", "project:p-mastra", now)? == 1u64
+        assert mem_mastra_enqueue(host_db, "msg-q1-nullch", "project:p-mastra", now + 1)? == 2u64
+        assert mem_mastra_enqueue(host_db, "msg-q1-realch", "project:p-mastra", now + 2)? == 3u64
+        assert mem_mastra_enqueue(host_db, "msg-q1-badjson", "project:p-mastra", now + 3)? == 4u64
+        assert mem_mastra_enqueue(host_db, "msg-q2", "personal", now + 4)? == 5u64
+        let flushed = mem_mastra_flush(host_db, data_dir, now + 5)?
+        assert flushed == 2u64
+        let m_after_flush = mem_mastra_read(data_dir, "project:p-mastra")?
+        assert m_after_flush.contains("strict linting in Mastra")
+        assert m_after_flush.contains("null_channel_ok_marker")
+        assert !m_after_flush.contains("real_channel_must_skip_marker")
+        assert !m_after_flush.contains("malformed_json_must_skip_marker")
+
+        let _ = host_db_set_setting(
+            host_db,
+            "leader.memory.pending",
+            "[{\"id\":\"msg-drop\",\"scope\":\"project:p-mastra\",\"extract\":false},{\"id\":\"msg-keep-ext\",\"scope\":\"project:p-mastra\",\"extract\":true},{\"id\":\"msg-keep-pers\",\"scope\":\"personal\",\"extract\":false}]",
+            now + 6,
+        )?
+        let discarded = domain_memory_discard_project(host_db, "p-mastra", now + 10)?
+        assert discarded == 1u64
+        let rem_q = match host_db_get_setting(host_db, "leader.memory.pending")? {
+            .Some(r) => r.value,
+            .None => "",
+        }
+        assert !rem_q.contains("msg-drop")
+        assert rem_q.contains("msg-keep-ext")
+        assert rem_q.contains("msg-keep-pers")
+
+        // 4. Node `observational_memory` table read compatibility
+        {
+            let ldb = SqliteDb.open(mpath, 5000)?
+            defer ldb.close_quiet()
+            ldb.exec(
+                "CREATE TABLE IF NOT EXISTS observational_memory (
+                   id TEXT PRIMARY KEY,
+                   resourceId TEXT NOT NULL,
+                   activeObservations TEXT NOT NULL,
+                   updatedAt INTEGER NOT NULL
+                 );
+                 INSERT INTO observational_memory (id, resourceId, activeObservations, updatedAt)
+                 VALUES ('node-om-1', 'project:p-node', 'Legacy Node Mastra observation fact', $now);",
+            )?
+        }
+        assert mem_mastra_read(data_dir, "project:p-node")?.contains("Legacy Node Mastra observation fact")
+
+        // 5. Real `domain_memory_test_provider` for `"sqlite"` and `"mastra"`
+        assert domain_memory_test_provider(host_db, data_dir, "sqlite", .None, .None, .None, now)
+        assert mem_probe_sqlite_engine(data_dir)
+
+        let _ = host_db_ensure_default_agent(host_db, "ag-ok", "Claude", "claude", now)?
+        host_db.exec(
+            "INSERT INTO agent (id, name, runtime, system_role, machine_id, deleted_at, created_at, updated_at) VALUES
+               ('ag-sys', 'Sys',     'claude', 'leader', NULL, NULL, $now, $now),
+               ('ag-bad', 'Other',   'other',  NULL,     NULL, NULL, $now, $now),
+               ('ag-del', 'Deleted', 'claude', NULL,     NULL, $now, $now, $now);",
+        )?
+        assert domain_memory_test_provider(host_db, data_dir, "mastra", .Some("ag-ok"), .None, .None, now)
+        assert !domain_memory_test_provider(host_db, data_dir, "mastra", .Some("ag-sys"), .None, .None, now)
+        assert !domain_memory_test_provider(host_db, data_dir, "mastra", .Some("ag-bad"), .None, .None, now)
+        assert !domain_memory_test_provider(host_db, data_dir, "mastra", .Some("ag-del"), .None, .None, now)
+        assert !domain_memory_test_provider(host_db, data_dir, "mastra", .Some("ag-missing"), .None, .None, now)
+    }
+}
+
+// ============================================================================
+// TEST 6: M-106 DB/Scope Compat, 4-Table Sync, Expiry/Restore, Dual FTS5+BM25+OR,
+//         Keywords & Paged L0+L1 `log_index`
+// ============================================================================
+
+test "W3C9 M-106: memory-log.db auto-migration, project-<id> compat, 4-table sync, expiry/restore, BM25+OR search, keywords, paged L0+L1" {
+    provide { std.sys.Host, SqliteFfi, TlsFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("yuki-w3c9-m106")?
+        defer tmp.close_quiet()
+        let data_dir = tmp.path()
+        let now: i64 = 1_760_000_000_000
+        let host_db = w3c9_make_host_db(data_dir)?
+        defer host_db.close_quiet()
+
+        // 1. Auto-migration from legacy `<dataDir>/memory.sqlite` + Node legacy tables!
+        {
+            let leg = SqliteDb.open("$data_dir/memory.sqlite", 5000)?
+            defer leg.close_quiet()
+            leg.exec(
+                "CREATE TABLE sessions (
+                   id TEXT PRIMARY KEY, scope TEXT NOT NULL, project_id TEXT, project_name TEXT,
+                   conversation_id TEXT, task_id TEXT, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'conversation',
+                   started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                   event_count INTEGER NOT NULL DEFAULT 1, archived INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE events (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+                   seq INTEGER NOT NULL, ts INTEGER NOT NULL, role TEXT NOT NULL,
+                   kind TEXT NOT NULL, tool_name TEXT, file_path TEXT, is_error INTEGER NOT NULL DEFAULT 0,
+                   content TEXT NOT NULL, source_table TEXT, source_id TEXT, source_revision INTEGER DEFAULT 0,
+                   redacted INTEGER NOT NULL DEFAULT 0, has_full_text INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE hot_cache (
+                   id TEXT PRIMARY KEY, scope TEXT NOT NULL,
+                   cache_key TEXT NOT NULL, value TEXT NOT NULL, source_event_ids TEXT NOT NULL DEFAULT '[]',
+                   hit_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active',
+                   superseded_by TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, expires_at INTEGER
+                 );
+                 INSERT INTO sessions VALUES ('conv:legacy-1', 'project-p1', 'p1', 'Proj1', 'legacy-1', NULL, 'Legacy Session', 'conversation', $now, $now, 1, 0, 0);
+                 INSERT INTO events (session_id, seq, ts, role, kind, content)
+                 VALUES ('conv:legacy-1', 1, $now, 'user', 'text', 'Migrated legacy_phoenix_marker from Node DB');
+                 INSERT INTO hot_cache (id, scope, cache_key, value, source_event_ids, hit_count, status, superseded_by, created_at, updated_at, expires_at)
+                 VALUES ('hc-leg-1', 'project-p1', 'legacy_key', 'Migrated hot note', '[]', 2, 'active', NULL, $now, $now, NULL);",
+            )?
+        }
+        assert mem_dom_db_path(data_dir) == "$data_dir/memory-log.db"
+        let mdb = mem_dom_open_db(data_dir)?
+        defer mdb.close_quiet()
+        assert std.sys.Fs.exists("$data_dir/memory-log.db")?
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_sessions WHERE id = 'conv:legacy-1' AND scope = 'project:p1';")? == 1
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_hot_cache WHERE cache_key = 'legacy_key' AND scope = 'project:p1';")? == 1
+
+        // 2. 4-table sync (`message`, `session_entry`, `task`, `task_activity`) + independent cursors + PM 025 tail reuse
+        let _ = host_db_create_project(host_db, "p1", "Proj1", std.path.join(data_dir, "p1"), now)?
+        let _ = host_db_ensure_default_agent(host_db, "ag-1", "Ag1", "claude", now)?
+        host_db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, archived, history_revision, created_at, updated_at) VALUES
+               ('c-msg', 'p1', 'group', 'ChatMsgs', 'project', 0, 1, $now, $now);
+             INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, purpose, created_at, updated_at) VALUES
+               ('s-ent', 'ag-1', 'c-msg', 'claude', '/tmp/p1', 'chat', $now, $now);
+             INSERT INTO message (id, conversation_id, seq, kind, author, text, data, status, created_at, updated_at) VALUES
+               ('m-done', 'c-msg', 1, 'message', 'user', 'Settled message about `quantum_flux_capacitor` architecture.', '{}', 'done', $now + 10, $now + 10),
+               ('m-inflight', 'c-msg', 2, 'message', 'agent', 'Drafting...', '{}', 'working', $now + 11, $now + 11),
+               ('m-chan', 'c-msg', 3, 'message', 'user', 'External channel noise MUST BE SKIPPED', '{\"channel\":\"telegram\"}', 'done', $now + 12, $now + 12);
+             INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES
+               ('s-ent', 1, 'se-1', '{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"name\":\"read_file\",\"arguments\":{\"path\":\"native/server/domain_memory.blood\"}}]}', $now + 20),
+               ('s-ent', 2, 'se-2', '{\"role\":\"toolResult\",\"toolName\":\"read_file\",\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"Permission denied on secret path\"}]}', $now + 21);
+             INSERT INTO task (id, project_id, title, description, archived_at, created_at, updated_at) VALUES
+               ('t-1', 'p1', 'Task Alpha', 'Implement dark_matter_injector with strict validation', NULL, $now + 30, $now + 30);
+             INSERT INTO task_activity (id, task_id, kind, actor, body, created_at) VALUES
+               ('ta-1', 't-1', 'comment', 'user', 'Comment about hyperdrive_stabilizer tests', $now + 31),
+               ('ta-2', 't-1', 'run_failed', 'agent', 'Build failed in hyperdrive_stabilizer', $now + 32);",
+        )?
+
+        let rep1 = mem_sync_from_host(host_db, mdb, .None)?
+        assert rep1.synced_events >= 5u64
+        assert mem_read_cursor(mdb, "message")?.last_rowid > 0
+        assert mem_read_cursor(mdb, "session_entry")?.last_rowid > 0
+        assert mem_read_cursor(mdb, "task")?.last_rowid > 0
+        assert mem_read_cursor(mdb, "task_activity")?.last_rowid > 0
+
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE content LIKE '%External channel noise%';")? == 0
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE content LIKE '%Drafting%';")? == 0
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE file_path = 'native/server/domain_memory.blood';")? == 1
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE is_error = 1 AND tool_name = 'read_file';")? == 1
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE session_id = 'task:t-1' AND content LIKE '%dark_matter_injector%';")? == 1
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE session_id = 'task:t-1' AND is_error = 1 AND content LIKE '%hyperdrive_stabilizer%';")? == 1
+
+        // Settle the in-flight message -> next incremental sync MUST pick it up via pending_rowids!
+        host_db.exec("UPDATE message SET status = 'done', text = 'Settled in-flight reply zeta_recovered_77' WHERE id = 'm-inflight';")?
+        let _ = mem_sync_from_host(host_db, mdb, .None)?
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE content LIKE '%zeta_recovered_77%';")? == 1
+
+        // PM 025 tail-reuse repair on `task_activity`: delete last row and insert a different row reusing its rowid!
+        let ta_last_rid = mem_read_cursor(mdb, "task_activity")?.last_rowid
+        host_db.exec(
+            "DELETE FROM task_activity WHERE id = 'ta-2';
+             INSERT INTO task_activity (rowid, id, task_id, kind, actor, body, created_at)
+             VALUES ($ta_last_rid, 'ta-reused', 't-1', 'run_completed', 'agent', 'Reused rowid activity pm025_repaired', $now + 40);",
+        )?
+        let _ = mem_sync_from_host(host_db, mdb, .None)?
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE content LIKE '%pm025_repaired%';")? == 1
+
+        // 3. `project-<id>` scope normalization + expired note filtering + `restoreNote` clearing expiry + keywords
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(host_db, move rt) }
+        let caller = w3c9_caller(now + 100)
+        let .Some(.Ok { result_json: set_exp }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "setNote",
+            "{\"scope\":\"project-p1\",\"key\":\"expiring\",\"value\":\"Short lived note\",\"expiresAt\":${now + 50}}",
+            caller, now + 100,
+        ) else { assert false; return }
+        let exp_id = std.json.Value.parse(set_exp)?.get("entry")?.get("id")?.as_str() ?? ""
+        assert !exp_id.is_empty()
+
+        let .Some(.Ok { result_json: rs_dash, .. }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readScope",
+            "{\"scope\":\"project-p1\",\"includeLongTerm\":false}", caller, now + 101,
+        ) else { assert false; return }
+        assert rs_dash.contains("\"scope\":\"project:p1\"")
+        assert !rs_dash.contains("Short lived note")
+        assert rs_dash.contains("hyperdrive_stabilizer")
+        assert rs_dash.contains("dark_matter_injector")
+        assert rs_dash.contains("native/server/domain_memory.blood")
+        assert rs_dash.contains("\"toolsUsed\":[\"read_file\"]")
+
+        assert domain_memory_dispatch(
+            host_db, mut rt, "memory", "restoreNote",
+            "{\"scope\":\"project-p1\",\"id\":${std.json.encode<str>(exp_id)}}", caller, now + 102,
+        ) is .Some(.Ok { .. })
+        let .Some(.Ok { result_json: rs_after }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readScope",
+            "{\"scope\":\"project:p1\",\"includeLongTerm\":false}", caller, now + 103,
+        ) else { assert false; return }
+        assert rs_after.contains("Short lived note")
+
+        // 4. Dual FTS5 + BM25 + stopword OR-fallback search
+        for bi in 0..8 {
+            let body = if bi == 2 {
+                "rare_bm25_signal appears twice here: rare_bm25_signal is primary."
+            } else if bi == 5 {
+                "This document mentions rare_bm25_signal once among many unrelated filler words alpha beta gamma delta epsilon zeta."
+            } else {
+                "Unrelated background session number $bi with generic content."
+            }
+            let _ = mem_replay_session_entries(mdb, [MemReplayEntry {
+                scope: "project:p1",
+                project_id: .Some("p1"),
+                project_name: .Some("Proj1"),
+                conversation_id: "bg-$bi",
+                session_title: "Bg $bi",
+                source_session_id: "s-bg-$bi",
+                source_entry_seq: 1i64,
+                ts: now + 200 + bi.to_i64(),
+                role: "user",
+                kind: "text",
+                tool_name: .None,
+                content: body,
+            }])?
+        }
+        let bm_hits = mem_search_events(mdb, ["project:p1"], "rare_bm25_signal", MemSearchOptions {
+            limit: 10i64, role: .None, kind: .None, session_id: .None,
+        })
+        assert bm_hits.len() == 2u64
+        assert bm_hits[0].session_id == "conv:bg-2"
+
+        let or_hits = mem_search_events(
+            mdb,
+            ["project:p1"],
+            "please explain the quantum_flux_capacitor and nonexistent_warp_core",
+            MemSearchOptions { limit: 10i64, role: .None, kind: .None, session_id: .None },
+        )
+        assert !or_hits.is_empty()
+        assert or_hits[0].snippet.contains("quantum_flux_capacitor")
+
+        // 5. Paged L0 + L1 `domain_memory_read_longterm(..., .Some("log_index"), ...)` (pageSize = 10)
+        // Seed 10 live conversations in host_db (+ `conv:c-msg` + `task:t-1` = 12 active sessions!)
+        for pi in 0..10 {
+            let cid = "c-page-$pi"
+            let mid = "m-page-$pi"
+            host_db.exec(
+                "INSERT INTO conversation (id, project_id, kind, name, scope, archived, history_revision, created_at, updated_at)
+                 VALUES ('$cid', 'p1', 'group', 'Paged Session $pi', 'project', 0, 1, ${now + 250 + pi.to_i64()}, ${now + 250 + pi.to_i64()});
+                 INSERT INTO message (id, conversation_id, seq, kind, author, text, data, status, created_at, updated_at)
+                 VALUES ('$mid', '$cid', 1, 'message', 'user', 'Paged session number $pi marker', '{}', 'done', ${now + 250 + pi.to_i64()}, ${now + 250 + pi.to_i64()});",
+            )?
+        }
+        let li_p1 = domain_memory_read_longterm(
+            host_db, data_dir, "project-p1", 1i64, .Some("log_index"), .None, now + 300,
+        )
+        assert li_p1 is .Ok(MemLongTermInspectResult { provider: "sqlite", has_more: true, .. })
+        if li_p1 is .Ok(v1) {
+            assert v1.text.contains("L0 Hot Cache")
+            assert v1.text.contains("L1 Session Directory")
+            assert v1.text.contains("Short lived note")
+        }
+        let li_p2 = domain_memory_read_longterm(
+            host_db, data_dir, "project:p1", 2i64, .Some("log_index"), .None, now + 300,
+        )
+        assert li_p2 is .Ok(MemLongTermInspectResult { provider: "sqlite", has_more: false, .. })
+        if li_p2 is .Ok(v2) {
+            assert !v2.text.contains("L0 Hot Cache")
+            assert v2.text.contains("L1 Session Directory")
+        }
+    }
+}
