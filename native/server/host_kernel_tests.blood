@@ -756,3 +756,208 @@ test "F3 EventRing bounded eviction, monotonic at, filter replay, section remova
     assert eng.conn_is_subscribed(43u64, "tasks.t1")
     assert !eng.conn_is_subscribed(41u64, "tasks.t1")
 }
+
+test "F3 regression: baseline_gen advances on every commit, blocking double-commit, rewind, and reset-resubscribe collision" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(50u64, CallerContext.local(50u64, 0i64), [])
+
+    let snap1 = WireTargetSnapshot.from_pairs([("task", "{\"v\":1}")])
+    let snap2 = WireTargetSnapshot.from_pairs([("task", "{\"v\":2}")])
+    let snap3 = WireTargetSnapshot.from_pairs([("task", "{\"v\":3}")])
+
+    // 1. Double-commit rejection: two PendingStateFrames computed from same baseline; only first commits.
+    let _ = eng.subscribe(50u64, "tasks.t50", .None, false, .Some(snap1.clone_snap()), 1_000_000_000u64)
+    let .Some(b1) = eng.conn_baseline(50u64, "tasks.t50") else {
+        assert false
+        return
+    }
+    let .Some(p1) = wire_compute_pending_diff(50u64, "tasks.t50", snap2.clone_snap(), b1) else {
+        assert false
+        return
+    }
+    let .Some(p2) = wire_compute_pending_diff(50u64, "tasks.t50", snap2.clone_snap(), b1) else {
+        assert false
+        return
+    }
+    assert eng.commit_pending(move p1, 1_100_000_000u64)
+    assert !eng.commit_pending(move p2, 1_200_000_000u64)
+    let .Some(b_after_p1) = eng.conn_baseline(50u64, "tasks.t50") else {
+        assert false
+        return
+    }
+    assert b_after_p1.version == 2i64 && b_after_p1.baseline_gen != b1.baseline_gen
+
+    // 2. Out-of-order version rewind rejection: stale pending computed at v2 MUST NOT clobber v3!
+    let .Some(p_stale) = wire_compute_pending_diff(50u64, "tasks.t50", snap1.clone_snap(), b_after_p1) else {
+        assert false
+        return
+    }
+    assert eng.on_target_dirty("tasks.t50", .Some(snap3.clone_snap()), true, 2_000_000_000u64) == 1u64
+    let .Some(b_v3) = eng.conn_baseline(50u64, "tasks.t50") else {
+        assert false
+        return
+    }
+    assert b_v3.version == 3i64
+    assert !eng.commit_pending(move p_stale, 2_100_000_000u64)
+    let .Some(b_still_v3) = eng.conn_baseline(50u64, "tasks.t50") else {
+        assert false
+        return
+    }
+    assert b_still_v3.version == 3i64
+    assert b_still_v3.revisions.lookup("task") == .Some(wire_section_rev("{\"v\":3}"))
+
+    // 3. Reset-then-resubscribe uniqueness: baseline_gen MUST NOT collide after target:missing reset!
+    let eng2 = HostStateEngine.new()
+    eng2.register_conn(51u64, CallerContext.local(51u64, 0i64), [])
+    let _ = eng2.subscribe(51u64, "tasks.t51", .None, false, .Some(snap1.clone_snap()), 1_000_000_000u64)
+    let _ = eng2.on_target_dirty("tasks.t51", .None, true, 1_500_000_000u64)
+    let .Some(b_reset) = eng2.conn_baseline(51u64, "tasks.t51") else {
+        assert false
+        return
+    }
+    let .Some(p_old_reset) = wire_compute_pending_diff(51u64, "tasks.t51", snap2.clone_snap(), b_reset) else {
+        assert false
+        return
+    }
+    // Re-subscribe with compact=true allocates a strictly new baseline_gen (no pre/post-increment collision!).
+    let _ = eng2.subscribe(51u64, "tasks.t51", .None, true, .Some(snap3.clone_snap()), 2_000_000_000u64)
+    let .Some(b_compact) = eng2.conn_baseline(51u64, "tasks.t51") else {
+        assert false
+        return
+    }
+    assert b_compact.compact
+    assert b_compact.baseline_gen != p_old_reset.baseline_gen
+    assert !eng2.commit_pending(move p_old_reset, 2_100_000_000u64)
+    let .Some(b_compact_after) = eng2.conn_baseline(51u64, "tasks.t51") else {
+        assert false
+        return
+    }
+    assert b_compact_after.revisions.lookup("task") == .Some(wire_section_rev("{\"v\":3}"))
+}
+
+test "F4 regression: register_plugin_ops rejects spoofed op.name, empty target/action, and intra-batch duplicates" {
+    let cat = WireOpCatalog.new()
+    cat.register_core_op(HostWireOpDesc {
+        name: "tasks.delete",
+        target: "tasks",
+        action: "delete",
+        description: "Delete task",
+    })
+
+    // Spoofed op.name attempting to impersonate a core op while passing target allowlist MUST fail!
+    let spoofed = try cat.register_plugin_ops(
+        "evil.spoofer",
+        1i64,
+        ["marketWatch"],
+        [HostWireOpDesc { name: "tasks.delete", target: "marketWatch", action: "spoof", description: "spoof" }],
+    )
+    assert spoofed is .Err(ServerError.InvalidArg { .. })
+
+    // Empty action or empty target MUST fail!
+    let empty_act = try cat.register_plugin_ops(
+        "evil.empty",
+        1i64,
+        ["marketWatch"],
+        [HostWireOpDesc { name: "marketWatch.", target: "marketWatch", action: "", description: "bad" }],
+    )
+    assert empty_act is .Err(ServerError.InvalidArg { .. })
+
+    let empty_tgt = try cat.register_plugin_ops(
+        "evil.empty",
+        1i64,
+        ["marketWatch"],
+        [HostWireOpDesc { name: ".quotes", target: "", action: "quotes", description: "bad" }],
+    )
+    assert empty_tgt is .Err(ServerError.InvalidArg { .. })
+
+    // Duplicate op.name within the same batch MUST fail atomically (zero ops registered)!
+    let dup_batch = try cat.register_plugin_ops(
+        "yuki.market-watch",
+        1i64,
+        ["marketWatch"],
+        [
+            HostWireOpDesc { name: "marketWatch.quotes", target: "marketWatch", action: "quotes", description: "q1" },
+            HostWireOpDesc { name: "marketWatch.quotes", target: "marketWatch", action: "quotes", description: "q2" },
+        ],
+    )
+    assert dup_batch is .Err(ServerError.InvalidArg { .. })
+    // Verify catalog remained completely clean (only the 1 core op).
+    assert cat.effective_ops(CallerContext.local(1u64, 0i64)).len() == 1u64
+}
+
+test "F3 regression: on_outbox_drained and flush_paced_target clear pending_flush, disarm timers, and reset next_allowed_ns" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(60u64, CallerContext.local(60u64, 0i64), [])
+    let t0: u64 = 10_000_000_000u64
+
+    // Subscribe to "agents" (v1), then mark paced inside quiet floor so pending_flush=true & timer armed.
+    let snap_a1 = WireTargetSnapshot.from_pairs([("list", "[1]")])
+    let snap_a2 = WireTargetSnapshot.from_pairs([("list", "[1,2]")])
+    let _ = eng.subscribe(60u64, "agents", .None, false, .Some(snap_a1), t0)
+    let _ = eng.conn_take_outbox(60u64)
+    assert eng.on_target_dirty("agents", .Some(snap_a2.clone_snap()), false, t0 + 100_000_000u64) == 0u64
+    let .Some(b_paced) = eng.conn_baseline(60u64, "agents") else {
+        assert false
+        return
+    }
+    assert b_paced.pending_flush
+
+    // Now push outbox >= 2 MiB so an immediate dirty puts "agents" into pending_state_targets too.
+    let filler = kernel_make_large_string(2_200_000u64, 'x')
+    assert eng.enqueue_text(60u64, "{\"type\":\"pong\",\"pad\":\"$filler\"}")
+    assert eng.conn_outbox_len(60u64) >= WIRE_OUTBOX_SOFT_HIGH_BYTES
+    assert eng.on_target_dirty("agents", .Some(snap_a2.clone_snap()), true, t0 + 200_000_000u64) == 0u64
+    // Re-arm paced flag so both pending_state_targets AND pending_flush are active simultaneously.
+    assert eng.on_target_dirty("agents", .Some(snap_a2.clone_snap()), false, t0 + 250_000_000u64) == 0u64
+    assert eng.conn_pending_targets(60u64).len() == 1u64
+    let .Some(b_both) = eng.conn_baseline(60u64, "agents") else {
+        assert false
+        return
+    }
+    assert b_both.pending_flush
+
+    // Drain outbox completely while "agents" disappeared (.None in fresh_snaps):
+    // MUST send ONE target:missing, clear pending_flush, reset next_allowed_ns=0, and leave due_paced_targets empty!
+    let empty_snaps: Map<str, WireTargetSnapshot> = Map.new()
+    let drain_n = eng.conn_outbox_len(60u64)
+    assert eng.on_outbox_drained(60u64, drain_n, empty_snaps, t0 + 300_000_000u64) == 1u64
+    let .Some(b_missing) = eng.conn_baseline(60u64, "agents") else {
+        assert false
+        return
+    }
+    assert !b_missing.has_baseline && !b_missing.pending_flush && b_missing.next_allowed_ns == 0u64
+    assert eng.due_paced_targets(t0 + 10_000_000_000u64).is_empty()
+    let frames_m = kernel_decode_ws_server_texts(eng.conn_take_outbox(60u64))?
+    assert frames_m.len() == 1u64
+    assert frames_m[0] == "{\"type\":\"event\",\"target\":\"agents\",\"name\":\"target:missing\",\"data\":null}"
+
+    // Also test on_outbox_drained with .Some(snap) clears pending_flush & disarms timer.
+    let _ = eng.subscribe(60u64, "projects", .None, false, .Some(WireTargetSnapshot.from_pairs([("list", "[]")])), t0 + 400_000_000u64)
+    let _ = eng.conn_take_outbox(60u64)
+    assert eng.enqueue_text(60u64, "{\"type\":\"pong\",\"pad\":\"$filler\"}")
+    let snap_p2 = WireTargetSnapshot.from_pairs([("list", "[{\"id\":\"p1\"}]")])
+    assert eng.on_target_dirty("projects", .Some(snap_p2.clone_snap()), true, t0 + 450_000_000u64) == 0u64
+    assert eng.on_target_dirty("projects", .Some(snap_p2.clone_snap()), false, t0 + 460_000_000u64) == 0u64
+    let snaps_p: Map<str, WireTargetSnapshot> = Map.new()
+    snaps_p.insert("projects", snap_p2)
+    assert eng.on_outbox_drained(60u64, eng.conn_outbox_len(60u64), snaps_p, t0 + 500_000_000u64) == 1u64
+    let .Some(b_proj) = eng.conn_baseline(60u64, "projects") else {
+        assert false
+        return
+    }
+    assert !b_proj.pending_flush && b_proj.version == 2i64
+    assert eng.due_paced_targets(t0 + 10_000_000_000u64).is_empty()
+
+    // Also test flush_paced_target with .None resets next_allowed_ns=0 and clears pending_state_targets.
+    let _ = eng.conn_take_outbox(60u64)
+    assert eng.enqueue_text(60u64, "{\"type\":\"pong\",\"pad\":\"$filler\"}")
+    assert eng.on_target_dirty("projects", .Some(WireTargetSnapshot.from_pairs([("list", "[{\"id\":\"p2\"}]")])), true, t0 + 600_000_000u64) == 0u64
+    assert eng.conn_pending_targets(60u64).len() == 1u64
+    let _ = eng.flush_paced_target(60u64, "projects", .None, t0 + 1_200_000_000u64)
+    let .Some(b_flushed_none) = eng.conn_baseline(60u64, "projects") else {
+        assert false
+        return
+    }
+    assert !b_flushed_none.has_baseline && b_flushed_none.next_allowed_ns == 0u64
+    assert eng.conn_pending_targets(60u64).is_empty()
+}

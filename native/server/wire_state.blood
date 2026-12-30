@@ -706,6 +706,31 @@ pub fn WireOpCatalog.register_plugin_ops(
     // Validate ALL ops before mutating catalog (all-or-nothing).
     for i in 0..ops.len() {
         let op = ops[i]
+        if op.target.is_empty() || op.action.is_empty() {
+            fail ServerError.InvalidArg {
+                detail: "plugin_op_empty_field: plugin '$plugin_id' op target and action must be non-empty",
+            }
+        }
+        let expected_name = "${op.target}.${op.action}"
+        if op.name != expected_name {
+            fail ServerError.InvalidArg {
+                detail: "plugin_op_name_mismatch: plugin '$plugin_id' op name '${op.name}' must equal '$expected_name'",
+            }
+        }
+        for prev in 0..i {
+            if ops[prev].name == op.name {
+                fail ServerError.InvalidArg {
+                    detail: "plugin_op_duplicate_in_batch: duplicate op '${op.name}' in plugin '$plugin_id'",
+                }
+            }
+        }
+        for c in 0..cat.core_ops.len() {
+            if cat.core_ops[c].name == op.name {
+                fail ServerError.InvalidArg {
+                    detail: "plugin_op_core_collision: plugin '$plugin_id' cannot shadow core op '${op.name}'",
+                }
+            }
+        }
         let root = tx_target_root(op.target)
         if cat.has_core_target(op.target) || cat.has_core_target(root) {
             fail ServerError.InvalidArg {
@@ -975,9 +1000,16 @@ pub fn HostStateEngine.conn_pending_targets(eng: HostStateEngine, conn_id: u64) 
     out
 }
 
+priv fn HostStateEngine.alloc_baseline_gen(mut eng: HostStateEngine) -> u64 {
+    let gen = eng.next_baseline_gen
+    eng.next_baseline_gen += 1u64
+    gen
+}
+
 priv fn ws_commit_baseline_in_place(
     mut sub: WireSubBaseline,
     move pending: PendingStateFrame,
+    next_baseline_gen: u64,
     now_ns: u64,
     min_interval_ms: u64,
     bytes_per_sec: u64,
@@ -988,6 +1020,7 @@ priv fn ws_commit_baseline_in_place(
     sub.has_baseline = true
     sub.version = pending.next_version
     sub.revisions = move pending.next_revisions
+    sub.baseline_gen = next_baseline_gen
     let quiet_ms = wire_pacer_quiet_ms(pending.frame_bytes, min_interval_ms, bytes_per_sec)
     sub.next_allowed_ns = now_ns + quiet_ms * 1_000_000u64
     true
@@ -1003,9 +1036,11 @@ pub fn HostStateEngine.commit_pending(
     let tgt = pending.target.clone()
     let .Some(conn) = eng.conns.remove(cid) else { return false }
     let committed = if conn.subs.remove(tgt) is .Some(sub) {
+        let next_gen = eng.alloc_baseline_gen()
         let ok = ws_commit_baseline_in_place(
             mut sub,
             move pending,
+            next_gen,
             now_ns,
             eng.pacer_min_interval_ms,
             eng.pacer_bytes_per_sec,
@@ -1069,8 +1104,7 @@ pub fn HostStateEngine.subscribe(
 
     let timer_slot = eng.next_timer_slot
     eng.next_timer_slot += 1u64
-    let baseline_gen = eng.next_baseline_gen
-    eng.next_baseline_gen += 1u64
+    let baseline_gen = eng.alloc_baseline_gen()
 
     let sub = WireSubBaseline {
         has_baseline: false,
@@ -1102,9 +1136,11 @@ pub fn HostStateEngine.subscribe(
                     let res = wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json)
                     match res {
                         .Enqueued { bytes } => {
+                            let next_gen = eng.alloc_baseline_gen()
                             let _ = ws_commit_baseline_in_place(
                                 mut sub,
                                 move pending,
+                                next_gen,
                                 now_ns,
                                 eng.pacer_min_interval_ms,
                                 eng.pacer_bytes_per_sec,
@@ -1170,13 +1206,13 @@ pub fn HostStateEngine.on_target_dirty(
             match snap_opt {
                 .None => {
                     eng.timers.set(sub.timer_slot, .None)
+                    let _ = eng.timers.take_fired(sub.timer_slot)
                     sub.has_baseline = false
                     sub.version = 0i64
                     sub.revisions = Map.new()
                     sub.pending_flush = false
                     sub.next_allowed_ns = 0u64
-                    eng.next_baseline_gen += 1u64
-                    sub.baseline_gen = eng.next_baseline_gen
+                    sub.baseline_gen = eng.alloc_baseline_gen()
                     host_tx_vec_remove(mut conn.pending_state_targets, target)
                     let miss_frame = host_wire_encode_target_missing(target)
                     if host_ws_queue_text(mut conn.outbox, miss_frame, WIRE_OUTBOX_HARD_CAP_BYTES) {
@@ -1195,9 +1231,11 @@ pub fn HostStateEngine.on_target_dirty(
                         if wire_compute_pending_diff(cid, target, snap_copy, sub) is .Some(pending) {
                             match wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json) {
                                 .Enqueued { bytes: _ } => {
+                                    let next_gen = eng.alloc_baseline_gen()
                                     let _ = ws_commit_baseline_in_place(
                                         mut sub,
                                         move pending,
+                                        next_gen,
                                         now_ns,
                                         eng.pacer_min_interval_ms,
                                         eng.pacer_bytes_per_sec,
@@ -1261,8 +1299,9 @@ pub fn HostStateEngine.flush_paced_target(
                 sub.has_baseline = false
                 sub.version = 0i64
                 sub.revisions = Map.new()
-                eng.next_baseline_gen += 1u64
-                sub.baseline_gen = eng.next_baseline_gen
+                sub.next_allowed_ns = 0u64
+                sub.baseline_gen = eng.alloc_baseline_gen()
+                host_tx_vec_remove(mut conn.pending_state_targets, target)
                 let miss = host_wire_encode_target_missing(target)
                 let bytes = miss.len()
                 let _ = host_ws_queue_text(mut conn.outbox, miss, WIRE_OUTBOX_HARD_CAP_BYTES)
@@ -1274,9 +1313,11 @@ pub fn HostStateEngine.flush_paced_target(
                     let enq = wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json)
                     match enq {
                         .Enqueued { bytes } => {
+                            let next_gen = eng.alloc_baseline_gen()
                             let _ = ws_commit_baseline_in_place(
                                 mut sub,
                                 move pending,
+                                next_gen,
                                 now_ns,
                                 eng.pacer_min_interval_ms,
                                 eng.pacer_bytes_per_sec,
@@ -1331,34 +1372,49 @@ pub fn HostStateEngine.on_outbox_drained(
             let requeue = false
             match fresh_snaps.lookup(target) {
                 .None => {
+                    sub.pending_flush = false
+                    eng.timers.set(sub.timer_slot, .None)
+                    let _ = eng.timers.take_fired(sub.timer_slot)
                     sub.has_baseline = false
                     sub.version = 0i64
                     sub.revisions = Map.new()
-                    eng.next_baseline_gen += 1u64
-                    sub.baseline_gen = eng.next_baseline_gen
+                    sub.next_allowed_ns = 0u64
+                    sub.baseline_gen = eng.alloc_baseline_gen()
                     let miss = host_wire_encode_target_missing(target)
                     let _ = host_ws_queue_text(mut conn.outbox, miss, WIRE_OUTBOX_HARD_CAP_BYTES)
                     flushed += 1u64
                 },
                 .Some(snap) => {
                     let snap_copy = snap.clone_snap()
-                    if wire_compute_pending_diff(conn_id, target, snap_copy, sub) is .Some(pending) {
-                        match wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json) {
-                            .Enqueued { bytes: _ } => {
-                                let _ = ws_commit_baseline_in_place(
-                                    mut sub,
-                                    move pending,
-                                    now_ns,
-                                    eng.pacer_min_interval_ms,
-                                    eng.pacer_bytes_per_sec,
-                                )
-                                flushed += 1u64
-                            },
-                            .DeferredBackpressure => {
-                                requeue = true
-                            },
-                            .HardCapOverflow => (),
-                        }
+                    match wire_compute_pending_diff(conn_id, target, snap_copy, sub) {
+                        .None => {
+                            sub.pending_flush = false
+                            eng.timers.set(sub.timer_slot, .None)
+                            let _ = eng.timers.take_fired(sub.timer_slot)
+                        },
+                        .Some(pending) => {
+                            match wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json) {
+                                .Enqueued { bytes: _ } => {
+                                    sub.pending_flush = false
+                                    eng.timers.set(sub.timer_slot, .None)
+                                    let _ = eng.timers.take_fired(sub.timer_slot)
+                                    let next_gen = eng.alloc_baseline_gen()
+                                    let _ = ws_commit_baseline_in_place(
+                                        mut sub,
+                                        move pending,
+                                        next_gen,
+                                        now_ns,
+                                        eng.pacer_min_interval_ms,
+                                        eng.pacer_bytes_per_sec,
+                                    )
+                                    flushed += 1u64
+                                },
+                                .DeferredBackpressure => {
+                                    requeue = true
+                                },
+                                .HardCapOverflow => (),
+                            }
+                        },
                     }
                 },
             }
