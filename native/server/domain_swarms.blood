@@ -163,9 +163,6 @@ priv fn ds_resolve_mentions(state: SwarmState, text: str) -> (Vec<str>, bool) {
                     }
                 }
             }
-            if target == "you" && !ds_vec_contains_str(recipients, "you") {
-                recipients.push("you")
-            }
         }
     }
     (recipients, is_all)
@@ -1208,14 +1205,30 @@ test "domain_swarms get/etag, post, kill, end, PM 132 fence & swarms state proje
         }
         assert stale_code == "swarm_inactive"
 
-        // Full Stop via tasks.stop freezes pre-stop #1 behind board_tail
+        // Full Stop via tasks.stop freezes pre-stop #1 behind board_tail, persists to `swarm_delivery`, and emits `swarm_changed`
         let stop2 = domain_tasks_dispatch(db, mut rt, "tasks", "stop", "{\"taskId\":\"task-sw1\"}", caller, 2080)
-        assert stop2 is .Some(.Ok { .. })
+        let stop2_has_sc = match stop2 {
+            .Some(.Ok { events, .. }) => for ei in 0..events.len() {
+                if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+            } else { false },
+            _ => false,
+        }
+        assert stop2_has_sc
         let stopped_s2 = rt.subs.swarms.swarms[1]
         assert stopped_s2.paused
         assert swarm_pending_for(stopped_s2, "worker-1").is_empty()
+        assert db.query_i64("SELECT woke_at FROM swarm_delivery WHERE swarm_id = 'sw_fence12345' AND conversation_id = 'conv-w1';")? == 1
 
-        // Post-stop human mention via swarms.post clears paused and delivers ONLY post-stop #2 (never #1)
+        // Self-mention `@you` on a paused swarm MUST NOT unpause it
+        let self_ping = domain_swarms_dispatch(
+            db, mut rt, "swarms", "post",
+            "{\"swarmId\":\"sw_fence12345\",\"text\":\"@you note to self\"}",
+            caller, 2085,
+        )
+        assert self_ping is .Some(.Ok { .. })
+        assert rt.subs.swarms.swarms[1].paused
+
+        // Post-stop human mention via swarms.post clears paused and delivers ONLY post-stop #3 (never #1)
         let p2 = domain_swarms_dispatch(
             db, mut rt, "swarms", "post",
             "{\"swarmId\":\"sw_fence12345\",\"text\":\"@worker-1 fresh post-stop work\"}",
