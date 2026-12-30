@@ -284,3 +284,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 233  | 2026-12-30 | [切换 Codex 目录后 Leader 无法恢复原线程](233-leader-missing-thread.md)                                                                | #460              |
 | 234  | 2026-12-30 | [Codex Leader 新会话建立后迟迟没有回复](234-leader-proxy-env.md)                                                                       | #460              |
 | 235  | 2026-12-30 | [SSH 已连接但项目目录显示离线](235-ssh-connected-places.md)                                                                            | #460              |
+| 236  | 2026-12-30 | [独立主机未读取本机 Magpie 额度](236-blood-magpie-quota.md)                                                                            | #460              |

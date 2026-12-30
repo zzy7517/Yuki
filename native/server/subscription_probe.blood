@@ -14,6 +14,7 @@ priv struct DsubProbe {
 }
 
 priv fn dsub_pending(subs: HostSubsystemsState, mid: str) -> bool {
+    for job in subs.magpie_probes { if job.mid == mid { return true } }
     for job in subs.quota_probes {
         if job.machine_id == mid { return true }
     }
@@ -383,13 +384,14 @@ priv fn dsub_reply(db: SqliteDb, mid: str, rid: str) -> str needs { SqliteFfi } 
 }
 
 priv fn dsub_poll(
-    db: SqliteDb, mut subs: HostSubsystemsState, now: i64,
+    db: SqliteDb, mut rt: HostRuntimeState, now: i64,
     mut events: Vec<HostWireOutboundEvent>, mut dirty: Vec<str>,
-) needs { SqliteFfi, std.sys.Clock, std.sys.Process } {
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
     let completed: Vec<str> = []
-    for job in move std.mem.take(mut subs.quota_probes) {
+    magpie_poll(db, mut rt, now, mut completed)
+    for job in move std.mem.take(mut rt.subs.quota_probes) {
         let .Some(result) = dsub_step(mut job) else {
-            subs.quota_probes.push(move job)
+            rt.subs.quota_probes.push(move job)
             continue
         }
         let DsubProbe { machine_id, child, connection_at, reading, .. } = move job
@@ -420,7 +422,7 @@ priv fn dsub_poll(
         reg_push_unique(mut completed, machine_id)
     }
     for mid in completed {
-        if dsub_pending(subs, mid) { continue }
+        if dsub_pending(rt.subs, mid) { continue }
         dirty.push("subscription")
         let cache = dsub_load_cache(db, mid) ?? { continue }
         let body = dsub_encode_machine(db, mid, cache) ?? { continue }

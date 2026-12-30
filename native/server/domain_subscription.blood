@@ -448,10 +448,8 @@ priv fn dsub_encode_machine(
     let sources = dsub_native_sources()
     for i in 0..sources.len() {
         let src = sources[i]
-        let reading = match dsub_find_cached(cache, src, .None) {
-            .Some(r) => r,
-            .None => dsub_idle_reading(src, .None, .None),
-        }
+        let reading = dsub_find_cached(cache, src, .None) ?? dsub_idle_reading(src, .None, .None)
+        if use_magpie && magpie_default(cache, src) is .Some(card) { reading = move card }
         dsub_write_reading(mut w, reading, false)
     }
     w.end_array()
@@ -479,8 +477,8 @@ priv fn dsub_encode_machine(
             reason: base.reason,
         })
     }
-    for i in 0..cache.magpie_accounts.len() {
-        prof_readings.push(dsub_clone_reading(cache.magpie_accounts[i]))
+    for card in cache.magpie_accounts {
+        if use_magpie && card.source == "magpie" { prof_readings.push(dsub_clone_reading(card)) }
     }
     if !prof_readings.is_empty() {
         w.key("profileReadings")
@@ -561,27 +559,9 @@ priv fn dsub_handle_refresh(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
-    // Handle explicit `"magpie"` source refresh.
-    if wanted_source is .Some("magpie") {
-        let has_acct = match profile_id {
-            .Some(pid) => for i in 0..cache.magpie_accounts.len() {
-                if cache.magpie_accounts[i].profile_id == .Some(pid.clone()) {
-                    break true
-                }
-            } else { false },
-            .None => false,
-        }
-        if !has_acct {
-            return .Err { message: "No such Magpie account", problem_code: .Some("unknown_source") }
-        }
-        let body = match try dsub_encode_machine(db, machine_id, cache) {
-            .Ok(j) => j,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let evs: Vec<HostWireOutboundEvent> = [
-            HostWireOutboundEvent { target: "subscription", name: "subscription:updated", data_json: body.clone(), at_ms: now_ms },
-        ]
-        return .Ok { result_json: body, events: move evs }
+    let selected = wanted_source is .Some("magpie")
+    if selected && !magpie_known(cache, profile_id) {
+        return .Err { message: "No such Magpie account", problem_code: .Some("unknown_source") }
     }
 
     let profiles = match try dsub_profiles_for_machine(db, machine_id) {
@@ -597,18 +577,39 @@ priv fn dsub_handle_refresh(
             }
         }
     }
-    if profile_id.is_some() || wanted_source.is_none() {
+    if !selected && (profile_id.is_some() || wanted_source.is_none()) {
         for p in profiles {
             if profile_id.is_some() && profile_id != .Some(p.id.clone()) { continue }
             if wanted_source.is_some() && wanted_source != .Some(p.source.clone()) { continue }
             targets.push(dsub_idle_reading(p.source, .Some(p.id.clone()), .Some(p.label.clone())))
         }
     }
-    if targets.is_empty() {
+    if !selected && targets.is_empty() {
         return .Err { message: "No such account profile", problem_code: .Some("unknown_profile") }
     }
-    let mutated = false
+    let changed = false
+    if (selected || profile_id.is_none()) && machine_id == machines[0] {
+        let enabled = match try dsub_magpie_enabled(db, machine_id) {
+            .Ok(on) => on,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        changed = match magpie_begin(mut rt.subs, machine_id, mut cache, enabled, wanted_source, profile_id, mut targets, force, now_ms) {
+            .Pending => return dsub_response(db, machine_id, cache, now_ms),
+            .Busy => return .Err { message: "Another Magpie refresh is in progress", problem_code: .Some("busy") },
+            .Changed => true,
+            .Unchanged => false,
+        }
+    }
+    dsub_ask(db, mut rt, machine_id, mut cache, move targets, force, now_ms, changed)
+}
+
+priv fn dsub_ask(
+    db: SqliteDb, mut rt: HostRuntimeState, machine_id: str, mut cache: DsubMachineCache,
+    move targets: Vec<DsubReading>, force: bool, now_ms: i64, changed: bool,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let mutated = changed
     for next in move targets {
+        if next.profile_id.is_none() && magpie_default(cache, next.source).is_some() { continue }
         let prev = dsub_find_cached(cache, next.source, next.profile_id)
         if dsub_should_reuse(prev, force, now_ms) { continue }
         let busy = for job in rt.subs.quota_probes {
@@ -638,6 +639,10 @@ priv fn dsub_handle_refresh(
             return .Err { message: err.format(), problem_code: .Some("db_error") }
         }
     }
+    dsub_response(db, machine_id, cache, now_ms)
+}
+
+priv fn dsub_response(db: SqliteDb, machine_id: str, cache: DsubMachineCache, now_ms: i64) -> HostApiCallResult needs { SqliteFfi } {
     let body = match try dsub_encode_machine(db, machine_id, cache) {
         .Ok(j) => j,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -649,10 +654,10 @@ priv fn dsub_handle_refresh(
 }
 
 priv fn dsub_handle_set_magpie(
-    db: SqliteDb,
+    db: SqliteDb, mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
     let machine_id = match dsub_opt_str(doc, "machineId") {
         .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
         .Ok(_) => return .Err { message: "subscription.setMagpie requires machineId", problem_code: .Some("invalid_args") },
@@ -685,14 +690,11 @@ priv fn dsub_handle_set_magpie(
     if save_res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    let body = match try dsub_encode_machine(db, machine_id, cache) {
-        .Ok(j) => j,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    if !enabled && machine_id == machines[0] {
+        for job in move std.mem.take(mut rt.subs.magpie_probes) { job.child.abort() }
     }
-    let evs: Vec<HostWireOutboundEvent> = [
-        HostWireOutboundEvent { target: "subscription", name: "subscription:updated", data_json: body.clone(), at_ms: now_ms },
-    ]
-    .Ok { result_json: body, events: move evs }
+    let request = "{\"machineId\":${std.json.encode<str>(machine_id)}}"
+    dsub_handle_refresh(db, mut rt, std.json.Cursor.new(request), now_ms)
 }
 
 // ============================================================================
@@ -742,7 +744,7 @@ pub fn domain_subscription_dispatch(
         return .Some(dsub_handle_refresh(db, mut rt, doc, now_ms))
     }
     if action == "setMagpie" {
-        return .Some(dsub_handle_set_magpie(db, doc, now_ms))
+        return .Some(dsub_handle_set_magpie(db, mut rt, doc, now_ms))
     }
     .None
 }
@@ -873,13 +875,14 @@ test "D10 domain_subscription: refresh, floor/cache enforcement, setMagpie, prof
         let .Some(.Ok { result_json: r3_json, .. }) = r3 else { assert false; return }
         assert r3_json.contains("\"readAt\":1700000031000")
 
+        // Keep toggles on the disconnected fixture so a refresh cannot read the developer’s local cards.
         // setMagpie(true) refused when Magpie is not detected on machine; setMagpie(false) succeeds.
         let mp_unavail = domain_subscription_dispatch(
             db,
             mut rt,
             "subscription",
             "setMagpie",
-            "{\"machineId\":\"primary\",\"enabled\":true}",
+            "{\"machineId\":\"$mid\",\"enabled\":true}",
             caller,
             now + 40_000i64,
         )
@@ -889,7 +892,7 @@ test "D10 domain_subscription: refresh, floor/cache enforcement, setMagpie, prof
             mut rt,
             "subscription",
             "setMagpie",
-            "{\"machineId\":\"primary\",\"enabled\":false}",
+            "{\"machineId\":\"$mid\",\"enabled\":false}",
             caller,
             now + 41_000i64,
         )
@@ -899,7 +902,7 @@ test "D10 domain_subscription: refresh, floor/cache enforcement, setMagpie, prof
         // When Magpie is detected in cache, setMagpie(true) enables useMagpie cleanly.
         let _ = host_db_set_setting(
             db,
-            dsub_cache_setting_key("primary"),
+            dsub_cache_setting_key(mid),
             "{\"magpieDetected\":true,\"magpieUnread\":false,\"readings\":[],\"magpieAccounts\":[]}",
             now + 42_000i64,
         )?
@@ -908,7 +911,7 @@ test "D10 domain_subscription: refresh, floor/cache enforcement, setMagpie, prof
             mut rt,
             "subscription",
             "setMagpie",
-            "{\"machineId\":\"primary\",\"enabled\":true}",
+            "{\"machineId\":\"$mid\",\"enabled\":true}",
             caller,
             now + 43_000i64,
         )

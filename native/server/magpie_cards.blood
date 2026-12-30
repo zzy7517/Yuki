@@ -1,0 +1,367 @@
+namespace yuki_server
+
+// Same opaque identity as packages/runtimes/src/magpie-gateway.ts. Neither
+// the selector nor the raw quota may leave the machine that read the card.
+priv fn magpie_card_id(card: std.json.Cursor) -> str {
+    let identity = acp_json_opt_str(card, "key") ?? acp_json_opt_str(card, "signInKey") ?? ext_str(card, "user")
+    let pair: Vec<str> = [ext_str(card, "provider"), identity]
+    host_sha256_str(std.json.encode<Vec<str>>(pair))[0..24].clone()
+}
+
+priv fn magpie_label(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 192 || std.text.char_count(s) > 48 { return "" }
+    let lower = std.text.lower(s)
+    for bad in ["bearer", "token", "secret", "sk-"] {
+        if lower.contains(bad) { return "" }
+    }
+    let digits = 0u64
+    let run = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let d = std.text.decode_char(s, i)
+        if !std.text.is_alphanumeric(d.c) && !" .·()_:/&+-".contains(s[i..(i + d.len)]) { return "" }
+        digits = if std.text.is_ascii_digit(b) { digits + 1 } else { 0 }
+        run = if std.text.is_ascii_alnum(b) || b == '-' || b == '_' { run + 1 } else { 0 }
+        if digits >= 8 || run >= 28 { return "" }
+        i += d.len
+    }
+    s
+}
+
+priv fn magpie_brand_match(key: str) -> Option<str> {
+    if key.is_empty() { return .None }
+    for brand in [
+        "Ai302", "AiHubMix", "Alibaba", "AlibabaCloud", "Anthropic", "Aws", "Azure", "AzureAI",
+        "Baidu", "BaiduCloud", "Bailian", "Bedrock", "ByteDance", "Cerebras", "ChatGLM", "Claude",
+        "Cline", "Cloudflare", "Cohere", "Copilot", "Cursor", "DeepInfra", "DeepSeek", "Doubao",
+        "Fireworks", "Gemini", "Github", "GithubCopilot", "Google", "Goose", "Grok", "Groq",
+        "HuaweiCloud", "HuggingFace", "Hunyuan", "Kimi", "Kwaipilot", "LmStudio", "LongCat", "Meta",
+        "Minimax", "Mistral", "ModelScope", "Moonshot", "Nebius", "NewAPI", "NousResearch", "Nvidia",
+        "Ollama", "OpenAI", "OpenRouter", "Perplexity", "Poe", "Qwen", "SiliconCloud", "Spark",
+        "Stepfun", "Tencent", "TencentCloud", "Together", "Trae", "Vercel", "VertexAI", "Volcengine",
+        "Voyage", "Windsurf", "XAI", "ZAI", "ZenMux", "Zhipu",
+    ] {
+        if std.text.eq_ignore_ascii_case(key, brand) { return .Some(brand.clone()) }
+    }
+    .None
+}
+
+priv fn magpie_brand(provider: str, icon: str) -> Option<str> {
+    let mark = std.text.ascii_lower_str(icon)
+    if magpie_brand_match(mark.strip_suffix("-color") ?? mark.clone()) is .Some(id) { return .Some(id) }
+    let name = std.text.ascii_lower_str(provider)
+    if name == "glm" || name == "智谱 glm" { return .Some("Zhipu") }
+    if name == "copilot" { return .Some("GithubCopilot") }
+    if name == "codex" { return .Some("OpenAI") }
+    let compact = name.replace("-", "").replace(".", "").replace(" ", "")
+    if magpie_brand_match(compact) is .Some(id) { return .Some(id) }
+    let .Ok(p) = try name.split_once("-") else { return .None }
+    magpie_brand_match(p.before)
+}
+
+priv fn magpie_truth(c: std.json.Cursor, key: str) -> bool {
+    let .Some(v) = acp_json_opt_field(c, key) else { return false }
+    match acp_json_kind_or_null(v) {
+        .Null => false,
+        .Bool => v.as_bool() ?? false,
+        .Str => !(v.as_str() ?? "").is_empty(),
+        .Number => (v.as_f64() ?? 0.0) != 0.0,
+        _ => true,
+    }
+}
+
+priv fn magpie_time(raw: str) -> i64 {
+    let .Ok(t) = try std.time.parse_rfc3339(raw) else { return -1 }
+    t.ns / 1_000_000
+}
+
+priv struct MagpieWindow {
+    scope: str
+    name: str
+    id: str
+    duration: i64
+    json: str
+}
+
+priv fn magpie_window(source: str, c: std.json.Cursor, span: std.json.Cursor, now: i64) -> Option<MagpieWindow> {
+    let .Some(pct) = acp_json_opt_field(c, "used") else { return .None }
+    let used = pct.as_f64() ?? -1.0
+    if !used.is_finite() || used < 0.0 || acp_json_opt_field(c, "balance").is_some() { return .None }
+    for flag in ["unlimited", "text", "notReadSince", "lane"] {
+        if magpie_truth(c, flag) { return .None }
+    }
+    let reset = magpie_time(ext_str(c, "resetsAt"))
+    if acp_json_opt_field(c, "resetsAt").is_some() && reset <= now { return .None }
+    let title = ext_str(c, "name")
+    let group = ext_str(c, "pool")
+    let duration = (acp_json_opt_i64(span, "span") ?? 0i64) / 1_000_000
+    if duration <= 0 {
+        duration = match std.text.ascii_lower_str(title) {
+            "5 hours" | "5 hrs" => 18_000_000,
+            "7 days" => 604_800_000,
+            _ => 0,
+        }
+    }
+    let scope = "account"
+    let name = ""
+    let label = "Limit"
+    if source == "cursor" {
+        if title != "Cursor Models" && title != "Other Models" { return .None }
+        name = title.clone()
+        label = title.clone()
+        scope = "models"
+    } else if source == "antigravity" {
+        if duration == 0 || magpie_truth(span, "model") { return .None }
+        name = match group {
+            "Gemini" | "Gemini Models" => "Gemini Models",
+            "Claude & GPT" | "Claude/GPT" | "Claude and GPT models" => "Claude and GPT models",
+            _ => return .None,
+        }
+        label = name.clone()
+        scope = "models"
+    } else {
+        if magpie_truth(c, "aside") || magpie_truth(span, "aside") { return .None }
+        if source == "magpie" {
+            label = magpie_label(title)
+            if label.is_empty() || magpie_truth(c, "family") { return .None }
+            name = magpie_label(group)
+            if !name.is_empty() { scope = "models" }
+        } else {
+            if duration == 0 { return .None }
+            if magpie_truth(span, "model") {
+                name = ext_str(span, "model")
+                let lower = std.text.ascii_lower_str(name)
+                if lower != "opus" && lower != "sonnet" && lower != "fable" {
+                    if !lower.starts_with("gpt-") || lower.len() < 5 || lower.len() > 28 { return .None }
+                    for n in 4..lower.len() {
+                        let b = lower.byte(n)
+                        if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' { return .None }
+                    }
+                }
+                scope = "model"
+            }
+        }
+    }
+    let id = if source == "magpie" { label.clone() } else if duration > 0 { "window:$duration" } else { "label:${std.text.lower(label)}" }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("label", label)
+    w.field_f64("usedRatio", if used >= 100.0 { 1.0 } else { used / 100.0 })
+    if duration > 0 { w.field_i64("durationMs", duration) }
+    if reset > now { w.field_i64("resetsAt", reset) }
+    w.end_object()
+    .Some(MagpieWindow { scope, name, id, duration: if duration > 0 { duration } else { 9_007_199_254_740_991i64 }, json: w.finish() })
+}
+
+priv fn magpie_pools(source: str, quota: std.json.Cursor, spans_raw: str, now: i64) -> Option<str> {
+    let .Some(windows) = acp_json_opt_field(quota, "windows") else { return .None }
+    let spans = std.json.Cursor.new(spans_raw)
+    let pools: Vec<Vec<MagpieWindow>> = []
+    let indexes: Map<str, u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    loop {
+        let .Some(entry) = acp_json_next_elem(mut windows) else { break }
+        let span = acp_json_next_elem(mut spans) ?? std.json.Cursor.new("{}")
+        let .Some(win) = magpie_window(source, entry, span, now) else { continue }
+        let id = if win.name.is_empty() { win.scope.clone() } else { "${win.scope}:${win.name}" }
+        let idx = match indexes.lookup(id) {
+            .Some(i) => i,
+            .None => {
+                let i = pools.len()
+                indexes.insert(id, i)
+                pools.push([])
+                i
+            }
+        }
+        let key = "$idx:${win.id}"
+        if seen.contains(key) { continue }
+        seen.insert(key)
+        pools[idx].push(win)
+    }
+    if pools.is_empty() { return .None }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    for i in 0..pools.len() {
+        pools[i].sort_by { a, b => a.duration.cmp(b.duration) }
+        let first = pools[i][0]
+        w.begin_object()
+        w.field_str("scope", first.scope)
+        if !first.name.is_empty() { w.field_str("name", first.name) }
+        w.field_str("id", if first.name.is_empty() { first.scope } else { "${first.scope}:${first.name}" })
+        w.key("windows")
+        w.begin_array()
+        for win in pools[i] { w.raw(win.json) ?? () }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    .Some(w.finish())
+}
+
+priv struct MagpieCard {
+    id: str
+    at: i64
+    quota: str
+    spans: str
+}
+
+priv struct MagpieGroup {
+    provider: str
+    count: u64
+    cards: Vec<MagpieCard>
+    indexes: Map<str, u64>
+}
+
+priv fn magpie_cards(raw: str, gateway: bool, now_ms: i64) -> Option<Vec<DsubReading>> {
+    let cursor = std.json.Cursor.new(raw)
+    let .Ok(.Some(root)) = try cursor.next_doc() else { return .None }
+    if !cursor.at_end() || acp_json_kind_or_null(root) != .Object { return .None }
+    let records = if gateway { acp_json_opt_field(root, "data") ?? std.json.Cursor.new("null") } else { root }
+    if gateway && acp_json_kind_or_null(records) != .Array { return .None }
+    let groups: Vec<MagpieGroup> = []
+    let indexes: Map<str, u64> = Map.new()
+    loop {
+        let saved = if gateway {
+            let .Some(card) = acp_json_next_elem(mut records) else { break }
+            if acp_json_kind_or_null(card) != .Object { return .None }
+            card
+        } else {
+            let .Some(field) = records.next_field() ?? .None else { break }
+            field.value
+        }
+        let q = if gateway { saved } else { acp_json_opt_field(saved, "quota") ?? std.json.Cursor.new("{}") }
+        let provider = magpie_label(ext_str(q, "provider"))
+        if provider.is_empty() || provider == "vibe" || provider == "mistral" || provider == "mistral-vibe" { continue }
+        let g = match indexes.lookup(provider) {
+            .Some(i) => i,
+            .None => {
+                let i = groups.len()
+                indexes.insert(provider.clone(), i)
+                groups.push(MagpieGroup { provider, count: 0, cards: [], indexes: Map.new() })
+                i
+            }
+        }
+        groups[g].count += 1
+        let id = magpie_card_id(q)
+        let fallback = if gateway { "" } else { ext_str(saved, "at") }
+        let at = magpie_time(acp_json_opt_str(q, "asOf") ?? acp_json_opt_str(q, "readAt") ?? fallback)
+        let spans = match acp_json_opt_field(saved, "spans") {
+            .Some(values) if !gateway => ext_raw(values),
+            _ => match acp_json_opt_field(q, "routing") { .Some(values) => ext_raw(values), _ => "[]" },
+        }
+        let row = MagpieCard { id: id.clone(), at, quota: ext_raw(q), spans }
+        if groups[g].indexes.lookup(id) is .Some(i) {
+            if groups[g].cards[i].at < at { groups[g].cards[i] = row }
+        } else {
+            let i = groups[g].cards.len()
+            groups[g].indexes.insert(id, i)
+            groups[g].cards.push(row)
+        }
+    }
+
+    let results: Vec<DsubReading> = []
+    for group in move groups {
+        let provider = group.provider
+        let native = match provider {
+            "agy-cli" => "antigravity",
+            "cursor" | "codex" | "claude" => provider.clone(),
+            _ => "magpie",
+        }
+        // Decide whether a default account is unambiguous before filtering stale cards.
+        if native != "magpie" && group.count > 1 && group.cards.len() == 1 { continue }
+        let source = if group.count == 1 { native } else { "magpie" }
+        group.cards.sort_by { a, b => a.id.cmp(b.id) }
+        for i in 0..group.cards.len() {
+            let row = group.cards[i]
+            if row.at < 0 || row.at > now_ms || ((!gateway || source != "magpie") && now_ms - row.at >= 300_000) { continue }
+            let q = std.json.Cursor.new(row.quota)
+            if magpie_truth(q, "error") || magpie_truth(q, "readError") { continue }
+            let .Some(pools) = magpie_pools(source, q, row.spans, now_ms) else { continue }
+            let r = dsub_idle_reading(source, .None, .None)
+            r.status = "ok"
+            r.via_magpie = true
+            r.read_at = .Some(now_ms)
+            r.sampled_at = .Some(row.at)
+            r.pools_json = pools
+            if gateway || source == "magpie" { r.profile_id = .Some(row.id.clone()) }
+            if source == "magpie" {
+                let end = std.text.decode_char(provider, 0).len
+                let label = match provider {
+                    "zhipu" => "智谱 GLM",
+                    "zai" => "Z.ai",
+                    _ => "${std.text.upper(provider[0..end])}${provider[end..provider.len()]}",
+                }
+                r.profile_label = .Some(if group.cards.len() > 1 { "$label · ${i + 1}" } else { label })
+                r.brand_id = magpie_brand(provider, ext_str(q, "icon"))
+            }
+            results.push(r)
+        }
+    }
+    .Some(results)
+}
+
+
+test "Magpie file keeps native pools, distinct logins, original timestamps and zero" {
+    let raw = r#"{
+      "a":{"at":"2026-12-18T06:00:00Z","quota":{"provider":"agy-cli","windows":[
+        {"name":"5 hours","pool":"Gemini","used":0},{"name":"7 days","pool":"Claude & GPT","used":42}]}},
+      "b":{"at":"2026-12-18T06:00:00Z","quota":{"provider":"cursor","windows":[{"name":"Other Models","used":97},{"name":"On demand","used":1}]}},
+      "c":{"at":"2026-12-18T06:00:00Z","quota":{"provider":"claude","user":"one","windows":[{"name":"7 days","used":12}]}},
+      "d":{"at":"2026-12-18T06:00:00Z","quota":{"provider":"claude","user":"two","windows":[{"name":"7 days","used":24}]}},
+      "e":{"at":"2026-12-18T06:00:00Z","quota":{"provider":"codex","windows":[{"name":"Session","used":3,"resetsAt":"2026-12-18T07:00:00Z"}]},"spans":[{"span":18000000000000}]}
+    }"#
+    let now = 1797573600000i64
+    let .Some(rows) = magpie_cards(raw,false,now + 1000) else { assert false; return }
+    assert rows.len() == 5
+    assert rows[0].source == "antigravity" && rows[0].pools_json.contains("Gemini Models")
+    assert rows[0].pools_json.contains("Claude and GPT models")
+    let pools = std.json.Cursor.new(rows[0].pools_json)
+    let .Some(first) = acp_json_next_elem(mut pools) else { assert false; return }
+    let .Some(wins) = acp_json_opt_field(first,"windows") else { assert false; return }
+    let .Some(win) = acp_json_next_elem(mut wins) else { assert false; return }
+    assert (win.opt_f64("usedRatio") ?? .None) == .Some(0.0)
+    assert rows[1].source == "cursor" && !rows[1].pools_json.contains("On demand")
+    assert rows[2].source == "magpie" && rows[3].source == "magpie" && rows[2].profile_id != rows[3].profile_id
+    assert rows[4].source == "codex" && rows[4].profile_id.is_none() && rows[4].sampled_at == .Some(now)
+    assert rows[4].pools_json.contains("18000000") && rows[4].pools_json.contains("1797577200000")
+    assert (magpie_cards(raw,false,now + 300000) ?? []).is_empty()
+}
+
+test "Magpie gateway selects newest card, excludes private labels and never infers an ambiguous native login" {
+    let raw = r#"{"data":[
+      {"provider":"zhipu","key":"secret-b","user":"private","readAt":"2026-12-18T06:00:00Z","windows":[{"name":"7 days","used":10}]},
+      {"provider":"zhipu","key":"secret-a","user":"private","readAt":"2026-12-18T05:59:00Z","windows":[{"name":"Old","used":11}]},
+      {"provider":"zhipu","key":"secret-a","user":"private","readAt":"2026-12-18T14:00:00.123456789+08:00","windows":[
+        {"name":"Session","used":16},{"name":"private@example.com","used":1},{"name":"secret","used":1},
+        {"name":"Balance","used":1,"balance":0},{"name":"Expired","used":1,"resetsAt":"2026-12-18T06:00:00Z"}]},
+      {"provider":"codex","asOf":"2026-12-18T06:59:00Z","windows":[{"name":"7 days","used":10}]},
+      {"provider":"codex","asOf":"2026-12-18T06:59:00Z","windows":[{"name":"7 days","used":10}]},
+      {"provider":"mistral","asOf":"2026-12-18T06:59:00Z","windows":[{"name":"Budget","used":100}]}
+    ]}"#
+    let .Some(rows) = magpie_cards(raw,true,1797577200000i64) else { assert false; return }
+    assert rows.len() == 2
+    assert rows[0].profile_id == .Some("508766b862c3db5247930a1c")
+    assert rows[0].brand_id == .Some("Zhipu") && rows[0].profile_label == .Some("智谱 GLM · 1")
+    assert rows[0].sampled_at == .Some(1797573600123i64) && rows[0].pools_json.contains("0.16")
+    for word in ["secret","Old","Balance","private","Expired"] { assert !rows[0].pools_json.contains(word) }
+    assert magpie_cards("{", false, 0).is_none() && magpie_cards("{\"data\":[null]}", true, 0).is_none()
+}
+
+test "Magpie gateway rejects mixed documents, handles whitespace and nulls, and only exports known brands" {
+    assert magpie_cards("{} {}",false,0).is_none()
+    assert magpie_cards(" {} \n",false,0).is_some()
+    assert magpie_brand("custom","deepseek-color") == .Some("DeepSeek")
+    assert magpie_brand("kimi-code-cn","file:private.svg") == .Some("Kimi")
+    assert magpie_brand("unknown","https://example.invalid/private.svg").is_none()
+    let raw = r#"{"data":[{"provider":"codex","readAt":"2026-12-18T06:00:00Z","windows":[
+       {"name":"5 hours","balance":null,"resetsAt":null,"used":23},{"name":"5 hours","used":90}
+    ]}]}"#
+    let .Some(rows) = magpie_cards(raw,true,1797573600000i64) else { assert false; return }
+    assert rows.len() == 1
+    assert rows[0].profile_id == .Some("322fa36cd31edf20a5d8db14")
+    assert rows[0].pools_json.contains("0.23") && !rows[0].pools_json.contains("0.9")
+    assert (magpie_cards(raw,true,1797573900000i64) ?? []).is_empty()
+}

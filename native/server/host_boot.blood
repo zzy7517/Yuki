@@ -1738,7 +1738,7 @@ priv fn host_ws_handle_text(
                             return true
                         }
                     }
-                    if target == "subscription" && action == "refresh" {
+                    if target == "subscription" && (action == "refresh" || action == "setMagpie") {
                         let mid = ext_str(std.json.Cursor.new(result_json), "machineId")
                         if dsub_pending(rt.subs, mid) {
                             if request_id is .Some(rid) {
@@ -3199,8 +3199,8 @@ pub fn host_boot_server(
                 }
             }
 
-            if !stopping && !runtime.subs.quota_probes.is_empty() {
-                dsub_poll(db, mut runtime.subs, tick_wall_ms, mut pending_events, mut pending_dirty)
+            if !stopping && (!runtime.subs.quota_probes.is_empty() || !runtime.subs.magpie_probes.is_empty()) {
+                dsub_poll(db, mut runtime, tick_wall_ms, mut pending_events, mut pending_dirty)
             }
 
             let models_ready = !stopping && !runtime.subs.model_probes.is_empty() && model_poll(mut runtime.subs)

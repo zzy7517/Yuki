@@ -40,6 +40,8 @@
 
 ## 订阅额度
 
+[独立 Blood 主机的 Magpie 读取器](../native/server/magpie.blood)在本机通过 `/usr/bin/curl` 直连回环网关，禁用用户 curl 配置、代理和重定向。普通查询只读取现有卡片，网关不可用时尝试近期的缓存文件。主动刷新单卡前重新核对账号，只有唯一匹配才发送刷新请求。[窗口转换](../native/server/magpie_cards.blood)保留原始采样时间和零用量。默认账号可使用近期的唯一匹配卡，额外卡片走 `profileReadings`。独立账号和 SSH 主机不使用本机 Magpie 数据。独立 Blood 主机尚未接入 SSH 远端 Magpie。
+
 [独立 Blood 主机](../native/server/subscription_probe.blood)在刷新时启动执行机上的 ACP 入口，仅在协商到 `rateLimits.query` 后发送 `_lody/rate_limits/get`，无需创建会话。Codex 与 Claude 使用各自的 Lody Adapter，本机独立账号只使用对应的私有配置目录。SSH 主机需要已有连接或正在连接的记录，通过严格校验主机密钥的非交互 SSH 在远端查询。断线、超时或限流保留上次额度及采样时间。缺少查询能力的入口、非 ACP 的 Cursor 和未支持的远端独立账号会标明不可用。见 [Wire 回归](../apps/host/test/blood-n7-client-bootstrap.test.ts)。
 
 [订阅服务](../apps/host/src/subscription/index.ts)按机器汇总原生读数和 Magpie 额度。首次发现 Magpie 时自动使用，保留每台机器已有的关闭选择。关闭后只检查是否安装。隔离配置始终走自己的原生读取路径。

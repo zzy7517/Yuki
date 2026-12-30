@@ -17,7 +17,14 @@
  */
 import { OPERATION_ACTIONS } from "@yuki/client-contracts";
 import { Wire, initialWireState, type WireState } from "@yuki/client-transport";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
@@ -956,4 +963,204 @@ it.skipIf(!hasBloodBin)(
     expect(readFileSync(join(dataDir, "asked-ssh"), "utf8")).toBe("1");
   },
   15_000,
+);
+
+async function magpieClient(home: string, config?: string) {
+  const host = await launchStandaloneBloodHost({
+    dataDir: home,
+    bloodServerBin,
+    sqliteLib: resolveTestSqliteLib(),
+    env: { HOME: home, PATH: home, XDG_CONFIG_HOME: config },
+  });
+  hosts.push(host);
+  const client = connectRealWire(host.wsUrl);
+  clients.push(client);
+  await client.greeted;
+  client.wire.subscribe("subscription");
+  return client;
+}
+
+it.skipIf(!hasBloodBin)(
+  "reads only fresh Magpie file quotas for the default account",
+  async () => {
+    const home = makeTempDir("ys-mp-file-");
+    const dir = join(home, ".config", "magpie");
+    mkdirSync(dir, { recursive: true });
+    const sampledAt = Date.now() - 1000;
+    const card = (provider: string, age = 0) => ({
+      at: new Date(sampledAt - age).toISOString(),
+      quota: {
+        provider,
+        user: "private@invalid.test",
+        windows: [{ name: "5 hours", used: 0 }],
+      },
+    });
+    writeFileSync(
+      join(dir, "quotas.json"),
+      JSON.stringify({
+        fresh: card("codex"),
+        stale: card("claude", 300_000),
+      }),
+    );
+    const { wire } = await magpieClient(home);
+    const machineId = "primary";
+    const created = await wire.call("runtimeProfiles", "create", {
+      runtime: "codex",
+      label: "isolated",
+    });
+    if (!isRecord(created) || !isRecord(created.profile)) {
+      throw new Error("missing profile");
+    }
+    const result = await wire.call("subscription", "refresh", { machineId });
+    if (!isRecord(result) || !Array.isArray(result.readings)) {
+      throw new Error("missing readings");
+    }
+    expect(result).toMatchObject({
+      magpieDetected: true,
+      useMagpie: true,
+      profileReadings: [{ profileId: created.profile.id, pools: [] }],
+    });
+    expect(
+      result.readings.filter(
+        (r: unknown) => isRecord(r) && r.viaMagpie === true,
+      ),
+    ).toMatchObject([
+      {
+        source: "codex",
+        status: "ok",
+        sampledAt,
+        pools: [{ windows: [{ usedRatio: 0, durationMs: 18_000_000 }] }],
+      },
+    ]);
+    expect(JSON.stringify(result)).not.toContain("private@invalid.test");
+  },
+);
+
+it.skipIf(!hasBloodBin)(
+  "projects live Magpie cards, refreshes one account and honours opt-out",
+  async () => {
+    const home = makeTempDir("ys-mp-http-");
+    const dir = join(home, "xdg", "magpie");
+    mkdirSync(dir, { recursive: true });
+    const requests: string[] = [];
+    const user = "private+tag@invalid.test";
+    const gateway = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      requests.push(`${req.method} ${url.pathname}`);
+      const refresh = req.method === "POST";
+      if (
+        refresh &&
+        (url.searchParams.get("provider") !== "grok" ||
+          url.searchParams.get("user") !== user)
+      ) {
+        res.writeHead(400).end();
+        return;
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              user,
+              provider: "grok",
+              asOf: new Date().toISOString(),
+              windows: [{ name: "Week", used: refresh ? 49 : 32 }],
+            },
+          ],
+        }),
+      );
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        gateway.once("error", reject);
+        gateway.listen(0, "127.0.0.1", resolve);
+      });
+      const addr = gateway.address();
+      if (addr === null || typeof addr === "string") {
+        throw new Error("missing port");
+      }
+      writeFileSync(
+        join(dir, "gateway.json"),
+        JSON.stringify({ addr: `127.0.0.1:${addr.port}` }),
+      );
+      writeFileSync(
+        join(dir, "quotas.json"),
+        JSON.stringify({
+          extra: {
+            at: new Date().toISOString(),
+            quota: { provider: "other", windows: [{ name: "Day", used: 25 }] },
+          },
+        }),
+      );
+      const client = await magpieClient(home, join(home, "xdg"));
+      const machineId = "primary";
+      const { wire } = client;
+      const result = await wire.call("subscription", "refresh", { machineId });
+      expect(result).toMatchObject({
+        magpieDetected: true,
+        useMagpie: true,
+        profileReadings: [
+          {
+            source: "magpie",
+            profileLabel: "Grok",
+            viaMagpie: true,
+            pools: [{ windows: [{ usedRatio: 0.32 }] }],
+          },
+        ],
+      });
+      expect(
+        validateOperationResult("subscription", "refresh", result),
+      ).toEqual([]);
+      expect(JSON.stringify(result)).not.toContain("private");
+      expect(requests).toEqual(["GET /v1/magpie/quotas/cards"]);
+      await waitUntil(
+        () =>
+          JSON.stringify(client.state().targets.subscription?.sections.list) ===
+          JSON.stringify([result]),
+        "Magpie footer",
+      );
+      if (!isRecord(result) || !Array.isArray(result.profileReadings)) {
+        throw new Error("no cards");
+      }
+      const card: unknown = result.profileReadings[0];
+      if (!isRecord(card)) {
+        throw new Error("no card");
+      }
+      const target = {
+        machineId,
+        source: "magpie",
+        profileId: card.profileId,
+        force: true,
+      };
+      await wire.call("subscription", "refresh", { ...target, force: false });
+      expect(requests.some((r) => r.startsWith("POST"))).toBe(false);
+      expect(await wire.call("subscription", "refresh", target)).toMatchObject({
+        profileReadings: [
+          {
+            profileId: card.profileId,
+            pools: [{ windows: [{ usedRatio: 0.49 }] }],
+          },
+        ],
+      });
+      await wire.call("subscription", "refresh", target);
+      expect(requests.filter((r) => r.startsWith("POST"))).toEqual([
+        "POST /v1/magpie/quotas/refresh",
+      ]);
+      const count = requests.length;
+      const toggle = async (enabled: boolean) =>
+        wire.call("subscription", "setMagpie", { machineId, enabled });
+      const off = await toggle(false);
+      expect(off).toMatchObject({ magpieDetected: true, useMagpie: false });
+      expect(JSON.stringify(off)).not.toContain("Grok");
+      await wire.call("subscription", "refresh", { machineId, force: true });
+      expect(requests).toHaveLength(count);
+      expect(await toggle(true)).toMatchObject({
+        useMagpie: true,
+        profileReadings: [{ profileLabel: "Grok" }],
+      });
+      expect(requests.length).toBeGreaterThan(count);
+    } finally {
+      gateway.close();
+    }
+  },
 );
