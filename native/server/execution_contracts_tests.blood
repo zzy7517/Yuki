@@ -957,3 +957,57 @@ test "W13-00 #791-2/#3/#4: primary-UUID sweep/dispatch, missing-ledger fail-clos
         assert blocked is .AlreadyCancelled
     }
 }
+
+test "W13 Stage-2 T01: host_db schedule queries resolve UUID machine.kind == 'primary' without remote false positives" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-s2-sched-uuid")?
+        defer tmp.close_quiet()
+        let db = ec_test_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+
+        // Replace literal 'primary' with a Node-style UUID primary machine ID.
+        db.exec("DELETE FROM machine;")?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at)
+             VALUES ('mach-uuid-prim-1', 'primary', 'MacBook', 'online', 1000),
+                    ('mach-rem-1', 'ssh', 'Devbox', 'online', 1001);",
+        )?
+        assert host_db_primary_machine_id(db)? == "mach-uuid-prim-1"
+
+        db.exec(
+            "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+             VALUES ('dir-u1', 'mach-uuid-prim-1', '/tmp/u1', 0, 1000, 1000),
+                    ('dir-r1', 'mach-rem-1', '/tmp/r1', 0, 1001, 1001);",
+        )?
+        db.exec(
+            "INSERT INTO project (id, machine_id, name, kind, archived, share_reports, rust_acceleration, created_at, updated_at)
+             VALUES ('proj-u1', 'mach-uuid-prim-1', 'UuidProj', 'project', 0, 0, 'inherit', 1000, 1000);",
+        )?
+        db.exec(
+            "INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, cron, timezone, isolation, archive_on_finish, status, next_run_at, created_by_kind, created_at, updated_at)
+             VALUES ('sch-uuid-due', 'LocalUuidSched', 'run local', 'proj-u1', 'dir-u1', 'mach-uuid-prim-1', '*/5 * * * *', 'UTC', 'local', 1, 'active', 1500, 'user', 1000, 1000),
+                    ('sch-rem-due', 'RemoteSched', 'run rem', 'proj-u1', 'dir-r1', 'mach-rem-1', '*/5 * * * *', 'UTC', 'local', 1, 'active', 1500, 'user', 1001, 1001);",
+        )?
+
+        // Only the UUID-primary local schedule is returned by host_db_due_schedules (remote excluded!).
+        let due = host_db_due_schedules(db, 2000i64, false)?
+        assert due.len() == 1 && due[0] == "sch-uuid-due"
+
+        // host_db_advance_schedule advances the UUID-primary schedule and leaves remote untouched.
+        host_db_advance_schedule(db, "sch-uuid-due", .Some(5000i64))?
+        host_db_advance_schedule(db, "sch-rem-due", .Some(9999i64))?
+        assert db.query_i64("SELECT next_run_at FROM schedule WHERE id = 'sch-uuid-due';")? == 5000i64
+        assert db.query_i64("SELECT next_run_at FROM schedule WHERE id = 'sch-rem-due';")? == 1500i64
+
+        // host_db_project_has_remote_schedule distinguishes remote from UUID-primary schedules.
+        assert host_db_project_has_remote_schedule(db, "proj-u1")?
+        let paused = host_db_pause_project_schedules_tx(db, "proj-u1", 2100i64)?
+        assert paused.len() == 1 && paused[0] == "sch-uuid-due"
+        assert db.query_text("SELECT status FROM schedule WHERE id = 'sch-uuid-due';")? == "paused"
+        assert db.query_text("SELECT status FROM schedule WHERE id = 'sch-rem-due';")? == "active"
+
+        // Once the remote schedule is removed, the UUID-primary schedule is NOT flagged as remote!
+        db.exec("DELETE FROM schedule WHERE id = 'sch-rem-due';")?
+        assert !host_db_project_has_remote_schedule(db, "proj-u1")?
+    }
+}

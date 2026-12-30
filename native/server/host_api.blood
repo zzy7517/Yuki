@@ -539,6 +539,7 @@ priv fn api_open_live_session(
     row: HostSessionRow,
     program: str,
     args: Vec<str>,
+    extra_env: Vec<str>,
     cwd: str,
     purpose: SessionPurpose,
     task_run_id: Option<str>,
@@ -563,7 +564,13 @@ priv fn api_open_live_session(
             isolated = true
         }
     }
-    if !isolated { for pair in rt.child_env { env.push(pair.clone()) } }
+    if !isolated {
+        if extra_env.len() > 0 {
+            for pair in extra_env { env.push(pair.clone()) }
+        } else {
+            for pair in rt.child_env { env.push(pair.clone()) }
+        }
+    }
     let open_req = DriverOpenRequest {
         host_id: row.id.clone(),
         runtime_id: row.runtime.clone(),
@@ -977,6 +984,63 @@ priv fn api_process_driver_events(
                     return
                 }
                 let _ = sess.engine.register_approval(request_id, kind, title, at)
+                if sess.conversation_id is .Some(cid) && !cid.is_empty() {
+                    let ask_w = std.json.Writer.with_capacity(384 + title.len())
+                    ask_w.begin_object()
+                    ask_w.field_str("requestId", request_id)
+                    ask_w.field_str("requestKind", kind)
+                    ask_w.field_str("sessionId", sess.session_id)
+                    ask_w.field_str("turnId", turn_id)
+                    ask_w.field_u64("connGen", sess.conn_gen)
+                    ask_w.key("questions")
+                    ask_w.begin_array()
+                    ask_w.begin_object()
+                    ask_w.field_str("id", "decision")
+                    ask_w.field_str("header", "Tool approval")
+                    ask_w.field_str("question", title)
+                    ask_w.key("options")
+                    ask_w.begin_array()
+                    ask_w.begin_object()
+                    ask_w.field_str("label", "allow_once")
+                    ask_w.field_str("description", "Allow once")
+                    ask_w.end_object()
+                    ask_w.begin_object()
+                    ask_w.field_str("label", "reject_once")
+                    ask_w.field_str("description", "Reject once")
+                    ask_w.end_object()
+                    ask_w.end_array()
+                    ask_w.field_bool("multiSelect", false)
+                    ask_w.field_bool("allowOther", false)
+                    ask_w.field_bool("secret", false)
+                    ask_w.end_object()
+                    ask_w.end_array()
+                    ask_w.end_object()
+                    let ask_json = ask_w.finish()
+                    if (try {
+                        let upd = db.prepare(
+                            "UPDATE message
+                             SET status = 'waiting_for_input',
+                                 data = json_set(COALESCE(NULLIF(data, ''), '{}'), '$.ask', json(?1)),
+                                 revision = revision + 1,
+                                 updated_at = ?2
+                             WHERE id = ?3 AND conversation_id = ?4 AND status = 'working';",
+                        )?
+                        defer upd.finalize_quiet()
+                        upd.bind_text(1, ask_json)?
+                        upd.bind_i64(2, at)?
+                        upd.bind_text(3, turn_id)?
+                        upd.bind_text(4, cid)?
+                        let _ = upd.step()?
+                        ()
+                    }) is .Err(err) {
+                        let ew = std.json.Writer.with_capacity(160)
+                        ew.begin_object()
+                        ew.field_str("sessionId", sess.session_id)
+                        ew.field_str("detail", "persist approval ask failed: ${err.format()}")
+                        ew.end_object()
+                        api_emit_for_session(sess, "chat:protocol_error", ew.finish(), at, mut out)
+                    }
+                }
                 let w = std.json.Writer.with_capacity(256)
                 w.begin_object()
                 w.field_str("sessionId", sess.session_id)
@@ -1221,17 +1285,42 @@ priv fn api_start_acp_turn(
             move existing
         },
         .None => {
-            let .Some(program) = rt.default_acp_cmd else {
-                let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
-                    .Ok(_) => "",
-                    .Err(e) => " (ledger: ${e.format()})",
-                }
-                return .Err { message: "no ACP runtime configured (pass --acp-cmd)$note", problem_code: .Some("runtime_unavailable") }
+            let (cmd, args, extra_env): (str, Vec<str>, Vec<str>) = match rt.default_acp_cmd {
+                .Some(program) => {
+                    let a: Vec<str> = []
+                    for arg in rt.default_acp_args { a.push(arg.clone()) }
+                    (program.clone(), a, [])
+                },
+                .None => {
+                    let prof_opt: Option<str> = match try host_db_get_agent(db, session_row.agent_id) {
+                        .Ok(.Some(ag)) => ag.profile_id,
+                        _ => .None,
+                    }
+                    match adapter_resolve_host_launch(AdapterHostLaunchInput {
+                        runtime: session_row.runtime.clone(),
+                        machine_id: "primary",
+                        session_id: session_row.id.clone(),
+                        data_dir: rt.subs.data_dir.clone(),
+                        profile_id: prof_opt,
+                        cwd: session_row.cwd.clone(),
+                        model: match session_row.model { .Some(m) => .Some(m.clone()), .None => .None },
+                        resume_native_id: match session_row.native_id { .Some(r) => .Some(r.clone()), .None => .None },
+                    }) {
+                        .Ok(cfg) => (cfg.executable, cfg.argv, cfg.env_pairs),
+                        .Err(err) => {
+                            let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
+                                .Ok(_) => "",
+                                .Err(e) => " (ledger: ${e.format()})",
+                            }
+                            return .Err {
+                                message: "${err.message()}. Next step: install or configure '${session_row.runtime}' in Settings, or pass --acp-cmd.$note",
+                                problem_code: .Some(err.code()),
+                            }
+                        },
+                    }
+                },
             }
-            let cmd = program.clone()
-            let args: Vec<str> = []
-            for arg in rt.default_acp_args { args.push(arg.clone()) }
-            match try api_open_live_session(db, mut rt, session_row, cmd, args, session_row.cwd, purpose, task_run_id, schedule_id, schedule_run_id, now_ms) {
+            match try api_open_live_session(db, mut rt, session_row, cmd, args, extra_env, session_row.cwd, purpose, task_run_id, schedule_id, schedule_run_id, now_ms) {
                 .Ok(s) => move s,
                 .Err(err) => {
                     let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
@@ -1272,6 +1361,9 @@ priv fn api_start_acp_turn(
 
     let _ = sess.engine.begin_turn(.Some(turn_id.clone()), .Some(prompt_text.clone()), now_ms)
     sess.conn_gen = fence.conn_gen
+    sess.engine.identity.conn_gen = fence.conn_gen
+    sess.client.machine.approval_gate.set_conn_gen(fence.conn_gen)
+    sess.client.machine.form_gate.set_conn_gen(fence.conn_gen)
     sess.active_dispatch_key = .Some(dispatch_key.clone())
     sess.active_fence = .Some(fence.clone_fence())
     sess.driver_turn_fence = .Some(fence.clone_fence())
@@ -2028,8 +2120,8 @@ pub fn host_api_dispatch_ready(
     let replies = std.mem.replace(mut rt.pending_replies, [])
     for id in replies {
         let res = try api_run_reply(db, mut rt, id, at)
-        if api_start_error(move res) is .Some(_) {
-            host_db_finish_reply(db, id, "failed", "The reply could not be started.", at)?
+        if api_start_error(move res) is .Some(reason) {
+            host_db_finish_reply(db, id, "failed", "The reply could not be started: $reason", at)?
         }
     }
     let schedules = std.mem.replace(mut rt.pending_schedules, [])

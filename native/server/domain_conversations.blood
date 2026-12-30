@@ -4016,12 +4016,34 @@ priv fn domain_conv_handle_stop(
     }
 }
 
+priv fn domain_conv_extract_approval_decision(ans_kind: str, ans_cur: std.json.Cursor) -> str {
+    if ans_kind == "declined" {
+        return "reject_once"
+    }
+    let .Some(ans_map) = acp_json_opt_field(ans_cur, "answers") else {
+        return "reject_once"
+    }
+    let .Some(dec_obj) = acp_json_opt_field(ans_map, "decision") else {
+        return "reject_once"
+    }
+    let picked = domain_conv_json_str_array(dec_obj, "selected")
+    if picked.len() == 0 {
+        return "reject_once"
+    }
+    let v = picked[0].trim()
+    if v == "allow_once" || v == "allow" || v == "approve"
+        || v == "reject_once" || v == "reject" || v == "deny" || v == "cancel" {
+        return v
+    }
+    "reject_once"
+}
+
 priv fn domain_conv_handle_answer_ask(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     let mid = acp_json_opt_str(doc, "messageId") ?? ""
     let req_id = acp_json_opt_str(doc, "requestId") ?? ""
@@ -4050,6 +4072,7 @@ priv fn domain_conv_handle_answer_ask(
     if acp_json_opt_field(ans_cur, "decision").is_some() {
         return .Err { message: "approval decision cannot answer an input form", problem_code: .Some("bad_answer") }
     }
+    let approval_decision = domain_conv_extract_approval_decision(ans_kind, ans_cur)
 
     // Optional 5-tuple fencing arguments `(connGen, sessionId, turnId, requestId, requestKind)`.
     let opt_conn_gen = acp_json_opt_u64(doc, "connGen")
@@ -4210,9 +4233,37 @@ priv fn domain_conv_handle_answer_ask(
             false
         } else {
             db.exec("COMMIT;")?
-            // Consume in-memory pending approval ONLY AFTER durable SQLite COMMIT succeeded!
+            // Consume in-memory pending approval and forward live ACP permission reply
+            // ONLY AFTER durable SQLite COMMIT succeeded!
             if live_consume_fence is .Some((idx, fence)) {
+                let fwd_sid = fence.session_id.clone()
+                let fwd_tid = fence.turn_id.clone()
                 let _ = rt.sessions[idx].engine.resolve_approval_fenced(fence)
+                if session_approval_kind_matches(pending_kind, "tool_approval")
+                    && rt.sessions[idx].client.machine.approval_gate.has_seen(req_id) {
+                    if (try rt.sessions[idx].client.answer_approval_fenced(
+                        rt.sessions[idx].client.machine.approval_gate.conn_gen,
+                        DriverApprovalReply {
+                            session_id: fwd_sid,
+                            turn_id: fwd_tid,
+                            request_id: req_id.clone(),
+                            decision: approval_decision.clone(),
+                        },
+                    )) is .Err(err) {
+                        let ew = std.json.Writer.with_capacity(160)
+                        ew.begin_object()
+                        ew.field_str("sessionId", rt.sessions[idx].session_id)
+                        ew.field_str("requestId", req_id)
+                        ew.field_str("detail", "forward approval reply failed: ${err.format()}")
+                        ew.end_object()
+                        rt.recovered_events.push(HostWireOutboundEvent {
+                            target: "conversations.$cid",
+                            name: "chat:protocol_error",
+                            data_json: ew.finish(),
+                            at_ms: now_ms,
+                        })
+                    }
+                }
             }
             true
         }
