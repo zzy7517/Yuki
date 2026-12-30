@@ -554,9 +554,9 @@ priv fn mem_resolve_sockaddr(host: str, port: u16) -> Result<std.sys.SocketAddr,
     .Err("no usable IP address resolved")
 }
 
-priv fn mem_find_hdr_end(buf: std.bytes.Bytes) -> Option<u64> {
-    if buf.len() < 4u64 { return .None }
-    for i in 0..(buf.len() - 3u64) {
+priv fn mem_find_hdr_end_from(buf: std.bytes.Bytes, from: u64) -> Option<u64> {
+    if buf.len() < from + 4u64 { return .None }
+    for i in from..(buf.len() - 3u64) {
         if buf.byte(i) == '\r' && buf.byte(i + 1) == '\n'
             && buf.byte(i + 2) == '\r' && buf.byte(i + 3) == '\n'
         {
@@ -564,6 +564,14 @@ priv fn mem_find_hdr_end(buf: std.bytes.Bytes) -> Option<u64> {
         }
     }
     .None
+}
+
+priv fn mem_has_header_ctl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+    }
+    false
 }
 
 priv fn mem_decode_chunked_body(raw: str) -> str {
@@ -598,20 +606,39 @@ priv fn mem_decode_chunked_body(raw: str) -> str {
 }
 
 priv fn mem_parse_http_response(resp_buf: std.bytes.Bytes) -> Result<(u16, str), str> {
-    let .Some(he) = mem_find_hdr_end(resp_buf) else { return .Err("incomplete HTTP response") }
-    let hb = std.bytes.Bytes.with_capacity(he)
-    for i in 0..he { hb.push_byte(resp_buf.byte(i)) }
-    let headers_text = hb.into_str_lossy()
-    let nl = host_str_find_byte(headers_text, '\n', 0u64) ?? headers_text.len()
-    let sl = host_str_slice(headers_text, 0u64, nl).trim()
-    if !host_starts_with(sl, "HTTP/1.") { return .Err("malformed HTTP status line") }
-    let sp1 = host_str_find_byte(sl, ' ', 0u64) ?? 0u64
-    let sp2 = host_str_find_byte(sl, ' ', sp1 + 1u64) ?? sl.len()
-    let code_u64 = try {
-        std.num.parse_u64(host_str_slice(sl, sp1 + 1u64, sp2))?
-    } catch {
-        _ => return .Err("invalid HTTP status code"),
+    let offset: u64 = 0u64
+    let hdr_start: u64 = 0u64
+    let he: u64 = 0u64
+    let code_u64: u64 = 0u64
+    let headers_text = ""
+    let guard: u64 = 0u64
+    while guard < 8u64 {
+        guard += 1u64
+        let .Some(found_he) = mem_find_hdr_end_from(resp_buf, offset) else {
+            return .Err("incomplete HTTP response")
+        }
+        hdr_start = offset
+        he = found_he
+        let hb = std.bytes.Bytes.with_capacity(he - hdr_start)
+        for i in hdr_start..he { hb.push_byte(resp_buf.byte(i)) }
+        headers_text = hb.into_str_lossy()
+        let nl = host_str_find_byte(headers_text, '\n', 0u64) ?? headers_text.len()
+        let sl = host_str_slice(headers_text, 0u64, nl).trim()
+        if !host_starts_with(sl, "HTTP/1.") { return .Err("malformed HTTP status line") }
+        let sp1 = host_str_find_byte(sl, ' ', 0u64) ?? 0u64
+        let sp2 = host_str_find_byte(sl, ' ', sp1 + 1u64) ?? sl.len()
+        code_u64 = try {
+            std.num.parse_u64(host_str_slice(sl, sp1 + 1u64, sp2))?
+        } catch {
+            _ => return .Err("invalid HTTP status code"),
+        }
+        if code_u64 >= 100u64 && code_u64 < 200u64 {
+            offset = he + 4u64
+            continue
+        }
+        break
     }
+    if code_u64 >= 100u64 && code_u64 < 200u64 { return .Err("incomplete HTTP response after 1xx") }
     let body_start = he + 4u64
     let bb = std.bytes.Bytes.with_capacity(if resp_buf.len() > body_start { resp_buf.len() - body_start } else { 0u64 })
     for i in body_start..resp_buf.len() { bb.push_byte(resp_buf.byte(i)) }
@@ -628,6 +655,9 @@ priv fn mem_http_post_json(
     timeout_sec: i64,
 ) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
     let parsed = mem_parse_http_url(url)?
+    if mem_has_header_ctl(parsed.host) || mem_has_header_ctl(parsed.path) || mem_has_header_ctl(bearer_key) {
+        return .Err("invalid HTTP header characters")
+    }
     let addr = mem_resolve_sockaddr(parsed.host, parsed.port)?
     let tsec = if timeout_sec <= 0i64 { 15i64 } else { timeout_sec }
     let fd = match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: tsec, nsec: 0i64 })) {
@@ -666,7 +696,7 @@ priv fn mem_http_post_json(
             if std.sys.Clock.now() > deadline_ns { return .Err("Memory read timed out") }
             match try tls_handshake_raw(conn) {
                 .Ok(.Ready) => break,
-                .Ok(.WantRead) | .Ok(.WantWrite) => continue,
+                .Ok(.WantRead) | .Ok(.WantWrite) => { std.sys.Clock.sleep(std.time.millis(5i64)); continue },
                 .Err(_) => return .Err("TLS handshake failed"),
             }
         }
@@ -675,7 +705,7 @@ priv fn mem_http_post_json(
             if std.sys.Clock.now() > deadline_ns { return .Err("Memory write timed out") }
             match tls_write_from_raw(conn, req, sent) {
                 .Moved { n } => { sent += n },
-                .WantRead | .WantWrite => continue,
+                .WantRead | .WantWrite => { std.sys.Clock.sleep(std.time.millis(5i64)); continue },
                 .Eof | .Failed => return .Err("TLS write failed"),
             }
         }
@@ -684,9 +714,9 @@ priv fn mem_http_post_json(
             if resp_buf.len() > 4_194_304u64 { return .Err("Memory response too large") }
             match tls_read_into_raw(conn, mut resp_buf, 16_384u64) {
                 .Moved { .. } => continue,
-                .WantRead | .WantWrite => continue,
+                .WantRead | .WantWrite => { std.sys.Clock.sleep(std.time.millis(5i64)); continue },
                 .Eof => break,
-                .Failed => break,
+                .Failed => return .Err("TLS read failed"),
             }
         }
     } else {
@@ -700,7 +730,7 @@ priv fn mem_http_post_json(
             if std.sys.Clock.now() > deadline_ns { return .Err("Memory write timed out") }
             match host_fd_write(raw_fd, req, sent) {
                 .Done { n } if n > 0u64 => { sent += n },
-                .WouldBlock => continue,
+                .WouldBlock => { std.sys.Clock.sleep(std.time.millis(5i64)); continue },
                 _ => return .Err("Memory write failed"),
             }
         }
@@ -709,7 +739,7 @@ priv fn mem_http_post_json(
             if resp_buf.len() > 4_194_304u64 { return .Err("Memory response too large") }
             match host_fd_read(raw_fd, mut resp_buf) {
                 .Done { .. } => continue,
-                .WouldBlock => continue,
+                .WouldBlock => { std.sys.Clock.sleep(std.time.millis(5i64)); continue },
                 .Eof => break,
                 .Err { .. } => return .Err("Memory read failed"),
             }
@@ -1195,7 +1225,7 @@ pub fn mem_mastra_flush(
                 let text = stmt.column_text(1)?
                 let data = stmt.column_text(2)?
                 let at = stmt.column_i64(3)
-                let is_chan = !data.is_empty() && data != "{}" && data.contains("\"channel\"")
+                let is_chan = mem_msg_data_is_channel_or_invalid(data)
                 if !is_chan && mem_is_preference_text(text) {
                     entries.push(MemLongTermEntry { id: mid, at, text })
                 }
@@ -1380,8 +1410,10 @@ pub fn domain_memory_test_provider(
             },
         }
         return try {
+            let has_del = host_table_has_col(host_db, "agent", "deleted_at")?
+            let del_cond = if has_del { " AND deleted_at IS NULL" } else { "" }
             let stmt = host_db.prepare(
-                "SELECT runtime, system_role, machine_id FROM agent WHERE id = ?1 LIMIT 1;",
+                "SELECT runtime, system_role, machine_id FROM agent WHERE id = ?1$del_cond LIMIT 1;",
             )?
             defer stmt.finalize_quiet()
             stmt.bind_text(1, aid)?

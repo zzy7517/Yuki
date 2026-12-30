@@ -645,18 +645,14 @@ priv fn mem_sql_is_allowed_fn(lower: str) -> bool {
 priv fn mem_sql_is_forbidden_kw(lower: str) -> bool {
     lower == "insert" || lower == "update" || lower == "delete" || lower == "drop" || lower == "alter"
         || lower == "create" || lower == "attach" || lower == "detach" || lower == "pragma"
-        || lower == "vacuum" || lower == "reindex" || lower == "replace" || lower == "trigger"
+        || lower == "vacuum" || lower == "reindex" || lower == "trigger"
         || lower == "savepoint" || lower == "release" || lower == "rollback" || lower == "commit"
         || lower == "begin" || lower == "with" || lower == "explain" || lower == "load_extension"
-        || lower == "sqlite_master" || lower == "sqlite_schema" || lower == "sqlite_temp_master"
-        || lower == "sqlite_temp_schema" || lower == "sqlite_sequence"
-        || lower == "memory_sessions" || lower == "memory_events" || lower == "memory_event_texts"
-        || lower == "memory_events_fts_u61" || lower == "memory_events_fts_tri"
-        || lower == "memory_session_index" || lower == "memory_topic_pointers"
-        || lower == "memory_hot_cache" || lower == "memory_hot_cache_ext" || lower == "memory_cursor"
+        || lower == "meta" || host_starts_with(lower, "memory_")
+        || host_starts_with(lower, "sqlite_") || host_starts_with(lower, "events_fts")
         || lower == "sessions" || lower == "events" || lower == "event_texts"
-        || lower == "events_fts_u61" || lower == "events_fts_tri" || lower == "session_index"
-        || lower == "topic_pointers" || lower == "hot_cache" || lower == "sync_cursor"
+        || lower == "session_index" || lower == "topic_pointers" || lower == "hot_cache"
+        || lower == "sync_cursor"
 }
 
 priv fn mem_sql_is_kw_before_paren(lower: str) -> bool {
@@ -712,48 +708,74 @@ priv fn mem_sql_validate_and_rewrite(
         return .Err("Only a single SELECT statement is allowed")
     }
 
-    // Validate tokens: no forbidden keywords/tables, only allowed views in FROM/JOIN/comma-join, only allowed functions.
+    // Validate tokens: no forbidden keywords/tables, per-depth FROM stack + parenthesized table validation, allowed functions.
     let first_view = ""
-    let from_depth: i32 = -1
-    let cur_depth: i32 = 0
+    let from_stack: Vec<bool> = [false]
+    let expect_table = false
     for i in 0..eff_len {
         let t = toks[i]
         let low = host_ascii_lower(t.text)
-        if t.kind == .Punct && t.text == "(" { cur_depth += 1 }
-        else if t.kind == .Punct && t.text == ")" {
-            if cur_depth == from_depth { from_depth = -1 }
-            cur_depth -= 1
-        }
-        if (t.kind == .Word || t.kind == .Ident) && mem_sql_is_forbidden_kw(low) {
+        let is_call = i + 1 < eff_len && toks[i + 1].kind == .Punct && toks[i + 1].text == "("
+        if (t.kind == .Word || t.kind == .Ident)
+            && (mem_sql_is_forbidden_kw(low) || (low == "replace" && !is_call))
+        {
             return .Err("SQL statement or table not permitted: ${t.text}")
         }
-        if t.kind == .Word && cur_depth == from_depth
+        if t.kind == .Punct && t.text == "(" {
+            if expect_table {
+                let next_is_select = i + 1 < eff_len && toks[i + 1].kind == .Word
+                    && host_ascii_lower(toks[i + 1].text) == "select"
+                if next_is_select {
+                    from_stack.push(false)
+                    expect_table = false
+                } else {
+                    from_stack.push(true)
+                }
+            } else {
+                from_stack.push(false)
+            }
+            continue
+        }
+        if t.kind == .Punct && t.text == ")" {
+            if expect_table || from_stack.len() <= 1u64 {
+                return .Err("Malformed or unbalanced parenthesis in SQL")
+            }
+            let _ = from_stack.pop() ?? false
+            continue
+        }
+        if expect_table {
+            if i + 1 < eff_len && toks[i + 1].kind == .Punct && toks[i + 1].text == "." {
+                return .Err("Direct schema-qualified table access is denied")
+            }
+            if (t.kind != .Word && t.kind != .Ident) || !mem_sql_is_allowed_view(low) {
+                return .Err("Table not permitted (use v_sessions, v_events, v_session_index, v_topic_pointers, v_hot_cache): ${t.text}")
+            }
+            if first_view.is_empty() { first_view = low }
+            expect_table = false
+            continue
+        }
+        let top = from_stack.len() - 1u64
+        if t.kind == .Word && from_stack[top]
             && (low == "where" || low == "group" || low == "having" || low == "order"
                 || low == "limit" || low == "union" || low == "except" || low == "intersect")
         {
-            from_depth = -1
+            from_stack[top] = false
         }
-        let is_table_pos = (t.kind == .Word && (low == "from" || low == "join"))
-            || (t.kind == .Punct && t.text == "," && cur_depth == from_depth)
-        if is_table_pos {
-            if t.kind == .Word && low == "from" { from_depth = cur_depth }
-            if i + 1 >= eff_len { return .Err("Incomplete FROM/JOIN clause") }
-            let nxt = toks[i + 1]
-            if nxt.kind == .Punct && nxt.text == "(" { continue }
-            if i + 2 < eff_len && toks[i + 2].kind == .Punct && toks[i + 2].text == "." {
-                return .Err("Direct schema-qualified table access is denied")
-            }
-            let vlow = host_ascii_lower(nxt.text)
-            if !mem_sql_is_allowed_view(vlow) {
-                return .Err("Table not permitted (use v_sessions, v_events, v_session_index, v_topic_pointers, v_hot_cache): ${nxt.text}")
-            }
-            if first_view.is_empty() { first_view = vlow }
-        }
-        if (t.kind == .Word || t.kind == .Ident) && i + 1 < eff_len && toks[i + 1].kind == .Punct && toks[i + 1].text == "(" {
+        if t.kind == .Word && low == "from" {
+            from_stack[top] = true
+            expect_table = true
+        } else if t.kind == .Word && low == "join" {
+            expect_table = true
+        } else if t.kind == .Punct && t.text == "," && from_stack[top] {
+            expect_table = true
+        } else if (t.kind == .Word || t.kind == .Ident) && is_call {
             if !mem_sql_is_kw_before_paren(low) && !mem_sql_is_allowed_fn(low) {
                 return .Err("SQL function not permitted: ${t.text}")
             }
         }
+    }
+    if expect_table || from_stack.len() != 1u64 {
+        return .Err("Incomplete FROM/JOIN clause or unbalanced parenthesis")
     }
 
     // Parse top-level SELECT projection list up to top-level FROM.
@@ -1365,7 +1387,16 @@ pub fn domain_memory_handle_mcp_tool(
         if key.is_empty() || value.is_empty() {
             return .Some(HostMcpToolCallResult.err_text("key and value are required"))
         }
-        let write_scope = mem_normalize_scope(ctx.write_scope)
+        let raw_ws = ctx.write_scope.trim()
+        if raw_ws.is_empty() {
+            return .Some(HostMcpToolCallResult.err_text("write_scope is required"))
+        }
+        let write_scope = mem_normalize_scope(raw_ws)
+        let auth_expanded = mem_expand_scopes(ctx.authorized_scopes.slice(0, ctx.authorized_scopes.len()))
+        if !host_vec_contains_str(auth_expanded, write_scope) {
+            return .Some(HostMcpToolCallResult.err_text("write_scope is outside authorized scopes"))
+        }
+        let scope_vars = mem_scope_variants(write_scope)
         let redacted_key = mem_redact_secrets(key).text
         let redacted_val = mem_redact_secrets(value).text
         let src_ids = match acp_json_opt_field(doc, "source_event_ids") {
@@ -1389,15 +1420,17 @@ pub fn domain_memory_handle_mcp_tool(
         }
         let res: Result<(), ServerError> = try {
             mdb.with_transaction() {
+                let v_ph = mem_build_qmarks(3, scope_vars.len())
+                let key_idx = 3 + scope_vars.len().to_i32()
                 let sup = mdb.prepare(
                     "UPDATE memory_hot_cache SET status = 'superseded', superseded_by = ?1, updated_at = ?2
-                     WHERE scope = ?3 AND cache_key = ?4 AND status = 'active';",
+                     WHERE scope IN ($v_ph) AND cache_key = ?$key_idx AND status = 'active';",
                 )?
                 defer sup.finalize_quiet()
                 sup.bind_text(1, note_id)?
                 sup.bind_i64(2, now_ms)?
-                sup.bind_text(3, write_scope)?
-                sup.bind_text(4, redacted_key)?
+                for vi in 0..scope_vars.len() { sup.bind_text(3 + vi.to_i32(), scope_vars[vi])? }
+                sup.bind_text(key_idx, redacted_key)?
                 let _ = sup.step()?
 
                 let ins = mdb.prepare(

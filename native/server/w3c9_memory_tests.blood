@@ -95,6 +95,12 @@ priv fn w3c9_mock_everos_serve_n(
 
         if mode == "redirect" {
             w3c9_http_send_resp(conn, "302 Found", "Location: http://127.0.0.1:1/leak\r\n", "{}")
+        } else if mode == "continue100" {
+            let body = "{\"data\":{\"episodes\":[{\"app_id\":\"yuki\",\"project_id\":\"project:p1\",\"user_id\":\"yuki-mock\",\"episode\":\"After 100 Continue fact\"}]}}"
+            let raw = host_str_bytes(
+                "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body",
+            )
+            std.sys.Net.send(conn, raw.view_of()) ?? ()
         } else if mode == "unauth" || auth != want_auth {
             w3c9_http_send_resp(conn, "401 Unauthorized", "", "{\"error\":\"unauthorized\"}")
         } else if mode == "spoof_list" {
@@ -400,11 +406,39 @@ test "W3C9 M-104: 5 memory_* MCP tools on HostMcpServer (search, read 3 modes, h
             "{\"key\":\"deploy\",\"value\":\"Use token=ghp_1234567890abcdef1234567890abcdef1234\"}", now + 50,
         )
         assert hc_set1 is .Some(HostMcpToolCallResult { is_error: false, .. })
+        let exp_ts = now + 7i64 * 86_400_000i64
         let hc_set2 = domain_memory_handle_mcp_tool(
             host_db, data_dir, ctx, "memory_hot_cache_set",
-            "{\"key\":\"deploy\",\"value\":\"Use safe CI deploy password=super_secret_pw_99\",\"ttl_days\":7}", now + 60,
+            "{\"key\":\"deploy\",\"value\":\"Use safe CI deploy password=super_secret_pw_99\",\"expires_at\":$exp_ts}", now + 60,
         )
         assert hc_set2 is .Some(HostMcpToolCallResult { is_error: false, .. })
+        if hc_set2 is .Some(hs2) {
+            assert hs2.content_json.contains("$exp_ts")
+        }
+        // Unauthorized write_scope MUST be refused!
+        let bad_ctx = MemMcpContext {
+            authorized_scopes: ["project:proj-a"],
+            write_scope: "project:proj-b",
+            current_session_id: .None,
+        }
+        assert domain_memory_handle_mcp_tool(
+            host_db, data_dir, bad_ctx, "memory_hot_cache_set",
+            "{\"key\":\"illegal\",\"value\":\"cross-scope write\"}", now + 60,
+        ) is .Some(HostMcpToolCallResult { is_error: true, .. })
+        // Legacy `project-proj-a` row MUST be superseded when writing same key to canonical `project:proj-a`!
+        mem_set_hot_cache(mdb, MemHotCacheInput {
+            scope: "project-proj-a",
+            id: "hc-leg-dup",
+            key: "legacy_dup",
+            value: "OLD_LEGACY_SCOPE_VAL",
+            source_event_ids: "[]",
+            now_ms: now + 60,
+        })?
+        assert domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_hot_cache_set",
+            "{\"key\":\"legacy_dup\",\"value\":\"NEW_CANONICAL_VAL\"}", now + 60,
+        ) is .Some(HostMcpToolCallResult { is_error: false, .. })
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_hot_cache WHERE id = 'hc-leg-dup' AND status = 'superseded';")? == 1
         mem_set_hot_cache(mdb, MemHotCacheInput {
             scope: "project:proj-a",
             id: "hc-old-temp",
@@ -452,8 +486,20 @@ test "W3C9 M-104: 5 memory_* MCP tools on HostMcpServer (search, read 3 modes, h
             assert sc.content_json.contains("\\\"n\\\":3")
         }
 
+        // Valid `replace(...)` function call MUST succeed (must NOT be blocked by REPLACE statement ban)!
+        let sql_rep = domain_memory_handle_mcp_tool(
+            host_db, data_dir, ctx, "memory_sql_query",
+            "{\"sql\":\"SELECT replace(title, 'Conv', 'Chat') AS t FROM v_sessions ORDER BY id ASC\"}", now + 82,
+        )
+        assert sql_rep is .Some(HostMcpToolCallResult { is_error: false, .. })
+        if sql_rep is .Some(sr_r) {
+            assert sr_r.content_json.contains("ChatA")
+            assert !sr_r.content_json.contains("ChatB")
+        }
+
         let bad_queries = [
             "DELETE FROM v_events",
+            "REPLACE INTO v_sessions(id) VALUES ('x')",
             "INSERT INTO memory_hot_cache(scope, key, value) VALUES ('personal','k','v')",
             "UPDATE memory_sessions SET title = 'hacked'",
             "DROP TABLE memory_events",
@@ -463,6 +509,10 @@ test "W3C9 M-104: 5 memory_* MCP tools on HostMcpServer (search, read 3 modes, h
             "SELECT * FROM `memory_events`",
             "SELECT * FROM v_sessions, events",
             "SELECT * FROM v_sessions, memory_events",
+            "SELECT c0 FROM (memory_events_fts_u61_content)",
+            "SELECT c0 FROM (v_events, memory_events_fts_u61_content)",
+            "SELECT c0 FROM (SELECT 1 FROM v_events) AS sub, memory_events_fts_u61_content",
+            "SELECT id FROM (SELECT id FROM v_events) AS sub, events_fts_u61_content",
             "SELECT * FROM (WITH v_sessions AS (SELECT 1) SELECT * FROM v_sessions)",
             "SELECT id FROM v_sessions; SELECT id FROM v_events",
             "SELECT sqlite_version() AS v FROM v_sessions",
@@ -680,6 +730,23 @@ test "W3C9 M-105: EverOS Cloud v2 HTTP client (write/search/list/delete, 3xx rej
             )
             let _ = t.join_ok()
         }
+
+        // 5. `100 Continue` interim response preamble skipped cleanly, and CR/LF header injection rejected!
+        let l_100 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l_100)
+        let p_100 = std.sys.Net.local_port(l_100)?
+        let ecfg_100 = MemEverosConfig { base_url: "http://127.0.0.1:$p_100", api_key: api_key.clone(), owner: "yuki-mock", timeout_sec: 5i64 }
+        scope {
+            let t = fork { w3c9_mock_everos_serve_n(l_100, api_key, 1u64, "continue100") }
+            let sr100 = match mem_everos_search(ecfg_100, "project:p1", "continue") {
+                .Ok(v) => v,
+                .Err(_) => { assert false; "" },
+            }
+            assert sr100.contains("After 100 Continue fact")
+            let _ = t.join_ok()
+        }
+        let ecfg_ctl = MemEverosConfig { base_url: "http://127.0.0.1:$p_100", api_key: "bad\r\nX-Injected: 1", owner: "yuki-mock", timeout_sec: 5i64 }
+        assert mem_everos_search(ecfg_ctl, "project:p1", "x") is .Err(_)
     }
 }
 
@@ -742,13 +809,23 @@ test "W3C9 M-105: Mastra leader-memory.db (read/write/search/8000-char inspect/e
                ('c2', 'p-mastra', 'group', 'C2', 'free',    0, $now, $now);
              INSERT INTO message (id, conversation_id, seq, kind, author, text, data, status, created_at, updated_at) VALUES
                ('msg-q1', 'c1', 1, 'message', 'user', 'I always prefer strict linting in Mastra.', '{}', 'done', $now, $now),
-               ('msg-q2', 'c2', 1, 'message', 'user', 'Personal preference: dark terminal theme.', '{}', 'done', $now + 1, $now + 1);",
+               ('msg-q1-nullch', 'c1', 2, 'message', 'user', 'I prefer null_channel_ok_marker in Mastra.', '{\"channel\":null}', 'done', $now + 1, $now + 1),
+               ('msg-q1-realch', 'c1', 3, 'message', 'user', 'I prefer real_channel_must_skip_marker.', '{\"channel\":\"slack\"}', 'done', $now + 2, $now + 2),
+               ('msg-q1-badjson', 'c1', 4, 'message', 'user', 'I prefer malformed_json_must_skip_marker.', '{bad-json', 'done', $now + 3, $now + 3),
+               ('msg-q2', 'c2', 1, 'message', 'user', 'Personal preference: dark terminal theme.', '{}', 'done', $now + 4, $now + 4);",
         )?
         assert mem_mastra_enqueue(host_db, "msg-q1", "project:p-mastra", now)? == 1u64
-        assert mem_mastra_enqueue(host_db, "msg-q2", "personal", now + 1)? == 2u64
+        assert mem_mastra_enqueue(host_db, "msg-q1-nullch", "project:p-mastra", now + 1)? == 2u64
+        assert mem_mastra_enqueue(host_db, "msg-q1-realch", "project:p-mastra", now + 2)? == 3u64
+        assert mem_mastra_enqueue(host_db, "msg-q1-badjson", "project:p-mastra", now + 3)? == 4u64
+        assert mem_mastra_enqueue(host_db, "msg-q2", "personal", now + 4)? == 5u64
         let flushed = mem_mastra_flush(host_db, data_dir, now + 5)?
-        assert flushed == 1u64
-        assert mem_mastra_read(data_dir, "project:p-mastra")?.contains("strict linting in Mastra")
+        assert flushed == 2u64
+        let m_after_flush = mem_mastra_read(data_dir, "project:p-mastra")?
+        assert m_after_flush.contains("strict linting in Mastra")
+        assert m_after_flush.contains("null_channel_ok_marker")
+        assert !m_after_flush.contains("real_channel_must_skip_marker")
+        assert !m_after_flush.contains("malformed_json_must_skip_marker")
 
         let _ = host_db_set_setting(
             host_db,
@@ -789,13 +866,15 @@ test "W3C9 M-105: Mastra leader-memory.db (read/write/search/8000-char inspect/e
 
         let _ = host_db_ensure_default_agent(host_db, "ag-ok", "Claude", "claude", now)?
         host_db.exec(
-            "INSERT INTO agent (id, name, runtime, system_role, machine_id, created_at, updated_at) VALUES
-               ('ag-sys', 'Sys',   'claude', 'leader', NULL, $now, $now),
-               ('ag-bad', 'Other', 'other',  NULL,     NULL, $now, $now);",
+            "INSERT INTO agent (id, name, runtime, system_role, machine_id, deleted_at, created_at, updated_at) VALUES
+               ('ag-sys', 'Sys',     'claude', 'leader', NULL, NULL, $now, $now),
+               ('ag-bad', 'Other',   'other',  NULL,     NULL, NULL, $now, $now),
+               ('ag-del', 'Deleted', 'claude', NULL,     NULL, $now, $now, $now);",
         )?
         assert domain_memory_test_provider(host_db, data_dir, "mastra", .Some("ag-ok"), .None, .None, now)
         assert !domain_memory_test_provider(host_db, data_dir, "mastra", .Some("ag-sys"), .None, .None, now)
         assert !domain_memory_test_provider(host_db, data_dir, "mastra", .Some("ag-bad"), .None, .None, now)
+        assert !domain_memory_test_provider(host_db, data_dir, "mastra", .Some("ag-del"), .None, .None, now)
         assert !domain_memory_test_provider(host_db, data_dir, "mastra", .Some("ag-missing"), .None, .None, now)
     }
 }
