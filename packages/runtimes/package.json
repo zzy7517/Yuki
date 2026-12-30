@@ -19,7 +19,8 @@
   "dependencies": {
     "@botiverse/oar": "0.159.1",
     "@yuki/client-contracts": "*",
-    "@yuki/json": "*"
+    "@yuki/json": "*",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
     "@types/node": "22.19.19",

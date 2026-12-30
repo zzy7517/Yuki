@@ -1,5 +1,5 @@
 /*
- * Local Cursor workspace & user skills directory discovery (no SDK import, no process spawn).
+ * Local Cursor workspace & user skills directory discovery without starting Cursor.
  * Reads only SKILL.md frontmatter metadata, never exposing body contents.
  */
 import { isUtf8 } from "node:buffer";
@@ -14,6 +14,9 @@ import {
   resolve,
   sep,
 } from "node:path";
+import { isList, isRecord } from "@yuki/json";
+import { parse } from "yaml";
+import { spawnBoundedProcess, type BoundedProcessOutcome } from "./process";
 import type {
   AvailableInstallation,
   InventoryOptions,
@@ -84,7 +87,10 @@ function isMissingError(error: unknown): boolean {
 async function canonical(target: string): Promise<string> {
   try {
     return await realpath(target);
-  } catch {
+  } catch (error) {
+    if (!isMissingError(error)) {
+      throw error;
+    }
     return target;
   }
 }
@@ -116,16 +122,22 @@ async function directSkillFiles(
         scan.signal.throwIfAborted();
         const childPath = join(entry.directory, child.name);
         const info = child.isSymbolicLink()
-          ? await stat(childPath).catch(() => null)
+          ? await stat(childPath).catch(() => {
+              scan.partial = true;
+              return null;
+            })
           : child;
+        if (info === null) {
+          continue;
+        }
         if (
-          info?.isDirectory() === true &&
+          info.isDirectory() &&
           !child.name.startsWith(".") &&
           !DIRECT_SKIP.has(child.name)
         ) {
           pending.push({ directory: childPath, depth: entry.depth + 1 });
         }
-        if (info?.isFile() === true && child.name === "SKILL.md") {
+        if (info.isFile() && child.name === "SKILL.md") {
           files.push(childPath);
         }
       }
@@ -138,230 +150,137 @@ async function directSkillFiles(
   return files.toSorted((left, right) => left.localeCompare(right));
 }
 
-function unquoteYamlValue(raw: string): string {
-  const trimmed = raw.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
-  ) {
-    return trimmed.slice(1, -1);
+const NESTED_SKIP = [
+  ...DIRECT_SKIP,
+  ".git",
+  ".turbo",
+  ".next",
+  ".cache",
+  ".pnpm",
+  ".yarn",
+  ".vscode",
+  ".idea",
+  "out",
+  "target",
+  "venv",
+  "logs",
+  "tmp",
+  "temp",
+];
+
+function canScanNested(cwd: string, home: string): boolean {
+  if (cwd === home) {
+    return false;
   }
-  return trimmed;
-}
-
-function appendInlineSurfaces(raw: string, surfaces: string[]): void {
-  const source =
-    raw.startsWith("[") && raw.endsWith("]")
-      ? raw.slice(1, -1).split(",")
-      : unquoteYamlValue(raw).split(",");
-  for (const part of source) {
-    const entry = unquoteYamlValue(part);
-    if (entry !== "") {
-      surfaces.push(entry);
-    }
+  if (process.platform !== "darwin") {
+    return true;
   }
-}
-
-interface ParsedFrontmatter {
-  readonly description?: string;
-  readonly disableModelInvocation: boolean;
-  readonly alwaysApply: boolean;
-  readonly surfaces: readonly string[];
-}
-
-interface BlockScalarHeader {
-  readonly style: ">" | "|";
-  readonly chomp: "clip" | "strip" | "keep";
-  readonly indent: number | null;
-}
-
-function parseBlockScalarHeader(val: string): BlockScalarHeader | null {
-  const match = /^([>|])(?:([+-])([1-9])?|([1-9])([+-])?)?(?:\s+#.*)?$/u.exec(
-    val,
+  // Avoid triggering macOS privacy prompts by recursively scanning an ancestor.
+  const protectedRoots = [
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Music",
+    "Movies",
+    "Pictures",
+    "Library",
+    ".Trash",
+  ].map((name) => join(home, name));
+  return ![...protectedRoots, "/Volumes"].some(
+    (root) => root !== cwd && within(cwd.toLowerCase(), root.toLowerCase()),
   );
-  if (match === null) {
-    return null;
-  }
-  const style = match[1] === "|" ? "|" : ">";
-  const chompFlag = match[2] ?? match[5];
-  const indentFlag = match[3] ?? match[4];
-  let chomp: BlockScalarHeader["chomp"] = "clip";
-  if (chompFlag === "-") {
-    chomp = "strip";
-  } else if (chompFlag === "+") {
-    chomp = "keep";
-  }
-  const indent = indentFlag === undefined ? null : Number(indentFlag);
-  return { style, chomp, indent };
 }
 
-function formatBlockScalar(
-  rawLines: readonly string[],
-  header: BlockScalarHeader,
-): string {
-  let blockIndent = header.indent;
-  if (blockIndent === null) {
-    for (const line of rawLines) {
-      if (line.trim() !== "") {
-        blockIndent = line.length - line.trimStart().length;
-        break;
-      }
+async function nestedSkillFiles(
+  cwd: string,
+  home: string,
+  env: NodeJS.ProcessEnv,
+  scan: ScanState,
+): Promise<string[]> {
+  if (!canScanNested(cwd, home)) {
+    return [];
+  }
+  const list = async (
+    command: string,
+    args: string[],
+  ): Promise<BoundedProcessOutcome> => {
+    scan.signal.throwIfAborted();
+    const child = spawnBoundedProcess(command, args, {
+      cwd,
+      env,
+      maxStdout: 2 * 1024 * 1024,
+    });
+    const stop = (): void => {
+      child.kill();
+    };
+    scan.signal.addEventListener("abort", stop, { once: true });
+    try {
+      return await child.done;
+    } finally {
+      scan.signal.removeEventListener("abort", stop);
+      scan.signal.throwIfAborted();
     }
-  }
-  const baseIndent = blockIndent ?? 0;
-  let trailingEmpty = 0;
-  let contentEnd = rawLines.length;
-  while (contentEnd > 0 && (rawLines[contentEnd - 1] ?? "").trim() === "") {
-    contentEnd -= 1;
-    trailingEmpty += 1;
-  }
-  const contentLines = rawLines.slice(0, contentEnd).map((line) => {
-    if (line.trim() === "") {
-      return "";
-    }
-    return line.length >= baseIndent
-      ? line.slice(baseIndent)
-      : line.trimStart();
-  });
-
-  let body = "";
-  if (header.style === "|") {
-    body = contentLines.join("\n");
-  } else {
-    const parts: string[] = [];
-    for (let index = 0; index < contentLines.length; index += 1) {
-      const line = contentLines[index] ?? "";
-      if (index === 0) {
-        parts.push(line);
-        continue;
-      }
-      const prev = contentLines[index - 1] ?? "";
-      const currMoreIndented = line !== "" && /^\s/u.test(line);
-      const prevMoreIndented = prev !== "" && /^\s/u.test(prev);
-      if (line === "" || prev === "" || currMoreIndented || prevMoreIndented) {
-        parts.push("\n", line);
-      } else {
-        parts.push(" ", line);
-      }
-    }
-    body = parts.join("");
-  }
-
-  if (body === "") {
-    return header.chomp === "keep" ? "\n".repeat(trailingEmpty) : "";
-  }
-  if (header.chomp === "strip") {
-    return body;
-  }
-  if (header.chomp === "keep") {
-    return `${body}${"\n".repeat(trailingEmpty + 1)}`;
-  }
-  return `${body}\n`;
-}
-
-function collectBlockScalar(
-  lines: readonly string[],
-  startIndex: number,
-  header: BlockScalarHeader,
-): { readonly value: string; readonly endIndex: number } {
-  const scalarLines: string[] = [];
-  let cursor = startIndex;
-  while (cursor + 1 < lines.length) {
-    const nextLine = lines[cursor + 1] ?? "";
-    const nextIndent = nextLine.length - nextLine.trimStart().length;
-    if (nextLine.trim() !== "" && nextIndent === 0) {
-      break;
-    }
-    scalarLines.push(nextLine);
-    cursor += 1;
-  }
-  return {
-    value: formatBlockScalar(scalarLines, header),
-    endIndex: cursor,
   };
+  const git = ["-c", "core.fsmonitor=false"];
+  const repo = await list("git", [
+    ...git,
+    "rev-parse",
+    "--is-inside-work-tree",
+  ]);
+  if (repo.stdout.trim() !== "true") {
+    return [];
+  }
+
+  // The CLI runtime has no SDK-bundled ripgrep. Git can enumerate both
+  // tracked and untracked skills when no companion binary was supplied.
+  const rg = env.CURSOR_RIPGREP_PATH;
+  const patterns = [
+    ...SKILL_BRANDS.map((brand) => `*/**/${brand}/skills/**/SKILL.md`),
+    "*/**/.cursor/skills-cursor/**/SKILL.md",
+  ];
+  const result =
+    rg === undefined
+      ? await list("git", [
+          ...git,
+          "ls-files",
+          "-z",
+          "--cached",
+          "--others",
+          "--exclude-standard",
+          "--",
+          ...patterns.map((pattern) => `:(glob,icase)${pattern}`),
+          ...NESTED_SKIP.map((name) => `:(exclude,glob,icase)**/${name}/**`),
+        ])
+      : await list(rg, [
+          "--files",
+          "--null",
+          "--hidden",
+          "--no-config",
+          "--follow",
+          "--threads",
+          "2",
+          ...patterns.flatMap((pattern) => ["--iglob", pattern]),
+          ...NESTED_SKIP.flatMap((name) => ["--iglob", `!**/${name}/**`]),
+        ]);
+  if (
+    result.tooMuch ||
+    (result.code !== 0 && !(rg !== undefined && result.code === 1))
+  ) {
+    scan.partial = true;
+  }
+  return result.stdout
+    .split("\0")
+    .slice(0, -1)
+    .map((path) => resolve(cwd, path));
 }
 
-function parseFrontmatter(text: string): ParsedFrontmatter {
-  const normalized = text.replace(/^\uFEFF/u, "");
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u.exec(normalized);
+function parseFrontmatter(text: string): Record<string, unknown> {
+  const match = /^\uFEFF?---\r?\n([\s\S]*?)(?<=\n)---(?:\r?\n|$)/u.exec(text);
   if (match === null) {
-    return { disableModelInvocation: false, alwaysApply: false, surfaces: [] };
+    return {};
   }
-  const block = match[1] ?? "";
-  const lines = block.split(/\r?\n/u);
-  let description: string | null = null;
-  let disableModelInvocation = false;
-  let alwaysApply = false;
-  const surfaces: string[] = [];
-  let inMetadata = false;
-  let inSurfacesList = false;
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const rawLine = lines[index] ?? "";
-    const trimmed = rawLine.trim();
-    if (trimmed === "" || trimmed.startsWith("#")) {
-      continue;
-    }
-    const indent = rawLine.length - rawLine.trimStart().length;
-    if (indent === 0) {
-      inMetadata = false;
-      inSurfacesList = false;
-      const kv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/u.exec(rawLine);
-      if (kv === null) {
-        continue;
-      }
-      const key = kv[1] ?? "";
-      const val = (kv[2] ?? "").trim();
-      if (key === "description") {
-        const header = parseBlockScalarHeader(val);
-        if (header !== null) {
-          const collected = collectBlockScalar(lines, index, header);
-          description = collected.value;
-          index = collected.endIndex;
-        } else {
-          description = unquoteYamlValue(val);
-        }
-      } else if (key === "disable-model-invocation") {
-        disableModelInvocation = val === "true";
-      } else if (key === "alwaysApply") {
-        alwaysApply = val === "true";
-      } else if (key === "metadata" && val === "") {
-        inMetadata = true;
-      }
-      continue;
-    }
-    if (!inMetadata) {
-      continue;
-    }
-    if (inSurfacesList) {
-      const item = /^\s*-\s+(.+)$/u.exec(rawLine);
-      if (item !== null) {
-        const entry = unquoteYamlValue(item[1] ?? "");
-        if (entry !== "") {
-          surfaces.push(entry);
-        }
-        continue;
-      }
-      inSurfacesList = false;
-    }
-    const nested = /^\s+surfaces\s*:\s*(.*)$/u.exec(rawLine);
-    if (nested === null) {
-      continue;
-    }
-    const val = (nested[1] ?? "").trim();
-    if (val === "") {
-      inSurfacesList = true;
-    } else {
-      appendInlineSurfaces(val, surfaces);
-    }
-  }
-
-  return {
-    ...(description === null ? {} : { description }),
-    disableModelInvocation,
-    alwaysApply,
-    surfaces,
-  };
+  const data: unknown = parse(match[1] ?? "", { logLevel: "error" });
+  return isRecord(data) ? data : {};
 }
 
 function descriptionText(value: string | undefined): string {
@@ -383,15 +302,26 @@ async function skillMetadata(
       scan.partial = true;
       return null;
     }
-    const parsed = parseFrontmatter(bytes.toString("utf8"));
+    const data = parseFrontmatter(bytes.toString("utf8"));
+    const raw = isRecord(data.metadata) ? data.metadata.surfaces : undefined;
+    const surfaces =
+      typeof raw === "string"
+        ? raw
+            .split(",")
+            .map((part) => part.trim())
+            .filter(Boolean)
+        : raw;
     if (
-      (parsed.surfaces.length > 0 && !parsed.surfaces.includes("sdk")) ||
-      parsed.alwaysApply
+      (isList(surfaces) && surfaces.length > 0 && !surfaces.includes("sdk")) ||
+      data.alwaysApply === true
     ) {
       return undefined;
     }
-    const description = descriptionText(parsed.description);
-    if (description.length === 0 && !parsed.disableModelInvocation) {
+    const description = descriptionText(
+      typeof data.description === "string" ? data.description : undefined,
+    );
+    const disableModelInvocation = data["disable-model-invocation"] === true;
+    if (description.length === 0 && !disableModelInvocation) {
       scan.partial = true;
       return null;
     }
@@ -399,7 +329,7 @@ async function skillMetadata(
       name: basename(dirname(filePath)),
       path: filePath,
       description,
-      disableModelInvocation: parsed.disableModelInvocation,
+      disableModelInvocation,
     };
   } catch {
     scan.partial = true;
@@ -444,9 +374,9 @@ export async function cursorSkills(
       : undefined) ??
     homedir();
   const controller = new AbortController();
-  const timeoutMs = options.timeoutMs;
+  const timeoutMs = options.timeoutMs ?? 15_000;
   const timer =
-    timeoutMs !== undefined && timeoutMs > 0
+    timeoutMs > 0
       ? setTimeout(() => {
           controller.abort();
         }, timeoutMs)
@@ -466,6 +396,7 @@ export async function cursorSkills(
     }
     const realCwd = await canonical(cwd);
     const realHome = await canonical(home);
+    files.push(...(await nestedSkillFiles(realCwd, realHome, env, scan)));
     const managed = await canonical(join(home, ".cursor", "skills-cursor"));
     const seenPaths = new Set<string>();
     const seenKeys = new Set<string>();
