@@ -1,0 +1,722 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3A Track 8 (`M-094` Core) Revert-Fails Tests
+//
+// Covers:
+//   1. Exact 12-type+ binary magic header verifier (`media-header.ts` parity),
+//      including truncated, empty, unknown-MIME, and cross-MIME spoof rejections.
+//   2. `domain_attachments_save`: atomic whole-file save, auto & explicit IDs,
+//      MIME/magic validation, SHA-256 persistence, size & owner isolation.
+//   3. `domain_attachments_keep_in_tx`: task description keep semantics,
+//      previous-set retention, foreign/already-sent/over-limit refusals, TX rollback.
+//   4. `domain_attachments_sweep` + `domain_attachments_drop`: expired unsent GC,
+//      sent & fresh retention, orphan & `.part` cleanup, stale `.incoming` cleanup,
+//      and empty owner directory pruning.
+//   5. `attachments.readChunk` positional range-read (`read_at`) across multi-chunk
+//      boundaries, interior seeks, clamping, full SHA-256 reassembly, and symlink guard.
+// ============================================================================
+
+priv fn w3a8_hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10u8 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10u8 }
+    0u8
+}
+
+priv fn w3a8_hex_bytes(hex: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(hex.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < hex.len() {
+        let hi = w3a8_hex_nibble(hex.byte(i))
+        let lo = w3a8_hex_nibble(hex.byte(i + 1u64))
+        out.push_byte((hi << 4) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn w3a8_seed_db(db: SqliteDb, now: i64) needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let _ = host_apply_migrations(db, host_embedded_migrations())?
+    let _ = host_db_ensure_primary_machine(db, "local", .None, server_platform(), now)?
+    let _ = host_db_create_project(db, "proj-w3a8", "W3A8", "", now)?
+    let _ = host_db_create_conversation(db, "conv-w3a8-1", "proj-w3a8", "Att 1", now)?
+    let _ = host_db_create_conversation(db, "conv-w3a8-2", "proj-w3a8", "Att 2", now)?
+    let _ = host_db_create_conversation(db, "conv-prune", "proj-w3a8", "Prune", now)?
+    let _ = host_db_create_conversation(db, "conv-sweep-old", "proj-w3a8", "Sweep Old", now)?
+    let _ = host_db_create_conversation(db, "conv-sweep-fresh", "proj-w3a8", "Sweep Fresh", now)?
+    let _ = host_db_create_conversation(db, "conv-sweep-sent", "proj-w3a8", "Sweep Sent", now)?
+    let _ = host_db_create_task(db, "task-w3a8-1", "Task 1", "Desc 1", .Some("proj-w3a8"), .None, now)?
+    let _ = host_db_create_task(db, "task-w3a8-2", "Task 2", "Desc 2", .Some("proj-w3a8"), .None, now)?
+    let _ = host_db_create_task(db, "task-prune", "Task Prune", "Desc 3", .Some("proj-w3a8"), .None, now)?
+}
+
+priv fn w3a8_assert_valid_and_truncated(mime: str, hex: str) {
+    let full = w3a8_hex_bytes(hex)
+    assert domain_attachments_valid_media_header(mime, full.view_of())
+    assert domain_attachments_validate_media_header(mime, full.view_of()) is .Ok(_)
+
+    // Strict parity with `media-header.test.ts`: unknown/text MIME always returns false for `valid_media_header`,
+    // while `validate_media_header` permits non-media text attachments.
+    assert !domain_attachments_valid_media_header("text/plain", full.view_of())
+    assert domain_attachments_validate_media_header("text/plain", full.view_of()) is .Ok(_)
+
+    // Truncated by 1 byte must be rejected deterministically.
+    if full.len() > 0u64 {
+        let trunc = full.view_range(0u64, full.len() - 1u64)
+        assert !domain_attachments_valid_media_header(mime, trunc)
+        assert domain_attachments_validate_media_header(mime, trunc) is .Err(_)
+    }
+
+    // Empty payload must be rejected for every binary media MIME type.
+    let empty = std.bytes.Bytes.new()
+    assert !domain_attachments_valid_media_header(mime, empty.view_of())
+    assert domain_attachments_validate_media_header(mime, empty.view_of()) is .Err(_)
+}
+
+test "W3A-8 M-094: 12-type+ media magic headers accept valid signatures and reject truncated/spoofed headers" {
+    // All canonical `media-header.ts` / `native/core/image.blood` signatures + HEIC/HEIF + audio/webm.
+    w3a8_assert_valid_and_truncated("image/png", "89504e470d0a1a0a")
+    w3a8_assert_valid_and_truncated("IMAGE/PNG; charset=binary", "89504e470d0a1a0a")
+    w3a8_assert_valid_and_truncated("image/jpeg", "ffd8ff")
+    w3a8_assert_valid_and_truncated("image/gif", "474946383761")
+    w3a8_assert_valid_and_truncated("image/gif", "474946383961")
+    w3a8_assert_valid_and_truncated("image/webp", "524946460000000057454250")
+    w3a8_assert_valid_and_truncated("image/avif", "000000006674797061766966")
+    w3a8_assert_valid_and_truncated("image/avif", "000000006674797061766973")
+    w3a8_assert_valid_and_truncated("image/heic", "000000006674797068656963")
+    w3a8_assert_valid_and_truncated("image/heic", "000000006674797068656978")
+    w3a8_assert_valid_and_truncated("image/heif", "00000000667479706d696631")
+    w3a8_assert_valid_and_truncated("image/heif", "00000000667479706d736631")
+    w3a8_assert_valid_and_truncated("video/mp4", "0000000066747970")
+    w3a8_assert_valid_and_truncated("audio/mp4", "0000000066747970")
+    w3a8_assert_valid_and_truncated("video/webm", "1a45dfa3")
+    w3a8_assert_valid_and_truncated("audio/webm", "1a45dfa3")
+    w3a8_assert_valid_and_truncated("audio/wav", "524946460000000057415645")
+    w3a8_assert_valid_and_truncated("audio/ogg", "4f676753")
+    w3a8_assert_valid_and_truncated("audio/flac", "664c6143")
+    w3a8_assert_valid_and_truncated("audio/mpeg", "494433")
+    w3a8_assert_valid_and_truncated("audio/mpeg", "ffe0")
+    w3a8_assert_valid_and_truncated("audio/mpeg", "fffb")
+    w3a8_assert_valid_and_truncated("audio/aac", "fff9")
+    w3a8_assert_valid_and_truncated("audio/aac", "fff1")
+    w3a8_assert_valid_and_truncated("application/pdf", "255044462d")
+
+    // Specific negative boundary & cross-type spoofing cases.
+    let bad_aac = w3a8_hex_bytes("fff6")
+    assert !domain_attachments_valid_media_header("audio/aac", bad_aac.view_of())
+    assert domain_attachments_validate_media_header("audio/aac", bad_aac.view_of()) is .Err(_)
+
+    let bad_mpeg = w3a8_hex_bytes("ffdf")
+    assert !domain_attachments_valid_media_header("audio/mpeg", bad_mpeg.view_of())
+    assert domain_attachments_validate_media_header("audio/mpeg", bad_mpeg.view_of()) is .Err(_)
+
+    let wav_bytes = host_str_bytes("RIFF1234WAVE")
+    assert !domain_attachments_valid_media_header("image/webp", wav_bytes.view_of())
+    assert domain_attachments_validate_media_header("image/webp", wav_bytes.view_of()) is .Err(_)
+
+    let webp_bytes = host_str_bytes("RIFF1234WEBP")
+    assert !domain_attachments_valid_media_header("audio/wav", webp_bytes.view_of())
+    assert domain_attachments_validate_media_header("audio/wav", webp_bytes.view_of()) is .Err(_)
+
+    let mp4_brand = w3a8_hex_bytes("00000000667479706d703432")
+    assert domain_attachments_valid_media_header("video/mp4", mp4_brand.view_of())
+    assert !domain_attachments_valid_media_header("image/avif", mp4_brand.view_of())
+    assert domain_attachments_validate_media_header("image/avif", mp4_brand.view_of()) is .Err(_)
+    assert !domain_attachments_valid_media_header("image/heic", mp4_brand.view_of())
+    assert domain_attachments_validate_media_header("image/heic", mp4_brand.view_of()) is .Err(_)
+
+    let avif_brand = w3a8_hex_bytes("000000006674797061766966")
+    assert !domain_attachments_valid_media_header("image/heif", avif_brand.view_of())
+    assert domain_attachments_validate_media_header("image/heif", avif_brand.view_of()) is .Err(_)
+
+    let bad_gif = host_str_bytes("GIF88a")
+    assert !domain_attachments_valid_media_header("image/gif", bad_gif.view_of())
+
+    let html_spoof = host_str_bytes("<html><script>alert(1)</script></html>")
+    assert domain_attachments_validate_media_header("application/pdf", html_spoof.view_of()) is .Err(_)
+    assert domain_attachments_validate_media_header("video/mp4", html_spoof.view_of()) is .Err(_)
+    assert domain_attachments_validate_media_header("video/webm", html_spoof.view_of()) is .Err(_)
+    assert domain_attachments_validate_media_header("audio/ogg", html_spoof.view_of()) is .Err(_)
+    assert domain_attachments_validate_media_header("audio/flac", html_spoof.view_of()) is .Err(_)
+    assert domain_attachments_validate_media_header("audio/webm", html_spoof.view_of()) is .Err(_)
+}
+
+test "W3A-8 M-094: domain_attachments_save atomic whole-file save, auto-ID, magic check, SHA-256 and owner isolation" {
+    provide { std.sys.Host, SqliteFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a8-save")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a8_seed_db(db, 10_000i64)?
+
+        // 1. Valid PDF saved with auto-generated ID for conversation owner.
+        let pdf = host_str_bytes("%PDF-1.7\nhello attachment\n")
+        let s1 = domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation",
+            owner_id: "conv-w3a8-1",
+            attachment_id: .None,
+            name: "../report:2026?.pdf",
+            content_type: .Some("application/pdf"),
+            persist_db: true,
+            now_ms: 20_000i64,
+        }, pdf.view_of())
+        let .Ok(v1) = s1 else { fail ServerError.Assertion { detail: "expected PDF save ok" } }
+        assert host_starts_with(v1.id, "att_")
+        assert domain_attachments_valid_id(v1.id)
+        assert v1.size == pdf.len().to_i64()
+        assert v1.content_type == "application/pdf"
+        assert !host_str_contains_byte(v1.name, '/')
+        assert !host_str_contains_byte(v1.name, ':')
+
+        // Verify DB row metadata + SHA-256 + read_all round-trip.
+        let .Some(row1) = host_db_get_attachment(db, v1.id)? else {
+            fail ServerError.Assertion { detail: "missing saved DB row" }
+        }
+        assert row1.sha256 == host_sha256_hex(pdf.view_of())
+        assert !row1.sent
+        assert row1.conversation_id == .Some("conv-w3a8-1")
+        assert row1.task_id.is_none()
+
+        let read1 = domain_attachments_read_all(db, tmp.path(), v1.id)
+        let .Ok((_, got_bytes)) = move read1 else {
+            fail ServerError.Assertion { detail: "read_all failed for saved PDF" }
+        }
+        assert got_bytes.view_of() == pdf.view_of()
+
+        // 2. Identical bytes at the same timestamp allocate a distinct auto-ID.
+        let s2 = domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation",
+            owner_id: "conv-w3a8-1",
+            attachment_id: .None,
+            name: "report.pdf",
+            content_type: .Some("application/pdf"),
+            persist_db: true,
+            now_ms: 20_000i64,
+        }, pdf.view_of())
+        let .Ok(v2) = s2 else { fail ServerError.Assertion { detail: "expected second PDF save ok" } }
+        assert v2.id != v1.id
+
+        // 3. Valid AVIF saved for task owner lands under `attachments/task-<tid>/`.
+        let avif = w3a8_hex_bytes("0000001c667479706176696600000000")
+        let s_task = domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "task",
+            owner_id: "task-w3a8-1",
+            attachment_id: .Some("att-task-avif"),
+            name: "shot.avif",
+            content_type: .Some("image/avif"),
+            persist_db: true,
+            now_ms: 20_005i64,
+        }, avif.view_of())
+        assert s_task is .Ok(_)
+        let expected_path = std.path.join(tmp.path(), "attachments/task-task-w3a8-1/att-task-avif-shot.avif")
+        assert (try std.sys.Fs.lstat(expected_path)) is .Ok(_)
+
+        // 4. Spoofed PDF / MP4 / WebM rejected with `invalid_media` and leaves no row.
+        let fake = host_str_bytes("definitely not binary media")
+        let bad_pdf = domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation",
+            owner_id: "conv-w3a8-1",
+            attachment_id: .Some("att-fake-pdf"),
+            name: "spoof.pdf",
+            content_type: .Some("application/pdf"),
+            persist_db: true,
+            now_ms: 20_010i64,
+        }, fake.view_of())
+        assert bad_pdf is .Err((_, "invalid_media"))
+        assert host_db_get_attachment(db, "att-fake-pdf")?.is_none()
+
+        let bad_mp4 = domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "task",
+            owner_id: "task-w3a8-1",
+            attachment_id: .Some("att-fake-mp4"),
+            name: "spoof.mp4",
+            content_type: .Some("video/mp4"),
+            persist_db: true,
+            now_ms: 20_011i64,
+        }, fake.view_of())
+        assert bad_mp4 is .Err((_, "invalid_media"))
+
+        // 5. Foreign owner overwrite refused (`not_yours`); invalid owner kind refused (`invalid_args`).
+        let foreign = domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation",
+            owner_id: "conv-w3a8-2",
+            attachment_id: .Some(v1.id.clone()),
+            name: "hijack.pdf",
+            content_type: .Some("application/pdf"),
+            persist_db: true,
+            now_ms: 20_012i64,
+        }, pdf.view_of())
+        assert foreign is .Err((_, "not_yours"))
+
+        let bad_kind = domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "workspace",
+            owner_id: "conv-w3a8-1",
+            attachment_id: .None,
+            name: "x.txt",
+            content_type: .Some("text/plain"),
+            persist_db: true,
+            now_ms: 20_013i64,
+        }, fake.view_of())
+        assert bad_kind is .Err((_, "invalid_args"))
+
+        // 6. Default content_type -> application/octet-stream; invalid MIME rejected; already_sent overwrite rejected.
+        let def_ct = domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation",
+            owner_id: "conv-w3a8-1",
+            attachment_id: .Some("att-default-ct"),
+            name: "raw.bin",
+            content_type: .None,
+            persist_db: true,
+            now_ms: 20_014i64,
+        }, fake.view_of())
+        let .Ok(v_def) = def_ct else { fail ServerError.Assertion { detail: "expected default ct ok" } }
+        assert v_def.content_type == "application/octet-stream"
+
+        assert domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation",
+            owner_id: "conv-w3a8-1",
+            attachment_id: .Some("att-bad-mime"),
+            name: "x.txt",
+            content_type: .Some("text/plain\r\nX-Injected: 1"),
+            persist_db: true,
+            now_ms: 20_015i64,
+        }, fake.view_of()) is .Err((_, "invalid_args"))
+
+        assert domain_attachments_claim_in_tx(db, "conversation", "conv-w3a8-1", ["att-default-ct"]) is .Ok(_)
+        assert domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation",
+            owner_id: "conv-w3a8-1",
+            attachment_id: .Some("att-default-ct"),
+            name: "raw2.bin",
+            content_type: .None,
+            persist_db: true,
+            now_ms: 20_016i64,
+        }, fake.view_of()) is .Err((_, "already_sent"))
+
+        // 7. Oversized file (> 20 MiB) rejected with `file_too_large`.
+        let oversize = std.bytes.Bytes.with_capacity(DOMAIN_ATTACH_MAX_BYTES + 1u64)
+        let block = std.bytes.Bytes.with_capacity(65_536u64)
+        for _ in 0u64..65_536u64 { block.push_byte('a') }
+        while oversize.len() + 65_536u64 <= DOMAIN_ATTACH_MAX_BYTES {
+            oversize.push_bytes(block.view_of())
+        }
+        while oversize.len() <= DOMAIN_ATTACH_MAX_BYTES {
+            oversize.push_byte('z')
+        }
+        assert domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation",
+            owner_id: "conv-w3a8-1",
+            attachment_id: .Some("att-too-big"),
+            name: "huge.bin",
+            content_type: .Some("application/octet-stream"),
+            persist_db: true,
+            now_ms: 20_017i64,
+        }, oversize.view_of()) is .Err((_, "file_too_large"))
+        assert host_db_get_attachment(db, "att-too-big")?.is_none()
+    }
+}
+
+test "W3A-8 M-094: domain_attachments_keep_in_tx keeps previous set, claims new IDs, enforces owner/limit and TX rollback" {
+    provide { std.sys.Host, SqliteFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a8-keep")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a8_seed_db(db, 10_000i64)?
+
+        let payload = host_str_bytes("task-attachment-body")
+        for idx in 1i64..13i64 {
+            let r = domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+                owner_kind: "task",
+                owner_id: "task-w3a8-1",
+                attachment_id: .Some("t1-att-$idx"),
+                name: "f$idx.txt",
+                content_type: .Some("text/plain"),
+                persist_db: true,
+                now_ms: 20_000i64 + idx,
+            }, payload.view_of())
+            assert r is .Ok(_)
+        }
+        assert domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "task",
+            owner_id: "task-w3a8-2",
+            attachment_id: .Some("t2-att-1"),
+            name: "other.txt",
+            content_type: .Some("text/plain"),
+            persist_db: true,
+            now_ms: 20_100i64,
+        }, payload.view_of()) is .Ok(_)
+        assert domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation",
+            owner_id: "conv-w3a8-1",
+            attachment_id: .Some("c1-att-1"),
+            name: "chat.txt",
+            content_type: .Some("text/plain"),
+            persist_db: true,
+            now_ms: 20_101i64,
+        }, payload.view_of()) is .Ok(_)
+
+        // 1. Initial keep claims [t1-att-1, t1-att-2] deduplicated inside TX.
+        let kept1 = db.with_transaction() {
+            domain_attachments_keep_in_tx(db, "task", "task-w3a8-1", ["t1-att-1", "t1-att-2", "t1-att-1"], [])
+        }?
+        let .Ok(v1) = kept1 else { fail ServerError.Assertion { detail: "initial keep failed" } }
+        assert v1.len() == 2u64
+        assert v1[0].id == "t1-att-1"
+        assert v1[1].id == "t1-att-2"
+        assert (host_db_get_attachment(db, "t1-att-1")? ?? fail ServerError.Assertion { detail: "missing t1-att-1" }).sent
+        assert (host_db_get_attachment(db, "t1-att-2")? ?? fail ServerError.Assertion { detail: "missing t1-att-2" }).sent
+        assert !(host_db_get_attachment(db, "t1-att-3")? ?? fail ServerError.Assertion { detail: "missing t1-att-3" }).sent
+
+        // 2. Edit description: keep t1-att-2 (already sent & in previous) + claim new t1-att-3; drop t1-att-1 from list.
+        let kept2 = db.with_transaction() {
+            domain_attachments_keep_in_tx(db, "task", "task-w3a8-1", ["t1-att-2", "t1-att-3"], ["t1-att-1", "t1-att-2"])
+        }?
+        let .Ok(v2) = kept2 else { fail ServerError.Assertion { detail: "edit keep failed" } }
+        assert v2.len() == 2u64
+        assert v2[0].id == "t1-att-2"
+        assert v2[1].id == "t1-att-3"
+        assert (host_db_get_attachment(db, "t1-att-3")? ?? fail ServerError.Assertion { detail: "missing t1-att-3" }).sent
+        // Removed ID stays sent=1 on the task (description edit never unclaims/deletes bytes).
+        assert (host_db_get_attachment(db, "t1-att-1")? ?? fail ServerError.Assertion { detail: "missing t1-att-1" }).sent
+
+        // 3. Already-sent ID NOT in previous is refused with `already_sent`.
+        let stolen_sent = db.with_transaction() {
+            domain_attachments_keep_in_tx(db, "task", "task-w3a8-1", ["t1-att-1"], ["t1-att-2", "t1-att-3"])
+        }?
+        assert stolen_sent is .Err((_, "already_sent"))
+
+        // 4. Foreign task, conversation attachment, and unknown ID are refused with `unknown_attachment`.
+        assert domain_attachments_keep_in_tx(db, "task", "task-w3a8-1", ["t2-att-1"], []) is .Err((_, "unknown_attachment"))
+        assert domain_attachments_keep_in_tx(db, "task", "task-w3a8-1", ["c1-att-1"], []) is .Err((_, "unknown_attachment"))
+        assert domain_attachments_keep_in_tx(db, "task", "task-w3a8-1", ["no-such-id"], []) is .Err((_, "unknown_attachment"))
+
+        // 5. More than MAX_ATTACHMENTS (10) unique IDs is refused with `too_many_files`.
+        let too_many: Vec<str> = [
+            "t1-att-2", "t1-att-3", "t1-att-4", "t1-att-5", "t1-att-6",
+            "t1-att-7", "t1-att-8", "t1-att-9", "t1-att-10", "t1-att-11", "t1-att-12",
+        ]
+        assert domain_attachments_keep_in_tx(db, "task", "task-w3a8-1", too_many, ["t1-att-2", "t1-att-3"]) is .Err((_, "too_many_files"))
+
+        // 6. Transaction rollback leaves `t1-att-4` unsent (`sent = 0`).
+        let rb: Result<(), ServerError> = try db.with_transaction() {
+            let ok = domain_attachments_keep_in_tx(db, "task", "task-w3a8-1", ["t1-att-4"], [])
+            assert ok is .Ok(_)
+            fail ServerError.Assertion { detail: "force rollback" }
+        }
+        assert rb is .Err(_)
+        assert !(host_db_get_attachment(db, "t1-att-4")? ?? fail ServerError.Assertion { detail: "missing t1-att-4" }).sent
+    }
+}
+
+test "W3A-8 M-094: domain_attachments_drop and domain_attachments_sweep GC expired unsent, orphans, .part, .incoming and prune empty owner dirs" {
+    provide { std.sys.Host, SqliteFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a8-sweep")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a8_seed_db(db, 10_000i64)?
+
+        let body = host_str_bytes("sweep-payload")
+
+        // 0. Sweep on empty data_dir (no attachments/ dir yet) returns Ok(0).
+        assert domain_attachments_sweep(db, tmp.path(), 100_000_000i64, DOMAIN_ATTACH_DRAFT_TTL_MS) is .Ok(0u64)
+
+        // 1. Drop prunes empty owner directory ONLY when the last file is removed (conversation & task).
+        assert domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation", owner_id: "conv-prune", attachment_id: .Some("p1"),
+            name: "a.txt", content_type: .Some("text/plain"), persist_db: true, now_ms: 50_000i64,
+        }, body.view_of()) is .Ok(_)
+        assert domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation", owner_id: "conv-prune", attachment_id: .Some("p2"),
+            name: "b.txt", content_type: .Some("text/plain"), persist_db: true, now_ms: 50_001i64,
+        }, body.view_of()) is .Ok(_)
+        let conv_prune_dir = std.path.join(tmp.path(), "attachments/conv-prune")
+        assert (try std.sys.Fs.lstat(conv_prune_dir)) is .Ok(_)
+
+        assert domain_attachments_drop(db, tmp.path(), DomainAttachmentRef {
+            owner_kind: "conversation", owner_id: "conv-prune", attachment_id: "p1",
+        }) is .Ok(true)
+        // Still has p2 -> owner dir must remain.
+        assert (try std.sys.Fs.lstat(conv_prune_dir)) is .Ok(_)
+
+        assert domain_attachments_drop(db, tmp.path(), DomainAttachmentRef {
+            owner_kind: "conversation", owner_id: "conv-prune", attachment_id: "p2",
+        }) is .Ok(true)
+        // Last file dropped -> empty owner dir must be pruned!
+        assert (try std.sys.Fs.lstat(conv_prune_dir)) is .Err(std.sys.IoError { kind: .NotFound, .. })
+
+        // Task owner dir pruning on drop too.
+        assert domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "task", owner_id: "task-prune", attachment_id: .Some("tp1"),
+            name: "t.txt", content_type: .Some("text/plain"), persist_db: true, now_ms: 50_002i64,
+        }, body.view_of()) is .Ok(_)
+        let task_prune_dir = std.path.join(tmp.path(), "attachments/task-task-prune")
+        assert (try std.sys.Fs.lstat(task_prune_dir)) is .Ok(_)
+        assert domain_attachments_drop(db, tmp.path(), DomainAttachmentRef {
+            owner_kind: "task", owner_id: "task-prune", attachment_id: "tp1",
+        }) is .Ok(true)
+        assert (try std.sys.Fs.lstat(task_prune_dir)) is .Err(std.sys.IoError { kind: .NotFound, .. })
+
+        // 2. Sweep setup:
+        //    - old-unsent (created_at = 1_000, sent = 0) -> MUST be swept + owner dir pruned
+        //    - fresh-unsent (created_at = 95_000_000, sent = 0) -> MUST survive
+        //    - old-sent (created_at = 1_000, sent = 1) -> MUST survive
+        assert domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation", owner_id: "conv-sweep-old", attachment_id: .Some("old-unsent"),
+            name: "old.txt", content_type: .Some("text/plain"), persist_db: true, now_ms: 1_000i64,
+        }, body.view_of()) is .Ok(_)
+        assert domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation", owner_id: "conv-sweep-fresh", attachment_id: .Some("fresh-unsent"),
+            name: "fresh.txt", content_type: .Some("text/plain"), persist_db: true, now_ms: 95_000_000i64,
+        }, body.view_of()) is .Ok(_)
+        assert domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation", owner_id: "conv-sweep-sent", attachment_id: .Some("old-sent"),
+            name: "sent.txt", content_type: .Some("text/plain"), persist_db: true, now_ms: 1_000i64,
+        }, body.view_of()) is .Ok(_)
+        assert domain_attachments_claim_in_tx(db, "conversation", "conv-sweep-sent", ["old-sent"]) is .Ok(_)
+
+        // Backdated orphan file in its own owner dir -> file deleted + empty owner dir pruned.
+        let orphan_dir = std.path.join(tmp.path(), "attachments/conv-orphan-gone")
+        std.sys.Fs.make_dir_all(orphan_dir)?
+        let orphan_file = std.path.join(orphan_dir, "ghost-1-orphan.txt")
+        host_publish_new(orphan_file, body.view_of())?
+        let old_ts = std.sys.FileTime.At { value: std.time.Timestamp { ns: 1_000_000_000i64 } } // 1_000 ms
+        std.sys.Fs.set_times(orphan_file, old_ts, old_ts)?
+
+        // Backdated `.part` file vs fresh `.part` file in `conv-sweep-sent`.
+        let old_part = std.path.join(tmp.path(), "attachments/conv-sweep-sent/crashed.123.part")
+        let fresh_part = std.path.join(tmp.path(), "attachments/conv-sweep-sent/live.456.part")
+        host_publish_new(old_part, body.view_of())?
+        host_publish_new(fresh_part, body.view_of())?
+        std.sys.Fs.set_times(old_part, old_ts, old_ts)?
+
+        // Stale `.incoming/up-stale` dir vs fresh `.incoming/up-fresh` dir.
+        let stale_inc = std.path.join(tmp.path(), "attachments/.incoming/up-stale")
+        let fresh_inc = std.path.join(tmp.path(), "attachments/.incoming/up-fresh")
+        std.sys.Fs.make_dir_all(stale_inc)?
+        std.sys.Fs.make_dir_all(fresh_inc)?
+        host_publish_new(std.path.join(stale_inc, "0"), body.view_of())?
+        host_publish_new(std.path.join(fresh_inc, "0"), body.view_of())?
+        std.sys.Fs.set_times(stale_inc, old_ts, old_ts)?
+
+        // Symlink inside `attachments/` pointing outside MUST NOT be traversed or delete external files.
+        let ext_dir = std.path.join(tmp.path(), "external-keep")
+        std.sys.Fs.make_dir_all(ext_dir)?
+        let ext_file = std.path.join(ext_dir, "precious.txt")
+        host_publish_new(ext_file, body.view_of())?
+        std.sys.Fs.set_times(ext_file, old_ts, old_ts)?
+        std.sys.Fs.symlink(ext_dir, std.path.join(tmp.path(), "attachments/conv-symlink-escape"))?
+
+        // Sweep at now_ms = 100_000_000 with TTL = 86_400_000 (cut = 13_600_000).
+        let swept = domain_attachments_sweep(db, tmp.path(), 100_000_000i64, DOMAIN_ATTACH_DRAFT_TTL_MS)
+        assert swept is .Ok(1u64)
+
+        // External file behind symlink MUST remain untouched.
+        assert (try std.sys.Fs.lstat(ext_file)) is .Ok(_)
+
+        // Verify expired unsent row, file, and empty owner dir are all gone.
+        assert host_db_get_attachment(db, "old-unsent")?.is_none()
+        assert (try std.sys.Fs.lstat(std.path.join(tmp.path(), "attachments/conv-sweep-old"))) is .Err(std.sys.IoError { kind: .NotFound, .. })
+
+        // Verify fresh unsent and old sent rows & files survived.
+        assert host_db_get_attachment(db, "fresh-unsent")?.is_some()
+        assert (try std.sys.Fs.lstat(std.path.join(tmp.path(), "attachments/conv-sweep-fresh/fresh-unsent-fresh.txt"))) is .Ok(_)
+        assert host_db_get_attachment(db, "old-sent")?.is_some()
+        assert (try std.sys.Fs.lstat(std.path.join(tmp.path(), "attachments/conv-sweep-sent/old-sent-sent.txt"))) is .Ok(_)
+
+        // Verify expired orphan + its empty owner dir are gone.
+        assert (try std.sys.Fs.lstat(orphan_file)) is .Err(std.sys.IoError { kind: .NotFound, .. })
+        assert (try std.sys.Fs.lstat(orphan_dir)) is .Err(std.sys.IoError { kind: .NotFound, .. })
+
+        // Verify expired `.part` is gone while fresh `.part` remains.
+        assert (try std.sys.Fs.lstat(old_part)) is .Err(std.sys.IoError { kind: .NotFound, .. })
+        assert (try std.sys.Fs.lstat(fresh_part)) is .Ok(_)
+
+        // Verify stale `.incoming/up-stale` is gone while fresh `.incoming/up-fresh` remains.
+        assert (try std.sys.Fs.lstat(stale_inc)) is .Err(std.sys.IoError { kind: .NotFound, .. })
+        assert (try std.sys.Fs.lstat(fresh_inc)) is .Ok(_)
+
+        // 3. Opportunistic sweep on `put_chunk` cleans expired unsent rows automatically.
+        assert domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation", owner_id: "conv-sweep-old", attachment_id: .Some("opp-expired"),
+            name: "exp.txt", content_type: .Some("text/plain"), persist_db: true, now_ms: 2_000i64,
+        }, body.view_of()) is .Ok(_)
+        let put_res = domain_attachments_put_chunk(db, tmp.path(), DomainAttachmentChunkInput {
+            owner_kind: "conversation",
+            owner_id: "conv-w3a8-1",
+            upload_id: "opp-trigger",
+            name: "new.txt",
+            content_type: .Some("text/plain"),
+            index: 0i64,
+            last: true,
+            data_b64: host_base64_encode(body.view_of()),
+        }, true, 120_000_000i64)
+        assert put_res is .Ok(.Some(_))
+        assert host_db_get_attachment(db, "opp-expired")?.is_none()
+        assert host_db_get_attachment(db, "opp-trigger")?.is_some()
+    }
+}
+
+test "W3A-8 M-094: attachments.readChunk positional range-read across multi-chunk boundaries, clamping, reassembly and symlink refusal" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a8-range")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a8_seed_db(db, 10_000i64)?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 50_000i64)
+
+        // Build a 900_000-byte (> 2 * 384 KiB) deterministic payload.
+        let total: u64 = 900_000u64
+        let raw = std.bytes.Bytes.with_capacity(total)
+        for i in 0u64..total {
+            raw.push_byte(((i * 31u64 + 17u64) & 255u64).to_u8())
+        }
+        let expected_sha = host_sha256_hex(raw.view_of())
+
+        let saved = domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "task",
+            owner_id: "task-w3a8-1",
+            attachment_id: .Some("att-big-bin"),
+            name: "big.bin",
+            content_type: .Some("application/octet-stream"),
+            persist_db: true,
+            now_ms: 50_000i64,
+        }, raw.view_of())
+        assert saved is .Ok(_)
+
+        // 1. Interior range read at offset 500_000, length 37.
+        let r_mid = domain_attachments_dispatch(
+            db, mut rt, "attachments", "readChunk",
+            "{\"attachmentId\":\"att-big-bin\",\"offset\":500000,\"length\":37}",
+            caller, 50_010i64,
+        )
+        let .Some(.Ok { result_json: j_mid, .. }) = r_mid else {
+            fail ServerError.Assertion { detail: "interior readChunk failed" }
+        }
+        let mid_bytes = host_str_bytes(j_mid)
+        let mid_cur = std.json.Cursor.new(mid_bytes.view_of())
+        let .Ok(mid_doc) = host_json_parse_object(mut mid_cur) else {
+            fail ServerError.Assertion { detail: "parse mid_doc failed" }
+        }
+        assert (acp_json_opt_i64(mid_doc, "size") ?? -1i64) == total.to_i64()
+        assert (acp_json_opt_i64(mid_doc, "offset") ?? -1i64) == 500_000i64
+        assert !acp_json_bool_or(mid_doc, "done", true)
+        let mid_b64 = acp_json_opt_str(mid_doc, "data") ?? ""
+        let mid_dec = host_base64_decode(mid_b64)?
+        assert mid_dec.len() == 37u64
+        assert mid_dec.view_of() == raw.view_range(500_000u64, 500_037u64)
+
+        // 2. Tail range read (offset 899_980, length 100 -> returns 20 bytes, done=true).
+        let r_tail = domain_attachments_dispatch(
+            db, mut rt, "attachments", "readChunk",
+            "{\"attachmentId\":\"att-big-bin\",\"offset\":899980,\"length\":100}",
+            caller, 50_011i64,
+        )
+        let .Some(.Ok { result_json: j_tail, .. }) = r_tail else {
+            fail ServerError.Assertion { detail: "tail readChunk failed" }
+        }
+        let tail_bytes = host_str_bytes(j_tail)
+        let tail_cur = std.json.Cursor.new(tail_bytes.view_of())
+        let .Ok(tail_doc) = host_json_parse_object(mut tail_cur) else {
+            fail ServerError.Assertion { detail: "parse tail_doc failed" }
+        }
+        assert acp_json_bool_or(tail_doc, "done", false)
+        let tail_dec = host_base64_decode(acp_json_opt_str(tail_doc, "data") ?? "")?
+        assert tail_dec.len() == 20u64
+        assert tail_dec.view_of() == raw.view_range(899_980u64, total)
+
+        // 3. Clamping checks: negative offset -> 0, length <= 0 -> 1, length > 384 KiB -> 384 KiB.
+        let r_clamp_min = domain_attachments_dispatch(
+            db, mut rt, "attachments", "readChunk",
+            "{\"attachmentId\":\"att-big-bin\",\"offset\":-99,\"length\":0}",
+            caller, 50_012i64,
+        )
+        let .Some(.Ok { result_json: j_cmin, .. }) = r_clamp_min else {
+            fail ServerError.Assertion { detail: "clamp min failed" }
+        }
+        let cmin_b = host_str_bytes(j_cmin)
+        let cmin_cur = std.json.Cursor.new(cmin_b.view_of())
+        let .Ok(cmin_doc) = host_json_parse_object(mut cmin_cur) else {
+            fail ServerError.Assertion { detail: "parse cmin_doc failed" }
+        }
+        assert (acp_json_opt_i64(cmin_doc, "offset") ?? -1i64) == 0i64
+        let cmin_dec = host_base64_decode(acp_json_opt_str(cmin_doc, "data") ?? "")?
+        assert cmin_dec.len() == 1u64
+        assert cmin_dec.view_of()[0] == raw.view_of()[0]
+
+        let r_clamp_max = domain_attachments_dispatch(
+            db, mut rt, "attachments", "readChunk",
+            "{\"attachmentId\":\"att-big-bin\",\"offset\":0,\"length\":9999999}",
+            caller, 50_013i64,
+        )
+        let .Some(.Ok { result_json: j_cmax, .. }) = r_clamp_max else {
+            fail ServerError.Assertion { detail: "clamp max failed" }
+        }
+        let cmax_b = host_str_bytes(j_cmax)
+        let cmax_cur = std.json.Cursor.new(cmax_b.view_of())
+        let .Ok(cmax_doc) = host_json_parse_object(mut cmax_cur) else {
+            fail ServerError.Assertion { detail: "parse cmax_doc failed" }
+        }
+        assert !acp_json_bool_or(cmax_doc, "done", true)
+        let cmax_dec = host_base64_decode(acp_json_opt_str(cmax_doc, "data") ?? "")?
+        assert cmax_dec.len() == DOMAIN_ATTACH_CHUNK_BYTES
+
+        // 4. Full sequential pagination reassembles the exact SHA-256 of the 900 KiB file.
+        let reassembled = std.bytes.Bytes.with_capacity(total)
+        let off: i64 = 0i64
+        loop {
+            let step = domain_attachments_dispatch(
+                db, mut rt, "attachments", "readChunk",
+                "{\"attachmentId\":\"att-big-bin\",\"offset\":$off}",
+                caller, 50_020i64,
+            )
+            let .Some(.Ok { result_json: j_step, .. }) = step else {
+                fail ServerError.Assertion { detail: "paginated readChunk failed at $off" }
+            }
+            let sb = host_str_bytes(j_step)
+            let scur = std.json.Cursor.new(sb.view_of())
+            let .Ok(sdoc) = host_json_parse_object(mut scur) else {
+                fail ServerError.Assertion { detail: "parse step doc failed" }
+            }
+            let dec = host_base64_decode(acp_json_opt_str(sdoc, "data") ?? "")?
+            reassembled.push_bytes(dec.view_of())
+            off += dec.len().to_i64()
+            if acp_json_bool_or(sdoc, "done", false) {
+                break
+            }
+        }
+        assert reassembled.len() == total
+        assert host_sha256_hex(reassembled.view_of()) == expected_sha
+
+        // 5. Symlink swap at leaf is refused with `symlink_blocked`.
+        let outside = std.path.join(tmp.path(), "outside.txt")
+        host_publish_new(outside, host_str_bytes("secret").view_of())?
+        let att_file = std.path.join(tmp.path(), "attachments/task-task-w3a8-1/att-big-bin-big.bin")
+        std.sys.Fs.remove(att_file)?
+        std.sys.Fs.symlink(outside, att_file)?
+        let sym_read = domain_attachments_dispatch(
+            db, mut rt, "attachments", "readChunk",
+            "{\"attachmentId\":\"att-big-bin\",\"offset\":0,\"length\":16}",
+            caller, 50_030i64,
+        )
+        assert sym_read is .Some(.Err { problem_code: .Some("symlink_blocked"), .. })
+    }
+}
