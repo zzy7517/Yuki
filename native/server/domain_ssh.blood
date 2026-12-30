@@ -3301,10 +3301,10 @@ priv fn dssh_handle_connect(
                                 hid_opt,
                             )
                             let st_name = match qres.status {
-                                .NotAccepted => "NotAccepted",
-                                .Running => "Running",
-                                .Finished => "Finished",
-                                .Unknown => "Unknown",
+                                .NotAccepted => "not_accepted",
+                                .Running => "running",
+                                .Finished => "finished",
+                                .Unknown => "unknown",
                             }
                             let sw = std.json.Writer.with_capacity(192)
                             sw.begin_object()

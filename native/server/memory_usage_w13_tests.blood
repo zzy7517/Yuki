@@ -354,7 +354,40 @@ test "W13-11 usage: cache savings parity, model normalization, rollback & replay
         assert db.query_i64("SELECT COUNT(*) FROM usage;")? == 0
         assert db.query_i64("SELECT remote_seq FROM session WHERE id = 'sess-u';")? == 5
 
-        // 2. Event replay idempotency via `host_db_commit_live_turn` (3x identical commits -> 1 row!).
+        // 2. Event replay idempotency via W13-00 fenced `host_db_dispatch_commit_and_ack` (3x identical commits -> 1 row!).
+        let run_ref = RunRef {
+            session_id: "sess-u",
+            source: .Reply { reply_id: "turn-1" },
+            turn_id: "turn-1",
+        }
+        let cfg_ref = RuntimeConfigRef {
+            machine_id: "primary",
+            agent_id: "ag-u",
+            runtime_id: "claude",
+            profile_id: .None,
+            model: "anthropic/claude-sonnet-4-6:high",
+            role: "chat",
+            config_version: 1u64,
+        }
+        let dk = run_ref.dispatch_key("primary")
+        let _ = db.with_transaction() {
+            host_db_dispatch_put_pending_tx(db, run_ref, cfg_ref, 1i64, now - 10_020)?
+        }?
+        let claim = db.with_transaction() {
+            host_db_dispatch_cas_claim_tx(db, dk, 1i64, 1u64, 1u64, "tok-u-1", 1u64, now - 10_015)?
+        }?
+        assert claim is .Claimed { .. }
+        let fence = ExecutionFence {
+            turn: TurnFence {
+                host_epoch: 1i64,
+                session_id: "sess-u",
+                turn_gen: 1u64,
+                run_token: "tok-u-1",
+            },
+            conn_gen: 1u64,
+        }
+        assert host_db_dispatch_mark_delivered(db, dk, fence.clone_fence(), "native-root-1", now - 10_010)?
+
         let commit = HostLiveTurnCommit {
             session_id: "sess-u",
             conversation_id: .None,
@@ -380,12 +413,21 @@ test "W13-11 usage: cache savings parity, model normalization, rollback & replay
             charged_output: 50_000,
             at: now - 10_000,
         }
-        let r1 = host_db_commit_live_turn(db, commit, .None)?
-        let r2 = host_db_commit_live_turn(db, commit, .None)?
-        let r3 = host_db_commit_live_turn(db, commit, .None)?
-        assert r1.usage_inserted == 1
-        assert r2.usage_inserted == 0
-        assert r3.usage_inserted == 0
+        let r1 = host_db_dispatch_commit_and_ack(db, dk, fence.clone_fence(), commit, .None)?
+        let r2 = host_db_dispatch_commit_and_ack(db, dk, fence.clone_fence(), commit, .None)?
+        let r3 = host_db_dispatch_commit_and_ack(db, dk, fence, commit, .None)?
+        match r1 {
+            .Committed { result, .. } => assert result.usage_inserted == 1,
+            _ => assert false,
+        }
+        match r2 {
+            .IdempotentReplay { result, .. } => assert result.usage_inserted == 0,
+            _ => assert false,
+        }
+        match r3 {
+            .IdempotentReplay { result, .. } => assert result.usage_inserted == 0,
+            _ => assert false,
+        }
         assert db.query_i64("SELECT COUNT(*) FROM usage WHERE request_key = 'req-idem-1';")? == 1
         assert db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 'sess-u';")? == 2
 

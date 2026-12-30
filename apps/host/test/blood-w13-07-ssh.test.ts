@@ -1026,7 +1026,7 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
       expect(h1.result?.connGen).toBe(1);
       expect(h1.result?.capabilities).toContain("session.queryDispatch");
 
-      // 1. Older remote lacking `session.queryDispatch` capability -> MUST return Unknown, NEVER NotAccepted!
+      // 1. Older remote lacking `session.queryDispatch` capability -> MUST return unknown, NEVER not_accepted!
       const olderRes = await bridge1.call("session.queryDispatch", {
         dispatchKey: "dk-old-remote",
         runToken: "rt-old-1",
@@ -1035,32 +1035,33 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
       });
       expect(olderRes.error).toBeUndefined();
       expect(olderRes.result).toMatchObject({
-        status: "Unknown",
+        status: "unknown",
         reason: "remote_lacks_query_dispatch_capability",
         sealed: false,
         verified: false,
       });
 
-      // 2. Missing hostOwner -> Unknown (ownership unverified), NEVER NotAccepted!
+      // 2. Missing hostOwner -> unknown (ownership unverified), NEVER not_accepted!
       const missingOwner = await bridge1.call("session.queryDispatch", {
         dispatchKey: "dk-no-owner",
         runToken: "rt-no-owner",
       });
       expect(missingOwner.result).toMatchObject({
-        status: "Unknown",
+        status: "unknown",
         reason: "missing_host_owner",
         sealed: false,
         verified: false,
       });
 
-      // 3. Verified absent dispatch -> NotAccepted + seals runToken so late delivery is rejected!
+      // 3. Verified absent dispatch -> not_accepted + seals runToken so late delivery is rejected!
       const notAcc = await bridge1.call("session.queryDispatch", {
         dispatchKey: "dk-absent",
         runToken: "rt-seal-99",
         hostOwner: "mac-primary",
       });
       expect(notAcc.result).toMatchObject({
-        status: "NotAccepted",
+        status: "not_accepted",
+        sealedToken: "rt-seal-99",
         sealed: true,
         verified: true,
       });
@@ -1090,7 +1091,7 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
       });
       expect(lateStartDiffKey.error?.message).toContain("sealed_run_token");
 
-      // 4. Open-only session (no input delivered) MUST NOT report Running!
+      // 4. Open-only session (no input delivered) MUST NOT report running!
       const openOnly = await bridge1.call("session.start", {
         hostId: "host-open-only",
         runtimeId: "blood-echo",
@@ -1108,12 +1109,13 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
         hostOwner: "mac-primary",
       });
       expect(qOpenOnly.result).toMatchObject({
-        status: "NotAccepted",
+        status: "not_accepted",
+        sealedToken: "rt-open-1",
         sealed: true,
         verified: true,
       });
 
-      // 5. Deliver real prompt -> matching hostOwner gets verified Running/Finished; wrong hostOwner gets Unknown!
+      // 5. Deliver real prompt -> matching hostOwner gets verified running/finished; wrong hostOwner gets unknown!
       const promptRes = await bridge1.call("session.control", {
         sessionId,
         op: "prompt",
@@ -1130,7 +1132,7 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
         hostOwner: "other-host",
       });
       expect(wrongOwner.result).toMatchObject({
-        status: "Unknown",
+        status: "unknown",
         reason: "ownership_mismatch",
         sealed: false,
         verified: false,
@@ -1142,7 +1144,7 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
         hostOwner: "mac-primary",
       });
       expect(goodOwner.error).toBeUndefined();
-      expect(["Running", "Finished"]).toContain(goodOwner.result?.status);
+      expect(["running", "finished"]).toContain(goodOwner.result?.status);
       expect(goodOwner.result).toMatchObject({
         sessionId,
         verified: true,
@@ -1150,7 +1152,7 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
       });
 
       // 5b. Ambiguous prompt delivery (control call on live session that does not advance seq/running)
-      //     MUST record `delivery_uncertain` -> `queryDispatch` returns `Unknown`, NEVER `NotAccepted`!
+      //     MUST record `delivery_uncertain` -> `queryDispatch` returns `unknown`, NEVER `not_accepted`!
       const ambigRes = await bridge1.call("session.control", {
         sessionId,
         op: "prompt",
@@ -1167,15 +1169,15 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
       });
       expect(qAmbig.error).toBeUndefined();
       expect(qAmbig.result).toMatchObject({
-        status: "Unknown",
+        status: "unknown",
         reason: "delivery_uncertain",
         sealed: false,
         verified: false,
       });
 
-      // 5c. In-flight turn (`stayRunning: true`) -> `Running`; then `abort` -> `Finished` with
-      //     `outcome: "aborted"` (NEVER hardcoded `"completed"`), and starting Turn 2 on the same
-      //     session MUST keep Turn 1 `Finished`/`aborted` (NEVER falsely flipping Turn 1 to `Running`).
+      // 5c. In-flight turn (`stayRunning: true`) -> `running`; then `abort` -> `finished` with
+      //     `runStatus: "aborted"` (NEVER hardcoded `"completed"`), and starting Turn 2 on the same
+      //     session MUST keep Turn 1 `finished`/`aborted` (NEVER falsely flipping Turn 1 to `running`).
       const abortSess = await bridge1.call("session.start", {
         hostId: "host-abort-1",
         runtimeId: "blood-echo",
@@ -1198,7 +1200,9 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
         hostOwner: "mac-primary",
       });
       expect(qBeforeAbort.result).toMatchObject({
-        status: "Running",
+        status: "running",
+        sessionId: abortSid,
+        nativeId: abortSid,
         verified: true,
         sealed: false,
       });
@@ -1214,8 +1218,8 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
       });
       expect(qAbort.error).toBeUndefined();
       expect(qAbort.result).toMatchObject({
-        status: "Finished",
-        outcome: "aborted",
+        status: "finished",
+        runStatus: "aborted",
         verified: true,
         sealed: false,
       });
@@ -1234,8 +1238,8 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
         hostOwner: "mac-primary",
       });
       expect(qAbortAfterTurn2.result).toMatchObject({
-        status: "Finished",
-        outcome: "aborted",
+        status: "finished",
+        runStatus: "aborted",
         verified: true,
         sealed: false,
       });
@@ -1245,7 +1249,7 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
         hostOwner: "mac-primary",
       });
       expect(qTurn2.result).toMatchObject({
-        status: "Running",
+        status: "running",
         verified: true,
         sealed: false,
       });

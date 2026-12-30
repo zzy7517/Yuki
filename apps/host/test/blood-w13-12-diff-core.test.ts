@@ -283,28 +283,29 @@ describe.skipIf(!hasBloodBin)(
           providerCost: 0,
           unpriced: 0,
         });
+        expect(
+          map.get("stored"),
+          `${label} stored (D-06 strict parity)`,
+        ).toMatchObject({
+          provider: "meter",
+          cost: 0,
+          unpriced: 1,
+        });
         expect(map.get("unknown"), `${label} unknown`).toMatchObject({
           provider: "meter",
           cost: 0,
           unpriced: 1,
         });
       }
-      // W13-12 KNOWN DISCREPANCY (D-06): `usage` state projection for `price_known = 1, provider_cost = NULL`
-      // Node (`apps/host/src/usage/aggregate.ts:144-174`) always re-prices against live catalog/custom overrides
-      // (never falling back to stored `cost`), returning `{ cost: 0, unpriced: 1 }` for unknown catalog models;
-      // Blood (`native/server/domain_usage.blood:350-358`) falls back to `stored_cost` when `price_known = 1`,
-      // returning `{ cost: 0.125, unpriced: 0 }`. Pin both exact values and assert exact parity on the other 3 rows.
-      expect(nodeModels.get("stored"), "Node stored (D-06)").toMatchObject({
-        provider: "meter",
-        cost: 0,
-        unpriced: 1,
-      });
-      expect(bloodModels.get("stored"), "Blood stored (D-06)").toMatchObject({
-        provider: "meter",
-        cost: 0.125,
-        unpriced: 0,
-      });
-      for (const modelName of ["reported", "free", "unknown"] as const) {
+      // D-06 fixed in W13-11: both Node and Blood strictly re-price against
+      // `provider_cost > custom overrides > live PriceCatalog` (never trusting stale `stored_cost`),
+      // so all 4 rows (`reported`, `free`, `stored`, `unknown`) must match identically.
+      for (const modelName of [
+        "reported",
+        "free",
+        "stored",
+        "unknown",
+      ] as const) {
         expect(harness.normalize(bloodModels.get(modelName))).toEqual(
           harness.normalize(nodeModels.get(modelName)),
         );
@@ -683,12 +684,11 @@ describe.skipIf(!hasBloodBin)(
         Array.isArray(bloodRecent) ? bloodRecent.length : 0,
       ).toBeGreaterThan(0);
 
-      // W13-12 KNOWN DISCREPANCY (D-05): non-literal primary machine UUID in `machine` table.
-      // Node-created DBs store a UUID primary machine id (`kind = 'primary'`), and Node's
-      // `places.capabilities({ machineId })` & `runtimeProfiles.create({ machineId })` resolve
-      // it as primary. Blood (`native/server/domain_places.blood:507` &
-      // `domain_runtime_profiles.blood:609`) checks `machine_id == "primary"` literally, so
-      // passing a real Node-style primary UUID fails with `offline` / `machine_offline`.
+      // W13-12 KNOWN DISCREPANCY (D-05, remaining `places.*` half for Stage 2): non-literal primary machine UUID
+      // in `machine` table. Node-created DBs store a UUID primary machine id (`kind = 'primary'`), and Node's
+      // `places.capabilities({ machineId })` resolves it as primary, while `native/server/domain_places.blood`
+      // still checks `machine_id == "primary"` literally (failing with `offline`).
+      // Meanwhile `runtimeProfiles.create({ machineId })` was fixed in W13-01 and now has strict Node == Blood parity!
       const uuidHarness = await DifferentialHarness.create({
         seedDb: (db) => {
           db.prepare(
@@ -704,18 +704,17 @@ describe.skipIf(!hasBloodBin)(
       expect(uuidCaps.bloodErr).toBeInstanceOf(WireError);
       expect(uuidCaps.bloodErr?.problem?.code).toBe("offline");
 
-      const uuidProf = await uuidHarness.refuseBoth(
-        "runtimeProfiles",
-        "create",
-        {
-          machineId: "mach-primary-uuid",
-          runtime: "claude",
-          label: "Primary UUID Account",
-        },
+      const uuidProf = await uuidHarness.callBoth("runtimeProfiles", "create", {
+        machineId: "mach-primary-uuid",
+        runtime: "claude",
+        label: "Primary UUID Account",
+      });
+      expect(uuidProf.argErrors).toEqual([]);
+      expect(uuidProf.nodeResultErrors).toEqual([]);
+      expect(uuidProf.bloodResultErrors).toEqual([]);
+      expect(uuidHarness.normalize(uuidProf.blood)).toEqual(
+        uuidHarness.normalize(uuidProf.node),
       );
-      expect(uuidProf.nodeErr).toBeNull();
-      expect(uuidProf.bloodErr).toBeInstanceOf(WireError);
-      expect(uuidProf.bloodErr?.problem?.code).toBe("machine_offline");
     }, 30_000);
 
     it("runtimeProfiles: CRUD, restricted/duplicate refusals, state snapshot, and restart", async () => {
@@ -795,12 +794,8 @@ describe.skipIf(!hasBloodBin)(
       expect(deleted.argErrors).toEqual([]);
       expect(deleted.nodeResultErrors).toEqual([]);
       expect(deleted.bloodResultErrors).toEqual([]);
-      // W13-12 KNOWN DISCREPANCY (D-01): `runtimeProfiles.delete` with `force: true`
-      // Node runs native logout verification (`apps/host/src/runtime-profiles.ts:611-646`) and
-      // honestly reports `{ credentialsCleared: false, cleanupStatus: "unverified" }` when no
-      // native logout verifier exists. Blood (`native/server/domain_runtime_profiles.blood:884-886`)
-      // skips native logout verification and returns `{ credentialsCleared: true, cleanupStatus: "cleared" }`
-      // after removing the local directory. Pin both exact shapes here so any drift is caught.
+      // D-01 fixed in W13-01: both Node and Blood honestly report
+      // `{ credentialsCleared: false, cleanupStatus: "unverified" }` when no native logout verifier ran.
       expect(deleted.node).toEqual({
         profileId: nodeProfId,
         credentialsCleared: false,
@@ -808,9 +803,12 @@ describe.skipIf(!hasBloodBin)(
       });
       expect(deleted.blood).toEqual({
         profileId: bloodProfId,
-        credentialsCleared: true,
-        cleanupStatus: "cleared",
+        credentialsCleared: false,
+        cleanupStatus: "unverified",
       });
+      expect(harness.normalize(deleted.blood)).toEqual(
+        harness.normalize(deleted.node),
+      );
 
       // Refusal on unknown profile update
       const badUpd = await harness.refuseBoth("runtimeProfiles", "update", {

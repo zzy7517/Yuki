@@ -201,7 +201,7 @@ pub fn remote_parse_query_dispatch_response(
     let last_seq = acp_json_opt_i64(doc, "lastSeq")
     let sealed = acp_json_bool_or(doc, "sealed", false)
     let verified = acp_json_bool_or(doc, "verified", false)
-    if status_raw == "NotAccepted" && sealed && verified {
+    if status_raw == "not_accepted" && sealed && verified {
         return RemoteDispatchQueryResult {
             status: .NotAccepted,
             reason,
@@ -213,7 +213,7 @@ pub fn remote_parse_query_dispatch_response(
             verified: true,
         }
     }
-    if status_raw == "Running" && verified {
+    if status_raw == "running" && verified {
         if session_id is .Some(sid) && !sid.is_empty() {
             return RemoteDispatchQueryResult {
                 status: .Running,
@@ -227,7 +227,7 @@ pub fn remote_parse_query_dispatch_response(
             }
         }
     }
-    if status_raw == "Finished" && verified {
+    if status_raw == "finished" && verified {
         return RemoteDispatchQueryResult {
             status: .Finished,
             reason,
@@ -421,7 +421,7 @@ priv fn remote_encode_query_dispatch_unknown(
 ) -> str {
     let w = std.json.Writer.with_capacity(192)
     w.begin_object()
-    w.field_str("status", "Unknown")
+    w.field_str("status", "unknown")
     w.field_str("dispatchKey", dispatch_key)
     w.field_str("runToken", run_token)
     w.field_str("reason", reason)
@@ -529,12 +529,13 @@ priv fn remote_handle_query_dispatch(
             )
             return
         }
-        // W13-00 invariant: opening a session alone (`!input_delivered`) MUST NOT return `Running`.
+        // W13-00 invariant: opening a session alone (`!input_delivered`) MUST NOT return `running`.
         if !rec.input_delivered {
             remote.sealed_tokens.insert(run_token.clone(), now_ms)
-            let w = std.json.Writer.with_capacity(192)
+            let w = std.json.Writer.with_capacity(224)
             w.begin_object()
-            w.field_str("status", "NotAccepted")
+            w.field_str("status", "not_accepted")
+            w.field_str("sealedToken", run_token)
             w.field_str("dispatchKey", dispatch_key)
             w.field_str("runToken", run_token)
             if !rec.session_id.is_empty() {
@@ -558,10 +559,11 @@ priv fn remote_handle_query_dispatch(
             let last_seq = rec.finished_last_seq ?? fallback_last_seq
             let w = std.json.Writer.with_capacity(256)
             w.begin_object()
-            w.field_str("status", "Finished")
-            w.field_str("outcome", fout)
-            if rec.finished_error is .Some(ferr) {
-                w.field_str("error", ferr)
+            w.field_str("status", "finished")
+            w.field_str("runStatus", fout)
+            match rec.finished_error {
+                .Some(ferr) => w.field_str("error", ferr),
+                .None => w.field_null("error"),
             }
             w.field_str("dispatchKey", dispatch_key)
             w.field_str("runToken", run_token)
@@ -579,7 +581,7 @@ priv fn remote_handle_query_dispatch(
         // Input was delivered and not yet finalized: inspect authoritative session state in BrokerState.
         match state.sessions.get_view(sid) {
             .None => {
-                // State lost on remote -> MUST return Unknown, NEVER NotAccepted!
+                // State lost on remote -> MUST return unknown, NEVER not_accepted!
                 remote_send_result(
                     mut state,
                     mut client,
@@ -590,20 +592,30 @@ priv fn remote_handle_query_dispatch(
             .Some(s) => {
                 let owner_gen = remote_session_owner_gen(state, remote, s.session_id)
                 let still_running = !s.dead && s.running && s.pending_final_end.is_none() && rec.is_active_turn
-                let w = std.json.Writer.with_capacity(256)
+                let w = std.json.Writer.with_capacity(320)
                 w.begin_object()
                 if still_running {
-                    w.field_str("status", "Running")
+                    let inst_id = match s.engine {
+                        .Some(eng) => eng.identity.instance_id,
+                        .None => 0u64,
+                    }
+                    w.field_str("status", "running")
+                    w.field_str("nativeId", s.session_id)
+                    w.field_str("runtime", s.runtime_id)
+                    w.field_u64("connGen", owner_gen)
+                    w.field_u64("instanceId", inst_id)
+                    w.field_i64("replayFromSeq", s.ring.first_seq)
                 } else {
                     let (outcome, err_opt) = remote_extract_session_outcome(s)
                     remote.dispatches[idx].finished_outcome = .Some(outcome.clone())
                     remote.dispatches[idx].finished_error = err_opt.clone()
                     remote.dispatches[idx].finished_last_seq = .Some(s.ring.last_seq)
                     remote.dispatches[idx].is_active_turn = false
-                    w.field_str("status", "Finished")
-                    w.field_str("outcome", outcome)
-                    if err_opt is .Some(e) {
-                        w.field_str("error", e)
+                    w.field_str("status", "finished")
+                    w.field_str("runStatus", outcome)
+                    match err_opt {
+                        .Some(e) => w.field_str("error", e),
+                        .None => w.field_null("error"),
                     }
                 }
                 w.field_str("dispatchKey", dispatch_key)
@@ -687,9 +699,10 @@ priv fn remote_handle_query_dispatch(
     // Verified absent on this authoritative daemon: seal `runToken` directly so late replays
     // carrying `runToken` (with any or no `dispatchKey`) cannot execute!
     remote.sealed_tokens.insert(run_token.clone(), now_ms)
-    let w = std.json.Writer.with_capacity(192)
+    let w = std.json.Writer.with_capacity(224)
     w.begin_object()
-    w.field_str("status", "NotAccepted")
+    w.field_str("status", "not_accepted")
+    w.field_str("sealedToken", run_token)
     w.field_str("dispatchKey", dispatch_key)
     w.field_str("runToken", run_token)
     w.field_bool("sealed", true)

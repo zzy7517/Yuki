@@ -247,33 +247,33 @@ test "W13-07 ssh_conn_gen fencing rejects stale callbacks (PM 083) and preserves
 
 test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verification, token sealing, and older-remote Unknown fallback" {
     provide { std.sys.Host, PtyFfi } {
-        // 1. Parser contract: older remote lacking `session.queryDispatch` ALWAYS returns `Unknown` (NEVER `NotAccepted`!).
+        // 1. Parser contract: older remote lacking `session.queryDispatch` ALWAYS returns `unknown` (NEVER `not_accepted`!).
         let old_caps: Vec<str> = ["hello", "session.start", "session.attach", "session.control"]
         let old_res = remote_parse_query_dispatch_response(
             old_caps,
             true,
-            "{\"status\":\"NotAccepted\",\"sealed\":true,\"verified\":true}",
+            "{\"status\":\"not_accepted\",\"sealedToken\":\"rt-old\",\"sealed\":true,\"verified\":true}",
             .None,
         )
         assert old_res.status == .Unknown
         assert old_res.reason == "remote_lacks_query_dispatch_capability"
         assert !old_res.sealed && !old_res.verified
 
-        // 2. RPC error (-32601 method not found) or unverified/unsealed NotAccepted ALWAYS fails closed to `Unknown`!
+        // 2. RPC error (-32601 method not found) or unverified/unsealed not_accepted ALWAYS fails closed to `unknown`!
         let new_caps: Vec<str> = ["hello", "session.queryDispatch"]
         let err_res = remote_parse_query_dispatch_response(new_caps, false, "", .Some(-32_601i64))
         assert err_res.status == .Unknown
         let unsealed_res = remote_parse_query_dispatch_response(
             new_caps,
             true,
-            "{\"status\":\"NotAccepted\",\"sealed\":false,\"verified\":true}",
+            "{\"status\":\"not_accepted\",\"sealedToken\":\"rt-unsealed\",\"sealed\":false,\"verified\":true}",
             .None,
         )
         assert unsealed_res.status == .Unknown
         let ok_na = remote_parse_query_dispatch_response(
             new_caps,
             true,
-            "{\"status\":\"NotAccepted\",\"sealed\":true,\"verified\":true}",
+            "{\"status\":\"not_accepted\",\"sealedToken\":\"rt-ok\",\"sealed\":true,\"verified\":true}",
             .None,
         )
         assert ok_na.status == .NotAccepted && ok_na.sealed && ok_na.verified
@@ -311,11 +311,11 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         let .Ready { frame: f2, consumed: c2 } = move dec2 else { assert false; return }
         cli1.outbox.consume(c2)
         let old_reply = f2.payload.into_str_lossy()
-        assert old_reply.contains("\"status\":\"Unknown\"")
+        assert old_reply.contains("\"status\":\"unknown\"")
         assert old_reply.contains("remote_lacks_query_dispatch_capability")
-        assert !old_reply.contains("NotAccepted")
+        assert !old_reply.contains("not_accepted")
 
-        // Missing `hostOwner` -> MUST return `Unknown`, NEVER `NotAccepted`!
+        // Missing `hostOwner` -> MUST return `unknown`, NEVER `not_accepted`!
         let req_no_owner = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-no-own\",\"runToken\":\"rt-no-own\"}}"
         let b3 = dssh_str_bytes(req_no_owner)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b3.view_of())
@@ -323,10 +323,10 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         let .Ready { frame: f3, consumed: c3 } = move dec3 else { assert false; return }
         cli1.outbox.consume(c3)
         let no_own_reply = f3.payload.into_str_lossy()
-        assert no_own_reply.contains("\"status\":\"Unknown\"")
+        assert no_own_reply.contains("\"status\":\"unknown\"")
         assert no_own_reply.contains("missing_host_owner")
 
-        // Verified absent dispatch with valid `hostOwner` -> returns `NotAccepted` + SEALS token!
+        // Verified absent dispatch with valid `hostOwner` -> returns canonical `not_accepted` + `sealedToken` + SEALS token!
         let req_na = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-seal\",\"runToken\":\"rt-seal-1\",\"hostOwner\":\"mac-1\"}}"
         let b4 = dssh_str_bytes(req_na)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b4.view_of())
@@ -334,9 +334,18 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         let .Ready { frame: f4, consumed: c4 } = move dec4 else { assert false; return }
         cli1.outbox.consume(c4)
         let na_reply = f4.payload.into_str_lossy()
-        assert na_reply.contains("\"status\":\"NotAccepted\"")
+        assert na_reply.contains("\"status\":\"not_accepted\"")
+        assert na_reply.contains("\"sealedToken\":\"rt-seal-1\"")
         assert na_reply.contains("\"sealed\":true")
         assert na_reply.contains("\"verified\":true")
+        // Cross-track contract verification: W13-00 canonical `dispatch_query_result_from_json` decodes remote_daemon reply!
+        {
+            let na_b = dssh_str_bytes(na_reply)
+            let na_c = std.json.Cursor.new(na_b.view_of())
+            let .Some(na_doc) = na_c.next_doc()? else { assert false; return }
+            let .Some(na_res_c) = acp_json_opt_field(na_doc, "result") else { assert false; return }
+            assert dispatch_query_result_from_json(na_res_c) == .NotAccepted { sealed_token: "rt-seal-1" }
+        }
 
         // Late `session.start` reusing the sealed `runToken` MUST be rejected (`sealed_run_token`)
         // even when `dispatchKey` is omitted OR changed to a different `dispatchKey`!
@@ -377,10 +386,10 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         let .Ready { frame: f7, consumed: c7 } = move dec7 else { assert false; return }
         cli1.outbox.consume(c7)
         let q_open_reply = f7.payload.into_str_lossy()
-        assert q_open_reply.contains("\"status\":\"NotAccepted\"")
-        assert !q_open_reply.contains("\"status\":\"Running\"")
+        assert q_open_reply.contains("\"status\":\"not_accepted\"")
+        assert !q_open_reply.contains("\"status\":\"running\"")
 
-        // Now deliver real input (`session.control` op=`prompt`) with a fresh token -> queryDispatch returns Finished/Running!
+        // Now deliver real input (`session.control` op=`prompt`) with a fresh token -> queryDispatch returns finished/running!
         let sids = state.sessions.keys()
         assert sids.len() == 1u64
         let sid = sids[0].clone()
@@ -389,7 +398,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b8.view_of())
         cli1.outbox.clear()
 
-        // Wrong `hostOwner` MUST return `Unknown` (`ownership_mismatch`), NEVER `NotAccepted`!
+        // Wrong `hostOwner` MUST return `unknown` (`ownership_mismatch`), NEVER `not_accepted`!
         let req_wrong_owner = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-live\",\"runToken\":\"rt-live-1\",\"hostOwner\":\"rogue-host\"}}"
         let b9 = dssh_str_bytes(req_wrong_owner)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b9.view_of())
@@ -397,10 +406,10 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         let .Ready { frame: f9, consumed: c9 } = move dec9 else { assert false; return }
         cli1.outbox.consume(c9)
         let wrong_own_reply = f9.payload.into_str_lossy()
-        assert wrong_own_reply.contains("\"status\":\"Unknown\"")
+        assert wrong_own_reply.contains("\"status\":\"unknown\"")
         assert wrong_own_reply.contains("ownership_mismatch")
 
-        // Matching `hostOwner` returns verified `Running` or `Finished` with sessionId + seq bounds!
+        // Matching `hostOwner` returns verified `running` or `finished` with sessionId + seq bounds!
         let req_good_owner = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-live\",\"runToken\":\"rt-live-1\",\"hostOwner\":\"mac-1\"}}"
         let b10 = dssh_str_bytes(req_good_owner)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b10.view_of())
@@ -408,7 +417,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         let .Ready { frame: f10, consumed: c10 } = move dec10 else { assert false; return }
         cli1.outbox.consume(c10)
         let good_reply = f10.payload.into_str_lossy()
-        assert good_reply.contains("\"status\":\"Finished\"") || good_reply.contains("\"status\":\"Running\"")
+        assert good_reply.contains("\"status\":\"finished\"") || good_reply.contains("\"status\":\"running\"")
         assert good_reply.contains("\"verified\":true")
         assert good_reply.contains(sid)
 
@@ -421,7 +430,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         cli1.outbox.consume(c101)
         assert f101.payload.into_str_lossy().contains("sealed_run_token")
 
-        // Ambiguous/non-advancing input delivery on a live session MUST mark `delivery_uncertain` -> `Unknown`, NEVER `NotAccepted`!
+        // Ambiguous/non-advancing input delivery on a live session MUST mark `delivery_uncertain` -> `unknown`, NEVER `not_accepted`!
         let req_unc = "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"prompt\",\"dispatchKey\":\"dk-uncertain\",\"runToken\":\"rt-unc-1\",\"hostOwner\":\"mac-1\",\"args\":{}}}"
         let b102 = dssh_str_bytes(req_unc)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b102.view_of())
@@ -433,11 +442,11 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         let .Ready { frame: f103, consumed: c103 } = move dec103 else { assert false; return }
         cli1.outbox.consume(c103)
         let q_unc_reply = f103.payload.into_str_lossy()
-        assert q_unc_reply.contains("\"status\":\"Unknown\"")
+        assert q_unc_reply.contains("\"status\":\"unknown\"")
         assert q_unc_reply.contains("delivery_uncertain")
-        assert !q_unc_reply.contains("NotAccepted")
+        assert !q_unc_reply.contains("not_accepted")
 
-        // Failed turn (`pending_final_end = Failed`) MUST report `outcome: "failed"` (NOT "completed"),
+        // Failed turn (`pending_final_end = Failed`) MUST report `runStatus: "failed"` (NOT "completed"),
         // even after `session.commitAck` clears `pending_final_end` AND even while a Turn 2 is running!
         let req_t1 = "{\"jsonrpc\":\"2.0\",\"id\":104,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"prompt\",\"dispatchKey\":\"dk-fail-t1\",\"runToken\":\"rt-fail-t1\",\"hostOwner\":\"mac-1\",\"args\":{\"input\":\"turn 1\"}}}"
         let b104 = dssh_str_bytes(req_t1)
@@ -474,13 +483,27 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         let .Ready { frame: f106, consumed: c106 } = move dec106 else { assert false; return }
         cli1.outbox.consume(c106)
         let q_t1_reply = f106.payload.into_str_lossy()
-        assert q_t1_reply.contains("\"status\":\"Finished\"")
-        assert q_t1_reply.contains("\"outcome\":\"failed\"")
+        assert q_t1_reply.contains("\"status\":\"finished\"")
+        assert q_t1_reply.contains("\"runStatus\":\"failed\"")
         assert q_t1_reply.contains("upstream_boom")
-        assert !q_t1_reply.contains("\"status\":\"Running\"")
-        assert !q_t1_reply.contains("\"outcome\":\"completed\"")
+        assert !q_t1_reply.contains("\"status\":\"running\"")
+        assert !q_t1_reply.contains("\"runStatus\":\"completed\"")
+        // Cross-track contract verification: W13-00 `dispatch_query_result_from_json` decodes `finished`/`failed`!
+        {
+            let t1_b = dssh_str_bytes(q_t1_reply)
+            let t1_c = std.json.Cursor.new(t1_b.view_of())
+            let .Some(t1_doc) = t1_c.next_doc()? else { assert false; return }
+            let .Some(t1_res_c) = acp_json_opt_field(t1_doc, "result") else { assert false; return }
+            match dispatch_query_result_from_json(t1_res_c) {
+                .Finished { status, error, .. } => {
+                    assert status == "failed"
+                    assert error == .Some("upstream_boom")
+                },
+                _ => assert false,
+            }
+        }
 
-        // Aborted turn (`session.control` op=`abort`) MUST report `outcome: "aborted"`, NOT `"completed"`!
+        // Aborted turn (`session.control` op=`abort`) MUST report `runStatus: "aborted"`, NOT `"completed"`!
         if state.sessions.remove(sid) is .Some(s_mod3) {
             s_mod3.running = false
             state.sessions.insert(sid.clone(), move s_mod3)
@@ -506,9 +529,9 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         let .Ready { frame: f109, consumed: c109 } = move dec109 else { assert false; return }
         cli1.outbox.consume(c109)
         let q_t2_reply = f109.payload.into_str_lossy()
-        assert q_t2_reply.contains("\"status\":\"Finished\"")
-        assert q_t2_reply.contains("\"outcome\":\"aborted\"")
-        assert !q_t2_reply.contains("\"outcome\":\"completed\"")
+        assert q_t2_reply.contains("\"status\":\"finished\"")
+        assert q_t2_reply.contains("\"runStatus\":\"aborted\"")
+        assert !q_t2_reply.contains("\"runStatus\":\"completed\"")
 
         // Newer bridge handshakes (`connGen=2`) -> older bridge (`connGen=1`) is IMMEDIATELY fenced out (`stale_owner`)!
         let cli2 = BrokerClient.new(2u64, 11i32, now_ms)
