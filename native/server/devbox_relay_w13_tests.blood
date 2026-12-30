@@ -58,7 +58,7 @@ test "W13-08 R1: Devbox auto-setup triggers only when remote access enabled + SS
             .Some(.Err { problem_code: .Some("devbox_pair_failed"), .. }) => (),
             _ => assert false,
         }
-        assert host_db_get_setting(db, "devbox.autosetup.sh-online")?.is_none()
+        assert !host_sql_exists_1(db, "SELECT 1 FROM devbox_autosetup WHERE host_id = ?1;", "sh-online")?
 
         // 2. Enable remote access via `relay.configure` -> ONLY online verified SSH host auto-configures!
         let join_secret = "super-secret-relay-join-token-do-not-expose"
@@ -81,22 +81,32 @@ test "W13-08 R1: Devbox auto-setup triggers only when remote access enabled + SS
             _ => assert false,
         }
         // Offline and identity_mismatch hosts MUST NOT auto-configure!
-        assert host_db_get_setting(db, "devbox.autosetup.sh-offline")?.is_none()
-        assert host_db_get_setting(db, "devbox.autosetup.sh-mismatch")?.is_none()
+        assert !host_sql_exists_1(db, "SELECT 1 FROM devbox_autosetup WHERE host_id = ?1;", "sh-offline")?
+        assert !host_sql_exists_1(db, "SELECT 1 FROM devbox_autosetup WHERE host_id = ?1;", "sh-mismatch")?
 
         // 3. Auto-setup uses absolute `machine.home` path (NEVER literal `~`), distinct from Mac data_dir &
-        //    distinct relayHostId, and Mac-owned SSH run stays completely untouched (`running`).
-        let .Some(setup_row) = host_db_get_setting(db, "devbox.autosetup.sh-online")? else {
-            assert false
-            return
-        }
-        assert setup_row.value.contains("\"/home/devbox-user/.yuki/devbox-hosts/sh-online\"")
-        assert !setup_row.value.contains("\"~/.yuki")
-        assert !setup_row.value.contains(tmp.path())
-        assert !setup_row.value.contains(join_secret)
+        //    distinct relayHostId, persists in `devbox_autosetup` (not `setting`), and Mac-owned SSH run stays `running`.
+        let setup_stmt = db.prepare(
+            "SELECT devbox_data_dir, launch_args_json, mac_owner_host_id, preserve_mac_ssh_runs, preserved_mac_run_ids_json, planned_at
+             FROM devbox_autosetup WHERE host_id = 'sh-online';",
+        )?
+        defer setup_stmt.finalize_quiet()
+        assert setup_stmt.step()? is .Row
+        let setup_dir = setup_stmt.column_text(0)?
+        let setup_args = setup_stmt.column_text(1)?
+        let setup_mac_owner = setup_stmt.column_text(2)?
+        let setup_preserve = setup_stmt.column_bool(3)
+        let setup_runs = setup_stmt.column_text(4)?
+        let first_planned_at = setup_stmt.column_i64(5)
+        assert setup_dir == "/home/devbox-user/.yuki/devbox-hosts/sh-online"
+        assert !setup_dir.contains("~")
+        assert !setup_dir.contains(tmp.path())
+        assert !setup_args.contains(join_secret)
+        assert setup_preserve
+        assert setup_runs.contains("run-mac-ssh-1")
         let mac_id = host_relay_load_or_create_identity(tmp.path())?
-        assert setup_row.value.contains("\"macOwnerHostId\":\"${mac_id.relay_host_id}\"")
-        assert !setup_row.value.contains("\"devboxRelayHostId\":\"${mac_id.relay_host_id}\"")
+        assert setup_mac_owner == mac_id.relay_host_id
+        assert yuki_db_check_zero_legacy_device_settings(db)?
 
         let mac_run_status_stmt = db.prepare("SELECT status FROM task_run WHERE id = 'run-mac-ssh-1';")?
         defer mac_run_status_stmt.finalize_quiet()
@@ -111,8 +121,7 @@ test "W13-08 R1: Devbox auto-setup triggers only when remote access enabled + SS
                 "{\"hostId\":\"sh-online\",\"updatedAt\":5000}", owner, now + 200) is .Some(.Err { .. })
         }
 
-        // 5. Idempotent: repeating `relay.configure` with same URL preserves existing Devbox identity & config.
-        let first_setup_val = setup_row.value.clone()
+        // 5. Idempotent: repeating `relay.configure` with same URL preserves existing Devbox launch plan.
         match domain_relay_devbox_dispatch(
             db, mut rt, "relay", "configure",
             "{\"url\":\"wss://relay.yuki.test:8443\"}",
@@ -121,11 +130,24 @@ test "W13-08 R1: Devbox auto-setup triggers only when remote access enabled + SS
             .Some(.Ok { .. }) => (),
             _ => assert false,
         }
-        let .Some(setup_row_2) = host_db_get_setting(db, "devbox.autosetup.sh-online")? else {
-            assert false
-            return
+        let planned_2 = host_sql_query_opt_i64_1(
+            db,
+            "SELECT planned_at FROM devbox_autosetup WHERE host_id = ?1;",
+            "sh-online",
+        )?
+        assert planned_2 == .Some(first_planned_at)
+
+        // 5b. `relay.devbox` with `pairedHostId` writes ticket to `devbox_ticket` (not `setting`).
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-online\",\"pairedHostId\":\"abcdef123456\",\"fallback\":true}",
+            owner, now + 350,
+        ) {
+            .Some(.Ok { result_json, .. }) => assert result_json.contains("\"ticket\":\""),
+            _ => assert false,
         }
-        assert setup_row_2.value == first_setup_val
+        assert db.query_i64("SELECT COUNT(*) FROM devbox_ticket WHERE host_id = 'sh-online' AND paired_host_id = 'abcdef123456' AND fallback = 1;")? == 1
+        assert yuki_db_check_zero_legacy_device_settings(db)?
 
         // 6. PM 126: changing `ssh_host.updated_at` immediately rejects stale `relay.devboxPair` calls!
         db.exec("UPDATE ssh_host SET updated_at = 9999 WHERE id = 'sh-online';")?
@@ -205,7 +227,7 @@ test "W13-08 R2: Live RelayLiveSnapshot pairing code, TTL/scopes validation, rev
             _ => assert false,
         }
 
-        // Valid scoped pairing code succeeds using live `--relay` snapshot and queues `relay.pending_invite.*`!
+        // Valid scoped pairing code succeeds using live `--relay` snapshot and queues `relay_pending_invite`!
         match domain_relay_devbox_dispatch(
             db, mut rt, "relay", "createPairingCode",
             "{\"mode\":\"relay-only\",\"ttlMs\":5000,\"scopes\":[\"client\"]}",
@@ -219,12 +241,13 @@ test "W13-08 R2: Live RelayLiveSnapshot pairing code, TTL/scopes validation, rev
             },
             _ => assert false,
         }
-        let pending_inv = db.query_i64("SELECT COUNT(*) FROM setting WHERE key GLOB 'relay.pending_invite.*';")?
+        let pending_inv = db.query_i64("SELECT COUNT(*) FROM relay_pending_invite;")?
         assert pending_inv == 1
+        assert db.query_i64("SELECT COUNT(*) FROM pairing_invite;")? == 1
 
         // 2. Live connected device shows `connected: true` in `relay.devices`; `relay.revokeDevice` immediately
         //    marks revoked, flips `connected` to `false`, queues `host_subsystems_take_revoked_devices`, AND
-        //    queues `setting('relay.pending_revoke.<id>')` for Relay control-plane eviction!
+        //    queues `relay_pending_revoke` for Relay control-plane eviction!
         let _ = device_store_register_e2ee(
             db,
             DeviceRegisterE2eeInput {
@@ -235,12 +258,16 @@ test "W13-08 R2: Live RelayLiveSnapshot pairing code, TTL/scopes validation, rev
             },
             now + 100,
         )?
-        let _ = host_db_set_setting(
+        relay_persist_live_state(
             db,
-            HOST_RELAY_LIVE_STATE_SETTING,
-            "{\"connected\":true,\"url\":\"ws://127.0.0.1:8787\",\"relayEpoch\":3,\"relayHostId\":\"${id.relay_host_id}\",\"connectedDeviceIds\":[\"phone_live_01\"],\"updatedAt\":${now + 100}}",
+            true,
+            "ws://127.0.0.1:8787",
+            3i64,
+            id.relay_host_id,
+            ["phone_live_01"],
             now + 100,
-        )?
+        )
+        assert db.query_i64("SELECT COUNT(*) FROM relay_live_state WHERE id = 1 AND connected = 1;")? == 1
         match domain_relay_devbox_dispatch(db, mut rt, "relay", "devices", "{}", owner, now + 110) {
             .Some(.Ok { result_json, .. }) => {
                 assert result_json.contains("\"id\":\"phone_live_01\"")
@@ -257,7 +284,8 @@ test "W13-08 R2: Live RelayLiveSnapshot pairing code, TTL/scopes validation, rev
             .Some(.Ok { result_json, .. }) => assert result_json == "{\"revoked\":true}",
             _ => assert false,
         }
-        assert host_db_get_setting(db, "${HOST_RELAY_PENDING_REVOKE_PREFIX}phone_live_01")?.is_some()
+        assert host_sql_exists_1(db, "SELECT 1 FROM relay_pending_revoke WHERE device_id = ?1;", "phone_live_01")?
+        assert yuki_db_check_zero_legacy_device_settings(db)?
         let evicted = host_subsystems_take_revoked_devices(mut rt.subs)
         assert evicted.len() == 1 && evicted[0] == "phone_live_01"
 
@@ -452,7 +480,7 @@ test "W13-08 R3: E2EE Wire-frame scope gate enforces read/client/admin limits an
         )
         assert fail_res is .Err(_)
         assert !device_store_is_active(db, "dev_scope_fail_closed", now + 41)
-        assert host_db_get_setting(db, "${HOST_RELAY_PENDING_REVOKE_PREFIX}dev_scope_fail_closed")?.is_some()
+        assert host_sql_exists_1(db, "SELECT 1 FROM relay_pending_revoke WHERE device_id = ?1;", "dev_scope_fail_closed")?
     }
 }
 
@@ -509,14 +537,28 @@ test "W13-08 Verifier P1 regression: auto-setup preserves pre-staged remote Devb
         assert after_pair.value == staged_pair
 
         // Auto-setup must ignore the staged `RealDevboxHost01` AND expand `machine.home` to an absolute path!
-        let .Some(setup_staged) = host_db_get_setting(db, "devbox.autosetup.sh-staged")? else { assert false; return }
-        assert !setup_staged.value.contains("RealDevboxHost01")
-        assert setup_staged.value.contains("\"/srv/devbox-home/.yuki/devbox-hosts/sh-staged\"")
-        assert !setup_staged.value.contains("\"~/.yuki")
+        let .Some(staged_dir) = host_sql_query_opt_text_1(
+            db,
+            "SELECT devbox_data_dir FROM devbox_autosetup WHERE host_id = ?1;",
+            "sh-staged",
+        )? else { assert false; return }
+        let .Some(staged_mac) = host_sql_query_opt_text_1(
+            db,
+            "SELECT mac_owner_host_id FROM devbox_autosetup WHERE host_id = ?1;",
+            "sh-staged",
+        )? else { assert false; return }
+        assert staged_mac != "RealDevboxHost01"
+        assert staged_dir == "/srv/devbox-home/.yuki/devbox-hosts/sh-staged"
+        assert !staged_dir.contains("~")
 
         // When `machine.home` is NULL, auto-setup STILL uses an absolute path (NEVER literal `~`)!
-        let .Some(setup_nohome) = host_db_get_setting(db, "devbox.autosetup.sh-nohome")? else { assert false; return }
-        assert setup_nohome.value.contains("\"/var/tmp/yuki-devbox-hosts/sh-nohome\"")
-        assert !setup_nohome.value.contains("\"~/.yuki")
+        let .Some(nohome_dir) = host_sql_query_opt_text_1(
+            db,
+            "SELECT devbox_data_dir FROM devbox_autosetup WHERE host_id = ?1;",
+            "sh-nohome",
+        )? else { assert false; return }
+        assert nohome_dir == "/var/tmp/yuki-devbox-hosts/sh-nohome"
+        assert !nohome_dir.contains("~")
+        assert yuki_db_check_zero_legacy_device_settings(db)?
     }
 }

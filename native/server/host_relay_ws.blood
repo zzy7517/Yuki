@@ -1,0 +1,1075 @@
+namespace yuki_server
+
+// ============================================================================
+// Relay WebSocket Client, URL/TLS & Non-Blocking Socket Helpers (`host_relay_ws.blood`)
+// ============================================================================
+//
+// - WebSocket URL parsing (`ws://` and fail-closed OpenSSL 3 `wss://`).
+// - Bounded exponential reconnect backoff with CSPRNG jitter.
+// - RFC 6455 client handshake, masked encoder, unmasked decoder & fragmenter.
+// - Non-blocking TCP/TLS socket & poller I/O helpers shared across relay legs.
+
+priv const HOST_RELAY_READ_CHUNK: u64 = 16_384
+
+// ============================================================================
+// Header & String Validation Helpers
+// ============================================================================
+
+priv fn relay_header_has_token_ci(val: str, token: str) -> bool {
+    let len = val.len()
+    let pos: u64 = 0
+    while pos < len {
+        let end = pos
+        while end < len && val.byte(end) != ',' {
+            end += 1
+        }
+        if host_eq_ci(host_str_slice(val, pos, end).trim(), token) {
+            return true
+        }
+        pos = end + 1
+    }
+    false
+}
+
+priv fn relay_has_crlf_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\r' || c == '\n' || c == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn relay_has_ws_path_bad_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\r' || c == '\n' || c == 0u8 || c == ' ' || c == '\t' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn relay_find_hdr_end(buf: std.bytes.Bytes) -> Option<u64> {
+    let n = buf.len()
+    if n < 4 {
+        return .None
+    }
+    for i in 0..(n - 3) {
+        if buf.byte(i) == '\r'
+            && buf.byte(i + 1) == '\n'
+            && buf.byte(i + 2) == '\r'
+            && buf.byte(i + 3) == '\n'
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// URL Parsing (`ws://` and Verified `wss://` TLS) & Reconnect Backoff
+// ============================================================================
+
+/// Parsed `ws://` or `wss://` URL components.
+pub struct HostRelayUrl {
+    pub host: str
+    pub port: u16
+    pub use_tls: bool
+    pub path_prefix: str
+    pub origin: str
+    pub host_header: str
+}
+
+/// Parses a WebSocket URL for the native Blood TCP/TLS WebSocket client.
+///
+/// Security boundary:
+/// - By default (`allow_tls = false`), `wss://` (and `https://`) MUST fail closed so
+///   plaintext-only callers (such as loopback `--host-ws` in `relay-bridge` and `devbox-serve`)
+///   can NEVER silently downgrade `wss://` to cleartext `ws://`.
+/// - When `allow_tls = true` (outbound Relay `--relay`), `wss://` / `https://` returns
+///   `use_tls = true` (default port 443) and MUST be paired with `host_relay_require_tls_if_needed`
+///   plus verified OpenSSL 3 TLS transport (`tls.blood`).
+pub fn host_relay_parse_url(raw: str, allow_tls: bool = false) -> HostRelayUrl fails { ServerError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || relay_has_crlf_or_nul(trimmed) {
+        fail ServerError.InvalidArg { detail: "empty or malformed relay URL" }
+    }
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c == ' ' || c == '\t' || c == '#' {
+            fail ServerError.InvalidArg { detail: "relay URL contains whitespace or fragment" }
+        }
+    }
+    let use_tls = false
+    let rest = if host_starts_with_ci(trimmed, "wss://") {
+        if !allow_tls {
+            fail ServerError.InvalidArg {
+                detail: "wss:// URL is not supported on plaintext loopback endpoint; refusing to downgrade wss:// to cleartext ws://",
+            }
+        }
+        use_tls = true
+        host_str_slice(trimmed, 6, trimmed.len())
+    } else if host_starts_with_ci(trimmed, "https://") {
+        if !allow_tls {
+            fail ServerError.InvalidArg {
+                detail: "https:// URL is not supported on plaintext loopback endpoint; refusing to downgrade to cleartext ws://",
+            }
+        }
+        use_tls = true
+        host_str_slice(trimmed, 8, trimmed.len())
+    } else if host_starts_with_ci(trimmed, "ws://") {
+        host_str_slice(trimmed, 5, trimmed.len())
+    } else if host_starts_with_ci(trimmed, "http://") {
+        host_str_slice(trimmed, 7, trimmed.len())
+    } else {
+        fail ServerError.InvalidArg {
+            detail: "unsupported relay URL scheme (expected ws:// or wss://)",
+        }
+    }
+    if rest.is_empty() {
+        fail ServerError.InvalidArg { detail: "relay URL missing host" }
+    }
+
+    // Split authority vs path.
+    let slash_pos = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' {
+            slash_pos = i
+            break
+        }
+    }
+    let authority = host_str_slice(rest, 0, slash_pos)
+    let raw_path = if slash_pos < rest.len() {
+        let p = host_str_slice(rest, slash_pos, rest.len())
+        let qpos = host_str_find_byte(p, '?', 0u64) ?? p.len()
+        let clean = host_str_slice(p, 0, qpos)
+        let end = clean.len()
+        while end > 0 && clean.byte(end - 1) == '/' {
+            end -= 1
+        }
+        host_str_slice(clean, 0, end)
+    } else {
+        ""
+    }
+
+    // Reject userinfo (`user:pass@host`) — secrets must never appear in URLs.
+    if host_str_contains_byte(authority, '@') {
+        fail ServerError.InvalidArg { detail: "relay URL must not contain userinfo credentials" }
+    }
+
+    let host = ""
+    let default_port: u16 = if use_tls { 443u16 } else { 80u16 }
+    let port: u16 = default_port
+    let has_port = false
+    let is_v6 = false
+    if authority.byte(0) == '[' {
+        is_v6 = true
+        let close_br: u64 = 0
+        for i in 1..authority.len() {
+            if authority.byte(i) == ']' {
+                close_br = i
+                break
+            }
+        }
+        if close_br <= 1 {
+            fail ServerError.InvalidArg { detail: "unterminated IPv6 host in relay URL" }
+        }
+        host = host_str_slice(authority, 1, close_br)
+        if close_br + 1 < authority.len() {
+            if authority.byte(close_br + 1) != ':' {
+                fail ServerError.InvalidArg { detail: "unexpected character after IPv6 host" }
+            }
+            let port_str = host_str_slice(authority, close_br + 2, authority.len())
+            let pnum = try {
+                std.num.parse_u64(port_str)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                    detail: "invalid port in relay URL",
+                },
+            }
+            if pnum == 0 || pnum > 65535u64 {
+                fail ServerError.InvalidArg { detail: "port out of range in relay URL" }
+            }
+            port = pnum.to_u16()
+            has_port = true
+        }
+    } else {
+        let colon_pos = host_str_find_byte(authority, ':', 0u64) ?? authority.len()
+        host = host_str_slice(authority, 0, colon_pos)
+        if colon_pos < authority.len() {
+            let port_str = host_str_slice(authority, colon_pos + 1, authority.len())
+            let pnum = try {
+                std.num.parse_u64(port_str)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                    detail: "invalid port in relay URL",
+                },
+            }
+            if pnum == 0 || pnum > 65535u64 {
+                fail ServerError.InvalidArg { detail: "port out of range in relay URL" }
+            }
+            port = pnum.to_u16()
+            has_port = true
+        }
+    }
+    if host.is_empty() {
+        fail ServerError.InvalidArg { detail: "relay URL missing host" }
+    }
+    let scheme = if use_tls { "wss" } else { "ws" }
+    let host_fmt = if is_v6 { "[$host]" } else { host.clone() }
+    let host_header = if has_port && port != default_port { "$host_fmt:$port" } else { host_fmt.clone() }
+    let origin = if has_port && port != default_port { "$scheme://$host_fmt:$port" } else { "$scheme://$host_fmt" }
+    HostRelayUrl {
+        host,
+        port,
+        use_tls,
+        path_prefix: raw_path,
+        origin,
+        host_header,
+    }
+}
+
+/// Fails closed when a parsed `wss://` relay URL is requested without an available
+/// OpenSSL 3 library (NEVER downgrades `wss://` to cleartext `ws://`).
+pub fn host_relay_require_tls_if_needed(url: HostRelayUrl) needs { TlsFfi } fails { ServerError } {
+    if url.use_tls && !tls_is_available() {
+        fail ServerError.InvalidArg {
+            detail: "wss:// TLS transport unavailable (OpenSSL 3 libssl.so.3 / libssl.3.dylib or YUKI_TLS_LIB could not be loaded); refusing to downgrade wss:// to cleartext ws://",
+        }
+    }
+}
+
+/// Bounded exponential reconnect backoff with jitter matching `native/transport/route.blood::retry`.
+/// When `base_override_ms == 0`, uses the production 1000ms base & 300_000ms cap.
+/// When `base_override_ms > 0`, scales the base delay for deterministic/fast tests while preserving
+/// exponential growth, jitter spread, and upper cap.
+pub fn host_relay_backoff_ms(
+    attempt: u32,
+    close_code: u16,
+    jitter_unit: f64,
+    base_override_ms: u64,
+) -> u64 {
+    let clamped_jitter = if jitter_unit < 0.0 {
+        0.0
+    } else if jitter_unit >= 1.0 {
+        0.999999
+    } else {
+        jitter_unit
+    }
+    if base_override_ms > 0 {
+        let shift: u32 = if attempt <= 1 { 0u32 } else if attempt > 8 { 7u32 } else { attempt - 1 }
+        let exp = base_override_ms << shift.to_u64()
+        let spread = (clamped_jitter * (base_override_ms.to_f64() * 0.5)).to_u64()
+        let total = exp + spread
+        let cap = if base_override_ms * 16 > HOST_RELAY_MAX_BACKOFF_MS {
+            HOST_RELAY_MAX_BACKOFF_MS
+        } else {
+            base_override_ms * 16
+        }
+        return if total > cap { cap } else { total }
+    }
+    if attempt <= 1 {
+        return (clamped_jitter * 1500.0).to_u64()
+    }
+    if attempt >= 10 {
+        return HOST_RELAY_MAX_BACKOFF_MS
+    }
+    let spread: f64 = if close_code == 4503u16 {
+        10_000.0
+    } else if close_code == 4401u16 {
+        2_000.0
+    } else {
+        3_000.0
+    }
+    let base: u64 = 1000u64 << (attempt - 1).to_u64()
+    let delay = base + (clamped_jitter * spread).to_u64()
+    if delay > HOST_RELAY_MAX_BACKOFF_MS { HOST_RELAY_MAX_BACKOFF_MS } else { delay }
+}
+
+// ============================================================================
+// RFC 6455 WebSocket Client Handshake, Masked Encoder, Unmasked Decoder
+// ============================================================================
+
+/// Generates a 4-byte CSPRNG masking key per RFC 6455 §5.3.
+pub fn host_ws_client_random_mask() -> [u8; 4] needs { std.sys.Random } fails { ServerError } {
+    let raw = try {
+        std.sys.Random.bytes(4u64)?
+    } catch {
+        err => fail ServerError.Io { context: "ws_client.mask", detail: "getentropy failed: ${err.code}" },
+    }
+    [raw[0], raw[1], raw[2], raw[3]]
+}
+
+/// Builds an RFC 6455 HTTP/1.1 Upgrade request and returns `(request_bytes, expected_accept_key)`.
+/// Rejects CR/LF/NUL injection in `path`, `host_header`, or `extra_headers`.
+pub fn host_ws_client_build_upgrade_request(
+    path: str,
+    host_header: str,
+    extra_headers: Vec<(str, str)>,
+) -> (std.bytes.Bytes, str) needs { std.sys.Random } fails { ServerError } {
+    if path.is_empty() || path.byte(0) != '/' || relay_has_ws_path_bad_char(path) || relay_has_ws_path_bad_char(host_header) {
+        fail ServerError.InvalidArg { detail: "invalid WebSocket request path or Host header" }
+    }
+    let key_raw = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        err => fail ServerError.Io { context: "ws_client.key", detail: "getentropy failed: ${err.code}" },
+    }
+    let key_b64 = host_base64_encode(key_raw.view_of())
+    let expected_accept = host_ws_accept_key(key_b64)
+
+    let req = std.bytes.Bytes.with_capacity(256)
+    req.push_str("GET $path HTTP/1.1\r\n")
+    req.push_str("Host: $host_header\r\n")
+    req.push_str("Upgrade: websocket\r\n")
+    req.push_str("Connection: Upgrade\r\n")
+    req.push_str("Sec-WebSocket-Key: $key_b64\r\n")
+    req.push_str("Sec-WebSocket-Version: 13\r\n")
+    for i in 0..extra_headers.len() {
+        let (name, val) = extra_headers[i]
+        if name.is_empty() || relay_has_crlf_or_nul(name) || relay_has_crlf_or_nul(val) {
+            fail ServerError.InvalidArg { detail: "invalid header in WebSocket upgrade request" }
+        }
+        req.push_str("$name: $val\r\n")
+    }
+    req.push_str("\r\n")
+    (req, expected_accept)
+}
+
+/// Outcome of validating an HTTP/1.1 101 WebSocket handshake response.
+pub enum HostWsClientHandshake {
+    Incomplete
+    Ready { consumed: u64 }
+    Failed { detail: str }
+}
+
+/// Validates a server HTTP `101 Switching Protocols` response against RFC 6455 §4.1.
+pub fn host_ws_client_check_response(
+    buf: std.bytes.Bytes,
+    expected_accept: str,
+) -> HostWsClientHandshake {
+    let hdr_end = match relay_find_hdr_end(buf) {
+        .None => {
+            if buf.len() > HOST_RELAY_MAX_HTTP_HDR_BYTES {
+                return .Failed { detail: "HTTP upgrade response header too large" }
+            }
+            return .Incomplete
+        },
+        .Some(pos) => pos,
+    }
+    if hdr_end > HOST_RELAY_MAX_HTTP_HDR_BYTES {
+        return .Failed { detail: "HTTP upgrade response header too large" }
+    }
+    let hb = std.bytes.Bytes.with_capacity(hdr_end)
+    hb.push_bytes(buf.view_range(0, hdr_end))
+    let headers_text = hb.into_str_lossy()
+
+    // Parse status line: `HTTP/1.1 101 ...`
+    let line_end: u64 = 0
+    while line_end < headers_text.len()
+        && headers_text.byte(line_end) != '\r'
+        && headers_text.byte(line_end) != '\n'
+    {
+        line_end += 1
+    }
+    let status_line = host_str_slice(headers_text, 0, line_end)
+    if !host_starts_with(status_line, "HTTP/1.1 101") {
+        return .Failed { detail: "WebSocket upgrade rejected: $status_line" }
+    }
+    if status_line.len() > 12 && status_line.byte(12) != ' ' {
+        return .Failed { detail: "malformed WebSocket status line" }
+    }
+    let upg = match host_header_get(headers_text, "upgrade") {
+        .Some(v) => v,
+        .None => return .Failed { detail: "missing Upgrade header in 101 response" },
+    }
+    if !host_eq_ci(upg, "websocket") {
+        return .Failed { detail: "unexpected Upgrade header '$upg'" }
+    }
+    let conn = match host_header_get(headers_text, "connection") {
+        .Some(v) => v,
+        .None => return .Failed { detail: "missing Connection header in 101 response" },
+    }
+    if !relay_header_has_token_ci(conn, "upgrade") {
+        return .Failed { detail: "Connection header missing Upgrade token" }
+    }
+    let accept = match host_header_get(headers_text, "sec-websocket-accept") {
+        .Some(v) => v,
+        .None => return .Failed { detail: "missing Sec-WebSocket-Accept header" },
+    }
+    if accept != expected_accept {
+        return .Failed { detail: "Sec-WebSocket-Accept mismatch" }
+    }
+    .Ready { consumed: hdr_end + 4 }
+}
+
+/// Encodes one RFC 6455 client-to-server MASKED frame into `out` (RFC 6455 §5.3).
+pub fn host_ws_client_encode_frame(
+    mut out: std.bytes.Bytes,
+    opcode: u8,
+    payload: [u8],
+    mask: [u8; 4],
+) {
+    let n = payload.len
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    if n <= 125u64 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if n <= 65_535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_byte(((n >> 56) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 48) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 40) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 32) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 24) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 16) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    }
+    out.push_byte(mask[0])
+    out.push_byte(mask[1])
+    out.push_byte(mask[2])
+    out.push_byte(mask[3])
+    for i in 0..n {
+        let mb = match i & 3u64 {
+            0 => mask[0],
+            1 => mask[1],
+            2 => mask[2],
+            _ => mask[3],
+        }
+        out.push_byte(payload[i] ^ mb)
+    }
+}
+
+/// Queues a masked client UTF-8 Text frame into `outbox` if within `max_outbox`.
+pub fn host_ws_client_queue_text(
+    mut outbox: std.bytes.Bytes,
+    text: str,
+    max_outbox: u64,
+) -> bool needs { std.sys.Random } {
+    if outbox.len() + text.len() + 14u64 > max_outbox {
+        return false
+    }
+    let mask = match try host_ws_client_random_mask() {
+        .Ok(m) => m,
+        .Err(_) => return false,
+    }
+    let b = host_str_bytes(text)
+    host_ws_client_encode_frame(mut outbox, HOST_WS_OP_TEXT, b.view_of(), mask)
+    true
+}
+
+/// Queues a masked client Binary frame into `outbox` if within `max_outbox`.
+pub fn host_ws_client_queue_binary(
+    mut outbox: std.bytes.Bytes,
+    data: [u8],
+    max_outbox: u64,
+) -> bool needs { std.sys.Random } {
+    if outbox.len() + data.len + 14u64 > max_outbox {
+        return false
+    }
+    let mask = match try host_ws_client_random_mask() {
+        .Ok(m) => m,
+        .Err(_) => return false,
+    }
+    host_ws_client_encode_frame(mut outbox, HOST_WS_OP_BIN, data, mask)
+    true
+}
+
+/// Queues a masked client Pong frame into `outbox` if within `max_outbox`.
+pub fn host_ws_client_queue_pong(
+    mut outbox: std.bytes.Bytes,
+    payload: [u8],
+    max_outbox: u64,
+) -> bool needs { std.sys.Random } {
+    if outbox.len() + payload.len + 14u64 > max_outbox {
+        return false
+    }
+    let mask = match try host_ws_client_random_mask() {
+        .Ok(m) => m,
+        .Err(_) => return false,
+    }
+    host_ws_client_encode_frame(mut outbox, HOST_WS_OP_PONG, payload, mask)
+    true
+}
+
+/// Encodes a masked client Close frame (`code` big-endian u16 + UTF-8 `reason`).
+pub fn host_ws_client_encode_close(
+    mut outbox: std.bytes.Bytes,
+    code: u16,
+    reason: str,
+) needs { std.sys.Random } {
+    let mask = match try host_ws_client_random_mask() {
+        .Ok(m) => m,
+        .Err(_) => [0xA5u8, 0x5Au8, 0x3Cu8, 0xC3u8],
+    }
+    let max_r = if reason.len() > 123u64 { 123u64 } else { reason.len() }
+    let body = std.bytes.Bytes.with_capacity(2u64 + max_r)
+    body.push_byte(((code >> 8) & 0xFFu16).to_u8())
+    body.push_byte((code & 0xFFu16).to_u8())
+    for i in 0..max_r {
+        body.push_byte(reason.byte(i))
+    }
+    host_ws_client_encode_frame(mut outbox, HOST_WS_OP_CLOSE, body.view_of(), mask)
+}
+
+/// Decodes one UNMASKED server-to-client RFC 6455 frame from `buf` (RFC 6455 §5.1).
+/// Rejects masked server frames, non-zero RSV bits, fragmented/oversized control frames (`1002`),
+/// and payloads exceeding `max_frame_bytes` (`1009`).
+pub fn host_ws_client_decode_frame(
+    buf: std.bytes.Bytes,
+    max_frame_bytes: u64,
+) -> HostWsDecodeStep {
+    let avail = buf.len()
+    if avail < 2 {
+        return .Incomplete
+    }
+    let b0 = buf.byte(0)
+    let b1 = buf.byte(1)
+    let fin = (b0 & 0x80u8) != 0u8
+    let rsv = b0 & 0x70u8
+    let opcode = b0 & 0x0Fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7Fu8).to_u64()
+
+    if rsv != 0u8 {
+        return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "non-zero RSV bits" }
+    }
+    if masked {
+        return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "server frame must not be masked" }
+    }
+    let is_control = opcode >= 8u8
+    if is_control && !fin {
+        return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "fragmented control frame" }
+    }
+    if is_control && len7 > 125u64 {
+        return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "control frame payload > 125 bytes" }
+    }
+    let valid_op = opcode == HOST_WS_OP_CONT
+        || opcode == HOST_WS_OP_TEXT
+        || opcode == HOST_WS_OP_BIN
+        || opcode == HOST_WS_OP_CLOSE
+        || opcode == HOST_WS_OP_PING
+        || opcode == HOST_WS_OP_PONG
+    if !valid_op {
+        return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "unknown WebSocket opcode" }
+    }
+
+    let hdr_len: u64 = 2
+    let payload_len: u64 = len7
+    if len7 == 126u64 {
+        if avail < 4 {
+            return .Incomplete
+        }
+        payload_len = (buf.byte(2).to_u64() << 8) | buf.byte(3).to_u64()
+        hdr_len = 4
+    } else if len7 == 127u64 {
+        if avail < 10 {
+            return .Incomplete
+        }
+        if (buf.byte(2) & 0x80u8) != 0u8 {
+            return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "invalid 64-bit length MSB" }
+        }
+        payload_len = (buf.byte(2).to_u64() << 56)
+            | (buf.byte(3).to_u64() << 48)
+            | (buf.byte(4).to_u64() << 40)
+            | (buf.byte(5).to_u64() << 32)
+            | (buf.byte(6).to_u64() << 24)
+            | (buf.byte(7).to_u64() << 16)
+            | (buf.byte(8).to_u64() << 8)
+            | buf.byte(9).to_u64()
+        hdr_len = 10
+    }
+
+    if payload_len > max_frame_bytes {
+        return .Error {
+            close_code: HOST_WS_CLOSE_TOO_BIG,
+            reason: "frame payload $payload_len exceeds cap $max_frame_bytes",
+        }
+    }
+
+    let total = hdr_len + payload_len
+    if avail < total {
+        return .Incomplete
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(payload_len)
+    if payload_len > 0 {
+        payload.push_bytes(buf.view_range(hdr_len, total))
+    }
+    .Frame { fin, opcode, payload: move payload, consumed: total }
+}
+
+/// High-level decoded WebSocket event supporting both Text and Binary messages (for Relay + E2EE).
+pub enum RelayWsEvent {
+    NeedMore
+    Text { text: str }
+    Binary { data: std.bytes.Bytes }
+    Ping { payload: std.bytes.Bytes }
+    Pong
+    Close { code: u16, reason: str }
+    Error { close_code: u16, reason: str }
+}
+
+/// Fragment reassembler supporting both Text (strict UTF-8) and Binary WebSocket messages.
+pub struct RelayWsFragmenter {
+    in_progress: bool
+    is_binary: bool
+    buf: std.bytes.Bytes
+}
+
+pub fn RelayWsFragmenter.new() -> RelayWsFragmenter {
+    RelayWsFragmenter {
+        in_progress: false,
+        is_binary: false,
+        buf: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn relay_ws_valid_close_code(code: u16) -> bool {
+    if code >= 1000u16 && code <= 1003u16 {
+        return true
+    }
+    if code >= 1007u16 && code <= 1014u16 {
+        return true
+    }
+    code >= 3000u16 && code <= 4999u16
+}
+
+pub fn RelayWsFragmenter.feed(
+    mut frag: RelayWsFragmenter,
+    fin: bool,
+    opcode: u8,
+    move payload: std.bytes.Bytes,
+    max_frame_bytes: u64,
+) -> RelayWsEvent {
+    if opcode == HOST_WS_OP_PING {
+        return .Ping { payload: move payload }
+    }
+    if opcode == HOST_WS_OP_PONG {
+        return .Pong
+    }
+    if opcode == HOST_WS_OP_CLOSE {
+        if payload.len() == 0 {
+            return .Close { code: HOST_WS_CLOSE_NORMAL, reason: "" }
+        }
+        if payload.len() == 1 {
+            return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "invalid 1-byte close payload" }
+        }
+        let code: u16 = (payload.byte(0).to_u16() << 8) | payload.byte(1).to_u16()
+        if !relay_ws_valid_close_code(code) {
+            return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "invalid close status code" }
+        }
+        let reason_str = if payload.len() > 2 {
+            let rview = payload.view_range(2, payload.len())
+            if !host_is_valid_utf8(rview) {
+                return .Error { close_code: HOST_WS_CLOSE_INVALID_PAYLOAD, reason: "invalid UTF-8 in close reason" }
+            }
+            let rb = std.bytes.Bytes.with_capacity(rview.len)
+            rb.push_bytes(rview)
+            rb.into_str_lossy()
+        } else {
+            ""
+        }
+        return .Close { code, reason: reason_str }
+    }
+    if opcode == HOST_WS_OP_TEXT || opcode == HOST_WS_OP_BIN {
+        if frag.in_progress {
+            return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "new data frame during fragmented message" }
+        }
+        let bin = opcode == HOST_WS_OP_BIN
+        if fin {
+            if bin {
+                return .Binary { data: move payload }
+            }
+            if !host_is_valid_utf8(payload.view_of()) {
+                return .Error { close_code: HOST_WS_CLOSE_INVALID_PAYLOAD, reason: "invalid UTF-8 in text frame" }
+            }
+            return .Text { text: payload.into_str_lossy() }
+        }
+        frag.in_progress = true
+        frag.is_binary = bin
+        frag.buf.clear()
+        frag.buf.push_bytes(payload.view_of())
+        return .NeedMore
+    }
+    if opcode == HOST_WS_OP_CONT {
+        if !frag.in_progress {
+            return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "unexpected continuation frame" }
+        }
+        if frag.buf.len() + payload.len() > max_frame_bytes {
+            frag.in_progress = false
+            frag.buf.clear()
+            return .Error { close_code: HOST_WS_CLOSE_TOO_BIG, reason: "fragmented message exceeds cap" }
+        }
+        frag.buf.push_bytes(payload.view_of())
+        if fin {
+            let bin = frag.is_binary
+            frag.in_progress = false
+            let out = std.bytes.Bytes.with_capacity(frag.buf.len())
+            out.push_bytes(frag.buf.view_of())
+            frag.buf.clear()
+            if bin {
+                return .Binary { data: move out }
+            }
+            if !host_is_valid_utf8(out.view_of()) {
+                return .Error { close_code: HOST_WS_CLOSE_INVALID_PAYLOAD, reason: "invalid UTF-8 in fragmented text" }
+            }
+            return .Text { text: out.into_str_lossy() }
+        }
+        return .NeedMore
+    }
+    .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "unexpected opcode" }
+}
+
+// ============================================================================
+// Non-Blocking TCP/TLS Socket & Poller Helpers
+// ============================================================================
+
+/// Resolves a host string (IPv4/IPv6 literal or DNS hostname) + port to a `SocketAddr`.
+pub fn host_relay_resolve_addr(
+    host: str,
+    port: u16,
+) -> std.sys.SocketAddr needs { std.sys.Dns } fails { ServerError } {
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(addr) {
+        return addr
+    }
+    let resolved = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        _ => {
+            if host == "localhost" {
+                return std.sys.SocketAddr.localhost(port)
+            }
+            fail ServerError.Io { context: "relay.dns", detail: "failed to resolve host '$host'" }
+        },
+    }
+    for i in 0..resolved.len() {
+        if (try std.sys.SocketAddr.parse_ip(resolved[i], port)) is .Ok(addr) {
+            return addr
+        }
+    }
+    if host == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    fail ServerError.Io { context: "relay.dns", detail: "no usable IP address for host '$host'" }
+}
+
+@derive(Copy, Eq)
+priv enum RelaySockStage {
+    TcpConnecting
+    TlsHandshaking
+    WsHandshaking
+    Open
+    Closing
+}
+
+priv fn relay_close_sock(fd: i32, tls_handle: u64) needs { TlsFfi, std.sys.Net } {
+    if tls_handle != 0 {
+        tls_close_raw(tls_handle)
+    }
+    host_fd_close(fd)
+}
+
+priv fn relay_watch_token(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    raw_token: u64,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.modify(mut poll, fd, tok, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, tok, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn relay_watch_fd(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    want_write: bool,
+    want_read: bool,
+) -> bool needs { std.sys.Poll } {
+    let interest = if want_write && want_read {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    relay_watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+priv fn relay_flush_outbox(fd: i32, mut outbox: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let at: u64 = 0
+    while at < outbox.len() {
+        match host_fd_write(fd, outbox, at) {
+            .Done { n } => {
+                at += n
+                if n == 0 {
+                    break
+                }
+            },
+            .WouldBlock => break,
+            .Eof | .Err { .. } => return false,
+        }
+    }
+    outbox.consume(at)
+    true
+}
+
+priv fn relay_read_sock(
+    fd: i32,
+    tls_handle: u64,
+    mut into: std.bytes.Bytes,
+    mut tls_read_want_write: bool,
+) -> HostFdIoStep needs { TlsFfi, std.sys.Net } {
+    if tls_handle == 0 {
+        return host_fd_read(fd, mut into)
+    }
+    match tls_read_into_raw(tls_handle, mut into, HOST_RELAY_READ_CHUNK) {
+        .Moved { n } => {
+            tls_read_want_write = false
+            .Done { n }
+        },
+        .WantRead => {
+            tls_read_want_write = false
+            .WouldBlock
+        },
+        .WantWrite => {
+            tls_read_want_write = true
+            .WouldBlock
+        },
+        .Eof => {
+            tls_read_want_write = false
+            .Eof
+        },
+        .Failed => {
+            tls_read_want_write = false
+            .Err { msg: "tls read failed" }
+        },
+    }
+}
+
+priv fn relay_flush_sock(
+    fd: i32,
+    tls_handle: u64,
+    mut outbox: std.bytes.Bytes,
+    mut tls_write_want_read: bool,
+) -> bool needs { TlsFfi, std.sys.Net } {
+    if tls_handle == 0 {
+        return relay_flush_outbox(fd, mut outbox)
+    }
+    let at: u64 = 0
+    while at < outbox.len() {
+        match tls_write_from_raw(tls_handle, outbox, at) {
+            .Moved { n } => {
+                tls_write_want_read = false
+                at += n
+                if n == 0 {
+                    break
+                }
+            },
+            .WantWrite => {
+                tls_write_want_read = false
+                break
+            },
+            .WantRead => {
+                tls_write_want_read = true
+                break
+            },
+            .Eof | .Failed => {
+                tls_write_want_read = false
+                return false
+            },
+        }
+    }
+    outbox.consume(at)
+    true
+}
+
+priv fn relay_begin_or_step_tls(
+    fd: i32,
+    host: str,
+    mut tls_handle: u64,
+    mut stage: RelaySockStage,
+    mut tls_hs_want_read: bool,
+    mut tls_hs_want_write: bool,
+    mut tls_read_want_write: bool,
+    mut tls_write_want_read: bool,
+    mut outbox: std.bytes.Bytes,
+) -> bool needs { TlsFfi, std.sys.Net } {
+    if tls_handle == 0 {
+        let h = match try tls_client_new_raw(fd, host, "") {
+            .Ok(conn) => conn,
+            .Err(_) => return false,
+        }
+        tls_handle = h
+        stage = .TlsHandshaking
+    }
+    match try tls_handshake_raw(tls_handle) {
+        .Ok(.Ready) => {
+            stage = .WsHandshaking
+            tls_hs_want_read = false
+            tls_hs_want_write = false
+            tls_read_want_write = false
+            tls_write_want_read = false
+            relay_flush_sock(fd, tls_handle, mut outbox, mut tls_write_want_read)
+        },
+        .Ok(.WantRead) => {
+            stage = .TlsHandshaking
+            tls_hs_want_read = true
+            tls_hs_want_write = false
+            true
+        },
+        .Ok(.WantWrite) => {
+            stage = .TlsHandshaking
+            tls_hs_want_read = false
+            tls_hs_want_write = true
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Computes `(want_write, want_read)` poll interests for a TCP/TLS WebSocket socket.
+/// Strictly separates handshake wants from post-handshake cross-direction TLS needs
+/// (`read_want_write` from `SSL_read -> WANT_WRITE`, `write_want_read` from `SSL_write -> WANT_READ`)
+/// so neither direction ever spins at 100% CPU or stalls.
+priv fn host_relay_sock_watch_flags(
+    stage: RelaySockStage,
+    outbox_len: u64,
+    tls_hs_want_read: bool,
+    tls_hs_want_write: bool,
+    tls_read_want_write: bool,
+    tls_write_want_read: bool,
+) -> (bool, bool) {
+    if stage == .TcpConnecting {
+        return (true, false)
+    }
+    if stage == .TlsHandshaking {
+        return (tls_hs_want_write, tls_hs_want_read)
+    }
+    let want_w = (outbox_len > 0 && !tls_write_want_read) || tls_read_want_write
+    let want_r = (stage != .Closing) || tls_write_want_read
+    (want_w, want_r)
+}
+
+/// Returns `true` when the read loop should execute for a post-handshake socket event,
+/// including `ev_writable && tls_read_want_write` (`SSL_read -> WANT_WRITE` continuation).
+priv fn host_relay_sock_should_read(
+    stage: RelaySockStage,
+    ev_readable: bool,
+    ev_writable: bool,
+    ev_hangup: bool,
+    tls_read_want_write: bool,
+) -> bool {
+    if stage == .TcpConnecting || stage == .TlsHandshaking {
+        return false
+    }
+    ev_readable || ev_hangup || (ev_writable && tls_read_want_write)
+}
+
+/// Returns `true` when `relay_flush_sock` should execute, suppressing write attempts while
+/// `tls_write_want_read` is armed until `ev_readable || ev_hangup` arrives.
+priv fn host_relay_sock_should_flush(
+    stage: RelaySockStage,
+    outbox_len: u64,
+    ev_readable: bool,
+    ev_hangup: bool,
+    tls_write_want_read: bool,
+) -> bool {
+    if stage == .TcpConnecting || stage == .TlsHandshaking || outbox_len == 0 {
+        return false
+    }
+    !tls_write_want_read || ev_readable || ev_hangup
+}
+
+priv fn relay_watch_sock(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    stage: RelaySockStage,
+    outbox_len: u64,
+    tls_hs_want_read: bool,
+    tls_hs_want_write: bool,
+    tls_read_want_write: bool,
+    tls_write_want_read: bool,
+) -> bool needs { std.sys.Poll } {
+    let (want_w, want_r) = host_relay_sock_watch_flags(
+        stage,
+        outbox_len,
+        tls_hs_want_read,
+        tls_hs_want_write,
+        tls_read_want_write,
+        tls_write_want_read,
+    )
+    relay_watch_fd(mut poll, fd, want_w, want_r)
+}
+
+priv fn relay_dial_ws_nonblocking(
+    addr: std.sys.SocketAddr,
+    path: str,
+    host_header: str,
+    extra_headers: Vec<(str, str)>,
+) -> (i32, RelaySockStage, str, std.bytes.Bytes) needs { std.sys.Net, std.sys.Random } fails { ServerError } {
+    let (req_bytes, expected_accept) = host_ws_client_build_upgrade_request(path, host_header, extra_headers)?
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        err => fail io_err("relay.connect_start", err),
+    }
+    match move started {
+        .Connected { fd } => {
+            let nb_err: Option<ServerError> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                .None
+            } catch {
+                err => .Some(io_err("relay.set_nonblocking", err)),
+            }
+            let raw = std.os.into_raw(move fd)
+            if nb_err is .Some(err) {
+                host_fd_close(raw)
+                fail err
+            }
+            (raw, .WsHandshaking, expected_accept, req_bytes)
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            (raw, .TcpConnecting, expected_accept, req_bytes)
+        },
+    }
+}
+
+priv fn relay_finish_tcp_connect(fd: i32) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let ok = try {
+        std.sys.Net.connect_finish(f)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn relay_jitter_or_half() -> f64 needs { std.sys.Random } {
+    match try relay_random_unit_f64() {
+        .Ok(v) => v,
+        .Err(_) => 0.5,
+    }
+}
