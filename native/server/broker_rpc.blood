@@ -192,6 +192,25 @@ pub fn BrokerClient.new(id: u64, fd: i32, now_ms: i64) -> BrokerClient {
     }
 }
 
+/// Per-dispatch tracking entry recorded ONLY upon actual prompt delivery (W13-00 §二).
+/// Opening a session via `session.start` NEVER creates a delivered entry here.
+pub struct BrokerDispatchRecord {
+    pub dispatch_key: str
+    pub run_token: str
+    pub session_id: str
+    pub host_id: str
+    pub runtime_id: str
+    pub turn_id: str
+    pub conn_gen: u64
+    pub instance_id: u64
+    pub delivered: bool
+    pub replay_from_seq: i64
+    pub accepted_result_json: str
+    pub finished_status: Option<str>
+    pub finished_error: Option<str>
+    pub finished_last_seq: Option<i64>
+}
+
 /// Shared mutable state of one broker process across all connected clients and sessions.
 pub struct BrokerState {
     pub config: BrokerConfig
@@ -207,6 +226,8 @@ pub struct BrokerState {
     pub starting_host_ids: Set<str>
     pub clients: Map<i32, BrokerClient>
     pub scheduled: Vec<BrokerScheduledChunk>
+    pub dispatches: Map<str, BrokerDispatchRecord>
+    pub sealed_run_tokens: Set<str>
     pub driver_registry: DriverRegistry
     pub resources: BrokerResourceBaseline
     pub command_cache: SessionCommandCache
@@ -237,6 +258,8 @@ pub fn BrokerState.new(
         starting_host_ids: Set.new(),
         clients: Map.new(),
         scheduled: [],
+        dispatches: Map.new(),
+        sealed_run_tokens: Set.new(),
         driver_registry: DriverRegistry.new(),
         resources: BrokerResourceBaseline.new(),
         command_cache: SessionCommandCache.new(),
@@ -1064,6 +1087,8 @@ priv fn broker_capabilities_json(mut w: std.json.Writer) {
     w.str("session.commitBatchV1")
     w.str("session.commitAck")
     w.str("session.planRecovery")
+    w.str("session.queryDispatch")
+    w.str(BROKER_CAP_QUERY_DISPATCH_V1)
     w.str("session.commands")
     w.end_array()
 }
@@ -2758,6 +2783,63 @@ priv fn broker_handle_session_control(
         }
     }
 
+    // W13-00 dispatchKey + runToken extraction & sealed run_token rejection.
+    let dispatch_key_opt: Option<str> = match acp_json_opt_str(params, "dispatchKey") {
+        .Some(k) if !k.is_empty() => .Some(k),
+        _ => match args_opt {
+            .Some(ac) => match acp_json_opt_str(ac, "dispatchKey") {
+                .Some(k) if !k.is_empty() => .Some(k),
+                _ => match acp_json_opt_field(ac, "options") {
+                    .Some(oc) => acp_json_opt_str(oc, "dispatchKey"),
+                    .None => .None,
+                },
+            },
+            .None => .None,
+        },
+    }
+    let run_token_opt: Option<str> = match acp_json_opt_str(params, "runToken") {
+        .Some(t) if !t.is_empty() => .Some(t),
+        _ => match args_opt {
+            .Some(ac) => match acp_json_opt_str(ac, "runToken") {
+                .Some(t) if !t.is_empty() => .Some(t),
+                _ => match acp_json_opt_field(ac, "options") {
+                    .Some(oc) => acp_json_opt_str(oc, "runToken"),
+                    .None => .None,
+                },
+            },
+            .None => .None,
+        },
+    }
+    if run_token_opt is .Some(rtok) && !rtok.is_empty() && state.sealed_run_tokens.contains(rtok) {
+        state.sessions.insert(session_id.clone(), move session)
+        broker_send_error(
+            mut state,
+            mut client,
+            req_id,
+            BrokerRpcError {
+                code: BROKER_ERR_BAD_REQUEST,
+                message: "runToken '$rtok' has been sealed and cannot be dispatched",
+                data_json: .Some("{\"code\":\"sealed_run_token\"}"),
+            },
+        )
+        return
+    }
+    // Connection-independent dispatchKey deduplication for delivered prompts (W13-00 §二.3).
+    if op == "prompt" {
+        if dispatch_key_opt is .Some(dkey) && !dkey.is_empty() {
+            let existing_res: Option<str> = match state.dispatches.get_view(dkey) {
+                .Some(rec) if rec.delivered => .Some(rec.accepted_result_json.clone()),
+                _ => .None,
+            }
+            if existing_res is .Some(prev_json) {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_result(mut state, mut client, req_id, prev_json)
+                broker_pump_client(mut state, mut client)
+                return
+            }
+        }
+    }
+
     if session.dead {
         if op == "dispose" && session.driver_kind != .Synthetic {
             let owner_gen = match session.engine {
@@ -3042,6 +3124,35 @@ priv fn broker_handle_session_control(
             rw.field_str("turnId", turn_id)
             rw.end_object()
             result_json = rw.finish()
+            if dispatch_key_opt is .Some(dkey) && !dkey.is_empty() {
+                let inst_id = match session.engine {
+                    .Some(eng) => eng.identity.instance_id,
+                    .None => 0u64,
+                }
+                let eff_cgen = match session.engine {
+                    .Some(eng) => eng.identity.conn_gen,
+                    .None => client.conn_gen,
+                }
+                state.dispatches.insert(
+                    dkey.clone(),
+                    BrokerDispatchRecord {
+                        dispatch_key: dkey.clone(),
+                        run_token: run_token_opt ?? "",
+                        session_id: session_id.clone(),
+                        host_id: session.host_id.clone(),
+                        runtime_id: session.runtime_id.clone(),
+                        turn_id: turn_id.clone(),
+                        conn_gen: eff_cgen,
+                        instance_id: inst_id,
+                        delivered: true,
+                        replay_from_seq: rseq,
+                        accepted_result_json: result_json.clone(),
+                        finished_status: .None,
+                        finished_error: .None,
+                        finished_last_seq: .None,
+                    },
+                )
+            }
         } else if op == "steer" {
             let input = match args_opt {
                 .Some(ac) => acp_json_opt_str(ac, "input") ?? "",
@@ -3820,7 +3931,32 @@ priv fn broker_handle_session_control(
                 session.running = true
             }
         }
-        result_json = broker_told_outcome_json("accepted", resp_seq, .Some(ctrl_req_id), .None, .None)
+        result_json = broker_told_outcome_json("accepted", resp_seq, .Some(ctrl_req_id.clone()), .None, .None)
+        if op == "prompt" {
+            if dispatch_key_opt is .Some(dkey) && !dkey.is_empty() {
+                let fin_st: Option<str> = if session.running { .None } else { .Some("completed") }
+                let fin_seq: Option<i64> = if session.running { .None } else { .Some(session.ring.last_seq) }
+                state.dispatches.insert(
+                    dkey.clone(),
+                    BrokerDispatchRecord {
+                        dispatch_key: dkey.clone(),
+                        run_token: run_token_opt ?? "",
+                        session_id: session_id.clone(),
+                        host_id: session.host_id.clone(),
+                        runtime_id: session.runtime_id.clone(),
+                        turn_id: ctrl_req_id.clone(),
+                        conn_gen: client.conn_gen,
+                        instance_id: 0u64,
+                        delivered: true,
+                        replay_from_seq: rseq,
+                        accepted_result_json: result_json.clone(),
+                        finished_status: fin_st,
+                        finished_error: .None,
+                        finished_last_seq: fin_seq,
+                    },
+                )
+            }
+        }
     } else if op == "withdraw" || op == "stopTask" {
         let val_opt: Option<str> = match args_opt {
             .Some(ac) => try { ac.opt_str("value")? } catch { std.json.Bad { .. } => .None },
@@ -3857,6 +3993,7 @@ priv fn broker_handle_session_control(
         session.running = false
         session.pending_requests.clear()
         broker_cancel_scheduled(mut state, session_id)
+        broker_mark_session_dispatches_finished(mut state, session_id, "aborted", .None, resp_seq)
         target_seq = resp_seq
         result_json = broker_told_outcome_json("accepted", resp_seq, .Some(ctrl_req_id), .None, .None)
     } else if op == "compact" {
@@ -3968,6 +4105,7 @@ priv fn broker_handle_session_control(
         session.reason = .Some("disposed")
         session.pending_requests.clear()
         broker_cancel_scheduled(mut state, session_id)
+        broker_mark_session_dispatches_finished(mut state, session_id, "aborted", .Some("disposed"), resp_seq)
         if session.read_to >= said_before {
             session.read_to = session.ring.last_seq
         }
@@ -4207,6 +4345,168 @@ priv fn broker_handle_daemon_stop(
     state.stop_reason = "request"
 }
 
+priv fn broker_mark_session_dispatches_finished(
+    mut state: BrokerState,
+    session_id: str,
+    status: str,
+    error: Option<str>,
+    last_seq: i64,
+) {
+    let keys = state.dispatches.keys()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if state.dispatches.remove(k) is .Some(rec) {
+            if rec.session_id == session_id && rec.finished_status.is_none() {
+                rec.finished_status = .Some(status.clone())
+                rec.finished_error = match error {
+                    .Some(e) => .Some(e.clone()),
+                    .None => .None,
+                }
+                rec.finished_last_seq = .Some(last_seq)
+            }
+            state.dispatches.insert(k.clone(), move rec)
+        }
+    }
+}
+
+/// W13-00 `session.queryDispatch` RPC handler.
+/// - Queries per-dispatch status by `(dispatchKey, runToken)`.
+/// - Session open (`session.start`) alone NEVER returns `Running`; only actual prompt delivery does.
+/// - When `NotAccepted`, seals `runToken` in `state.sealed_run_tokens` so any late prompt attempt
+///   carrying that token is deterministically rejected before delivery.
+priv fn broker_handle_query_dispatch(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+) {
+    let dispatch_key = acp_json_opt_str(params, "dispatchKey") ?? ""
+    let run_token = acp_json_opt_str(params, "runToken") ?? ""
+    let expected_host_id = acp_json_opt_str(params, "hostId")
+    if dispatch_key.is_empty() || run_token.is_empty() {
+        broker_send_error(
+            mut state,
+            mut client,
+            req_id,
+            BrokerRpcError {
+                code: BROKER_ERR_BAD_REQUEST,
+                message: "session.queryDispatch requires non-empty dispatchKey and runToken",
+                data_json: .None,
+            },
+        )
+        return
+    }
+    let result: DispatchQueryResult = match state.dispatches.get_view(dispatch_key) {
+        .None => {
+            state.sealed_run_tokens.insert(run_token.clone())
+            .NotAccepted { sealed_token: run_token }
+        },
+        .Some(rec) if !rec.delivered => {
+            state.sealed_run_tokens.insert(run_token.clone())
+            .NotAccepted { sealed_token: run_token }
+        },
+        .Some(rec) => {
+            let host_ok = match expected_host_id {
+                .Some(hid) if !hid.is_empty() => hid == rec.host_id,
+                _ => true,
+            }
+            if !host_ok {
+                .Unknown { reason: "dispatch host ownership mismatch" }
+            } else {
+                match state.sessions.get_view(rec.session_id) {
+                    .None => match rec.finished_status {
+                        .Some(st) => .Finished {
+                            status: st.clone(),
+                            error: match rec.finished_error {
+                                .Some(e) => .Some(e.clone()),
+                                .None => .None,
+                            },
+                            last_seq: rec.finished_last_seq ?? rec.replay_from_seq,
+                        },
+                        .None => .Unknown { reason: "session record no longer present in broker" },
+                    },
+                    .Some(s) => {
+                        let engine_turn_matches = match s.engine {
+                            .Some(eng) => match eng.active_turn_id {
+                                .Some(active_tid) => active_tid == rec.turn_id,
+                                .None => false,
+                            },
+                            .None => true,
+                        }
+                        let still_running = !s.dead
+                            && s.running
+                            && rec.finished_status.is_none()
+                            && s.pending_final_end.is_none()
+                            && engine_turn_matches
+                        if still_running {
+                            let cur_conn_gen = match s.engine {
+                                .Some(eng) => eng.identity.conn_gen,
+                                .None => rec.conn_gen,
+                            }
+                            let inst_id = match s.engine {
+                                .Some(eng) => eng.identity.instance_id,
+                                .None => rec.instance_id,
+                            }
+                            .Running {
+                                identity: SessionIdentity {
+                                    session_id: s.host_id.clone(),
+                                    native_id: s.session_id.clone(),
+                                    runtime: s.runtime_id.clone(),
+                                    conn_gen: cur_conn_gen,
+                                    instance_id: inst_id,
+                                },
+                                replay_from_seq: rec.replay_from_seq,
+                                last_seq: s.ring.last_seq,
+                            }
+                        } else {
+                            let (fin_status, fin_err): (str, Option<str>) = match rec.finished_status {
+                                .Some(fst) => (
+                                    fst.clone(),
+                                    match rec.finished_error {
+                                        .Some(e) => .Some(e.clone()),
+                                        .None => .None,
+                                    },
+                                ),
+                                .None => match s.pending_final_end {
+                                    .Some(end) => match end.status {
+                                        .Completed => ("completed", .None),
+                                        .Aborted => ("aborted", .None),
+                                        .Failed => (
+                                            "failed",
+                                            match end.error {
+                                                .Some(e) => .Some(e.clone()),
+                                                .None => .None,
+                                            },
+                                        ),
+                                    },
+                                    .None => if s.dead {
+                                        let is_abort = s.reason == .Some("aborted") || s.reason == .Some("disposed")
+                                        (
+                                            if is_abort { "aborted" } else { "failed" },
+                                            match s.reason {
+                                                .Some(r) => .Some(r.clone()),
+                                                .None => .None,
+                                            },
+                                        )
+                                    } else {
+                                        ("completed", .None)
+                                    },
+                                },
+                            }
+                            .Finished {
+                                status: fin_status,
+                                error: fin_err,
+                                last_seq: s.ring.last_seq,
+                            }
+                        }
+                    },
+                }
+            }
+        },
+    }
+    broker_send_result(mut state, mut client, req_id, result.to_json())
+}
+
 /// Dispatches a single decoded JSON-RPC 2.0 frame for `client` (removed from `state.clients`
 /// during dispatch so session and peer client mutations are alias-free).
 pub fn broker_dispatch_json_frame(
@@ -4332,6 +4632,8 @@ pub fn broker_dispatch_json_frame(
         if cleared_final && !ack_sid.is_empty() {
             broker_dispatch_next_hold(mut state, mut drivers, mut client, ack_sid)
         }
+    } else if method == "session.queryDispatch" {
+        broker_handle_query_dispatch(mut state, mut client, req_id, params)
     } else if method == "session.planRecovery" {
         let native_id_opt = acp_json_opt_str(params, "nativeId")
         let persisted_seq = acp_json_opt_i64(params, "persistedRemoteSeq")
@@ -4531,7 +4833,9 @@ pub fn broker_tick_scheduled(mut state: BrokerState, now_ns: u64, now_ms: i64) -
                     let _ = broker_push_session_record(mut state, sid, ejson)
                     if state.sessions.remove(sid) is .Some(s) {
                         s.running = false
+                        let end_last = s.ring.last_seq
                         state.sessions.insert(sid.clone(), move s)
+                        broker_mark_session_dispatches_finished(mut state, sid, "completed", .None, end_last)
                     }
                 }
                 emitted = true

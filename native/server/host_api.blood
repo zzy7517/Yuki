@@ -42,6 +42,12 @@ priv struct HostLiveSession {
     agent_id: str
     provider: str
     model: str
+    conn_gen: u64
+    active_dispatch_key: Option<str>
+    active_fence: Option<ExecutionFence>
+    pending_dispatch_key: Option<str>
+    pending_fence: Option<ExecutionFence>
+    last_commit_ack_json: Option<str>
     engine: SessionEngine
     client: AcpClient
     active_turn_id: Option<str>
@@ -62,6 +68,11 @@ priv struct HostLiveSession {
 pub struct HostRuntimeState {
     pub wire: HostStateEngine
     pub driver_registry: DriverRegistry
+    pub overlay: HostTxOverlayState
+    pub writer_epoch: i64
+    pub next_turn_gen: u64
+    pub next_conn_gen: u64
+    pub cancelled_turns: Set<str>
     priv sessions: Vec<HostLiveSession>
     priv recovered_events: Vec<HostWireOutboundEvent>
     pub subs: HostSubsystemsState
@@ -96,6 +107,11 @@ pub fn HostRuntimeState.new(
     HostRuntimeState {
         wire: move wire,
         driver_registry: DriverRegistry.new(),
+        overlay: HostTxOverlayState.new(),
+        writer_epoch: 1i64,
+        next_turn_gen: 1u64,
+        next_conn_gen: 1u64,
+        cancelled_turns: Set.new(),
         sessions: [],
         recovered_events: [],
         subs: HostSubsystemsState.new(default_cwd, default_cwd, plugin_cmd, plugin_args),
@@ -312,6 +328,12 @@ pub fn host_api_reap_sessions_for_conversation(
 priv fn host_reap_conversation_turn(
     mut rt: HostRuntimeState, conversation_id: str, turn_id: Option<str>, reason: str,
 ) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Cancel before claim: remove queued reply from pending_replies and record cancellation
+    // tombstone so an in-flight wake-up cannot claim or deliver it.
+    if turn_id is .Some(tid) && !tid.is_empty() {
+        host_tx_vec_remove(mut rt.pending_replies, tid)
+        rt.cancelled_turns.insert(tid.clone())
+    }
     let reaped: u64 = 0
     let prev = std.mem.replace(mut rt.sessions, [])
     for sess in move prev {
@@ -356,9 +378,16 @@ pub fn host_api_cancel_session_live(
     let schedule_id_opt: Option<str> = match sess.schedule_id { .Some(s) => .Some(s.clone()), .None => .None }
     let schedule_run_id_opt: Option<str> = match sess.schedule_run_id { .Some(r) => .Some(r.clone()), .None => .None }
     let reply: Option<str> = match sess.active_turn_id { .Some(id) => .Some(id.clone()), _ => .None }
+    let cancel_dk: Option<str> = match sess.active_dispatch_key { .Some(k) => .Some(k.clone()), .None => .None }
+    let cancel_fence: Option<ExecutionFence> = match sess.active_fence { .Some(f) => .Some(f.clone_fence()), .None => .None }
     let HostLiveSession { client, .. } = move sess
     let (receipt, _evs) = client.cancel_and_reap(mut rt.driver_registry, reason, 250u64)
     let _ = rt.driver_registry.release(session_id)
+    if cancel_dk is .Some(dk) {
+        if (try host_db_dispatch_mark_failed(db, dk, cancel_fence, now_ms)) is .Err(err) {
+            return .SettlementFailed { message: err.format() }
+        }
+    }
     if conv_id_opt.is_some() && reply is .Some(id) {
         if (try host_db_finish_reply(db, id, "stopped", "", now_ms)) is .Err(err) {
             return .SettlementFailed { message: err.format() }
@@ -644,6 +673,12 @@ priv fn api_open_live_session(
         agent_id: row.agent_id.clone(),
         provider: row.runtime.clone(),
         model: model_name,
+        conn_gen: 1u64,
+        active_dispatch_key: .None,
+        active_fence: .None,
+        pending_dispatch_key: .None,
+        pending_fence: .None,
+        last_commit_ack_json: .None,
         engine,
         client,
         active_turn_id: .None,
@@ -659,6 +694,58 @@ priv fn api_open_live_session(
     }
 }
 
+/// Enforces `TurnFence` (`host_epoch`, `session_id`, `turn_gen`, `run_token`) + `conn_gen`
+/// before accepting any async driver callback or turn settlement for a live session.
+pub fn host_api_accept_turn_callback(
+    expected_fence: Option<ExecutionFence>,
+    active_conn_gen: u64,
+    incoming: ExecutionFence,
+    current_host_epoch: i64,
+) -> bool {
+    if !incoming.is_current(current_host_epoch, active_conn_gen) {
+        return false
+    }
+    match expected_fence {
+        .Some(expected) => expected.matches(incoming),
+        .None => false,
+    }
+}
+
+/// Reconciles any `Delivered` dispatch records on startup or reconnect against broker
+/// capabilities (`session.queryDispatchV1`) and optional query response JSON, planning
+/// safe recovery (`AttachAndReplay` / `DrainAndSettle` / `HoldUnknown` — ZERO auto-resend!).
+pub fn host_api_reconcile_delivered_dispatches(
+    db: SqliteDb,
+    broker_capabilities: Vec<str>,
+    query_responses: Map<str, str>,
+) -> Vec<(str, DispatchRecoveryAction)> needs { SqliteFfi } fails { ServerError } {
+    let delivered = host_db_list_dispatches_by_phase(db, .Delivered)?
+    let out: Vec<(str, DispatchRecoveryAction)> = []
+    let supports_query = execution_broker_supports_query_dispatch(broker_capabilities)
+    for i in 0..delivered.len() {
+        let rec = delivered[i]
+        let query_res: DispatchQueryResult = if !supports_query {
+            .Unknown { reason: "broker lacks session.queryDispatchV1" }
+        } else {
+            match query_responses.lookup(rec.dispatch_key) {
+                .Some(raw) => {
+                    let buf = std.bytes.Bytes.with_capacity(raw.len())
+                    buf.push_str(raw)
+                    let cur = std.json.Cursor.new(buf.view_of())
+                    match try cur.next_doc() {
+                        .Ok(.Some(doc)) => dispatch_query_result_from_json(doc),
+                        _ => .Unknown { reason: "malformed queryDispatch response" },
+                    }
+                },
+                .None => .Unknown { reason: "missing queryDispatch response" },
+            }
+        }
+        let action = execution_plan_dispatch_recovery(query_res, rec.committed_remote_seq)
+        out.push((rec.dispatch_key.clone(), move action))
+    }
+    out
+}
+
 // Only the SQLite transaction is retried. Never resubmit the prompt or replay a tool.
 priv fn api_flush_commit(
     db: SqliteDb,
@@ -668,8 +755,27 @@ priv fn api_flush_commit(
     mut out: Vec<HostWireOutboundEvent>,
 ) -> Option<str> needs { SqliteFfi } {
     let .Some(c) = sess.pending_commit else { return .None }
-    let outcome = try host_db_commit_live_turn(db, c, sess.schedule_run_id)
+    let dk = sess.pending_dispatch_key ?? ""
+    let fence = match sess.pending_fence {
+        .Some(f) => f.clone_fence(),
+        .None => ExecutionFence {
+            turn: TurnFence {
+                host_epoch: 1i64,
+                session_id: c.session_id.clone(),
+                turn_gen: 1u64,
+                run_token: c.turn_id.clone(),
+            },
+            conn_gen: sess.conn_gen,
+        },
+    }
+    let outcome = try host_db_dispatch_commit_and_ack(db, dk, fence, c, sess.schedule_run_id)
     if retry && outcome is .Err(err) { return .Some(err.format()) }
+    if outcome is .Ok(.StaleFence { .. }) {
+        sess.pending_commit = .None
+        sess.pending_dispatch_key = .None
+        sess.pending_fence = .None
+        return .None
+    }
     let w = std.json.Writer.with_capacity(256 + c.assistant_text.len())
     w.begin_object()
     w.field_str("sessionId", c.session_id)
@@ -683,16 +789,31 @@ priv fn api_flush_commit(
     if sess.schedule_id is .Some(sch_id) { w.field_str("scheduleId", sch_id) }
     if sess.schedule_run_id is .Some(srun_id) { w.field_str("scheduleRunId", srun_id) }
     match outcome {
-        .Ok(cr) => {
+        .Ok(.Committed { result: cr, ack_json }) => {
             sess.remote_seq = cr.remote_seq
             sess.usage_seq = cr.usage_seq
             sess.engine.cursors.committed_seq = .Some(cr.remote_seq)
             sess.cumulative_input_tokens = c.charged_input
             sess.cumulative_output_tokens = c.charged_output
+            sess.last_commit_ack_json = .Some(ack_json.clone())
             w.field_bool("committed", true)
             w.field_i64("entrySeq", cr.entry_seq)
             w.field_i64("remoteSeq", cr.remote_seq)
             w.field_i64("usageSeq", cr.usage_seq)
+        },
+        .Ok(.IdempotentReplay { result: cr, ack_json }) => {
+            sess.remote_seq = cr.remote_seq
+            sess.usage_seq = cr.usage_seq
+            sess.engine.cursors.committed_seq = .Some(cr.remote_seq)
+            sess.last_commit_ack_json = .Some(ack_json.clone())
+            w.field_bool("committed", true)
+            w.field_i64("entrySeq", cr.entry_seq)
+            w.field_i64("remoteSeq", cr.remote_seq)
+            w.field_i64("usageSeq", cr.usage_seq)
+        },
+        .Ok(.StaleFence { detail }) => {
+            w.field_bool("committed", false)
+            w.field_str("commitError", detail)
         },
         .Err(err) => {
             w.field_bool("committed", false)
@@ -731,16 +852,25 @@ priv fn api_flush_commit(
         }
     }
     sess.pending_commit = .None
+    sess.pending_dispatch_key = .None
+    sess.pending_fence = .None
     .None
 }
 
 priv fn api_process_driver_events(
     db: SqliteDb,
     mut sess: HostLiveSession,
+    incoming_fence: Option<ExecutionFence>,
+    current_host_epoch: i64,
     move events: Vec<DriverEvent>,
     now_ms: i64,
     mut out: Vec<HostWireOutboundEvent>,
 ) needs { SqliteFfi } {
+    if incoming_fence is .Some(inc) {
+        if !host_api_accept_turn_callback(sess.active_fence, sess.conn_gen, inc, current_host_epoch) {
+            return
+        }
+    }
     for ev in move events {
         let at = if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
         match ev.payload {
@@ -822,7 +952,7 @@ priv fn api_process_driver_events(
                         status: "failed",
                         error: .Some("scheduled run requires interaction"),
                     }, at.to_u64())
-                    api_process_driver_events(db, mut sess, [move failed], at, mut out)
+                    api_process_driver_events(db, mut sess, incoming_fence, current_host_epoch, [move failed], at, mut out)
                     return
                 }
                 let _ = sess.engine.register_approval(request_id, kind, title, at)
@@ -899,6 +1029,8 @@ priv fn api_process_driver_events(
                     at: now_ms,
                 }
                 sess.pending_commit = .Some(move commit)
+                sess.pending_dispatch_key = std.mem.replace(mut sess.active_dispatch_key, .None)
+                sess.pending_fence = std.mem.replace(mut sess.active_fence, .None)
                 sess.engine.phase = .Idle
                 sess.engine.active_turn_id = .None
                 sess.engine.stopping_turn_id = .None
@@ -950,7 +1082,11 @@ pub fn host_api_poll_live_sessions(
         for sess in move active {
             let evs = sess.client.poll_events(1u64)
             if evs.len() > 0 {
-                api_process_driver_events(db, mut sess, move evs, now_ms, mut out)
+                let inc_fence: Option<ExecutionFence> = match sess.active_fence {
+                    .Some(f) => .Some(f.clone_fence()),
+                    .None => .None,
+                }
+                api_process_driver_events(db, mut sess, inc_fence, rt.writer_epoch, move evs, now_ms, mut out)
             }
             if (sess.client.exited || ((sess.schedule_id.is_some() || sess.task_id.is_some()) && sess.active_turn_id.is_none())) && sess.pending_commit.is_none() {
                 let sid = sess.session_id.clone()
@@ -975,7 +1111,22 @@ pub fn host_api_shutdown_all(
     let failure: Option<ServerError> = .None
     for sess in move sessions {
         if sess.pending_commit is .Some(c) {
-            if (try host_db_commit_live_turn(db, c, sess.schedule_run_id)) is .Err(err) { failure = .Some(err) }
+            let dk = sess.pending_dispatch_key ?? ""
+            let fence = match sess.pending_fence {
+                .Some(f) => f.clone_fence(),
+                .None => ExecutionFence {
+                    turn: TurnFence {
+                        host_epoch: 1i64,
+                        session_id: c.session_id.clone(),
+                        turn_gen: 1u64,
+                        run_token: c.turn_id.clone(),
+                    },
+                    conn_gen: sess.conn_gen,
+                },
+            }
+            if (try host_db_dispatch_commit_and_ack(db, dk, fence, c, sess.schedule_run_id)) is .Err(err) {
+                failure = .Some(err)
+            }
         }
         let HostLiveSession { client, .. } = move sess
         let _ = client.cancel_and_reap(mut driver_registry, "host_shutdown", 200u64)
@@ -1019,6 +1170,8 @@ priv fn api_start_acp_turn(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     session_row: HostSessionRow,
+    dispatch_key: str,
+    fence: ExecutionFence,
     turn_id: str,
     prompt_text: str,
     purpose: SessionPurpose,
@@ -1044,7 +1197,11 @@ priv fn api_start_acp_turn(
         .Some(existing) => {
             if existing.active_turn_id.is_some() {
                 rt_put_session(mut rt, move existing)
-                return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
+                let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
+                    .Ok(_) => "",
+                    .Err(e) => " (ledger: ${e.format()})",
+                }
+                return .Err { message: "a turn is already active on session '$sid'$note", problem_code: .Some("session_busy") }
             }
             existing.task_run_id = match task_run_id { .Some(id) => .Some(id.clone()), .None => .None }
             existing.schedule_id = match schedule_id { .Some(s) => .Some(s.clone()), .None => .None }
@@ -1053,7 +1210,11 @@ priv fn api_start_acp_turn(
         },
         .None => {
             let .Some(program) = rt.default_acp_cmd else {
-                return .Err { message: "no ACP runtime configured (pass --acp-cmd)", problem_code: .Some("runtime_unavailable") }
+                let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
+                    .Ok(_) => "",
+                    .Err(e) => " (ledger: ${e.format()})",
+                }
+                return .Err { message: "no ACP runtime configured (pass --acp-cmd)$note", problem_code: .Some("runtime_unavailable") }
             }
             let cmd = program.clone()
             let args: Vec<str> = []
@@ -1061,8 +1222,12 @@ priv fn api_start_acp_turn(
             match try api_open_live_session(db, mut rt, session_row, cmd, args, session_row.cwd, purpose, task_run_id, schedule_id, schedule_run_id, now_ms) {
                 .Ok(s) => move s,
                 .Err(err) => {
+                    let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
+                        .Ok(_) => "",
+                        .Err(e) => " (ledger: ${e.format()})",
+                    }
                     let code = if session_row.native_id.is_some() || session_row.last_seq > 0 { "resume_failed" } else { "spawn_failed" }
-                    return .Err { message: err.format(), problem_code: .Some(code) }
+                    return .Err { message: "${err.format()}$note", problem_code: .Some(code) }
                 },
             }
         },
@@ -1082,14 +1247,21 @@ priv fn api_start_acp_turn(
         if !still_active {
             sess.schedule_run_id = .None
             rt_put_session(mut rt, move sess)
+            let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
+                .Ok(_) => "",
+                .Err(e) => " (ledger: ${e.format()})",
+            }
             return .Err {
-                message: "schedule '$sch_id' was paused or deleted before prompt start",
+                message: "schedule '$sch_id' was paused or deleted before prompt start$note",
                 problem_code: .Some("schedule_revoked"),
             }
         }
     }
 
     let _ = sess.engine.begin_turn(.Some(turn_id.clone()), .Some(prompt_text.clone()), now_ms)
+    sess.conn_gen = fence.conn_gen
+    sess.active_dispatch_key = .Some(dispatch_key.clone())
+    sess.active_fence = .Some(fence.clone_fence())
     sess.active_turn_id = .Some(turn_id.clone())
     sess.active_user_text = prompt_text.clone()
     sess.active_assistant_text = std.bytes.Bytes.new()
@@ -1100,18 +1272,192 @@ priv fn api_start_acp_turn(
         .Ok(evs) => move evs,
         .Err(err) => {
             sess.active_turn_id = .None
+            sess.active_dispatch_key = .None
+            sess.active_fence = .None
             sess.task_run_id = .None
             sess.schedule_run_id = .None
             sess.engine.phase = .Idle
             sess.engine.active_turn_id = .None
             rt_put_session(mut rt, move sess)
-            return .Err { message: err.format(), problem_code: .Some("prompt_failed") }
+            let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
+                .Ok(_) => "",
+                .Err(e) => " (ledger: ${e.format()})",
+            }
+            return .Err { message: "${err.format()}$note", problem_code: .Some("prompt_failed") }
         },
     }
 
-    api_process_driver_events(db, mut sess, move start_evs, now_ms, mut rt.recovered_events)
+    if (try host_db_dispatch_mark_delivered(db, dispatch_key, fence.clone_fence(), sess.client.machine.native_id, now_ms)) is .Err(err) {
+        let w = std.json.Writer.with_capacity(160)
+        w.begin_object()
+        w.field_str("sessionId", sess.session_id)
+        w.field_str("detail", "dispatch ledger mark_delivered failed: ${err.format()}")
+        w.end_object()
+        api_emit_for_session(sess, "chat:protocol_error", w.finish(), now_ms, mut rt.recovered_events)
+    }
+    api_process_driver_events(db, mut sess, .Some(fence.clone_fence()), rt.writer_epoch, move start_evs, now_ms, mut rt.recovered_events)
     rt_put_session(mut rt, move sess)
     .Ok { result_json: "{}", events: [] }
+}
+
+/// Unified W13-00 dispatch pipeline shared by `api_run_reply`, `api_run_task`, and `api_run_schedule`:
+/// 1. Resolves `ExecutionTarget` (forbidding fallback across machines on offline or identity mismatch).
+/// 2. Enforces cancel-before-claim (ZERO spawn, ZERO delivery).
+/// 3. Transactional `Pending -> CAS Claim` via `HostTxStager`, staging `PostCommitIoAction.SpawnOrSteerAcpTurn`
+///    carrying ONLY `RunRef` + `RuntimeConfigRef` (ZERO expanded argv/env!).
+/// 4. Post-commit Step 1 overlay apply + Step 3 ACP delivery (`Claimed -> Delivered`).
+priv fn api_dispatch_acp_turn(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    session_row: HostSessionRow,
+    run_ref: RunRef,
+    config_ref: RuntimeConfigRef,
+    prompt_text: str,
+    purpose: SessionPurpose,
+    task_run_id: Option<str>,
+    schedule_id: Option<str>,
+    schedule_run_id: Option<str>,
+    now_ms: i64,
+) -> HostApiCallResult needs { std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let target = execution_resolve_target(db, config_ref.machine_id, .None, rt.writer_epoch)?
+    if target.reject_code() is .Some(code) {
+        return .Err {
+            message: "execution target '${config_ref.machine_id}' is unavailable ($code)",
+            problem_code: .Some(code),
+        }
+    }
+    if !target.is_local_ready() {
+        return .Err {
+            message: "execution target '${config_ref.machine_id}' is not local to this host",
+            problem_code: .Some("remote_target"),
+        }
+    }
+
+    let dispatch_key = run_ref.dispatch_key("primary")
+    if rt.cancelled_turns.contains(run_ref.turn_id) {
+        let _ = rt.cancelled_turns.remove(run_ref.turn_id)
+        let _ = host_db_dispatch_cancel_before_claim(
+            db,
+            dispatch_key,
+            .Some(run_ref.clone_ref()),
+            .Some(config_ref.clone_ref()),
+            rt.writer_epoch,
+            now_ms,
+        )?
+        return .Ok { result_json: "{}", events: [] }
+    }
+
+    let turn_gen = rt.next_turn_gen
+    rt.next_turn_gen += 1u64
+    let conn_gen = rt.next_conn_gen
+    rt.next_conn_gen += 1u64
+    let run_token = "tok-${rt.writer_epoch}-$turn_gen-${run_ref.turn_id}"
+
+    let stager = HostTxStager.new()
+    stager.begin(db)?
+    let pending = match try host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, now_ms) {
+        .Ok(r) => r,
+        .Err(err) => {
+            stager.abort_scope(db, err.format())
+            fail err
+        },
+    }
+    if pending.config_ref.fingerprint() != config_ref.fingerprint() {
+        stager.abort_scope(db, "runtime config fingerprint mismatch before claim")
+        return .Err {
+            message: "runtime config changed before dispatch claim",
+            problem_code: .Some("config_mismatch"),
+        }
+    }
+    let claim = match try host_db_dispatch_cas_claim_tx(
+        db,
+        dispatch_key,
+        rt.writer_epoch,
+        config_ref.config_version,
+        turn_gen,
+        run_token,
+        conn_gen,
+        now_ms,
+    ) {
+        .Ok(c) => c,
+        .Err(err) => {
+            stager.abort_scope(db, err.format())
+            fail err
+        },
+    }
+    match claim {
+        .AlreadyCancelled => {
+            stager.abort_scope(db, "dispatch cancelled before claim")
+            return .Ok { result_json: "{}", events: [] }
+        },
+        .AlreadyCommitted { ack_json } => {
+            stager.abort_scope(db, "dispatch already committed")
+            return .Ok { result_json: ack_json, events: [] }
+        },
+        .AlreadyClaimed { .. } => {
+            stager.abort_scope(db, "dispatch already claimed")
+            return .Err {
+                message: "dispatch '$dispatch_key' already claimed",
+                problem_code: .Some("dispatch_claimed"),
+            }
+        },
+        .AlreadyFailed | .Missing | .ConfigVersionMismatch { .. } => {
+            stager.abort_scope(db, "dispatch claim rejected")
+            return .Err {
+                message: "dispatch '$dispatch_key' could not be claimed",
+                problem_code: .Some("dispatch_rejected"),
+            }
+        },
+        .Claimed { .. } => {
+            stager.stage_overlay(.UpsertLiveSession {
+                session_id: run_ref.session_id.clone(),
+                status: "claimed",
+                turn_gen,
+                run_token: run_token.clone(),
+            })
+            stager.stage_io(.SpawnOrSteerAcpTurn {
+                run_ref: run_ref.clone_ref(),
+                config_ref: config_ref.clone_ref(),
+                turn_gen,
+                run_token: run_token.clone(),
+            })
+        },
+    }
+    let .Some(bundle) = stager.commit_scope(db)? else {
+        fail ServerError.Assertion { detail: "dispatch claim commit_scope must return bundle" }
+    }
+    host_tx_apply_overlay_effects(mut rt.overlay, move bundle.overlay_effects)
+
+    let out_res: HostApiCallResult = .Ok { result_json: "{}", events: [] }
+    for action in move bundle.io_actions {
+        if action is .SpawnOrSteerAcpTurn { run_ref: io_run, turn_gen: io_tg, run_token: io_tok, .. } {
+            let fence = ExecutionFence {
+                turn: TurnFence {
+                    host_epoch: rt.writer_epoch,
+                    session_id: io_run.session_id.clone(),
+                    turn_gen: io_tg,
+                    run_token: io_tok,
+                },
+                conn_gen,
+            }
+            out_res = api_start_acp_turn(
+                db,
+                mut rt,
+                session_row,
+                dispatch_key,
+                fence,
+                io_run.turn_id,
+                prompt_text,
+                purpose,
+                task_run_id,
+                schedule_id,
+                schedule_run_id,
+                now_ms,
+            )
+            break
+        }
+    }
+    out_res
 }
 
 // Both kinds of schedule have already claimed a run before opening an ACP process.
@@ -1121,7 +1467,8 @@ priv fn api_run_schedule(
     let .Some(row) = host_db_get_schedule(db, id)? else {
         fail ServerError.InvalidArg { detail: "schedule no longer exists" }
     }
-    if row.machine_id != "primary" || row.status != "active" {
+    let target = execution_resolve_target(db, row.machine_id, .None, rt.writer_epoch)?
+    if !target.is_local_ready() || row.status != "active" {
         fail ServerError.InvalidArg { detail: "schedule is no longer active on this machine" }
     }
     if host_schedule_project_error(db, row.project_id) is .Some(err) { return err }
@@ -1137,12 +1484,48 @@ priv fn api_run_schedule(
         fail ServerError.InvalidArg { detail: "schedule agent no longer exists" }
     }
     let runtime = row.runtime_id ?? match agent { .Some(a) => a.runtime.clone(), _ => "acp" }
+    let model = row.model ?? "acp-default"
+    let profile_id: Option<str> = match agent {
+        .Some(a) => match a.profile_id { .Some(p) => .Some(p.clone()), .None => .None },
+        .None => .None,
+    }
+    let config_version: u64 = match agent {
+        .Some(a) if a.updated_at > 0 => a.updated_at.to_u64(),
+        _ => 1u64,
+    }
+    let sid = "sess-$run_id"
     let session = host_db_ensure_session(db, HostEnsureSessionInput {
-        session_id: "sess-$run_id", agent_id: .Some(agent_id), conversation_id: .None,
-        project_id: .Some(row.project_id.clone()), task_id: .None, runtime, cwd,
-        model: row.model ?? "acp-default", purpose: "chat", at,
+        session_id: sid.clone(), agent_id: .Some(agent_id.clone()), conversation_id: .None,
+        project_id: .Some(row.project_id.clone()), task_id: .None, runtime: runtime.clone(), cwd,
+        model: model.clone(), purpose: "chat", at,
     })?
-    api_start_acp_turn(db, mut rt, session, run_id, row.prompt, .Chat, .None, .Some(id.clone()), .Some(run_id.clone()), at)
+    let run_ref = RunRef {
+        session_id: sid,
+        source: .Schedule { schedule_run_id: run_id.clone() },
+        turn_id: run_id.clone(),
+    }
+    let config_ref = RuntimeConfigRef {
+        machine_id: row.machine_id.clone(),
+        agent_id,
+        runtime_id: runtime,
+        profile_id,
+        model,
+        role: "schedule",
+        config_version,
+    }
+    api_dispatch_acp_turn(
+        db,
+        mut rt,
+        session,
+        run_ref,
+        config_ref,
+        row.prompt,
+        .Chat,
+        .None,
+        .Some(id.clone()),
+        .Some(run_id.clone()),
+        at,
+    )?
 }
 
 /// Optional REST HTTP JSON API under `/api/v1/*` backed by the canonical Wave 11B registry
@@ -1374,13 +1757,18 @@ pub fn host_api_tick_schedules(
 priv fn api_run_reply(
     db: SqliteDb, mut rt: HostRuntimeState, id: str, at: i64,
 ) -> HostApiCallResult needs { std.sys.Env, SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if rt.cancelled_turns.contains(id) {
+        let _ = rt.cancelled_turns.remove(id)
+        return .Ok { result_json: "{}", events: [] }
+    }
     let q = db.prepare(
         "SELECT m.conversation_id, m.agent_id, u.text, p.session_id, c.project_id,
                 a.runtime, a.model, a.deleted_at, COALESCE(a.machine_id,'primary'), COALESCE(pr.machine_id,'primary'),
                 COALESCE(pr.archived,0), c.archived,
                 (SELECT d.path FROM effective_conversation_directory e JOIN directory d ON d.id=e.directory_id
                  WHERE e.conversation_id=c.id AND d.machine_id='primary' ORDER BY e.position LIMIT 1),
-                EXISTS(SELECT 1 FROM _conv_queued_edit_leases WHERE message_id=u.id AND expires_at>?2)
+                EXISTS(SELECT 1 FROM _conv_queued_edit_leases WHERE message_id=u.id AND expires_at>?2),
+                a.profile_id, a.system_role, a.updated_at
          FROM message m JOIN message u ON u.id=m.reply_to_id AND u.conversation_id=m.conversation_id
          JOIN conversation c ON c.id=m.conversation_id
          LEFT JOIN participant p ON p.conversation_id=c.id AND p.agent_id=m.agent_id
@@ -1398,20 +1786,45 @@ priv fn api_run_reply(
         rt.pending_replies.push(id.clone())
         return .Ok { result_json: "{}", events: [] }
     }
-    if q.column_text_opt(5)?.is_none() || q.column_i64_opt(7)?.is_some() || q.column_text(8)? != "primary"
-        || q.column_text(9)? != "primary" || q.column_i64(10) != 0 || q.column_i64(11) != 0 {
+    let agent_machine = q.column_text(8)?
+    let proj_machine = q.column_text(9)?
+    if q.column_text_opt(5)?.is_none() || q.column_i64_opt(7)?.is_some() || agent_machine != "primary"
+        || proj_machine != "primary" || q.column_i64(10) != 0 || q.column_i64(11) != 0 {
         fail ServerError.InvalidArg { detail: "chat owner unavailable on this host" }
     }
     let prompt = q.column_text(2)?
+    let runtime = q.column_text(5)?
+    let model = q.column_text_opt(6)? ?? "acp-default"
+    let profile_id = q.column_text_opt(14)?
+    let role = match q.column_text_opt(15)? {
+        .Some(sr) if !sr.is_empty() => sr,
+        _ => "chat",
+    }
+    let agent_updated = q.column_i64_opt(16)? ?? 1i64
+    let config_version = if agent_updated > 0i64 { agent_updated.to_u64() } else { 1u64 }
     let input = HostEnsureSessionInput {
         session_id: sid.clone(), agent_id: .Some(aid.clone()), conversation_id: .Some(cid.clone()),
-        project_id: q.column_text_opt(4)?, task_id: .None, runtime: q.column_text(5)?,
-        cwd: q.column_text_opt(12)? ?? rt.default_cwd.clone(), model: q.column_text_opt(6)? ?? "acp-default",
+        project_id: q.column_text_opt(4)?, task_id: .None, runtime: runtime.clone(),
+        cwd: q.column_text_opt(12)? ?? rt.default_cwd.clone(), model: model.clone(),
         purpose: "chat", at,
     }
     let session = match api_prepare_session(db, mut rt, input) {
         .Ok(row) => row,
         .Err(err) => return err,
+    }
+    let run_ref = RunRef {
+        session_id: sid.clone(),
+        source: .Reply { reply_id: id.clone() },
+        turn_id: id.clone(),
+    }
+    let config_ref = RuntimeConfigRef {
+        machine_id: agent_machine,
+        agent_id: aid.clone(),
+        runtime_id: runtime,
+        profile_id,
+        model,
+        role,
+        config_version,
     }
     db.with_transaction() {
         let bind = db.prepare("UPDATE participant SET session_id=?1 WHERE conversation_id=?2 AND agent_id=?3;")?
@@ -1429,8 +1842,9 @@ priv fn api_run_reply(
         work.bind_text(1, id)?
         work.bind_i64(2, at)?
         let _ = work.step()?
+        let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
     }?
-    api_start_acp_turn(db, mut rt, session, id, prompt, .Chat, .None, .None, .None, at)
+    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, prompt, .Chat, .None, .None, .None, at)?
 }
 
 priv fn api_run_task(
@@ -1443,7 +1857,8 @@ priv fn api_run_task(
         "SELECT COALESCE(NULLIF(t.description,''),t.title), t.project_id, a.id, a.runtime,
                 COALESCE(t.model_override,a.model), COALESCE(a.machine_id,'primary'), t.workspace_mode,
                 t.execution_mode, d.path, d.machine_id, COALESCE(p.archived,0),
-                COALESCE(p.machine_id,'primary'), t.archived_at, t.status
+                COALESCE(p.machine_id,'primary'), t.archived_at, t.status,
+                a.profile_id, a.updated_at
          FROM task t LEFT JOIN project p ON p.id=t.project_id
          LEFT JOIN agent a ON a.id=COALESCE(t.assignee_agent,t.created_by_agent) AND a.deleted_at IS NULL
          LEFT JOIN task_workspace w ON w.task_id=t.id AND w.position=0
@@ -1465,11 +1880,31 @@ priv fn api_run_task(
         task_checkout(db, tid, rt.worktrees_dir)?
     } else { q.column_text_opt(8)? ?? rt.default_cwd.clone() }
     let sid = "sess-$run"
+    let aid = q.column_text(2)?
+    let runtime = q.column_text(3)?
+    let model = q.column_text_opt(4)? ?? "acp-default"
+    let profile_id = q.column_text_opt(14)?
+    let agent_updated = q.column_i64_opt(15)? ?? 1i64
+    let config_version = if agent_updated > 0i64 { agent_updated.to_u64() } else { 1u64 }
+    let run_ref = RunRef {
+        session_id: sid.clone(),
+        source: .Task { task_run_id: run.clone() },
+        turn_id: run.clone(),
+    }
+    let config_ref = RuntimeConfigRef {
+        machine_id: q.column_text(5)?,
+        agent_id: aid.clone(),
+        runtime_id: runtime.clone(),
+        profile_id,
+        model: model.clone(),
+        role: "task",
+        config_version,
+    }
     let session = db.with_transaction() {
         let row = host_db_ensure_session(db, HostEnsureSessionInput {
-            session_id: sid.clone(), agent_id: q.column_text_opt(2)?, task_id: .Some(tid.clone()),
-            project_id: q.column_text_opt(1)?, conversation_id: .None, runtime: q.column_text(3)?,
-            model: q.column_text_opt(4)? ?? "acp-default", cwd: cwd.clone(), at, purpose: "task",
+            session_id: sid.clone(), agent_id: .Some(aid.clone()), task_id: .Some(tid.clone()),
+            project_id: q.column_text_opt(1)?, conversation_id: .None, runtime: runtime.clone(),
+            model: model.clone(), cwd: cwd.clone(), at, purpose: "task",
         })?
         let start = db.prepare(
             "UPDATE task_run SET status='running', queue_reason=NULL, session_id=?2, workspace=?3,
@@ -1487,9 +1922,10 @@ priv fn api_run_task(
         upd.bind_text(1, tid)?
         upd.bind_i64(2, at)?
         let _ = upd.step()?
+        let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
         row
     }?
-    api_start_acp_turn(db, mut rt, session, run, q.column_text(0)?, .Task, .Some(run.clone()), .None, .None, at)
+    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, q.column_text(0)?, .Task, .Some(run.clone()), .None, .None, at)?
 }
 
 priv fn api_start_error(

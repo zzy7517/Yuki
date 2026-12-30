@@ -2614,6 +2614,15 @@ pub fn host_boot_server(
         fail err
     }
 
+    // Reconcile any surviving remote `Delivered` dispatches (PM 208 / W13-00 §二):
+    // without a verified `session.queryDispatchV1` response, retain them as `HoldUnknown`
+    // (ZERO auto-resend, ZERO premature local failure).
+    if (try host_api_reconcile_delivered_dispatches(db, [], Map.new())) is .Err(err) {
+        db.close_quiet()
+        lock.release()
+        fail err
+    }
+
     let queued_replies = match try domain_conv_restore_queue(db) {
         .Ok(ids) => ids,
         .Err(err) => {
@@ -2752,6 +2761,7 @@ pub fn host_boot_server(
         config.plugin_cmd,
         config.plugin_args,
     )
+    runtime.writer_epoch = writer_epoch
     runtime.worktrees_dir = meta.worktrees_dir.clone()
     runtime.child_env = child_env_sanitized
     runtime.pending_replies = queued_replies

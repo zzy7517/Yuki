@@ -1517,7 +1517,24 @@ pub fn host_kernel_run_probe(work_dir: str) -> str needs { SqliteFfi } fails { S
     stager.stage_dirty_paced("tasks")
     stager.stage_dirty_now("tasks")
     stager.stage_dirty_unregistered("tasks.old")
-    stager.stage_io(.SpawnOrSteerAcpTurn { session_id: "s1", turn_gen: 2u64, run_token: "r2", launch_json: "{}" })
+    stager.stage_io(.SpawnOrSteerAcpTurn {
+        run_ref: RunRef {
+            session_id: "s1",
+            source: .Reply { reply_id: "rep-1" },
+            turn_id: "rep-1",
+        },
+        config_ref: RuntimeConfigRef {
+            machine_id: "primary",
+            agent_id: "agent-1",
+            runtime_id: "acp",
+            profile_id: .None,
+            model: "acp-default",
+            role: "chat",
+            config_version: 1u64,
+        },
+        turn_gen: 2u64,
+        run_token: "r2",
+    })
     stager.stage_io(.CancelAndReapAcpSessions { session_ids: ["s0"], min_turn_gen: 1u64 })
     stager.stage_io(.RetireIdleSessions { session_ids: ["s-idle"] })
     stager.stage_io(.EvictRevokedDeviceConns { device_id: "dev-x" })

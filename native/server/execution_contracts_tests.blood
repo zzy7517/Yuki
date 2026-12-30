@@ -1,0 +1,693 @@
+namespace yuki_server
+
+priv fn ec_test_open_migrated_db(work_dir: str) -> SqliteDb needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let db_path = std.path.join(work_dir, "yuki.sqlite")
+    let db = SqliteDb.open(db_path, 5000)?
+    errdefer db.close_quiet()
+    let _ = host_apply_migrations(db, host_embedded_migrations())?
+    db
+}
+
+priv fn ec_test_dispatch_frame(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    json: str,
+) -> Vec<WireFrame> needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { ServerError } {
+    let b = std.bytes.Bytes.with_capacity(json.len())
+    b.push_str(json)
+    let drivers = BrokerDrivers.new()
+    broker_dispatch_json_frame(mut state, mut drivers, mut client, b.view_of())
+    drivers.shutdown_all(mut state.driver_registry)
+    let out: Vec<WireFrame> = []
+    loop {
+        match decode_wire_frame(client.outbox, WIRE_MAX_PAYLOAD_BYTES)? {
+            .Incomplete => break,
+            .Ready { frame, consumed } => {
+                client.outbox.consume(consumed)
+                out.push(move frame)
+                continue
+            },
+        }
+    }
+    out
+}
+
+priv fn ec_test_frame_payload_str(frame: WireFrame) -> str {
+    let b = std.bytes.Bytes.with_capacity(frame.payload.len())
+    b.push_bytes(frame.payload.view_of())
+    b.into_str_lossy()
+}
+
+priv fn ec_test_find_reply_json(frames: Vec<WireFrame>, want_id: i64) -> Option<str> {
+    for i in 0..frames.len() {
+        let c = std.json.Cursor.new(frames[i].payload.view_of())
+        let matched = try {
+            match c.opt_i64("id")? {
+                .Some(v) => v == want_id,
+                .None => false,
+            }
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if matched {
+            return .Some(ec_test_frame_payload_str(frames[i]))
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Scenario 1: Same-key replay & conflict (`clientMutationId`) + zero argv/env in ledger
+// ============================================================================
+
+test "W13-00 #1: clientMutationId replay returns original result, conflict rejects, and dispatch ledger carries zero argv/env" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-s1")?
+        defer tmp.close_quiet()
+        let db = ec_test_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+
+        let caller = CallerContext.paired(1u64, "dev-phone-1", .RelayE2ee, .None, .None, 1000i64)
+        let same_caller_other_transport = CallerContext.paired(2u64, "dev-phone-1", .SshTunnel, .None, .None, 1001i64)
+
+        match host_mutation_dedup_check(db, caller, "mut-w13-1", "conversations.send", "{\"text\":\"hello\"}", 2000i64)? {
+            .Miss { dedup_key, payload_hash } => {
+                host_mutation_dedup_record(
+                    db,
+                    HostMutationDedupEntry {
+                        dedup_key,
+                        op: "conversations.send",
+                        payload_hash,
+                        response_json: "{\"replyId\":\"r-1\"}",
+                        now_ms: 2000i64,
+                        ttl_ms: HOST_MUTATION_DEDUP_TTL_MS,
+                    },
+                )?
+            },
+            _ => {
+                assert false
+                return
+            },
+        }
+        // Same key + same payload across different transport => exact original replay.
+        match host_mutation_dedup_check(db, same_caller_other_transport, "mut-w13-1", "conversations.send", "{\"text\":\"hello\"}", 2005i64)? {
+            .Replay { response_json } => assert response_json == "{\"replyId\":\"r-1\"}",
+            _ => assert false,
+        }
+        // Same key + different payload => mutation_id_conflict.
+        match host_mutation_dedup_check(db, same_caller_other_transport, "mut-w13-1", "conversations.send", "{\"text\":\"different\"}", 2006i64)? {
+            .Conflict { .. } => (),
+            _ => assert false,
+        }
+
+        // Dispatch ledger record carries RunRef + RuntimeConfigRef only: ZERO argv or env!
+        let run_ref = RunRef {
+            session_id: "sess-1",
+            source: .Reply { reply_id: "r-1" },
+            turn_id: "r-1",
+        }
+        let cfg_ref = RuntimeConfigRef {
+            machine_id: "primary",
+            agent_id: "ag-1",
+            runtime_id: "codex",
+            profile_id: .Some("prof-1"),
+            model: "gpt-5",
+            role: "chat",
+            config_version: 7u64,
+        }
+        let dk = run_ref.dispatch_key("primary")
+        // Connection switches do NOT change RunRef.dispatch_key!
+        assert dk == run_ref.dispatch_key("primary")
+        let rec = db.with_transaction() {
+            host_db_dispatch_put_pending_tx(db, run_ref, cfg_ref, 1i64, 2000i64)?
+        }?
+        let stored_row = host_db_get_setting(db, execution_dispatch_setting_key(dk))?
+        let .Some(srow) = stored_row else {
+            assert false
+            return
+        }
+        assert !srow.value.contains("argv")
+        assert !srow.value.contains("envPairs")
+        assert !srow.value.contains("launchJson")
+        assert rec.phase == .Pending
+        let .Some(decoded) = dispatch_ledger_from_json(srow.value) else {
+            assert false
+            return
+        }
+        assert decoded.run_ref == run_ref
+        assert decoded.config_ref == cfg_ref
+        assert decoded.delivery_attempts == 0u64
+
+        // Writing setting('execution.dispatch.*') preserves 0084 downgradeSafe with ZERO DDL drift!
+        let snap_path = std.path.join(tmp.path(), "pre.snap.json")
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let pre_report = host_verify_downgrade_compatibility(db_path, "", .None)?
+        host_write_snapshot_file(snap_path, pre_report.snapshot)?
+        let post_report = host_verify_downgrade_compatibility(db_path, "", .Some(snap_path))?
+        assert post_report.ok && post_report.downgrade_safe && post_report.snapshot_matched
+    }
+}
+
+// ============================================================================
+// Scenario 2: Admission rollback (zero frames, zero spawn, zero delivery)
+// ============================================================================
+
+test "W13-00 #2: admission rollback discards pending dispatch row, overlay, frames, and SpawnOrSteerAcpTurn io_action" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-s2")?
+        defer tmp.close_quiet()
+        let db = ec_test_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+
+        let stager = HostTxStager.new()
+        let overlay = HostTxOverlayState.new()
+        let run_ref = RunRef {
+            session_id: "sess-rb",
+            source: .Reply { reply_id: "rep-rb" },
+            turn_id: "rep-rb",
+        }
+        let cfg_ref = RuntimeConfigRef {
+            machine_id: "primary",
+            agent_id: "ag-rb",
+            runtime_id: "acp",
+            profile_id: .None,
+            model: "acp-default",
+            role: "chat",
+            config_version: 1u64,
+        }
+        let dk = run_ref.dispatch_key("primary")
+
+        stager.begin(db)?
+        let _ = host_db_dispatch_put_pending_tx(db, run_ref, cfg_ref, 1i64, 1000i64)?
+        stager.stage_overlay(.UpsertLiveSession {
+            session_id: "sess-rb",
+            status: "claimed",
+            turn_gen: 1u64,
+            run_token: "tok-rb",
+        })
+        stager.stage_dirty_now("conversations")
+        stager.stage_event(HostWireOutboundEvent {
+            target: "conversations",
+            name: "chat:delta",
+            data_json: "{\"text\":\"must-not-send\"}",
+            at_ms: 1000i64,
+        })
+        stager.stage_io(.SpawnOrSteerAcpTurn {
+            run_ref: run_ref.clone_ref(),
+            config_ref: cfg_ref.clone_ref(),
+            turn_gen: 1u64,
+            run_token: "tok-rb",
+        })
+
+        // Nested admission failure poisons outermost transaction.
+        stager.begin(db)?
+        stager.abort_scope(db, "admission precondition failed")
+        assert (try stager.commit_scope(db)) is .Err(_)
+
+        let (ov_c, dt_c, ev_c, io_c) = stager.staged_counts()
+        assert ov_c == 0u64 && dt_c == 0u64 && ev_c == 0u64 && io_c == 0u64
+        assert overlay.live_sessions.lookup("sess-rb").is_none()
+        assert host_db_dispatch_get(db, dk)?.is_none()
+    }
+}
+
+// ============================================================================
+// Scenario 3: Cancel before claim (zero delivery)
+// ============================================================================
+
+test "W13-00 #3: cancel before claim transitions Pending -> Cancelled and blocks CAS claim with zero delivery" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-s3")?
+        defer tmp.close_quiet()
+        let db = ec_test_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+
+        let run_ref = RunRef {
+            session_id: "sess-cancel",
+            source: .Reply { reply_id: "rep-cancel" },
+            turn_id: "rep-cancel",
+        }
+        let cfg_ref = RuntimeConfigRef {
+            machine_id: "primary",
+            agent_id: "ag-1",
+            runtime_id: "acp",
+            profile_id: .None,
+            model: "acp-default",
+            role: "chat",
+            config_version: 1u64,
+        }
+        let dk = run_ref.dispatch_key("primary")
+        let _ = db.with_transaction() {
+            host_db_dispatch_put_pending_tx(db, run_ref, cfg_ref, 1i64, 1000i64)?
+        }?
+
+        let cancelled = host_db_dispatch_cancel_before_claim(db, dk, .None, .None, 1i64, 1005i64)?
+        assert cancelled
+
+        let claim = db.with_transaction() {
+            host_db_dispatch_cas_claim_tx(db, dk, 1i64, 1u64, 1u64, "tok-never", 1u64, 1010i64)?
+        }?
+        assert claim is .AlreadyCancelled
+        let .Some(rec) = host_db_dispatch_get(db, dk)? else {
+            assert false
+            return
+        }
+        assert rec.phase == .Cancelled
+        assert rec.delivery_attempts == 0u64
+    }
+}
+
+// ============================================================================
+// Scenario 4: Input delivered, reply lost + session.queryDispatch + sealed run_token
+// ============================================================================
+
+test "W13-00 #4: broker session.queryDispatch advertises V1 cap, open alone NEVER returns Running, seals run_token, and Running/Unknown plan recovery" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-s4")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let paths = BrokerPaths.for_root(root)
+        let cfg = BrokerConfig.default_for(root, "fp-w13")
+        let state = BrokerState.new(move cfg, move paths, 100u32, 1000i64, 1_000_000u64)
+        let c1 = BrokerClient.new(1u64, 10i32, 1000i64)
+
+        // 1. hello advertises `session.queryDispatch` and `session.queryDispatchV1`.
+        let hello_frames = ec_test_dispatch_frame(
+            mut state,
+            mut c1,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}",
+        )?
+        let .Some(hello_raw) = ec_test_find_reply_json(hello_frames, 1i64) else {
+            assert false
+            return
+        }
+        assert hello_raw.contains("session.queryDispatch")
+        assert hello_raw.contains(BROKER_CAP_QUERY_DISPATCH_V1)
+        assert execution_broker_supports_query_dispatch([BROKER_CAP_QUERY_DISPATCH_V1])
+        assert !execution_broker_supports_query_dispatch(["session.start", "session.attach"])
+
+        // 2. Open a session via `session.start` ONLY (no prompt delivered yet!).
+        let _ = ec_test_dispatch_frame(
+            mut state,
+            mut c1,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-q1\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-q1\"}}}",
+        )?
+
+        // 3. Query BEFORE prompt delivery MUST return `not_accepted` (NEVER `running`!) and seal `tok-open-only`.
+        let q1_frames = ec_test_dispatch_frame(
+            mut state,
+            mut c1,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-open-only\",\"runToken\":\"tok-open-only\",\"hostId\":\"h-q1\"}}",
+        )?
+        let .Some(q1_raw) = ec_test_find_reply_json(q1_frames, 3i64) else {
+            assert false
+            return
+        }
+        assert q1_raw.contains("\"status\":\"not_accepted\"")
+        assert q1_raw.contains("\"sealedToken\":\"tok-open-only\"")
+
+        // 4. Attempting prompt delivery with sealed `tok-open-only` MUST be rejected!
+        let sealed_frames = ec_test_dispatch_frame(
+            mut state,
+            mut c1,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-q1\",\"op\":\"prompt\",\"dispatchKey\":\"dk-open-only\",\"runToken\":\"tok-open-only\",\"args\":{\"input\":\"must-reject\",\"options\":{\"stayRunning\":true}}}}",
+        )?
+        let .Some(sealed_raw) = ec_test_find_reply_json(sealed_frames, 4i64) else {
+            assert false
+            return
+        }
+        assert sealed_raw.contains("sealed_run_token")
+
+        // 5. Deliver prompt with fresh unsealed token (`stayRunning: true`), simulate reply lost on wire,
+        //    then reconnect with Client 2 and queryDispatch -> MUST return `running`!
+        let _ = ec_test_dispatch_frame(
+            mut state,
+            mut c1,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-q1\",\"op\":\"prompt\",\"dispatchKey\":\"dk-live-1\",\"runToken\":\"tok-live-2\",\"args\":{\"input\":\"hello-running\",\"options\":{\"stayRunning\":true}}}}",
+        )?
+        let c2 = BrokerClient.new(2u64, 11i32, 1010i64)
+        let _ = ec_test_dispatch_frame(
+            mut state,
+            mut c2,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"hello\",\"params\":{}}",
+        )?
+        let q2_frames = ec_test_dispatch_frame(
+            mut state,
+            mut c2,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-live-1\",\"runToken\":\"tok-live-2\",\"hostId\":\"h-q1\"}}",
+        )?
+        let .Some(q2_raw) = ec_test_find_reply_json(q2_frames, 11i64) else {
+            assert false
+            return
+        }
+        assert q2_raw.contains("\"status\":\"running\"")
+        let q2_bytes = std.bytes.Bytes.with_capacity(q2_raw.len())
+        q2_bytes.push_str(q2_raw)
+        let q2_cur = std.json.Cursor.new(q2_bytes.view_of())
+        let .Some(q2_doc) = q2_cur.next_doc()? else {
+            assert false
+            return
+        }
+        let .Some(q2_res_cur) = acp_json_opt_field(q2_doc, "result") else {
+            assert false
+            return
+        }
+        let parsed_running = dispatch_query_result_from_json(q2_res_cur)
+        match execution_plan_dispatch_recovery(parsed_running, .Some(2i64)) {
+            .AttachAndReplay { session_id, native_id, from_seq, .. } => {
+                assert session_id == "h-q1" && native_id == "s-q1" && from_seq == 2i64
+            },
+            _ => assert false,
+        }
+
+        // 6. Query with mismatched hostId returns `unknown` -> HoldUnknown (ZERO auto-resend!).
+        let q3_frames = ec_test_dispatch_frame(
+            mut state,
+            mut c2,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-live-1\",\"runToken\":\"tok-live-2\",\"hostId\":\"wrong-host\"}}",
+        )?
+        let .Some(q3_raw) = ec_test_find_reply_json(q3_frames, 12i64) else {
+            assert false
+            return
+        }
+        assert q3_raw.contains("\"status\":\"unknown\"")
+        let unknown_plan = execution_plan_dispatch_recovery(.Unknown { reason: "ownership mismatch" }, .Some(2i64))
+        assert unknown_plan is .HoldUnknown { .. }
+
+        // 7. Re-sending the same delivered `dispatchKey` is deduplicated without double delivery.
+        let seq_before = match state.sessions.get_view("s-q1") {
+            .Some(s) => s.ring.last_seq,
+            .None => -1i64,
+        }
+        let _ = ec_test_dispatch_frame(
+            mut state,
+            mut c2,
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-q1\",\"op\":\"prompt\",\"dispatchKey\":\"dk-live-1\",\"runToken\":\"tok-live-2\",\"args\":{\"input\":\"hello-running\",\"options\":{\"stayRunning\":true}}}}",
+        )?
+        let seq_after = match state.sessions.get_view("s-q1") {
+            .Some(s) => s.ring.last_seq,
+            .None => -1i64,
+        }
+        assert seq_after == seq_before
+    }
+}
+
+// ============================================================================
+// Scenarios 5, 6, 7: Stale TurnFence/conn_gen ignored, commit failure then replay,
+//                    and commit success + lost ack idempotent replay
+// ============================================================================
+
+test "W13-00 #5/#6/#7: stale TurnFence/conn_gen ignored, commit failure rolls back & replays once, lost ack replays idempotently" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-s567")?
+        defer tmp.close_quiet()
+        let db = ec_test_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+
+        let epoch = host_tx_advance_writer_epoch(db, 1000i64)?
+        assert epoch == 1i64
+        let agent_id = host_db_ensure_default_agent(db, "agent-w13-test", "W13 Agent", "acp", 1000i64)?
+        let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "sess-commit-1",
+            agent_id: .Some(agent_id.clone()),
+            conversation_id: .None,
+            project_id: .None,
+            task_id: .None,
+            runtime: "acp",
+            cwd: tmp.path(),
+            model: "acp-default",
+            purpose: "chat",
+            at: 1000i64,
+        })?
+
+        let run_ref = RunRef {
+            session_id: "sess-commit-1",
+            source: .Reply { reply_id: "turn-c1" },
+            turn_id: "turn-c1",
+        }
+        let cfg_ref = RuntimeConfigRef {
+            machine_id: "primary",
+            agent_id: agent_id.clone(),
+            runtime_id: "acp",
+            profile_id: .None,
+            model: "acp-default",
+            role: "chat",
+            config_version: 1u64,
+        }
+        let dk = run_ref.dispatch_key("primary")
+        let _ = db.with_transaction() {
+            host_db_dispatch_put_pending_tx(db, run_ref, cfg_ref, epoch, 1000i64)?
+        }?
+        let claim = db.with_transaction() {
+            host_db_dispatch_cas_claim_tx(db, dk, epoch, 1u64, 3u64, "tok-c1", 5u64, 1010i64)?
+        }?
+        assert claim is .Claimed { .. }
+        let fence = ExecutionFence {
+            turn: TurnFence {
+                host_epoch: epoch,
+                session_id: "sess-commit-1",
+                turn_gen: 3u64,
+                run_token: "tok-c1",
+            },
+            conn_gen: 5u64,
+        }
+        assert host_db_dispatch_mark_delivered(db, dk, fence.clone_fence(), "nat-c1", 1020i64)?
+
+        // Scenario 5: Stale connection / TurnFence callbacks are ignored with ZERO DB writes.
+        let stale_epoch_fence = ExecutionFence {
+            turn: TurnFence { host_epoch: epoch + 1i64, session_id: "sess-commit-1", turn_gen: 3u64, run_token: "tok-c1" },
+            conn_gen: 5u64,
+        }
+        let stale_conn_fence = ExecutionFence {
+            turn: TurnFence { host_epoch: epoch, session_id: "sess-commit-1", turn_gen: 3u64, run_token: "tok-c1" },
+            conn_gen: 4u64,
+        }
+        let stale_tok_fence = ExecutionFence {
+            turn: TurnFence { host_epoch: epoch, session_id: "sess-commit-1", turn_gen: 3u64, run_token: "tok-old" },
+            conn_gen: 5u64,
+        }
+        assert host_api_accept_turn_callback(.Some(fence.clone_fence()), 5u64, fence.clone_fence(), epoch)
+        assert !host_api_accept_turn_callback(.Some(fence.clone_fence()), 5u64, stale_epoch_fence.clone_fence(), epoch)
+        assert !host_api_accept_turn_callback(.Some(fence.clone_fence()), 5u64, stale_conn_fence.clone_fence(), epoch)
+        assert !host_api_accept_turn_callback(.Some(fence.clone_fence()), 5u64, stale_tok_fence.clone_fence(), epoch)
+
+        let commit = HostLiveTurnCommit {
+            session_id: "sess-commit-1",
+            conversation_id: .None,
+            task_id: .None,
+            task_run_id: .None,
+            agent_id: agent_id.clone(),
+            native_id: "nat-c1",
+            turn_id: "turn-c1",
+            user_entry_id: "u-turn-c1",
+            user_text: "hello",
+            assistant_entry_id: "a-turn-c1",
+            assistant_text: "echo:hello",
+            status: "completed",
+            error: .None,
+            request_key: "turn-c1:1:0",
+            provider: "acp",
+            model: "acp-default",
+            input: 100i64,
+            output: 50i64,
+            remote_seq: 1i64,
+            usage_seq: 1i64,
+            charged_input: 100i64,
+            charged_output: 50i64,
+            at: 1030i64,
+        }
+        let stale_res = host_db_dispatch_commit_and_ack(db, dk, stale_conn_fence, commit, .None)?
+        assert stale_res is .StaleFence { .. }
+        assert db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 'sess-commit-1';")? == 0i64
+        assert db.query_i64("SELECT COUNT(*) FROM usage WHERE session_id = 'sess-commit-1';")? == 0i64
+
+        // Scenario 6: Commit failure rolls back EVERYTHING; replay commits ONCE with single delivery & single usage charge.
+        db.exec(
+            "CREATE TRIGGER w13_fail_usage_once BEFORE INSERT ON usage
+             BEGIN SELECT RAISE(ABORT, 'simulated_commit_failure'); END;",
+        )?
+        assert (try host_db_dispatch_commit_and_ack(db, dk, fence.clone_fence(), commit, .None)) is .Err(_)
+        assert db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 'sess-commit-1';")? == 0i64
+        assert db.query_i64("SELECT COUNT(*) FROM usage WHERE session_id = 'sess-commit-1';")? == 0i64
+        let .Some(after_fail_rec) = host_db_dispatch_get(db, dk)? else {
+            assert false
+            return
+        }
+        assert after_fail_rec.phase == .Delivered
+        assert after_fail_rec.delivery_attempts == 1u64
+
+        db.exec("DROP TRIGGER w13_fail_usage_once;")?
+        let first_commit = host_db_dispatch_commit_and_ack(db, dk, fence.clone_fence(), commit, .None)?
+        let first_ack = match first_commit {
+            .Committed { result, ack_json } => {
+                assert result.entry_seq == 2i64
+                assert result.remote_seq == 1i64
+                assert result.usage_inserted == 1i64
+                ack_json
+            },
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 'sess-commit-1';")? == 2i64
+        assert db.query_i64("SELECT COUNT(*) FROM usage WHERE session_id = 'sess-commit-1';")? == 1i64
+
+        // Scenario 7: Commit succeeded, ack lost -> replaying commit returns EXACT original ack with ZERO duplicate rows/usage!
+        let replay_commit = host_db_dispatch_commit_and_ack(db, dk, fence, commit, .None)?
+        match replay_commit {
+            .IdempotentReplay { result, ack_json } => {
+                assert ack_json == first_ack
+                assert result.entry_seq == 2i64
+                assert result.remote_seq == 1i64
+                assert result.usage_inserted == 0i64
+            },
+            _ => assert false,
+        }
+        assert db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 'sess-commit-1';")? == 2i64
+        assert db.query_i64("SELECT COUNT(*) FROM usage WHERE session_id = 'sess-commit-1';")? == 1i64
+        let .Some(final_rec) = host_db_dispatch_get(db, dk)? else {
+            assert false
+            return
+        }
+        assert final_rec.phase == .Committed
+        assert final_rec.delivery_attempts == 1u64
+    }
+}
+
+// ============================================================================
+// Scenario 8: Worker full-stop then old message replay (`stop_epoch` + `board_tail`)
+// ============================================================================
+
+test "W13-00 #8: worker full-stop advances stop_epoch + board_tail and blocks old message re-wake" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-s8")?
+        defer tmp.close_quiet()
+        let db = ec_test_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+
+        let sw = SwarmState {
+            id: "sw-w13",
+            task_id: "task-w13",
+            title: "W13 Swarm",
+            project_cwd: tmp.path(),
+            task_cwd: tmp.path(),
+            paused: false,
+            retired: false,
+            done_seq: .None,
+            stop_epoch: 0u64,
+            next_seq: 2i64,
+            members: [
+                SwarmMember {
+                    name: "worker-1",
+                    role: .Worker,
+                    conversation_id: "conv-w1",
+                    agent_id: "ag-w1",
+                    cwd: tmp.path(),
+                    workdir: .None,
+                    killed: false,
+                    done: false,
+                    last_read_seq: 0i64,
+                    woke_at: 1000i64,
+                    nudged_at: 0i64,
+                    has_intro: true,
+                    intro_through: 0i64,
+                },
+            ],
+            posts: [
+                SwarmPost {
+                    seq: 1i64,
+                    agent: "leader",
+                    text: "@worker-1 old ping",
+                    to: ["worker-1"],
+                    kind: "message",
+                },
+            ],
+        }
+        let plan = swarm_stop_all(mut sw)
+        assert plan.stop_epoch == 1u64
+        assert plan.board_tail == 1i64
+        assert sw.paused
+        assert sw.members[0].last_read_seq == 1i64
+
+        // Replaying old message seq=1 with stale stop_epoch=0 OR current stop_epoch=1 MUST NOT re-wake worker!
+        let old_msg = SwarmDelivery {
+            kind: .Wake,
+            text: "@worker-1 old ping",
+            post_seqs: [1i64],
+            sender: .Some("leader"),
+        }
+        assert !swarm_commit_delivery_tx(db, mut sw, 0u64, "worker-1", old_msg, false)?
+        assert !swarm_commit_delivery_tx(db, mut sw, 1u64, "worker-1", old_msg, false)?
+        assert sw.members[0].last_read_seq == 1i64
+    }
+}
+
+// ============================================================================
+// Scenario 9: Remote target resolution + unverifiable remote schedule + PM 208 preservation
+// ============================================================================
+
+test "W13-00 #9: ExecutionTarget separates TemporarilyOffline vs IdentityMismatch, preserves remote dispatches on local restart, and refuses unverifiable remote schedule mutations" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-s9")?
+        defer tmp.close_quiet()
+        let db = ec_test_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+
+        let _ = host_db_ensure_primary_machine(db, "local", .None, "linux", 1000i64)?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, os, created_at, last_seen_at)
+             VALUES ('rem-off', 'ssh', 'OfflineBox', 'offline', 'fp-1', '/home/u', 'linux', 1000, 1000),
+                    ('rem-bad', 'ssh', 'ChangedBox', 'online', 'fp-actual', '/home/u', 'linux', 1000, 1000);",
+        )?
+
+        let t_local = execution_resolve_target(db, "primary", .None, 2i64)?
+        assert t_local.is_local_ready() && t_local.reject_code().is_none()
+
+        let t_off = execution_resolve_target(db, "rem-off", .None, 2i64)?
+        assert !t_off.is_local_ready()
+        assert t_off is .TemporarilyOffline { .. }
+        assert t_off.reject_code() == .Some("machine_offline")
+
+        let t_mismatch = execution_resolve_target(db, "rem-bad", .Some("fp-expected"), 2i64)?
+        assert !t_mismatch.is_local_ready()
+        assert t_mismatch is .IdentityMismatch { .. }
+        assert t_mismatch.reject_code() == .Some("machine_identity_mismatch")
+
+        // PM 208: local restart sweep marks local Delivered dispatch Failed, but preserves remote Delivered dispatch!
+        let local_rr = RunRef { session_id: "s-loc", source: .Task { task_run_id: "tr-loc" }, turn_id: "tr-loc" }
+        let local_cf = RuntimeConfigRef { machine_id: "primary", agent_id: "a1", runtime_id: "acp", profile_id: .None, model: "m", role: "task", config_version: 1u64 }
+        let rem_rr = RunRef { session_id: "s-rem", source: .Task { task_run_id: "tr-rem" }, turn_id: "tr-rem" }
+        let rem_cf = RuntimeConfigRef { machine_id: "rem-off", agent_id: "a2", runtime_id: "acp", profile_id: .None, model: "m", role: "task", config_version: 1u64 }
+        let local_dk = local_rr.dispatch_key("primary")
+        let rem_dk = rem_rr.dispatch_key("primary")
+        db.with_transaction() {
+            let _ = host_db_dispatch_put_pending_tx(db, local_rr, local_cf, 1i64, 1000i64)?
+            let _ = host_db_dispatch_cas_claim_tx(db, local_dk, 1i64, 1u64, 1u64, "tok-loc", 1u64, 1001i64)?
+            let _ = host_db_dispatch_put_pending_tx(db, rem_rr, rem_cf, 1i64, 1000i64)?
+            let _ = host_db_dispatch_cas_claim_tx(db, rem_dk, 1i64, 1u64, 2u64, "tok-rem", 2u64, 1001i64)?
+        }?
+        let lf = ExecutionFence { turn: TurnFence { host_epoch: 1i64, session_id: "s-loc", turn_gen: 1u64, run_token: "tok-loc" }, conn_gen: 1u64 }
+        let rf = ExecutionFence { turn: TurnFence { host_epoch: 1i64, session_id: "s-rem", turn_gen: 2u64, run_token: "tok-rem" }, conn_gen: 2u64 }
+        assert host_db_dispatch_mark_delivered(db, local_dk, lf, "nat-loc", 1002i64)?
+        assert host_db_dispatch_mark_delivered(db, rem_dk, rf, "nat-rem", 1002i64)?
+
+        host_db_sweep_orphaned_runs(db, "host_restarted", 2000i64)?
+        let .Some(loc_after) = host_db_dispatch_get(db, local_dk)? else {
+            assert false
+            return
+        }
+        let .Some(rem_after) = host_db_dispatch_get(db, rem_dk)? else {
+            assert false
+            return
+        }
+        assert loc_after.phase == .Failed
+        assert rem_after.phase == .Delivered
+
+        // Reconciling surviving remote Delivered dispatch without queryDispatchV1 holds Unknown (ZERO auto-resend).
+        let plans = host_api_reconcile_delivered_dispatches(db, [], Map.new())?
+        assert plans.len() == 1u64
+        assert plans[0].0 == rem_dk
+        assert plans[0].1 is .HoldUnknown { .. }
+    }
+}

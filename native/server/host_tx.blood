@@ -335,8 +335,9 @@ pub enum OverlayEffect {
 }
 
 /// Irreversible OS/IPC side effects deferred until Step 3 after `COMMIT` + overlay apply (`F2`).
+/// `SpawnOrSteerAcpTurn` carries ONLY typed `RunRef` + `RuntimeConfigRef` (ZERO expanded argv/env).
 pub enum PostCommitIoAction {
-    SpawnOrSteerAcpTurn { session_id: str, turn_gen: u64, run_token: str, launch_json: str }
+    SpawnOrSteerAcpTurn { run_ref: RunRef, config_ref: RuntimeConfigRef, turn_gen: u64, run_token: str }
     CancelAndReapAcpSessions { session_ids: Vec<str>, min_turn_gen: u64 }
     RetireIdleSessions { session_ids: Vec<str> }
     EvictRevokedDeviceConns { device_id: str }
@@ -681,6 +682,7 @@ pub fn host_tx_was_clean_handoff(
 }
 
 /// 4-tuple execution fence guarding async callbacks and turn settlements (`S1` + `F2`).
+@derive(Eq)
 pub struct TurnFence {
     pub host_epoch: i64
     pub session_id: str
