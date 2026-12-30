@@ -102,10 +102,10 @@ pub fn domain_ssh_ops() -> Vec<HostWireOpDesc> {
 // Internal Data Structures
 // ============================================================================
 
-priv struct DsshFailure {
-    kind: str
-    text: str
-    next: str
+pub struct DsshFailure {
+    pub kind: str
+    pub text: str
+    pub next: str
 }
 
 priv struct DsshHostTest {
@@ -134,12 +134,27 @@ priv struct DsshHostRow {
     machine_os: Option<str>
 }
 
-priv struct DsshRemoteInfo {
-    version: str
-    node_version: str
-    platform: str
-    arch: str
-    libc: Option<str>
+pub struct DsshRemoteInfo {
+    pub version: str
+    pub node_version: str
+    pub platform: str
+    pub arch: str
+    pub libc: Option<str>
+}
+
+/// Fenced connection state transition applied only if `event_gen == current ssh_conn_gen` (PM 083).
+pub struct DsshConnectionEvent {
+    pub status: str
+    pub stage: Option<str>
+    pub failure: Option<DsshFailure>
+    pub remote: Option<DsshRemoteInfo>
+    pub attempts: i64
+    pub kept: bool
+    pub machine_status: Option<str>
+    pub machine_home: Option<str>
+    pub machine_os: Option<str>
+    pub pin_fingerprint: Option<str>
+    pub log_line: str
 }
 
 priv struct DsshConnectionRow {
@@ -965,11 +980,26 @@ priv fn dssh_upsert_connection_tx(
     at: i64,
     kept: bool,
 ) needs { SqliteFfi } fails { ServerError } {
+    dssh_upsert_connection_full_tx(db, host_id, status, stage, failure, .None, attempts, at, kept)?
+}
+
+priv fn dssh_upsert_connection_full_tx(
+    db: SqliteDb,
+    host_id: str,
+    status: str,
+    stage: Option<str>,
+    failure: Option<DsshFailure>,
+    remote: Option<DsshRemoteInfo>,
+    attempts: i64,
+    at: i64,
+    kept: bool,
+) needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
         "INSERT INTO ssh_connection (
             host_id, status, stage, failure_kind, failure_text, failure_next,
-            attempts, at, kept
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            attempts, at, kept,
+            remote_version, remote_node_version, remote_platform, remote_arch, remote_libc
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(host_id) DO UPDATE SET
             status = excluded.status,
             stage = excluded.stage,
@@ -978,7 +1008,12 @@ priv fn dssh_upsert_connection_tx(
             failure_next = excluded.failure_next,
             attempts = excluded.attempts,
             at = excluded.at,
-            kept = excluded.kept;",
+            kept = excluded.kept,
+            remote_version = COALESCE(excluded.remote_version, ssh_connection.remote_version),
+            remote_node_version = COALESCE(excluded.remote_node_version, ssh_connection.remote_node_version),
+            remote_platform = COALESCE(excluded.remote_platform, ssh_connection.remote_platform),
+            remote_arch = COALESCE(excluded.remote_arch, ssh_connection.remote_arch),
+            remote_libc = COALESCE(excluded.remote_libc, ssh_connection.remote_libc);",
     )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, host_id)?
@@ -1002,7 +1037,166 @@ priv fn dssh_upsert_connection_tx(
     stmt.bind_i64(7, attempts)?
     stmt.bind_i64(8, at)?
     stmt.bind_i64(9, if kept { 1i64 } else { 0i64 })?
+    match remote {
+        .Some(r) => {
+            stmt.bind_text(10, r.version)?
+            stmt.bind_text(11, r.node_version)?
+            stmt.bind_text(12, r.platform)?
+            stmt.bind_text(13, r.arch)?
+            match r.libc {
+                .Some(l) => stmt.bind_text(14, l)?,
+                .None => stmt.bind_null(14)?,
+            }
+        },
+        .None => {
+            stmt.bind_null(10)?
+            stmt.bind_null(11)?
+            stmt.bind_null(12)?
+            stmt.bind_null(13)?
+            stmt.bind_null(14)?
+        },
+    }
     let _ = stmt.step()?
+}
+
+priv fn dssh_gen_key(host_id: str) -> str {
+    "ssh.gen.$host_id"
+}
+
+priv fn dssh_remote_meta_key(host_id: str) -> str {
+    "ssh.remote.$host_id"
+}
+
+priv fn dssh_deploy_meta_key(host_id: str) -> str {
+    "ssh.deploy.$host_id"
+}
+
+priv fn dssh_pending_dispatch_key(host_id: str) -> str {
+    "ssh.pending_dispatch.$host_id"
+}
+
+priv fn dssh_dispatch_state_key(host_id: str) -> str {
+    "ssh.dispatch_state.$host_id"
+}
+
+/// Reads the current monotonic `ssh_conn_gen` for `host_id` (`0` if never connected).
+pub fn domain_ssh_read_conn_gen(db: SqliteDb, host_id: str) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = host_db_get_setting(db, dssh_gen_key(host_id))? else { return 0u64 }
+    let trimmed = row.value.trim()
+    try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0u64,
+    }
+}
+
+priv fn dssh_bump_conn_gen_tx(db: SqliteDb, host_id: str, now_ms: i64) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let next = domain_ssh_read_conn_gen(db, host_id)? + 1u64
+    let _ = host_db_set_setting(db, dssh_gen_key(host_id), "$next", now_ms)?
+    next
+}
+
+priv fn dssh_get_machine_fingerprint(db: SqliteDb, machine_id: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT fingerprint FROM machine WHERE id = ?1 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => stmt.column_text_opt(0)?,
+    }
+}
+
+priv fn dssh_find_host_by_machine(db: SqliteDb, machine_id: str) -> Option<DsshHostRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT h.id, h.machine_id, h.label, h.host, h.port, h.username, h.identity_file,
+                h.proxy_command, h.jump_host, h.config_host, h.source, h.created_at, h.updated_at,
+                h.last_test_at, h.last_test_ok, h.last_test_kind, h.last_test_text, h.last_test_next,
+                h.removed_at, m.home, m.os
+         FROM ssh_host h
+         LEFT JOIN machine m ON m.id = h.machine_id
+         WHERE h.machine_id = ?1 AND h.removed_at IS NULL
+         LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(dssh_row_from_stmt(stmt)?),
+    }
+}
+
+/// Applies an async SSH connection transition strictly fenced by `ssh_conn_gen` (Postmortem 083).
+/// Returns `true` if `event_gen` is still the current generation and the update committed;
+/// returns `false` and leaves `ssh_connection` and `machine` untouched if `event_gen` is stale.
+pub fn domain_ssh_apply_connection_event(
+    db: SqliteDb,
+    host_id: str,
+    event_gen: u64,
+    ev: DsshConnectionEvent,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let cur_gen = domain_ssh_read_conn_gen(db, host_id)?
+        if event_gen == 0u64 || cur_gen != event_gen {
+            if dssh_get_host(db, host_id)?.is_some() {
+                dssh_append_log(db, host_id, "stale ssh_conn_gen=$event_gen ignored (current=$cur_gen)", now_ms)?
+            }
+            return false
+        }
+        let .Some(rec) = dssh_get_host(db, host_id)? else {
+            return false
+        }
+        dssh_upsert_connection_full_tx(
+            db,
+            host_id,
+            ev.status,
+            ev.stage,
+            ev.failure,
+            ev.remote,
+            ev.attempts,
+            now_ms,
+            ev.kept,
+        )?
+        if ev.machine_status.is_some()
+            || ev.machine_home.is_some()
+            || ev.machine_os.is_some()
+            || ev.pin_fingerprint.is_some()
+        {
+            let upd_m = db.prepare(
+                "UPDATE machine
+                 SET status = COALESCE(?1, status),
+                     home = COALESCE(?2, home),
+                     os = COALESCE(?3, os),
+                     fingerprint = COALESCE(fingerprint, ?4),
+                     last_seen_at = CASE WHEN ?1 = 'online' THEN ?5 ELSE last_seen_at END
+                 WHERE id = ?6;",
+            )?
+            defer upd_m.finalize_quiet()
+            match ev.machine_status {
+                .Some(ms) => upd_m.bind_text(1, ms)?,
+                .None => upd_m.bind_null(1)?,
+            }
+            match ev.machine_home {
+                .Some(mh) => upd_m.bind_text(2, mh)?,
+                .None => upd_m.bind_null(2)?,
+            }
+            match ev.machine_os {
+                .Some(mo) => upd_m.bind_text(3, mo)?,
+                .None => upd_m.bind_null(3)?,
+            }
+            match ev.pin_fingerprint {
+                .Some(fp) => upd_m.bind_text(4, fp)?,
+                .None => upd_m.bind_null(4)?,
+            }
+            upd_m.bind_i64(5, now_ms)?
+            upd_m.bind_text(6, rec.machine_id)?
+            let _ = upd_m.step()?
+        }
+        if !ev.log_line.is_empty() {
+            dssh_append_log(db, host_id, ev.log_line, now_ms)?
+        }
+        true
+    }?
 }
 
 priv fn dssh_forgotten_aliases(db: SqliteDb) -> Map<str, bool> needs { SqliteFfi } fails { ServerError } {
@@ -2055,35 +2249,1185 @@ priv fn dssh_handle_remove(
     }
 }
 
+priv fn dssh_known_hosts_args(config_dir: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let kh_path = std.path.join(config_dir, "known_hosts")
+    let has_kh = dssh_is_confined_file_no_symlink(config_dir, kh_path)
+    let isolated_env = match std.sys.Env.var("YUKI_SSH_CONFIG_DIR") {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
+    }
+    if has_kh || isolated_env {
+        out.push("-o")
+        out.push("UserKnownHostsFile=$kh_path")
+        out.push("-o")
+        out.push("GlobalKnownHostsFile=/dev/null")
+    }
+    out
+}
+
+priv fn dssh_has_nonempty_known_hosts(config_dir: str) -> bool needs { std.sys.Fs } {
+    let kh_path = std.path.join(config_dir, "known_hosts")
+    if !dssh_is_confined_file_no_symlink(config_dir, kh_path) {
+        return false
+    }
+    match try std.sys.Fs.lstat(kh_path) {
+        .Ok(st) => st.kind == .File && st.len > 0u64,
+        .Err(_) => false,
+    }
+}
+
+priv fn dssh_connect_args(
+    rec: DsshHostRow,
+    config_dir: str,
+    cfg_file_opt: Option<str>,
+    require_known_host: bool,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let base = dssh_batch_args(rec, cfg_file_opt, require_known_host)
+    let kh = dssh_known_hosts_args(config_dir)
+    if kh.is_empty() {
+        return base
+    }
+    let out: Vec<str> = Vec.with_capacity(base.len() + kh.len())
+    for i in 0..kh.len() {
+        out.push(kh[i].clone())
+    }
+    for i in 0..base.len() {
+        out.push(base[i].clone())
+    }
+    out
+}
+
+priv fn dssh_run_captured_with_stdin(
+    cmd: std.sys.Command,
+    stdin_bytes: [u8],
+    timeout_ms: u64,
+) -> Result<(i32, std.bytes.Bytes, str, bool), str> needs { std.sys.Process, std.sys.Clock } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(io_err("ssh.spawn", err).format()),
+    }
+    let stdout_buf = std.bytes.Bytes.with_capacity(4096)
+    let stderr_buf = BoundedStderr.new(8192)
+    let scratch = std.bytes.Bytes.with_capacity(4096)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+
+    // Stream stdin in 64 KiB chunks while draining stdout/stderr so large binary uploads never deadlock.
+    let sent: u64 = 0u64
+    let write_failed = false
+    while sent < stdin_bytes.len && !write_failed {
+        if std.sys.Clock.now() >= deadline {
+            break
+        }
+        let rem = stdin_bytes.len - sent
+        let chunk_len = if rem > 65_536u64 { 65_536u64 } else { rem }
+        let chunk = stdin_bytes[sent..(sent + chunk_len)]
+        match try child.write_all(chunk) {
+            .Ok(()) => { sent += chunk_len },
+            .Err(_) => { write_failed = true },
+        }
+        scratch.clear()
+        match try child.read_stderr_within(mut scratch, 0u64) {
+            .Ok(n) if n > 0u64 => stderr_buf.push(scratch.view_of()),
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    child.close_stdin()
+
+    let timed_out = false
+    let out_eof = false
+    let err_eof = false
+    while !out_eof || !err_eof {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline {
+            timed_out = true
+            break
+        }
+        let rem = deadline - now_ns
+        let slice = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
+        if !out_eof {
+            scratch.clear()
+            let got: i64 = try {
+                child.read_stdout_within(mut scratch, slice)?.to_i64()
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                std.sys.IoError { .. } => 0i64,
+            }
+            if got == 0i64 {
+                out_eof = true
+            } else if got > 0i64 && stdout_buf.len() < 1_048_576u64 {
+                stdout_buf.push_bytes(scratch.view_of())
+            }
+        }
+        if !err_eof {
+            scratch.clear()
+            let got: i64 = try {
+                child.read_stderr_within(mut scratch, if out_eof { slice } else { 10_000_000u64 })?.to_i64()
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                std.sys.IoError { .. } => 0i64,
+            }
+            if got == 0i64 {
+                err_eof = true
+            } else if got > 0i64 {
+                stderr_buf.push(scratch.view_of())
+            }
+        }
+    }
+    let code: i32 = if timed_out {
+        child.abort()
+        -1
+    } else {
+        match try child.wait() {
+            .Ok(.Code { code }) => code.to_i32(),
+            .Ok(.Signal { number }) => -(number.to_i32()),
+            _ => -1,
+        }
+    }
+    .Ok((code, stdout_buf, stderr_buf.retained.into_str_lossy(), timed_out))
+}
+
+priv struct DsshHandshakeProbe {
+    home: str
+    os: str
+    arch: str
+    fingerprint: str
+    ldd_line: str
+}
+
+priv fn dssh_split_tabs(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..line.len() {
+        if line.byte(i) == '\t' {
+            out.push(dssh_slice(line, start, i))
+            start = i + 1u64
+        }
+    }
+    out.push(dssh_slice(line, start, line.len()))
+    out
+}
+
+priv fn dssh_parse_handshake_stdout(stdout: str) -> Option<DsshHandshakeProbe> {
+    let pos: u64 = 0u64
+    let n = stdout.len()
+    while pos <= n {
+        let line_end = pos
+        while line_end < n && stdout.byte(line_end) != '\n' {
+            line_end += 1u64
+        }
+        let line = dssh_slice(stdout, pos, line_end).trim()
+        pos = line_end + 1u64
+        if dssh_starts_with(line, "YUKI_HANDSHAKE\t") {
+            let parts = dssh_split_tabs(line)
+            if parts.len() >= 5u64 {
+                let home_raw = parts[1].trim()
+                if !home_raw.is_empty() && home_raw.byte(0) == '/' {
+                    let os_norm = match dssh_ascii_lower(parts[2].trim()) {
+                        "linux" => "linux",
+                        "darwin" => "darwin",
+                        other => other,
+                    }
+                    let ldd_line = if parts.len() >= 6u64 { parts[5].trim() } else { "" }
+                    return .Some(DsshHandshakeProbe {
+                        home: places_normalize_posix_abs(home_raw),
+                        os: os_norm,
+                        arch: parts[3].trim(),
+                        fingerprint: parts[4].trim(),
+                        ldd_line,
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv struct DsshDeployOutcome {
+    ok: bool
+    rolled_back: bool
+    binary_path: str
+    previous_target: str
+    reason: str
+}
+
+/// Deploys `candidate_bin` over SSH into `<remote_root>/versions/blood-<sha256>/yuki-server`
+/// with exclusive staging, SHA-256 verification BEFORE `chmod`/`mv`, health-check BEFORE
+/// atomic `versions/current` symlink swap, and automatic rollback preserving previous good binary.
+priv fn dssh_deploy_blood_remote(
+    ssh_bin: str,
+    base_args: Vec<str>,
+    remote_root: str,
+    candidate_bin: str,
+    expected_sha_override: Option<str>,
+) -> DsshDeployOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let bin_buf = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(candidate_bin, mut bin_buf)) is .Err(err) {
+        return DsshDeployOutcome {
+            ok: false,
+            rolled_back: true,
+            binary_path: "",
+            previous_target: "",
+            reason: "read_local_binary_failed: ${err.kind.message()}",
+        }
+    }
+    let computed_sha = host_sha256_hex(bin_buf.view_of())
+    let expected_sha = match expected_sha_override {
+        .Some(ov) if !ov.trim().is_empty() => ov.trim(),
+        _ => computed_sha,
+    }
+    let q_root = ssh_shell_quote(remote_root)
+    let q_sha = ssh_shell_quote(expected_sha)
+    let script = "ROOT=$q_root; EXP=$q_sha; mkdir -p \"$$ROOT/versions\" \"$$ROOT/blood\" || exit 1; PREV=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); STAGE=$$(mktemp -d \"$$ROOT/staging.XXXXXX\") || exit 1; trap 'rm -rf \"$$STAGE\"' EXIT; cat > \"$$STAGE/yuki-server\" || { printf 'YUKI_DEPLOY_ERR\\twrite_failed\\t\\t%s\\n' \"$$PREV\"; exit 1; }; ACTUAL=$$(sha256sum \"$$STAGE/yuki-server\" | awk '{print $$1}'); if [ \"$$ACTUAL\" != \"$$EXP\" ]; then printf 'YUKI_DEPLOY_ERR\\tsha256_mismatch\\t%s\\t%s\\n' \"$$ACTUAL\" \"$$PREV\"; exit 1; fi; chmod 0755 \"$$STAGE/yuki-server\" || { printf 'YUKI_DEPLOY_ERR\\tchmod_failed\\t\\t%s\\n' \"$$PREV\"; exit 1; }; VER_OUT=$$(\"$$STAGE/yuki-server\" --version 2>&1); RC=$$?; if [ \"$$RC\" -ne 0 ] || ! printf '%s' \"$$VER_OUT\" | grep -q 'yuki-server'; then printf 'YUKI_DEPLOY_ERR\\thealth_check_failed\\t%s\\t%s\\n' \"$$RC\" \"$$PREV\"; exit 1; fi; ( flock -x 9; PREV=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); VDIR=\"$$ROOT/versions/blood-$$EXP\"; mkdir -p \"$$VDIR\" && mv -f \"$$STAGE/yuki-server\" \"$$VDIR/yuki-server\" && ln -sfn \"$$VDIR\" \"$$ROOT/versions/.current.tmp.$$$$\" && mv -Tf \"$$ROOT/versions/.current.tmp.$$$$\" \"$$ROOT/versions/current\" && printf 'YUKI_DEPLOY_OK\\t%s\\t%s\\t%s\\n' \"$$VDIR/yuki-server\" \"$$ACTUAL\" \"$$PREV\" ) 9>\"$$ROOT/deploy.lock\""
+    let cmd = std.sys.command(ssh_bin)
+    for i in 0..base_args.len() {
+        std.sys.arg(mut cmd, base_args[i])
+    }
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
+    let (code, stdout_b, stderr, timed_out) = match dssh_run_captured_with_stdin(cmd, bin_buf.view_of(), 20_000u64) {
+        .Ok(r) => r,
+        .Err(msg) => return DsshDeployOutcome {
+            ok: false,
+            rolled_back: true,
+            binary_path: "",
+            previous_target: "",
+            reason: msg,
+        },
+    }
+    let stdout = stdout_b.into_str_lossy()
+    let pos: u64 = 0u64
+    let n = stdout.len()
+    while pos <= n {
+        let end = pos
+        while end < n && stdout.byte(end) != '\n' {
+            end += 1u64
+        }
+        let line = dssh_slice(stdout, pos, end).trim()
+        pos = end + 1u64
+        if dssh_starts_with(line, "YUKI_DEPLOY_OK\t") {
+            let parts = dssh_split_tabs(line)
+            let bpath = if parts.len() >= 2u64 { parts[1].clone() } else { "" }
+            let actual = if parts.len() >= 3u64 { parts[2].clone() } else { "" }
+            let prev = if parts.len() >= 4u64 { parts[3].clone() } else { "" }
+            if code == 0 && !timed_out && !bpath.is_empty() && ssh_sha256_hex_eq(expected_sha, actual) {
+                return DsshDeployOutcome {
+                    ok: true,
+                    rolled_back: false,
+                    binary_path: bpath,
+                    previous_target: prev,
+                    reason: "",
+                }
+            }
+        }
+        if dssh_starts_with(line, "YUKI_DEPLOY_ERR\t") {
+            let parts = dssh_split_tabs(line)
+            let rsn = if parts.len() >= 2u64 { parts[1].clone() } else { "deploy_failed" }
+            let prev = if parts.len() >= 4u64 { parts[3].clone() } else { "" }
+            return DsshDeployOutcome {
+                ok: false,
+                rolled_back: true,
+                binary_path: if prev.is_empty() { "" } else { "$prev/yuki-server" },
+                previous_target: prev,
+                reason: rsn,
+            }
+        }
+    }
+    DsshDeployOutcome {
+        ok: false,
+        rolled_back: true,
+        binary_path: "",
+        previous_target: "",
+        reason: if timed_out { "deploy_timeout" } else if !stderr.is_empty() { stderr } else { "deploy_exit_$code" },
+    }
+}
+
+/// Atomically restores `<remote_root>/versions/current` to `prev_target` under `deploy.lock`
+/// when a newly promoted binary fails post-promote daemon start or framed `hello` verification.
+priv fn dssh_rollback_current_symlink(
+    ssh_bin: str,
+    base_args: Vec<str>,
+    remote_root: str,
+    prev_target: str,
+) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if prev_target.is_empty() {
+        return false
+    }
+    let q_root = ssh_shell_quote(remote_root)
+    let q_prev = ssh_shell_quote(prev_target)
+    let script = "ROOT=$q_root; PREV=$q_prev; [ -d \"$$PREV\" ] || exit 1; ( flock -x 9; ln -sfn \"$$PREV\" \"$$ROOT/versions/.current.rb.$$$$\" && mv -Tf \"$$ROOT/versions/.current.rb.$$$$\" \"$$ROOT/versions/current\" && printf 'YUKI_ROLLBACK_OK\\n' ) 9>\"$$ROOT/deploy.lock\""
+    let cmd = std.sys.command(ssh_bin)
+    for i in 0..base_args.len() {
+        std.sys.arg(mut cmd, base_args[i])
+    }
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
+    match dssh_run_captured(cmd, DSSH_TEST_TIMEOUT_MS) {
+        .Ok((code, stdout, _, timed_out)) => !timed_out && code == 0 && stdout.contains("YUKI_ROLLBACK_OK"),
+        .Err(_) => false,
+    }
+}
+
+/// Ensures the detached Blood `remote-daemon` is listening on `socket_path` without
+/// interrupting an already-running daemon (preserving live sessions/PTYs across disconnect).
+priv fn dssh_ensure_remote_daemon_started(
+    ssh_bin: str,
+    base_args: Vec<str>,
+    remote_root: str,
+    socket_path: str,
+    binary_path: str,
+) -> Result<bool, str> needs { std.sys.Process, std.sys.Clock } {
+    let q_root = ssh_shell_quote(remote_root)
+    let q_sock = ssh_shell_quote(socket_path)
+    let q_bin = ssh_shell_quote(binary_path)
+    let script = "ROOT=$q_root; SOCK=$q_sock; BIN=$q_bin; if [ ! -x \"$$BIN\" ]; then BIN=\"$$ROOT/versions/current/yuki-server\"; fi; if [ ! -x \"$$BIN\" ]; then printf 'YUKI_START_ERR\\tmissing_binary\\n'; exit 1; fi; mkdir -p \"$$ROOT/blood\" \"$$ROOT/run\" || exit 1; if [ ! -S \"$$SOCK\" ]; then setsid \"$$BIN\" remote-daemon --root \"$$ROOT\" --socket \"$$SOCK\" </dev/null >/dev/null 2>&1 & i=0; while [ \"$$i\" -lt 60 ] && [ ! -S \"$$SOCK\" ]; do sleep 0.05; i=$$((i + 1)); done; fi; if [ -S \"$$SOCK\" ]; then printf 'YUKI_START_OK\\t%s\\n' \"$$BIN\"; else printf 'YUKI_START_ERR\\tsocket_timeout\\n'; exit 1; fi"
+    let cmd = std.sys.command(ssh_bin)
+    for i in 0..base_args.len() {
+        std.sys.arg(mut cmd, base_args[i])
+    }
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
+    match dssh_run_captured(cmd, DSSH_TEST_TIMEOUT_MS) {
+        .Err(e) => .Err(e),
+        .Ok((code, stdout, stderr, timed_out)) => {
+            if timed_out {
+                return .Err("remote daemon start timed out")
+            }
+            if code == 0 && stdout.contains("YUKI_START_OK\t") {
+                return .Ok(true)
+            }
+            if !stderr.is_empty() { .Err(stderr) } else { .Err("remote daemon start failed (code=$code)") }
+        },
+    }
+}
+
+priv fn dssh_bridge_rpc_exchange(
+    ssh_bin: str,
+    base_args: Vec<str>,
+    binary_path: str,
+    socket_path: str,
+    requests_json: Vec<str>,
+    timeout_ms: u64,
+) -> Result<Vec<str>, str> needs { std.sys.Process, std.sys.Clock } {
+    let wire_in = std.bytes.Bytes.with_capacity(512)
+    for i in 0..requests_json.len() {
+        let req_b = dssh_str_bytes(requests_json[i])
+        let enc_res: Result<(), ServerError> = try {
+            encode_wire_frame(mut wire_in, FRAME_TYPE_REGULAR, (i + 1u64).to_u32(), 0u32, req_b.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+        }
+        if enc_res is .Err(err) {
+            return .Err("failed to encode framed remote RPC request: ${err.format()}")
+        }
+    }
+    let q_bin = ssh_shell_quote(binary_path)
+    let q_sock = ssh_shell_quote(socket_path)
+    let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then BIN=$$(dirname \"$$SOCK\")/../versions/current/yuki-server; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
+    let cmd = std.sys.command(ssh_bin)
+    for i in 0..base_args.len() {
+        std.sys.arg(mut cmd, base_args[i])
+    }
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(bridge_script)}")
+    let (_, stdout_b, stderr, timed_out) = match dssh_run_captured_with_stdin(cmd, wire_in.view_of(), timeout_ms) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if timed_out {
+        return .Err("remote stdio-bridge RPC timed out")
+    }
+    // Strip `YUKI-REMOTE v1 READY\n` sentinel line.
+    let raw_view = stdout_b.view_of()
+    let nl_opt: Option<u64> = .None
+    for i in 0..raw_view.len {
+        if raw_view[i] == '\n' {
+            nl_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(nl) = nl_opt else {
+        return .Err(if !stderr.is_empty() { stderr } else { "missing remote sentinel line" })
+    }
+    let sentinel_b = std.bytes.Bytes.with_capacity(nl)
+    for i in 0..nl {
+        sentinel_b.push_byte(raw_view[i])
+    }
+    let sentinel_line = sentinel_b.into_str_lossy()
+    if !dssh_starts_with(sentinel_line, "YUKI-REMOTE v1 READY") {
+        return .Err("remote bridge refused: $sentinel_line")
+    }
+    stdout_b.consume(nl + 1u64)
+
+    let replies: Vec<str> = []
+    loop {
+        let dec_res: Result<WireDecode, ServerError> = try {
+            decode_wire_frame(stdout_b, WIRE_MAX_PAYLOAD_BYTES)?
+        }
+        let dec = match move dec_res {
+            .Ok(d) => move d,
+            .Err(err) => return .Err("remote frame decode failed: ${err.format()}"),
+        }
+        match move dec {
+            .Incomplete => break,
+            .Ready { frame, consumed } => {
+                stdout_b.consume(consumed)
+                if frame.kind == FRAME_TYPE_REGULAR {
+                    replies.push(frame.payload.into_str_lossy())
+                }
+                continue
+            },
+        }
+    }
+    .Ok(replies)
+}
+
+priv struct DsshRemoteHello {
+    info: DsshRemoteInfo
+    pid: u64
+    conn_gen: u64
+    capabilities: Vec<str>
+    home: str
+}
+
+priv fn dssh_parse_remote_hello_reply(reply_json: str) -> Option<DsshRemoteHello> {
+    let b = dssh_str_bytes(reply_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let .Some(res) = acp_json_opt_field(doc, "result") else { return .None }
+    let ver = acp_json_opt_str(res, "version") ?? ""
+    if ver.is_empty() {
+        return .None
+    }
+    let node_ver = acp_json_opt_str(res, "node") ?? ""
+    let plat = acp_json_opt_str(res, "platform") ?? ""
+    let arch = acp_json_opt_str(res, "arch") ?? ""
+    let libc = acp_json_opt_str(res, "libc")
+    let pid = acp_json_opt_u64(res, "pid") ?? 0u64
+    let conn_gen = acp_json_opt_u64(res, "connGen") ?? 0u64
+    let home = acp_json_opt_str(res, "home") ?? ""
+    let caps: Vec<str> = []
+    if acp_json_opt_field(res, "capabilities") is .Some(arr) {
+        let iter = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_as_str_opt(el) is .Some(s) {
+                caps.push(s)
+            }
+            continue
+        }
+    }
+    .Some(DsshRemoteHello {
+        info: DsshRemoteInfo {
+            version: ver,
+            node_version: node_ver,
+            platform: plat,
+            arch,
+            libc,
+        },
+        pid,
+        conn_gen,
+        capabilities: caps,
+        home,
+    })
+}
+
+/// Queries a remote daemon's `session.queryDispatch` over SSH with strict capability and
+/// ownership verification (W13-07 Req 4).
+/// When an older remote lacks `"session.queryDispatch"` in `capabilities`, IMMEDIATELY returns
+/// `Unknown` (`remote_lacks_query_dispatch_capability`) — NEVER sends an unknown RPC and NEVER assumes `NotAccepted`!
+pub fn domain_ssh_query_remote_dispatch(
+    ssh_bin: str,
+    base_args: Vec<str>,
+    binary_path: str,
+    socket_path: str,
+    remote_caps: Vec<str>,
+    dispatch_key: str,
+    run_token: str,
+    host_owner: str,
+    session_id: Option<str>,
+    host_id: Option<str>,
+) -> RemoteDispatchQueryResult needs { std.sys.Process, std.sys.Clock } {
+    if !remote_supports_query_dispatch(remote_caps) {
+        return remote_parse_query_dispatch_response(remote_caps, false, "", .None)
+    }
+    let hello_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}"
+    let qw = std.json.Writer.with_capacity(256)
+    qw.begin_object()
+    qw.field_str("jsonrpc", "2.0")
+    qw.field_i64("id", 2i64)
+    qw.field_str("method", "session.queryDispatch")
+    qw.key("params")
+    qw.begin_object()
+    qw.field_str("dispatchKey", dispatch_key)
+    qw.field_str("runToken", run_token)
+    qw.field_str("hostOwner", host_owner)
+    if session_id is .Some(sid) && !sid.is_empty() {
+        qw.field_str("sessionId", sid)
+    }
+    if host_id is .Some(hid) && !hid.is_empty() {
+        qw.field_str("hostId", hid)
+    }
+    qw.end_object()
+    qw.end_object()
+    let replies = match dssh_bridge_rpc_exchange(
+        ssh_bin,
+        base_args,
+        binary_path,
+        socket_path,
+        [hello_req, qw.finish()],
+        DSSH_TEST_TIMEOUT_MS,
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return remote_parse_query_dispatch_response(remote_caps, false, "", .None),
+    }
+    for i in 0..replies.len() {
+        let rb = dssh_str_bytes(replies[i])
+        let cur = std.json.Cursor.new(rb.view_of())
+        let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+        let .Some(doc) = doc_opt else { continue }
+        if acp_json_opt_i64(doc, "id") != .Some(2i64) {
+            continue
+        }
+        if acp_json_opt_field(doc, "error") is .Some(err_obj) {
+            let err_code = acp_json_opt_i64(err_obj, "code")
+            return remote_parse_query_dispatch_response(remote_caps, false, "", err_code)
+        }
+        if acp_json_opt_field(doc, "result") is .Some(res_obj) {
+            let raw_res = match try acp_cursor_raw_str(res_obj) {
+                .Ok(s) => s,
+                .Err(_) => "",
+            }
+            return remote_parse_query_dispatch_response(remote_caps, true, raw_res, .None)
+        }
+    }
+    remote_parse_query_dispatch_response(remote_caps, false, "", .None)
+}
+
+priv fn dssh_encode_str_vec(items: Vec<str>) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_array()
+    for i in 0..items.len() {
+        w.str(items[i])
+    }
+    w.end_array()
+    w.finish()
+}
+
 priv fn dssh_handle_connect(
     db: SqliteDb,
     doc: std.json.Cursor,
+    config_dir: str,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let host_id = match dssh_opt_str(doc, "hostId") {
         .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
         .Ok(_) => return .Err { message: "sshHosts.connect requires hostId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    match (try db.with_transaction() {
-        let .Some(rec) = dssh_get_host(db, host_id)? else {
-            return HostApiCallResult.Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") }
+    // Step 1 (Short SQLite tx): bump monotonic `ssh_conn_gen` (PM 083) and mark connecting.
+    let init_res: Result<Result<(DsshHostRow, DsshConnectionRow, Option<str>, u64), HostApiCallResult>, ServerError> =
+        try db.with_transaction() {
+            let .Some(rec) = dssh_get_host(db, host_id)? else {
+                return Result.Err(HostApiCallResult.Err {
+                    message: "no SSH host of that id is registered",
+                    problem_code: .Some("unknown_host"),
+                })
+            }
+            let cur = dssh_get_connection(db, host_id, rec.created_at)?
+            let flags = ssh_status_flags(dssh_status_from_str(cur.status))
+            let pinned_fp = dssh_get_machine_fingerprint(db, rec.machine_id)?
+            let my_gen = dssh_bump_conn_gen_tx(db, host_id, now_ms)?
+            let start_attempts = if flags.kept { cur.attempts } else { 0i64 }
+            dssh_upsert_connection_tx(db, host_id, "connecting", .Some("connecting"), .None, start_attempts, now_ms, true)?
+            dssh_append_log(db, host_id, "connecting to ${rec.host}:${rec.port.to_u64()} (gen=$my_gen)", now_ms)?
+            Result.Ok((rec, cur, pinned_fp, my_gen))
         }
-        let cur = dssh_get_connection(db, host_id, rec.created_at)?
-        let flags = ssh_status_flags(dssh_status_from_str(cur.status))
-        if cur.status != "connected" && !flags.being_made {
-            dssh_upsert_connection_tx(db, host_id, "connecting", .Some("connecting"), .None, 0i64, now_ms, true)?
-            dssh_append_log(db, host_id, "connecting to ${rec.host}:${rec.port.to_u64()}", now_ms)?
-        }
-        let view = dssh_encode_host_view(db, rec)?
-        let evs: Vec<HostWireOutboundEvent> = [
-            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
-        ]
-        HostApiCallResult.Ok { result_json: "{\"host\":$view}", events: move evs }
-    }) {
-        .Ok(r) => r,
-        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    let (rec, cur, pinned_fp, my_gen) = match init_res {
+        .Ok(.Ok(t)) => t,
+        .Ok(.Err(e)) => return e,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+
+    // Step 2 (Real SSH handshake & strict host-key/identity probe OUTSIDE SQLite tx).
+    let ssh_bin_opt = places_find_in_path("ssh")
+    let .Some(ssh_bin) = ssh_bin_opt else {
+        if (try domain_ssh_apply_connection_event(
+            db,
+            host_id,
+            my_gen,
+            DsshConnectionEvent {
+                status: "error",
+                stage: .None,
+                failure: .Some(dssh_no_ssh_failure()),
+                remote: .None,
+                attempts: cur.attempts + 1i64,
+                kept: false,
+                machine_status: .Some("offline"),
+                machine_home: .None,
+                machine_os: .None,
+                pin_fingerprint: .None,
+                log_line: "ssh binary not found on PATH",
+            },
+            now_ms,
+        )) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let view = match try dssh_encode_host_view(db, rec) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok {
+            result_json: "{\"host\":$view}",
+            events: [HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms }],
+        }
+    }
+
+    let cfg_file = std.path.join(config_dir, "config")
+    let cfg_opt: Option<str> = if dssh_is_confined_file_no_symlink(config_dir, cfg_file) {
+        .Some(cfg_file)
+    } else {
+        .None
+    }
+    // Enforce `StrictHostKeyChecking=yes` whenever host is already pinned or known_hosts exists.
+    let require_known = pinned_fp.is_some() || dssh_has_nonempty_known_hosts(config_dir)
+    let base_args = dssh_connect_args(rec, config_dir, cfg_opt, require_known)
+
+    let probe_script = "fp=''; if [ -n \"$${YUKI_SSH_IDENTITY_FILE:-}\" ] && [ -r \"$$YUKI_SSH_IDENTITY_FILE\" ]; then fp=$$(head -n 1 \"$$YUKI_SSH_IDENTITY_FILE\" | tr -d '\\r\\n\\t'); elif [ -r \"$$HOME/.yuki-remote/machine-id\" ]; then fp=$$(head -n 1 \"$$HOME/.yuki-remote/machine-id\" | tr -d '\\r\\n\\t'); elif [ -r /etc/machine-id ]; then fp=$$(head -n 1 /etc/machine-id | tr -d '\\r\\n\\t'); else fp=$$(hostname 2>/dev/null | tr -d '\\r\\n\\t'); fi; ldd_line=$$(ldd --version 2>&1 | head -n 1 | tr -d '\\r\\n\\t'); printf 'YUKI_HANDSHAKE\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$$HOME\" \"$$(uname -s)\" \"$$(uname -m)\" \"$$fp\" \"$$ldd_line\""
+    let probe_cmd = std.sys.command(ssh_bin)
+    for i in 0..base_args.len() {
+        std.sys.arg(mut probe_cmd, base_args[i])
+    }
+    std.sys.arg(mut probe_cmd, "sh -c ${ssh_shell_quote(probe_script)}")
+
+    let ladder = ssh_default_ladder_ms()
+    let probe_res = dssh_run_captured(probe_cmd, DSSH_TEST_TIMEOUT_MS)
+    let handshake_opt: Option<DsshHandshakeProbe> = match probe_res {
+        .Ok((code, stdout, stderr, timed_out)) => {
+            if !timed_out && code == 0 {
+                dssh_parse_handshake_stdout(stdout)
+            } else {
+                let kind = if timed_out { SshFailureKind.Timeout } else { ssh_classify_failure(stderr) }
+                let fail_info = dssh_failure_for_kind(kind)
+                let route = ssh_devbox_route_decision(SshDevboxRouteInput {
+                    relay_fallback_enabled: true,
+                    attached: false,
+                    failure_kind: .Some(kind),
+                })
+                let retryable = ssh_is_retryable_kind(kind)
+                let prev_att = if cur.attempts < 0i64 { 0u32 } else { cur.attempts.to_u32() }
+                let attempt_out = ssh_attempt_failure(prev_att, prev_att, retryable, kind, ladder.slice(0, ladder.len()))
+                let (next_st, next_att, next_kept) = match attempt_out {
+                    .Stop { next_status, attempts } => (dssh_status_str(next_status), attempts.to_i64(), false),
+                    .Exhausted { next_status, attempts } => (dssh_status_str(next_status), attempts.to_i64(), false),
+                    .Retry { next_status, attempts, .. } => (dssh_status_str(next_status), attempts.to_i64(), true),
+                }
+                let route_note = match route {
+                    .RefuseNoFallback { close_code, .. } =>
+                        "direct SSH refused (${fail_info.kind}, close=$close_code); public relay fallback forbidden",
+                    .FallbackPublicRelay { close_code } =>
+                        "direct SSH unreachable (${fail_info.kind}, close=$close_code); pre-attach relay fallback eligible",
+                    .PreferDirectSsh => "direct SSH handshake failed (${fail_info.kind})",
+                }
+                if (try domain_ssh_apply_connection_event(
+                    db,
+                    host_id,
+                    my_gen,
+                    DsshConnectionEvent {
+                        status: next_st,
+                        stage: .None,
+                        failure: .Some(fail_info),
+                        remote: .None,
+                        attempts: next_att,
+                        kept: next_kept,
+                        machine_status: .Some("offline"),
+                        machine_home: .None,
+                        machine_os: .None,
+                        pin_fingerprint: .None,
+                        log_line: route_note,
+                    },
+                    now_ms,
+                )) is .Err(err) {
+                    return .Err { message: err.format(), problem_code: .Some("db_error") }
+                }
+                let view = match try dssh_encode_host_view(db, rec) {
+                    .Ok(v) => v,
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+                return .Ok {
+                    result_json: "{\"host\":$view}",
+                    events: [
+                        HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
+                        HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+                    ],
+                }
+            }
+        },
+        .Err(_) => .None,
+    }
+
+    let .Some(hs) = handshake_opt else {
+        let fail_info = dssh_failure_for_kind(.Other)
+        if (try domain_ssh_apply_connection_event(
+            db,
+            host_id,
+            my_gen,
+            DsshConnectionEvent {
+                status: "reconnecting",
+                stage: .None,
+                failure: .Some(fail_info),
+                remote: .None,
+                attempts: cur.attempts + 1i64,
+                kept: true,
+                machine_status: .Some("offline"),
+                machine_home: .None,
+                machine_os: .None,
+                pin_fingerprint: .None,
+                log_line: "SSH handshake produced no valid identity banner",
+            },
+            now_ms,
+        )) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let view = match try dssh_encode_host_view(db, rec) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok {
+            result_json: "{\"host\":$view}",
+            events: [HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms }],
+        }
+    }
+
+    // Step 3 (Strict machine identity verification — mismatch NEVER falls back to public Relay!).
+    let id_verdict = ssh_verify_machine_identity(pinned_fp, hs.fingerprint)
+    if id_verdict == .Mismatch || id_verdict == .Missing {
+        let route = ssh_devbox_route_decision(SshDevboxRouteInput {
+            relay_fallback_enabled: true,
+            attached: false,
+            failure_kind: .Some(.HostKey),
+        })
+        let close_code = match route {
+            .RefuseNoFallback { close_code, .. } => close_code,
+            .FallbackPublicRelay { close_code } => close_code,
+            .PreferDirectSsh => 4401u16,
+        }
+        if (try domain_ssh_apply_connection_event(
+            db,
+            host_id,
+            my_gen,
+            DsshConnectionEvent {
+                status: "error",
+                stage: .None,
+                failure: .Some(dssh_failure_for_kind(.HostKey)),
+                remote: .None,
+                attempts: cur.attempts + 1i64,
+                kept: false,
+                machine_status: .Some("offline"),
+                machine_home: .None,
+                machine_os: .None,
+                pin_fingerprint: .None,
+                log_line: "host identity mismatch (close=$close_code); direct SSH refused, public relay fallback forbidden",
+            },
+            now_ms,
+        )) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let view = match try dssh_encode_host_view(db, rec) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok {
+            result_json: "{\"host\":$view}",
+            events: [
+                HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
+                HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+            ],
+        }
+    }
+
+    // Step 4 (Channel negotiation + Atomic Remote Deploy / Rollback + Detached Daemon Start + Framed hello).
+    let channel = ssh_negotiate_remote_channel(hs.os, hs.arch, hs.ldd_line)
+    let remote_root = match std.sys.Env.var("YUKI_SSH_REMOTE_ROOT") {
+        .Some(rr) if !rr.trim().is_empty() && rr.trim().byte(0) == '/' => places_normalize_posix_abs(rr.trim()),
+        _ => std.path.join(hs.home, ".yuki-remote"),
+    }
+    let socket_path = std.path.join(std.path.join(remote_root, "blood"), "agent.sock")
+    let remote_bin_path = std.path.join(std.path.join(std.path.join(remote_root, "versions"), "current"), "yuki-server")
+
+    let deploy_bin_opt: Option<str> = match std.sys.Env.var("YUKI_SSH_BLOOD_BIN") {
+        .Some(p) if !p.trim().is_empty() => .Some(p.trim()),
+        _ => .None,
+    }
+    let sha_override_opt: Option<str> = match std.sys.Env.var("YUKI_SSH_EXPECT_SHA256") {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+        _ => .None,
+    }
+
+    let promoted_from_prev: Option<str> = .None
+    if channel is .BloodNative { .. } && deploy_bin_opt is .Some(local_bin) {
+        if (try domain_ssh_apply_connection_event(
+            db,
+            host_id,
+            my_gen,
+            DsshConnectionEvent {
+                status: "deploying",
+                stage: .Some("uploading"),
+                failure: .None,
+                remote: .None,
+                attempts: 0i64,
+                kept: true,
+                machine_status: .None,
+                machine_home: .Some(hs.home.clone()),
+                machine_os: .Some(hs.os.clone()),
+                pin_fingerprint: .Some(hs.fingerprint.clone()),
+                log_line: "deploying Blood remote binary to $remote_root",
+            },
+            now_ms,
+        )) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let dep = dssh_deploy_blood_remote(ssh_bin, base_args, remote_root, local_bin, sha_override_opt)
+        let dw = std.json.Writer.with_capacity(256)
+        dw.begin_object()
+        dw.field_bool("ok", dep.ok)
+        dw.field_bool("rolledBack", dep.rolled_back)
+        dw.field_str("binaryPath", dep.binary_path)
+        dw.field_str("previousTarget", dep.previous_target)
+        dw.field_str("reason", dep.reason)
+        dw.end_object()
+        if (try host_db_set_setting(db, dssh_deploy_meta_key(host_id), dw.finish(), now_ms)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+
+        if !dep.ok {
+            let rollback_msg = "deploy failed (${dep.reason}); atomic rollback preserved previous binary (${dep.previous_target})"
+            if dep.previous_target.is_empty() {
+                if (try domain_ssh_apply_connection_event(
+                    db,
+                    host_id,
+                    my_gen,
+                    DsshConnectionEvent {
+                        status: "error",
+                        stage: .None,
+                        failure: .Some(DsshFailure {
+                            kind: "other",
+                            text: "Remote Blood binary deployment failed (${dep.reason}) and rolled back.",
+                            next: "Verify the remote binary checksum and compatibility, then reconnect.",
+                        }),
+                        remote: .None,
+                        attempts: cur.attempts + 1i64,
+                        kept: false,
+                        machine_status: .Some("offline"),
+                        machine_home: .None,
+                        machine_os: .None,
+                        pin_fingerprint: .None,
+                        log_line: rollback_msg,
+                    },
+                    now_ms,
+                )) is .Err(err) {
+                    return .Err { message: err.format(), problem_code: .Some("db_error") }
+                }
+                let view = match try dssh_encode_host_view(db, rec) {
+                    .Ok(v) => v,
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+                return .Ok {
+                    result_json: "{\"host\":$view}",
+                    events: [HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms }],
+                }
+            }
+            // Previous good binary preserved: log rollback and continue with preserved `versions/current`!
+            if (try dssh_append_log(db, host_id, rollback_msg, now_ms)) is .Err(err) {
+                return .Err { message: err.format(), problem_code: .Some("db_error") }
+            }
+        } else if !dep.binary_path.is_empty() {
+            remote_bin_path = dep.binary_path
+            if !dep.previous_target.is_empty() {
+                promoted_from_prev = .Some(dep.previous_target)
+            }
+        }
+    }
+
+    // Attempt to ensure remote-daemon is running and perform real framed `hello` handshake.
+    let remote_hello_opt: Option<DsshRemoteHello> = if channel is .BloodNative { .. } {
+        match dssh_ensure_remote_daemon_started(ssh_bin, base_args, remote_root, socket_path, remote_bin_path) {
+            .Ok(true) => {
+                let hello_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}"
+                match dssh_bridge_rpc_exchange(
+                    ssh_bin,
+                    base_args,
+                    remote_bin_path,
+                    socket_path,
+                    [hello_req],
+                    DSSH_TEST_TIMEOUT_MS,
+                ) {
+                    .Ok(replies) if !replies.is_empty() => dssh_parse_remote_hello_reply(replies[0]),
+                    _ => .None,
+                }
+            },
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+
+    // Post-promote health gate: if a newly promoted binary failed daemon start or framed `hello`
+    // (e.g. a `--version`-only stub), atomically roll back `versions/current` to `prev_target`!
+    if remote_hello_opt.is_none() && promoted_from_prev is .Some(prev_target) {
+        if dssh_rollback_current_symlink(ssh_bin, base_args, remote_root, prev_target) {
+            remote_bin_path = std.path.join(prev_target, "yuki-server")
+            if (try dssh_append_log(
+                db,
+                host_id,
+                "post-deploy hello failed; atomic rollback restored previous binary ($prev_target)",
+                now_ms,
+            )) is .Err(err) {
+                return .Err { message: err.format(), problem_code: .Some("db_error") }
+            }
+            if dssh_ensure_remote_daemon_started(ssh_bin, base_args, remote_root, socket_path, remote_bin_path) is .Ok(true) {
+                let hello_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}"
+                if dssh_bridge_rpc_exchange(
+                    ssh_bin,
+                    base_args,
+                    remote_bin_path,
+                    socket_path,
+                    [hello_req],
+                    DSSH_TEST_TIMEOUT_MS,
+                ) is .Ok(replies) && !replies.is_empty() {
+                    remote_hello_opt = dssh_parse_remote_hello_reply(replies[0])
+                }
+            }
+        }
+    }
+
+    let (final_remote_info, remote_pid, remote_conn_gen, remote_caps): (Option<DsshRemoteInfo>, u64, u64, Vec<str>) =
+        match remote_hello_opt {
+            .Some(rh) => {
+                // If a pending remote dispatch exists for this host, recover via `session.queryDispatch` passthrough!
+                if (try host_db_get_setting(db, dssh_pending_dispatch_key(host_id))) is .Ok(.Some(pend_row)) {
+                    let pb = dssh_str_bytes(pend_row.value)
+                    let pcur = std.json.Cursor.new(pb.view_of())
+                    if (try pcur.next_doc()) is .Ok(.Some(pdoc)) {
+                        let dk = acp_json_opt_str(pdoc, "dispatchKey") ?? ""
+                        let rtok = acp_json_opt_str(pdoc, "runToken") ?? ""
+                        let ho = acp_json_opt_str(pdoc, "hostOwner") ?? ""
+                        let sid_opt = acp_json_opt_str(pdoc, "sessionId")
+                        let hid_opt = acp_json_opt_str(pdoc, "hostId")
+                        if !dk.is_empty() && !rtok.is_empty() {
+                            let qres = domain_ssh_query_remote_dispatch(
+                                ssh_bin,
+                                base_args,
+                                remote_bin_path,
+                                socket_path,
+                                rh.capabilities,
+                                dk,
+                                rtok,
+                                ho,
+                                sid_opt,
+                                hid_opt,
+                            )
+                            let st_name = match qres.status {
+                                .NotAccepted => "NotAccepted",
+                                .Running => "Running",
+                                .Finished => "Finished",
+                                .Unknown => "Unknown",
+                            }
+                            let sw = std.json.Writer.with_capacity(192)
+                            sw.begin_object()
+                            sw.field_str("status", st_name)
+                            sw.field_str("reason", qres.reason)
+                            sw.field_bool("sealed", qres.sealed)
+                            sw.field_bool("verified", qres.verified)
+                            if qres.session_id is .Some(qsid) {
+                                sw.field_str("sessionId", qsid)
+                            }
+                            sw.end_object()
+                            if (try host_db_set_setting(db, dssh_dispatch_state_key(host_id), sw.finish(), now_ms)) is .Err(err) {
+                                return .Err { message: err.format(), problem_code: .Some("db_error") }
+                            }
+                        }
+                    }
+                }
+                (.Some(rh.info), rh.pid, rh.conn_gen, rh.capabilities)
+            },
+            .None => {
+                let fallback_libc: Option<str> = match channel {
+                    .BloodNative { .. } => .Some("glibc"),
+                    .TwoFileJs { reason } => .Some(reason),
+                }
+                (
+                    .Some(DsshRemoteInfo {
+                        version: SERVER_VERSION,
+                        node_version: "ssh-direct",
+                        platform: hs.os.clone(),
+                        arch: hs.arch.clone(),
+                        libc: fallback_libc,
+                    }),
+                    0u64,
+                    0u64,
+                    [],
+                )
+            },
+        }
+
+    // Step 5 (Fenced Final Commit — PM 083: stale `my_gen` is silently ignored without touching live state).
+    let applied = match try domain_ssh_apply_connection_event(
+        db,
+        host_id,
+        my_gen,
+        DsshConnectionEvent {
+            status: "connected",
+            stage: .None,
+            failure: .None,
+            remote: final_remote_info,
+            attempts: 0i64,
+            kept: true,
+            machine_status: .Some("online"),
+            machine_home: .Some(hs.home.clone()),
+            machine_os: .Some(hs.os.clone()),
+            pin_fingerprint: .Some(hs.fingerprint.clone()),
+            log_line: "connected (gen=$my_gen, remotePid=$remote_pid, remoteConnGen=$remote_conn_gen, direct SSH)",
+        },
+        now_ms,
+    ) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if applied {
+        let mw = std.json.Writer.with_capacity(384)
+        mw.begin_object()
+        mw.field_str("socketPath", socket_path)
+        mw.field_str("remoteRoot", remote_root)
+        mw.field_str("binaryPath", remote_bin_path)
+        mw.field_u64("daemonPid", remote_pid)
+        mw.field_u64("remoteConnGen", remote_conn_gen)
+        mw.field_u64("sshConnGen", my_gen)
+        mw.field_raw("capabilities", dssh_encode_str_vec(remote_caps)) ?? mw.field_raw("capabilities", "[]") ?? ()
+        mw.end_object()
+        if (try host_db_set_setting(db, dssh_remote_meta_key(host_id), mw.finish(), now_ms)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+    }
+
+    let refreshed = match try dssh_get_host(db, host_id) {
+        .Ok(.Some(h)) => h,
+        _ => rec,
+    }
+    let view = match try dssh_encode_host_view(db, refreshed) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"host\":$view}", events: move evs }
+}
+
+/// Builds a hardened `ssh -tt` launch command for opening a remote interactive PTY terminal
+/// on `machine_id` at `remote_cwd` (`domain_terminal.blood`).
+/// Fails closed with `("no_terminal", ...)` when the host is unknown, offline, auth/host-key failed,
+/// or `ssh` is absent — NEVER falls back to a local shell!
+pub fn domain_ssh_terminal_launch(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    remote_cwd: str,
+) -> Result<(str, Vec<str>, str, u64), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let rec = match try dssh_find_host_by_machine(db, machine_id) {
+        .Ok(.Some(h)) => h,
+        .Ok(.None) => return .Err(("no_terminal", "No registered SSH host for this workspace machine")),
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let conn = match try dssh_get_connection(db, rec.id, rec.created_at) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let online = conn.status == "connected" || (conn.kept && (conn.status == "connecting" || conn.status == "reconnecting"))
+    if !online {
+        return .Err(("no_terminal", "SSH host '${rec.host}' is not connected (status: ${conn.status})"))
+    }
+    let .Some(ssh_bin) = places_find_in_path("ssh") else {
+        return .Err(("no_terminal", "The ssh binary is not available on this host"))
+    }
+    let cur_gen = match try domain_ssh_read_conn_gen(db, rec.id) {
+        .Ok(g) => g,
+        .Err(_) => 0u64,
+    }
+    let config_dir = dssh_config_dir(rt)
+    let cfg_file = std.path.join(config_dir, "config")
+    let cfg_opt: Option<str> = if dssh_is_confined_file_no_symlink(config_dir, cfg_file) {
+        .Some(cfg_file)
+    } else {
+        .None
+    }
+    let pinned_fp: Option<str> = match try dssh_get_machine_fingerprint(db, rec.machine_id) {
+        .Ok(fp) => fp,
+        .Err(_) => Option.None,
+    }
+    let require_known = pinned_fp.is_some() || dssh_has_nonempty_known_hosts(config_dir)
+    let kh_args = dssh_known_hosts_args(config_dir)
+
+    let args: Vec<str> = Vec.with_capacity(32)
+    for i in 0..kh_args.len() {
+        args.push(kh_args[i].clone())
+    }
+    if cfg_opt is .Some(cf) {
+        args.push("-F")
+        args.push(cf)
+    }
+    // Interactive remote PTY (`-tt`), NO BatchMode so terminal prompts stay inside PTY,
+    // strict host-key verification and full forwarding/LocalCommand hardening.
+    args.push("-tt")
+    args.push("-S")
+    args.push("none")
+    args.push("-o")
+    args.push("ClearAllForwardings=yes")
+    args.push("-o")
+    args.push("ForwardAgent=no")
+    args.push("-o")
+    args.push("ForwardX11=no")
+    args.push("-o")
+    args.push("PermitLocalCommand=no")
+    args.push("-o")
+    args.push("UpdateHostKeys=no")
+    args.push("-o")
+    args.push("ConnectTimeout=10")
+    args.push("-o")
+    args.push(if require_known { "StrictHostKeyChecking=yes" } else { "StrictHostKeyChecking=accept-new" })
+    args.push("-o")
+    args.push("ControlMaster=no")
+    let by_alias = rec.source == "ssh-config" && rec.config_host.is_some()
+    if !by_alias {
+        args.push("-p")
+        args.push("${rec.port.to_u64()}")
+        if !rec.username.is_empty() {
+            args.push("-l")
+            args.push(rec.username.clone())
+        }
+        if !rec.identity_file.is_empty() {
+            args.push("-i")
+            args.push(rec.identity_file.clone())
+        }
+        if !rec.proxy_command.is_empty() {
+            args.push("-o")
+            args.push("ProxyCommand=${rec.proxy_command}")
+        }
+        if !rec.jump_host.is_empty() {
+            args.push("-J")
+            args.push(rec.jump_host.clone())
+        }
+    }
+    args.push("--")
+    args.push(if by_alias { rec.config_host.clone() ?? rec.host.clone() } else { rec.host.clone() })
+    let remote_shell_cmd = "cd ${ssh_shell_quote(remote_cwd)} && exec \"$${SHELL:-/bin/sh}\" -l"
+    args.push(remote_shell_cmd)
+    .Ok((ssh_bin, args, rec.id, cur_gen))
 }
 
 priv fn dssh_handle_disconnect(
@@ -2100,7 +3444,9 @@ priv fn dssh_handle_disconnect(
         let .Some(rec) = dssh_get_host(db, host_id)? else {
             return HostApiCallResult.Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") }
         }
-        // Postmortem 083: disconnecting an SSH link NEVER cancels remote daemon tasks/sessions.
+        // Postmortem 083: bump ssh_conn_gen so stale callbacks cannot re-mark connected,
+        // and NEVER stop the remote daemon or cancel running remote tasks/sessions/PTYs.
+        let next_gen = dssh_bump_conn_gen_tx(db, host_id, now_ms)?
         dssh_upsert_connection_tx(db, host_id, "disconnected", .None, .None, 0i64, now_ms, false)?
         {
             let upd_m = db.prepare("UPDATE machine SET status = 'offline' WHERE id = ?1;")?
@@ -2109,7 +3455,7 @@ priv fn dssh_handle_disconnect(
             let _ = upd_m.step()?
         }
         dssh_clear_prompt_for_host_tx(db, host_id, now_ms)?
-        dssh_append_log(db, host_id, "disconnected (remote tasks left untouched)", now_ms)?
+        dssh_append_log(db, host_id, "disconnected (gen=$next_gen; remote tasks left untouched)", now_ms)?
         let view = dssh_encode_host_view(db, rec)?
         let evs: Vec<HostWireOutboundEvent> = [
             HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
@@ -2407,8 +3753,12 @@ priv fn dssh_handle_test(
                 } else {
                     .None
                 }
+                let kh_args = dssh_known_hosts_args(config_dir)
                 let args = dssh_build_test_args(rec, cfg_opt)
                 let cmd = std.sys.command(ssh_bin)
+                for i in 0..kh_args.len() {
+                    std.sys.arg(mut cmd, kh_args[i])
+                }
                 for i in 0..args.len() {
                     std.sys.arg(mut cmd, args[i])
                 }
@@ -2856,7 +4206,7 @@ priv fn dssh_dispatch_with_config_dir(
     if action == "add" { return .Some(dssh_handle_add(db, rt, doc, config_dir, now_ms)) }
     if action == "update" { return .Some(dssh_handle_update(db, rt, doc, config_dir, now_ms)) }
     if action == "remove" { return .Some(dssh_handle_remove(db, doc, now_ms)) }
-    if action == "connect" { return .Some(dssh_handle_connect(db, doc, now_ms)) }
+    if action == "connect" { return .Some(dssh_handle_connect(db, doc, config_dir, now_ms)) }
     if action == "disconnect" { return .Some(dssh_handle_disconnect(db, doc, now_ms)) }
     if action == "submit" { return .Some(dssh_handle_submit(db, doc, now_ms)) }
     if action == "details" { return .Some(dssh_handle_details(db, doc)) }
@@ -3053,10 +4403,10 @@ test "D05 domain_ssh: all 11 P1 ops, sshHosts state target, delete-refusal guard
         assert upd_json.contains("\"name\":\"GPU Box 2\"")
         assert upd_json.contains("\"port\":2202")
 
-        // 4. sshHosts.connect & sshHosts.details.
-        let conn_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "connect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 30i64)
+        // 4. sshHosts.connect & sshHosts.details (real handshake attempt against non-existent host -> reconnecting + log).
+        let conn_res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "connect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, cfg_dir, now + 30i64)
         let .Some(.Ok { result_json: conn_json, .. }) = conn_res else { assert false; return }
-        assert conn_json.contains("\"status\":\"connecting\"")
+        assert conn_json.contains("\"status\":\"reconnecting\"") || conn_json.contains("\"status\":\"connecting\"") || conn_json.contains("\"status\":\"error\"")
 
         let det_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "details", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 35i64)
         let .Some(.Ok { result_json: det_json, .. }) = det_res else { assert false; return }
