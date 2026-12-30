@@ -1,0 +1,1706 @@
+namespace yuki_server
+
+// ============================================================================
+// M-031 Part A + W3B-1A Unified Remote Daemon Dispatcher & State
+// (`native/server/remote_daemon_workspace.blood`)
+//
+// Implements:
+// - `RemoteWsState` (active async `places.serve` clone ops, `layerGuard`, hourly `.deps` tidy)
+// - `remote_w3b1a_patch_hello` (advertises all 32 M-031/M-032/M-036 RPCs in `hello.capabilities`)
+// - `remote_w3b1a_try_dispatch` / `remote_w3b1a_dispatch_sync` / `remote_ws_poll_places`
+//   / `remote_ws_on_client_disconnect` / `remote_ws_shutdown_all`
+// - `places.serve` (`capabilities`, `resolve`, `list`, `search`, `mkdir`, `repos`,
+//   async `clone` with streaming `places.event`, `files`, `workspace`) & `places.cancel`
+// - `project.workspace`, `repos.scan`, `repos.root`, `git.run`
+// - `artifact.pullChunk` (`expectedStat` TOCTOU & symlink confinement) &
+//   `artifact.writeWorkspace` (atomic hardlink no-overwrite & symlink confinement)
+// ============================================================================
+
+priv const RWS_ARTIFACT_DEFAULT_CHUNK: u64 = 262_144
+priv const RWS_ARTIFACT_MAX_CHUNK: u64 = 524_288
+priv const RWS_ARTIFACT_MAX_BYTES: u64 = 20_971_520
+priv const RWS_GIT_DEFAULT_MS: u64 = 20_000
+priv const RWS_GIT_MAX_MS: u64 = 600_000
+priv const RWS_GIT_MAX_STDOUT: u64 = 1_048_576
+priv const RWS_GIT_MAX_STDERR: u64 = 65_536
+priv const RWS_REPOS_MAX_DEPTH: u64 = 3
+priv const RWS_REPOS_MAX_COUNT: u64 = 100
+
+priv struct RemoteActivePlaceJob {
+    call_id: str
+    client_fd: i32
+    client_id: u64
+    req_id: i64
+    target: str
+    home: str
+    child: std.sys.IoChild
+    stderr_buf: std.bytes.Bytes
+    stderr_tail: str
+    last_phase: str
+    last_percent: i64
+    deadline_ns: u64
+}
+
+pub struct RemoteWsState {
+    pub active_places: Vec<RemoteActivePlaceJob>
+    pub layer_guard: Set<str>
+    pub last_deps_tidy_ms: i64
+}
+
+pub fn remote_ws_state_new() -> RemoteWsState {
+    RemoteWsState {
+        active_places: [],
+        layer_guard: Set.new(),
+        last_deps_tidy_ms: 0i64,
+    }
+}
+
+pub fn remote_ws_has_pending(ws: RemoteWsState) -> bool {
+    !ws.active_places.is_empty()
+}
+
+pub fn remote_ws_client_has_pending(ws: RemoteWsState, client_id: u64) -> bool {
+    for i in 0..ws.active_places.len() {
+        if ws.active_places[i].client_id == client_id { return true }
+    }
+    false
+}
+
+/// Appends all 32 M-031, M-032, and M-036 RPC capability names into the JSON
+/// `"capabilities":[...]` array emitted by `remote_hello_result_json`.
+pub fn remote_w3b1a_patch_hello(hello_json: str) -> str {
+    let marker = "\"capabilities\":["
+    let .Some(pos) = dws_find_substr(hello_json, marker, 0u64) else { return hello_json.clone() }
+    let insert_at = pos + marker.len()
+    let extra = "\"places.serve\",\"places.cancel\",\"project.workspace\",\"repos.scan\",\"repos.root\",\"git.run\",\"workspace.status\",\"workspace.diff\",\"workspace.diffBatch\",\"workspace.pullRequest\",\"workspace.pullRequestDiff\",\"workspace.pullRequestDetails\",\"artifact.pullChunk\",\"artifact.writeWorkspace\",\"worktree.create\",\"worktree.remove\",\"worktree.layerGuide\",\"worktree.layerfs\",\"worktree.captureSnapshot\",\"worktree.verifySnapshot\",\"worktree.layerLimit\",\"worktree.unmountLayer\",\"worktree.checkpoint\",\"worktree.list\",\"worktree.inspect\",\"worktree.leftovers\",\"worktree.removeDead\",\"rust.status\",\"rust.install\",\"rust.update\",\"rust.rollback\",\"rust.uninstall\","
+    let out = std.bytes.Bytes.with_capacity(hello_json.len() + extra.len())
+    out.push_str(host_str_slice(hello_json, 0u64, insert_at))
+    out.push_str(extra)
+    out.push_str(host_str_slice(hello_json, insert_at, hello_json.len()))
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// Repository Marker Detection (`markerRoot`, `markedRepository`, `isWorktreeCheckout`)
+// ============================================================================
+
+priv fn rws_is_common_git_dir(git_dir: str) -> bool needs { std.sys.Fs } {
+    let head_ok = match try std.sys.Fs.stat(std.path.join(git_dir, "HEAD")) { .Ok(s) => s.kind == .File, .Err(_) => false }
+    if !head_ok { return false }
+    let obj_ok = match try std.sys.Fs.stat(std.path.join(git_dir, "objects")) { .Ok(s) => s.kind == .Dir, .Err(_) => false }
+    if !obj_ok { return false }
+    match try std.sys.Fs.stat(std.path.join(git_dir, "refs")) { .Ok(s) => s.kind == .Dir, .Err(_) => false }
+}
+
+priv fn rws_is_git_dir(git_dir: str) -> bool needs { std.sys.Fs } {
+    if rws_is_common_git_dir(git_dir) { return true }
+    let head_ok = match try std.sys.Fs.stat(std.path.join(git_dir, "HEAD")) { .Ok(s) => s.kind == .File, .Err(_) => false }
+    let comm_ok = match try std.sys.Fs.stat(std.path.join(git_dir, "commondir")) { .Ok(s) => s.kind == .File, .Err(_) => false }
+    if !head_ok || !comm_ok { return false }
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(std.path.join(git_dir, "commondir"))?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    let .Some(raw_s) = raw_opt else { return false }
+    let raw = raw_s.trim()
+    if raw.is_empty() { return false }
+    let target = if raw.starts_with("/") { places_normalize_posix_abs(raw) } else { places_normalize_posix_abs(std.path.join(git_dir, raw)) }
+    rws_is_common_git_dir(target)
+}
+
+priv fn rws_parse_gitdir_file(base: str, content: str) -> Option<str> {
+    let first_nl = host_str_find_byte(content, '\n', 0u64) ?? content.len()
+    let line = host_str_slice(content, 0u64, first_nl)
+    if !host_starts_with_ci(line, "gitdir:") { return .None }
+    let val = host_str_slice(line, 7u64, line.len()).trim()
+    if val.is_empty() { return .None }
+    if val.starts_with("/") { .Some(places_normalize_posix_abs(val)) } else { .Some(places_normalize_posix_abs(std.path.join(base, val))) }
+}
+
+/// Returns: 0 = absent, 1 = invalid, 2 = valid worktree marker.
+priv fn rws_worktree_marker(worktree: str) -> i32 needs { std.sys.Fs } {
+    let dot_git = std.path.join(worktree, ".git")
+    let st = match try std.sys.Fs.stat(dot_git) {
+        .Ok(s) => s,
+        .Err(_) => return 0,
+    }
+    if st.kind == .Dir {
+        return if rws_is_git_dir(dot_git) { 2 } else { 1 }
+    }
+    if st.kind != .File { return 1 }
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(dot_git)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    let .Some(raw) = raw_opt else { return 1 }
+    match rws_parse_gitdir_file(worktree, raw) {
+        .Some(named) => if rws_is_git_dir(named) { 2 } else { 1 },
+        .None => 1,
+    }
+}
+
+pub fn rws_is_worktree_checkout(path: str) -> bool needs { std.sys.Fs } {
+    rws_worktree_marker(path) == 2
+}
+
+priv fn rws_is_bare_repo(path: str) -> bool needs { std.sys.Fs } {
+    if !rws_is_common_git_dir(path) { return false }
+    let cfg_opt: Option<str> = try { .Some(std.sys.Fs.read_text(std.path.join(path, "config"))?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    let .Some(cfg) = cfg_opt else { return false }
+    let in_core = false
+    let lines = cfg.lines()
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.starts_with("[") {
+            let end_b = host_str_find_byte(l, ']', 1u64) ?? l.len()
+            let sec = host_ascii_lower(host_str_slice(l, 1u64, end_b).trim())
+            in_core = sec == "core"
+            continue
+        }
+        if in_core && host_starts_with_ci(l, "bare") {
+            if host_str_find_byte(l, '=', 4u64) is .Some(eq) {
+                let lhs = host_str_slice(l, 0u64, eq).trim()
+                if host_eq_ci(lhs, "bare") {
+                    let rhs_raw = host_str_slice(l, eq + 1u64, l.len()).trim()
+                    let cut = rhs_raw.len()
+                    for k in 0..rhs_raw.len() {
+                        let c = rhs_raw.byte(k)
+                        if c == '#' || c == ';' { cut = k; break }
+                    }
+                    let val = host_ascii_lower(host_str_slice(rhs_raw, 0u64, cut).trim())
+                    if val == "false" || val == "no" || val == "off" || val == "0" || val.is_empty() {
+                        return false
+                    }
+                    return true
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn rws_marked_repository(path: str) -> bool needs { std.sys.Fs } {
+    rws_is_worktree_checkout(path) || rws_is_bare_repo(path)
+}
+
+priv fn rws_inside_dot_git(root: str, path: str) -> bool {
+    let nr = places_normalize_posix_abs(root)
+    let np = places_normalize_posix_abs(path)
+    if np == nr { return false }
+    let prefix = if nr == "/" { "/.git" } else { "$nr/.git" }
+    np == prefix || host_starts_with(np, "$prefix/")
+}
+
+priv fn rws_marker_above(path: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = places_normalize_posix_abs(path)
+    loop {
+        if !rws_inside_dot_git(cur, path) {
+            let wm = rws_worktree_marker(cur)
+            if wm == 2 { return .Some(cur) }
+            if wm == 1 { return .None }
+        }
+        if rws_is_bare_repo(cur) { return .Some(cur) }
+        match places_parent_path(cur) {
+            .Some(up) if up != cur => cur = up,
+            _ => return .None,
+        }
+    }
+}
+
+priv fn rws_same_entry(a: str, b: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(a), try std.sys.Fs.stat(b)) {
+        (.Ok(sa), .Ok(sb)) => sa.inode != 0 && sa.dev == sb.dev && sa.inode == sb.inode,
+        _ => false,
+    }
+}
+
+pub fn rws_marker_root(path: str) -> Option<str> needs { std.sys.Fs } {
+    let target = match try std.sys.Fs.resolve(path) { .Ok(r) => r, .Err(_) => "" }
+    if target.is_empty() || target == path {
+        return rws_marker_above(path)
+    }
+    let typed = rws_marker_above(path)
+    let real = rws_marker_above(target)
+    match (typed, real) {
+        (.Some(t), .Some(r)) => if rws_same_entry(t, r) { .Some(t.clone()) } else { .Some(r.clone()) },
+        (_, .Some(r)) => .Some(r.clone()),
+        (_, .None) => .None,
+    }
+}
+
+// ============================================================================
+// `repos.scan`, `repos.root`, `project.workspace`, `git.run`
+// ============================================================================
+
+priv fn rws_handle_repos_root(params: std.json.Cursor) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(raw) = acp_json_opt_str(params, "path") else { return .Err("path must be an absolute directory") }
+    if !raw.starts_with("/") || host_str_has_nul(raw) { return .Err("path must be an absolute directory") }
+    let norm = places_normalize_posix_abs(raw)
+    let root_opt = rws_marker_root(norm)
+    let is_repo = rws_marked_repository(norm)
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    host_json_write_opt_str(mut w, "root", root_opt)
+    w.field_bool("repository", is_repo)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn rws_handle_repos_scan(params: std.json.Cursor) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(raw) = acp_json_opt_str(params, "path") else { return .Err("path must be an absolute directory") }
+    if !raw.starts_with("/") || host_str_has_nul(raw) { return .Err("path must be an absolute directory") }
+    let root = places_normalize_posix_abs(raw)
+    if rws_marker_root(root).is_some() {
+        return .Ok("{\"itself\":true,\"repositories\":[],\"truncated\":false}")
+    }
+    let is_darwin = std.os.target() is .MacOs
+    let repos: Vec<(str, str)> = []
+    let truncated = false
+    let queue: Vec<(str, u64)> = [(root, 0u64)]
+    let q_idx: u64 = 0
+    while q_idx < queue.len() {
+        let dir = queue[q_idx].0.clone()
+        let depth = queue[q_idx].1
+        q_idx += 1
+        let entries = match try std.sys.Fs.list(dir) { .Ok(es) => es, .Err(_) => continue }
+        let names: Vec<str> = []
+        for i in 0..entries.len() {
+            let nm = entries[i].name
+            if nm == "." || nm == ".." { continue }
+            let child = std.path.join(dir, nm)
+            let st = match try std.sys.Fs.lstat(child) { .Ok(s) => s, .Err(_) => continue }
+            if st.kind == .Dir { names.push(nm.clone()) }
+        }
+        names.sort_by { a, b =>
+            let la = host_ascii_lower(a)
+            let lb = host_ascii_lower(b)
+            if la != lb { la.cmp(lb) } else { a.cmp(b) }
+        }
+        for ni in 0..names.len() {
+            let nm = names[ni]
+            let skip = dws_is_skipped_dir(nm) || (is_darwin && nm == "Library") || (depth > 0 && nm.starts_with("."))
+            if skip { continue }
+            if repos.len() >= RWS_REPOS_MAX_COUNT {
+                truncated = true
+                break
+            }
+            let child = std.path.join(dir, nm)
+            if rws_marked_repository(child) {
+                repos.push((child, nm.clone()))
+            } else if depth < RWS_REPOS_MAX_DEPTH {
+                queue.push((child, depth + 1))
+            } else {
+                truncated = true
+            }
+        }
+        if repos.len() >= RWS_REPOS_MAX_COUNT && truncated { break }
+    }
+    let w = std.json.Writer.with_capacity(256 + repos.len() * 64)
+    w.begin_object()
+    w.field_bool("itself", false)
+    w.key("repositories")
+    w.begin_array()
+    for i in 0..repos.len() {
+        w.begin_object()
+        w.field_str("path", repos[i].0)
+        w.field_str("name", repos[i].1)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("truncated", truncated)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn rws_handle_project_workspace(
+    daemon_root: str,
+    params: std.json.Cursor,
+) -> Result<str, (i64, str)> needs { std.sys.Fs } {
+    let .Some(project_id) = acp_json_opt_str(params, "projectId") else {
+        return .Err((BROKER_ERR_BAD_REQUEST, "projectId must be a string"))
+    }
+    if project_id.is_empty() {
+        return .Err((BROKER_ERR_BAD_REQUEST, "projectId must be non-empty"))
+    }
+    let raw_dirs = match host_json_opt_str_array(params, "directories") {
+        .Ok(.Some(ds)) => ds,
+        _ => return .Err((BROKER_ERR_BAD_REQUEST, "project.workspace requires at least two directories")),
+    }
+    let unique: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..raw_dirs.len() {
+        let d = raw_dirs[i]
+        if !d.starts_with("/") || host_str_has_nul(d) {
+            return .Err((BROKER_ERR_BAD_REQUEST, "directory must be an absolute path"))
+        }
+        if seen.insert(d.clone()) { unique.push(d.clone()) }
+    }
+    if unique.len() < 2 {
+        return .Err((BROKER_ERR_BAD_REQUEST, "project.workspace requires at least two directories"))
+    }
+    unique.sort_by { a, b => a.cmp(b) }
+
+    // Key = sha256(JSON.stringify([projectId, paths])).slice(0, 24)
+    let kw = std.json.Writer.with_capacity(128)
+    kw.begin_array()
+    kw.str(project_id)
+    kw.begin_array()
+    for i in 0..unique.len() { kw.str(unique[i]) }
+    kw.end_array()
+    kw.end_array()
+    let key = host_str_slice(host_sha256_str(kw.finish()), 0u64, 24u64)
+
+    let projects_root = std.path.join(daemon_root, "projects")
+    let cwd = std.path.join(projects_root, key)
+    if (try std.sys.Fs.make_dir_all(cwd)) is .Err(err) {
+        return .Err((BROKER_ERR_RUNTIME_ERROR, "Failed to create project workspace: ${err.kind.message()}"))
+    }
+
+    // Allocate deterministic case-insensitive aliases avoiding `agents.md`
+    let used: Set<str> = Set.new()
+    let _ = used.insert("agents.md")
+    let links: Vec<(str, str)> = []
+    for i in 0..unique.len() {
+        let p = unique[i]
+        let base = places_basename(p)
+        let clean_b = std.bytes.Bytes.with_capacity(base.len())
+        for bi in 0..base.len() {
+            let b = base.byte(bi)
+            clean_b.push_byte(if b < 32u8 { '_' } else { b })
+        }
+        let clean = clean_b.into_str_lossy()
+        let stem = if clean.is_empty() || clean.starts_with(".") || clean.len() > 220 { "folder" } else { clean }
+        let name = stem.clone()
+        let suffix: u64 = 2
+        while used.contains(host_ascii_lower(name)) {
+            name = "$stem-$suffix"
+            suffix += 1
+        }
+        let _ = used.insert(host_ascii_lower(name))
+        links.push((name, p.clone()))
+    }
+
+    for i in 0..links.len() {
+        let (name, target) = links[i]
+        let st = match try std.sys.Fs.stat(target) {
+            .Ok(s) => s,
+            .Err(_) => return .Err((BROKER_ERR_RUNTIME_ERROR, "Not a directory: $target")),
+        }
+        if st.kind != .Dir {
+            return .Err((BROKER_ERR_RUNTIME_ERROR, "Not a directory: $target"))
+        }
+        let entry = std.path.join(cwd, name)
+        match try std.sys.Fs.symlink(target, entry) {
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: .Exists, .. }) => {
+                let lst = match try std.sys.Fs.lstat(entry) {
+                    .Ok(s) => s,
+                    .Err(_) => return .Err((BROKER_ERR_RUNTIME_ERROR, "Project workspace entry already in use: $entry")),
+                }
+                let link_t = match try std.sys.Fs.read_link(entry) {
+                    .Ok(t) => t,
+                    .Err(_) => return .Err((BROKER_ERR_RUNTIME_ERROR, "Project workspace entry already in use: $entry")),
+                }
+                if lst.kind != .Symlink || places_normalize_posix_abs(link_t) != places_normalize_posix_abs(target) {
+                    return .Err((BROKER_ERR_RUNTIME_ERROR, "Project workspace entry already in use: $entry"))
+                }
+            },
+            .Err(err) => return .Err((BROKER_ERR_RUNTIME_ERROR, err.kind.message())),
+        }
+    }
+
+    let guide = "# Project workspace\n\nEach linked directory points to the original files. Edits affect the original immediately.\nWork inside the relevant directory and follow its local instructions. Check each repository's\nbranch and status separately. Keep the workspace root for navigation.\n"
+    let agents_md = std.path.join(cwd, "AGENTS.md")
+    match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(agents_md), std.sys.OpenHow.CreateNew, 384u32) {
+        .Ok(fd) => {
+            std.sys.Fs.write_all(fd, host_str_bytes(guide).view_of()) ?? ()
+            std.sys.Fs.close_quiet(move fd)
+        },
+        .Err(std.sys.IoError { kind: .Exists, .. }) => {
+            let st = match try std.sys.Fs.lstat(agents_md) {
+                .Ok(s) => s,
+                .Err(err) => return .Err((BROKER_ERR_RUNTIME_ERROR, err.kind.message())),
+            }
+            if st.kind != .File {
+                return .Err((BROKER_ERR_RUNTIME_ERROR, "AGENTS.md exists and is not a file"))
+            }
+        },
+        .Err(err) => return .Err((BROKER_ERR_RUNTIME_ERROR, err.kind.message())),
+    }
+
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("cwd", cwd)
+    w.key("links")
+    w.begin_array()
+    for i in 0..links.len() {
+        w.begin_object()
+        w.field_str("name", links[i].0)
+        w.field_str("path", links[i].1)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn rws_handle_git_run(
+    remote: RemoteDaemonExt,
+    params: std.json.Cursor,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let args = match host_json_opt_str_array(params, "args") {
+        .Ok(.Some(a)) if !a.is_empty() => a,
+        _ => return .Err("git arguments must be a non-empty array of strings"),
+    }
+    let .Some(cwd) = acp_json_opt_str(params, "cwd") else { return .Err("cwd must be a string") }
+    if !cwd.starts_with("/") || host_str_has_nul(cwd) { return .Err("cwd must be an absolute directory") }
+    let limit_ms = match acp_json_opt_i64(params, "limitMs") {
+        .Some(v) => if v < 100 { 100u64 } else if v.to_u64() > RWS_GIT_MAX_MS { RWS_GIT_MAX_MS } else { v.to_u64() },
+        .None => RWS_GIT_DEFAULT_MS,
+    }
+    let t0 = std.sys.Clock.now()
+    let env = login_env_current_map()
+    remote.login_env.overlay.for_each { k, v => env.insert(k.clone(), v.clone()) }
+    let _ = env.remove("GIT_DIR")
+    let _ = env.remove("GIT_WORK_TREE")
+    let _ = env.remove("GIT_INDEX_FILE")
+    let _ = env.remove("GIT_OBJECT_DIRECTORY")
+    env.insert("GIT_TERMINAL_PROMPT", "0")
+
+    let cmd = std.sys.command("git")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.env = .Some(remote_rust_map_to_env_pairs(env))
+
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            let ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_null("code")
+            w.field_str("stdout", "")
+            w.field_str("stderr", "")
+            w.field_bool("timedOut", false)
+            w.field_bool("tooMuch", false)
+            w.field_bool("missing", true)
+            w.field_u64("ms", ms)
+            w.end_object()
+            return .Ok(w.finish())
+        },
+        .Err(err) => return .Err("Failed to spawn git: ${err.kind.message()}"),
+    }
+
+    let stdout = std.bytes.Bytes.with_capacity(4096)
+    let stderr_buf = BoundedStderr.new(RWS_GIT_MAX_STDERR)
+    let deadline = t0 + limit_ms * 1_000_000u64
+    let timed_out = false
+    let too_much = false
+    let out_eof = false
+    let err_eof = false
+    let scratch = std.bytes.Bytes.with_capacity(4096)
+    while !out_eof || !err_eof {
+        let now = std.sys.Clock.now()
+        if now >= deadline { timed_out = true; break }
+        let step = if deadline - now > 25_000_000u64 { 25_000_000u64 } else { deadline - now }
+        if !out_eof {
+            scratch.clear()
+            match try child.read_stdout_within(mut scratch, step) {
+                .Ok(0u64) => out_eof = true,
+                .Ok(_) => {
+                    if stdout.len() + scratch.len() > RWS_GIT_MAX_STDOUT { too_much = true; break }
+                    stdout.push_bytes(scratch.view_of())
+                },
+                .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
+                .Err(_) => out_eof = true,
+            }
+        }
+        if !err_eof {
+            scratch.clear()
+            match try child.read_stderr_within(mut scratch, 0u64) {
+                .Ok(0u64) => err_eof = true,
+                .Ok(_) => stderr_buf.push(scratch.view_of()),
+                .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
+                .Err(_) => err_eof = true,
+            }
+        }
+    }
+    let code_opt: Option<i64> = if timed_out || too_much {
+        child.abort()
+        .None
+    } else {
+        match try child.wait() {
+            .Ok(.Code { code }) => .Some(code.to_i64()),
+            _ => .None,
+        }
+    }
+    let ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let w = std.json.Writer.with_capacity(stdout.len() + stderr_buf.retained.len() + 128)
+    w.begin_object()
+    host_json_write_opt_i64(mut w, "code", code_opt)
+    w.field_str("stdout", stdout.into_str_lossy())
+    w.field_str("stderr", stderr_buf.retained.into_str_lossy())
+    w.field_bool("timedOut", timed_out)
+    w.field_bool("tooMuch", too_much)
+    w.field_bool("missing", false)
+    w.field_u64("ms", ms)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+// ============================================================================
+// `artifact.pullChunk` & `artifact.writeWorkspace` (TOCTOU + Symlink Confinement)
+// ============================================================================
+
+priv fn rws_artifact_err(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    req_id: i64,
+    code: str,
+    message: str,
+    path_opt: Option<str>,
+) {
+    let rpc_code = if code == "bad_path" || code == "too_large" { BROKER_ERR_BAD_REQUEST } else { BROKER_ERR_RUNTIME_ERROR }
+    let dw = std.json.Writer.with_capacity(128)
+    dw.begin_object()
+    dw.field_str("code", code)
+    if path_opt is .Some(p) { dw.field_str("path", p) }
+    dw.end_object()
+    remote_send_error(mut state, mut client, req_id, rpc_code, message, .Some(dw.finish()))
+}
+
+priv fn rws_artifact_ensure_no_symlink_file(root: str, rel_path: str) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let real_root = match try std.sys.Fs.resolve(root) {
+        .Ok(r) => r,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => {
+            return .Err(("not_found", "Workspace root does not exist"))
+        },
+        .Err(_) => return .Err(("file_io", "Workspace root is unreadable")),
+    }
+    let parts = std.text.split(rel_path, "/")
+    let cursor = real_root.clone()
+    for i in 0..parts.len() {
+        cursor = std.path.join(cursor, parts[i])
+        let st = match try std.sys.Fs.lstat(cursor) {
+            .Ok(s) => s,
+            .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => {
+                return .Err(("not_found", "File not found: $rel_path"))
+            },
+            .Err(_) => return .Err(("file_io", "Could not inspect path: $rel_path")),
+        }
+        if st.kind == .Symlink {
+            return .Err(("bad_path", "Symbolic links are not allowed in workspace artifact paths"))
+        }
+        if i + 1 == parts.len() {
+            if st.kind != .File { return .Err(("bad_path", "Path is not a regular file: $rel_path")) }
+        } else if st.kind != .Dir {
+            return .Err(("bad_path", "Parent segment is not a directory: $rel_path"))
+        }
+    }
+    let real_target = match try std.sys.Fs.resolve(cursor) {
+        .Ok(r) => r,
+        .Err(_) => return .Err(("file_io", "Could not resolve path: $rel_path")),
+    }
+    let nr = host_trim_trailing_slash(real_root)
+    if !host_starts_with(real_target, "$nr/") {
+        return .Err(("bad_path", "Path escapes workspace root"))
+    }
+    .Ok(real_target)
+}
+
+priv fn rws_artifact_ensure_no_symlink_parents(root: str, rel_path: str) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let real_root = match try std.sys.Fs.resolve(root) {
+        .Ok(r) => r,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => {
+            return .Err(("not_found", "Workspace root does not exist"))
+        },
+        .Err(_) => return .Err(("file_io", "Workspace root is unreadable")),
+    }
+    let parts = std.text.split(rel_path, "/")
+    let cursor = real_root.clone()
+    for i in 0..(parts.len() - 1) {
+        cursor = std.path.join(cursor, parts[i])
+        match try std.sys.Fs.lstat(cursor) {
+            .Ok(st) => {
+                if st.kind == .Symlink || st.kind != .Dir {
+                    return .Err(("bad_path", "Parent path is not a regular directory"))
+                }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                match try std.sys.Fs.create_dir(cursor) {
+                    .Ok(_) => (),
+                    .Err(std.sys.IoError { kind: .Exists, .. }) => {
+                        let st2 = match try std.sys.Fs.lstat(cursor) {
+                            .Ok(s) => s,
+                            .Err(_) => return .Err(("file_io", "Could not inspect directory: $rel_path")),
+                        }
+                        if st2.kind == .Symlink || st2.kind != .Dir {
+                            return .Err(("bad_path", "Parent path is not a regular directory"))
+                        }
+                    },
+                    .Err(_) => return .Err(("file_io", "Could not create directory for: $rel_path")),
+                }
+            },
+            .Err(_) => return .Err(("file_io", "Could not inspect directory: $rel_path")),
+        }
+    }
+    let full = std.path.join(cursor, parts[parts.len() - 1])
+    let nr = host_trim_trailing_slash(real_root)
+    let parent = host_trim_trailing_slash(dws_dirname(full))
+    if parent != nr && !host_starts_with(parent, "$nr/") {
+        return .Err(("bad_path", "Path escapes workspace root"))
+    }
+    .Ok(full)
+}
+
+priv fn rws_pull_chunk_open_and_read(
+    target: str,
+    rel_path: str,
+    offset_i64: i64,
+    limit_u64: u64,
+    exp_stat: Option<(str, str, i64, str)>,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(target, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let fst = std.sys.Fs.stat_fd(fd)?
+        if fst.kind != .File {
+            return .Err(("bad_path", "Path is not a regular file: $rel_path"))
+        }
+        if fst.len > RWS_ARTIFACT_MAX_BYTES {
+            return .Err(("too_large", "File exceeds maximum artifact size"))
+        }
+        let s_dev = "${fst.dev}"
+        let s_ino = "${fst.inode}"
+        let s_size = fst.len.to_i64()
+        let s_ctime = "${fst.modified.ns}"
+        if exp_stat is .Some((ed, ei, esz, ec)) {
+            if ed != s_dev || ei != s_ino || esz != s_size || ec != s_ctime {
+                return .Err(("file_changed", "File changed during artifact pull"))
+            }
+        }
+        let offset = offset_i64.to_u64()
+        let to_read = if offset >= fst.len { 0u64 } else if fst.len - offset < limit_u64 { fst.len - offset } else { limit_u64 }
+        let buf = std.bytes.Bytes.with_capacity(to_read)
+        while buf.len() < to_read {
+            let rem = to_read - buf.len()
+            let n = std.sys.Fs.read_at(fd, offset + buf.len(), rem, mut buf)?
+            if n == 0u64 { break }
+        }
+        let after = std.sys.Fs.stat_fd(fd)?
+        if "${after.dev}" != s_dev || "${after.inode}" != s_ino || after.len.to_i64() != s_size || "${after.modified.ns}" != s_ctime {
+            return .Err(("file_changed", "File changed during artifact pull"))
+        }
+        let next_off = offset + buf.len()
+        let b64 = host_base64_encode(buf.view_of())
+        let w = std.json.Writer.with_capacity(b64.len() + 256)
+        w.begin_object()
+        w.field_str("dataBase64", b64)
+        w.field_u64("offset", offset)
+        w.field_u64("nextOffset", next_off)
+        w.field_i64("size", s_size)
+        w.field_bool("done", next_off >= fst.len)
+        w.key("stat")
+        w.begin_object()
+        w.field_str("dev", s_dev)
+        w.field_str("ino", s_ino)
+        w.field_i64("size", s_size)
+        w.field_str("ctimeNs", s_ctime)
+        w.end_object()
+        w.end_object()
+        .Ok(w.finish())
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => .Err(("not_found", "File not found: $rel_path")),
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => .Err(("bad_path", "Symbolic links are not allowed")),
+        _ => .Err(("file_io", "Could not read file: $rel_path")),
+    }
+}
+
+priv fn rws_handle_artifact_pull_chunk(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+) needs { std.sys.Fs } {
+    let .Some(root) = acp_json_opt_str(params, "root") else {
+        rws_artifact_err(mut state, mut client, req_id, "bad_path", "root must be a string", .None)
+        return
+    }
+    let .Some(rel_path) = acp_json_opt_str(params, "path") else {
+        rws_artifact_err(mut state, mut client, req_id, "bad_path", "path must be a string", .None)
+        return
+    }
+    if !root.starts_with("/") || host_str_has_nul(root) || !rws_valid_workspace_path(rel_path) {
+        rws_artifact_err(mut state, mut client, req_id, "bad_path", "Invalid workspace path", .Some(rel_path))
+        return
+    }
+    let offset_i64 = match host_json_opt_i64_checked(params, "offset") {
+        .Ok(.Some(v)) if v >= 0 => v,
+        .Ok(.None) => 0i64,
+        _ => {
+            rws_artifact_err(mut state, mut client, req_id, "bad_path", "offset must be a non-negative integer", .Some(rel_path))
+            return
+        },
+    }
+    let limit_u64 = match host_json_opt_i64_checked(params, "limit") {
+        .Ok(.Some(v)) if v >= 1 => {
+            let u = v.to_u64()
+            if u > RWS_ARTIFACT_MAX_CHUNK { RWS_ARTIFACT_MAX_CHUNK } else { u }
+        },
+        .Ok(.None) => RWS_ARTIFACT_DEFAULT_CHUNK,
+        _ => {
+            rws_artifact_err(mut state, mut client, req_id, "bad_path", "limit must be a positive integer", .Some(rel_path))
+            return
+        },
+    }
+    let exp_stat: Option<(str, str, i64, str)> = match acp_json_opt_field(params, "expectedStat") {
+        .Some(es) => match (
+            acp_json_opt_str(es, "dev"),
+            acp_json_opt_str(es, "ino"),
+            acp_json_opt_i64(es, "size"),
+            acp_json_opt_str(es, "ctimeNs"),
+        ) {
+            (.Some(d), .Some(i), .Some(s), .Some(c)) => .Some((d, i, s, c)),
+            _ => .None,
+        },
+        .None => .None,
+    }
+
+    let target = match rws_artifact_ensure_no_symlink_file(root, rel_path) {
+        .Ok(t) => t,
+        .Err((code, msg)) => {
+            rws_artifact_err(mut state, mut client, req_id, code, msg, .Some(rel_path))
+            return
+        },
+    }
+    match rws_pull_chunk_open_and_read(target, rel_path, offset_i64, limit_u64, exp_stat) {
+        .Ok(json) => remote_send_result(mut state, mut client, req_id, json),
+        .Err((code, msg)) => rws_artifact_err(mut state, mut client, req_id, code, msg, .Some(rel_path)),
+    }
+}
+
+priv fn rws_handle_artifact_write_workspace(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+) needs { std.sys.Fs, std.sys.Random } {
+    let .Some(root) = acp_json_opt_str(params, "root") else {
+        rws_artifact_err(mut state, mut client, req_id, "bad_path", "root must be a string", .None)
+        return
+    }
+    let .Some(rel_path) = acp_json_opt_str(params, "path") else {
+        rws_artifact_err(mut state, mut client, req_id, "bad_path", "path must be a string", .None)
+        return
+    }
+    let .Some(data_b64) = acp_json_opt_str(params, "dataBase64") else {
+        rws_artifact_err(mut state, mut client, req_id, "bad_path", "dataBase64 must be a string", .Some(rel_path))
+        return
+    }
+    let overwrite = acp_json_bool_or(params, "overwrite", false)
+    if !root.starts_with("/") || host_str_has_nul(root) || !rws_valid_workspace_path(rel_path) {
+        rws_artifact_err(mut state, mut client, req_id, "bad_path", "Invalid workspace path", .Some(rel_path))
+        return
+    }
+    let max_b64_len = ((RWS_ARTIFACT_MAX_BYTES + 2) / 3) * 4
+    if data_b64.len() > max_b64_len {
+        rws_artifact_err(mut state, mut client, req_id, "too_large", "Artifact exceeds maximum export size", .Some(rel_path))
+        return
+    }
+    let bytes = match try host_base64_decode(data_b64) {
+        .Ok(b) => move b,
+        .Err(_) => {
+            rws_artifact_err(mut state, mut client, req_id, "file_io", "Invalid base64 artifact data", .Some(rel_path))
+            return
+        },
+    }
+    if bytes.len() > RWS_ARTIFACT_MAX_BYTES {
+        rws_artifact_err(mut state, mut client, req_id, "too_large", "Artifact exceeds maximum export size", .Some(rel_path))
+        return
+    }
+    if host_base64_encode(bytes.view_of()) != data_b64 {
+        rws_artifact_err(mut state, mut client, req_id, "file_io", "Invalid base64 artifact data", .Some(rel_path))
+        return
+    }
+
+    let full = match rws_artifact_ensure_no_symlink_parents(root, rel_path) {
+        .Ok(f) => f,
+        .Err((code, msg)) => {
+            rws_artifact_err(mut state, mut client, req_id, code, msg, .Some(rel_path))
+            return
+        },
+    }
+    match try std.sys.Fs.lstat(full) {
+        .Ok(existing) => {
+            if existing.kind == .Symlink || existing.kind != .File {
+                rws_artifact_err(mut state, mut client, req_id, "bad_path", "Target path is a directory or symbolic link", .Some(rel_path))
+                return
+            }
+            if !overwrite {
+                rws_artifact_err(mut state, mut client, req_id, "file_exists", "File already exists: $rel_path", .Some(rel_path))
+                return
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Err(_) => {
+            rws_artifact_err(mut state, mut client, req_id, "file_io", "Could not inspect target: $rel_path", .Some(rel_path))
+            return
+        },
+    }
+
+    let nonce = match try host_random_id("", 8u64) { .Ok(n) => n, .Err(_) => "art" }
+    let temp = std.path.join(dws_dirname(full), ".yuki-artifact-$nonce.tmp")
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.CreateNew, 420u32) {
+        .Ok(f) => move f,
+        .Err(_) => { rws_artifact_err(mut state, mut client, req_id, "file_io", "Could not stage file: $rel_path", .Some(rel_path)); return },
+    }
+    let wr_ok = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !wr_ok {
+        std.sys.Fs.remove(temp) ?? ()
+        rws_artifact_err(mut state, mut client, req_id, "file_io", "Could not write file: $rel_path", .Some(rel_path))
+        return
+    }
+
+    if overwrite {
+        if (try std.sys.Fs.lstat(full)) is .Ok(cur) && (cur.kind == .Symlink || cur.kind != .File) {
+            std.sys.Fs.remove(temp) ?? ()
+            rws_artifact_err(mut state, mut client, req_id, "bad_path", "Target path is a directory or symbolic link", .Some(rel_path))
+            return
+        }
+        if (try std.sys.Fs.rename(temp, full)) is .Err(_) {
+            std.sys.Fs.remove(temp) ?? ()
+            rws_artifact_err(mut state, mut client, req_id, "file_io", "Could not write file: $rel_path", .Some(rel_path))
+            return
+        }
+    } else {
+        match try std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(full)) {
+            .Ok(_) => { std.sys.Fs.remove(temp) ?? () },
+            .Err(std.sys.IoError { kind: .Exists, .. }) => {
+                std.sys.Fs.remove(temp) ?? ()
+                rws_artifact_err(mut state, mut client, req_id, "file_exists", "File already exists: $rel_path", .Some(rel_path))
+                return
+            },
+            .Err(_) => {
+                std.sys.Fs.remove(temp) ?? ()
+                // Fallback for filesystems without hardlink support: atomic O_CREAT|O_EXCL
+                match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(full), std.sys.OpenHow.CreateNew, 420u32) {
+                    .Ok(dfd) => {
+                        let ok2 = try { std.sys.Fs.write_all(dfd, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                        std.sys.Fs.close_quiet(move dfd)
+                        if !ok2 {
+                            rws_artifact_err(mut state, mut client, req_id, "file_io", "Could not write file: $rel_path", .Some(rel_path))
+                            return
+                        }
+                    },
+                    .Err(std.sys.IoError { kind: .Exists, .. }) => {
+                        rws_artifact_err(mut state, mut client, req_id, "file_exists", "File already exists: $rel_path", .Some(rel_path))
+                        return
+                    },
+                    .Err(_) => {
+                        rws_artifact_err(mut state, mut client, req_id, "file_io", "Could not write file: $rel_path", .Some(rel_path))
+                        return
+                    },
+                }
+            },
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("path", rel_path)
+    w.field_u64("size", bytes.len())
+    w.end_object()
+    remote_send_result(mut state, mut client, req_id, w.finish())
+}
+
+// ============================================================================
+// `places.serve` + Async Clone Streaming `places.event` + `places.cancel`
+// ============================================================================
+
+priv fn rws_place_ok(value_json: str) -> str {
+    "{\"ok\":true,\"value\":$value_json}"
+}
+
+priv fn rws_place_fail(code: str, detail: Option<str>) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.key("failure")
+    w.begin_object()
+    w.field_str("code", code)
+    if detail is .Some(d) && !d.is_empty() { w.field_str("detail", d) }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn rws_daemon_home(state: BrokerState, remote: RemoteDaemonExt) -> str needs { std.sys.Env } {
+    if remote.login_env.overlay.lookup("HOME") is .Some(h) && h.starts_with("/") { return places_normalize_posix_abs(h) }
+    if std.sys.Env.var("HOME") is .Some(h) && h.starts_with("/") { return places_normalize_posix_abs(h) }
+    if state.config.home.starts_with("/") { return places_normalize_posix_abs(state.config.home) }
+    "/"
+}
+
+priv fn rws_parse_clone_progress(line: str) -> Option<(str, i64)> {
+    let trimmed = line.trim()
+    let phase = if dws_contains_substr(trimmed, "Counting objects:") {
+        "counting"
+    } else if dws_contains_substr(trimmed, "Compressing objects:") {
+        "compressing"
+    } else if dws_contains_substr(trimmed, "Receiving objects:") {
+        "receiving"
+    } else if dws_contains_substr(trimmed, "Resolving deltas:") {
+        "resolving"
+    } else {
+        return .None
+    }
+    let pct_pos = host_str_find_byte(trimmed, '%', 0u64) ?? return .Some((phase, -1))
+    let start = pct_pos
+    while start > 0 && host_is_ascii_digit(trimmed.byte(start - 1)) { start -= 1 }
+    let pct = if start < pct_pos { dws_parse_i64(host_str_slice(trimmed, start, pct_pos)) ?? -1 } else { -1 }
+    .Some((phase, pct))
+}
+
+priv fn rws_emit_place_event(
+    mut state: BrokerState,
+    client_fd: i32,
+    client_id: u64,
+    call_id: str,
+    phase: str,
+    percent: i64,
+) needs { std.sys.Fs } {
+    let ew = std.json.Writer.with_capacity(128)
+    ew.begin_object()
+    ew.field_str("callId", call_id)
+    ew.key("event")
+    ew.begin_object()
+    ew.field_str("phase", phase)
+    if percent >= 0 { ew.field_i64("percent", percent) }
+    ew.end_object()
+    ew.end_object()
+    let params_json = ew.finish()
+    if state.clients.remove(client_fd) is .Some(cli) {
+        if cli.id == client_id {
+            broker_send_notify(mut state, mut cli, "places.event", params_json)
+            broker_pump_client(mut state, mut cli)
+        }
+        state.clients.insert(client_fd, move cli)
+    }
+}
+
+priv fn rws_serve_places_sync(
+    state: BrokerState,
+    remote: RemoteDaemonExt,
+    op_cur: std.json.Cursor,
+    op_name: str,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let home = rws_daemon_home(state, remote)
+
+    if op_name == "workspace" {
+        return .Ok(rws_place_ok(remote_ws_serve_workspace_op(op_cur)))
+    }
+
+    if op_name == "files" {
+        let .Some(raw_path) = acp_json_opt_str(op_cur, "path") else { return .Err("path must be an absolute directory") }
+        if !raw_path.starts_with("/") || host_str_has_nul(raw_path) { return .Err("path must be an absolute directory") }
+        let limit = match host_json_opt_i64_checked(op_cur, "limit") {
+            .Ok(.Some(v)) if v >= 1 => v.to_u64(),
+            .Ok(.None) => DWS_TREE_FILES_MAX,
+            _ => return .Err("files needs a whole number for its limit, or none"),
+        }
+        let (files, truncated) = dws_walk_tree(places_normalize_posix_abs(raw_path), limit)
+        let w = std.json.Writer.with_capacity(256 + files.len() * 32)
+        w.begin_object()
+        host_json_write_str_array(mut w, "files", files)
+        w.field_bool("truncated", truncated)
+        w.end_object()
+        return .Ok(rws_place_ok(w.finish()))
+    }
+
+    if op_name == "capabilities" {
+        let has_git = places_find_in_path("git").is_some()
+        let gh_state = if places_find_in_path("gh").is_none() {
+            "missing"
+        } else {
+            let env = login_env_current_map()
+            remote.login_env.overlay.for_each { k, v => env.insert(k.clone(), v.clone()) }
+            let out = remote_rust_run_cmd("gh", ["auth", "status"], env, 10_000u64, 16_384u64)
+            if !out.missing && out.code == .Some(0) { "ready" } else { "signed_out" }
+        }
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        w.field_str("flavor", "posix")
+        w.field_str("home", home)
+        w.field_bool("git", has_git)
+        w.field_str("gh", gh_state)
+        w.field_bool("mkdir", true)
+        w.end_object()
+        return .Ok(rws_place_ok(w.finish()))
+    }
+
+    if op_name == "resolve" {
+        let raw_path = acp_json_opt_str(op_cur, "path") ?? ""
+        let norm = match places_resolve_posix_path(raw_path, home) {
+            .Ok(p) => p,
+            .Err((code, msg)) => return .Ok(rws_place_fail(code, .Some(msg))),
+        }
+        let (exists, is_dir, real_path): (bool, bool, Option<str>) = match try std.sys.Fs.stat(norm) {
+            .Ok(st) => {
+                let d = st.kind == .Dir
+                let rp: Option<str> = if d { match try std.sys.Fs.resolve(norm) { .Ok(r) => .Some(r), .Err(_) => .None } } else { .None }
+                (true, d, rp)
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => (false, false, .None),
+            .Err(err) => return .Ok(rws_place_fail("other", .Some(err.kind.message()))),
+        }
+        let w = std.json.Writer.with_capacity(224)
+        w.begin_object()
+        w.field_str("path", norm)
+        w.field_str("display", places_display_path(norm, home))
+        w.field_bool("exists", exists)
+        w.field_bool("directory", is_dir)
+        if real_path is .Some(rp) { w.field_str("realPath", rp) }
+        w.end_object()
+        return .Ok(rws_place_ok(w.finish()))
+    }
+
+    if op_name == "list" {
+        let raw_path = acp_json_opt_str(op_cur, "path") ?? "~"
+        let include_files = acp_json_bool_or(op_cur, "files", false)
+        let norm = match places_resolve_posix_path(raw_path, home) {
+            .Ok(p) => p,
+            .Err((code, msg)) => return .Ok(rws_place_fail(code, .Some(msg))),
+        }
+        match try std.sys.Fs.stat(norm) {
+            .Ok(st) if st.kind == .Dir => (),
+            .Ok(_) => return .Ok(rws_place_fail("not_directory", .None)),
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(rws_place_fail("not_found", .None)),
+            .Err(err) => return .Ok(rws_place_fail("other", .Some(err.kind.message()))),
+        }
+        let raw_entries = match try std.sys.Fs.list(norm) {
+            .Ok(es) => es,
+            .Err(err) => return .Ok(rws_place_fail("denied", .Some(err.kind.message()))),
+        }
+        let items: Vec<(str, str, str, bool, bool)> = []
+        for i in 0..raw_entries.len() {
+            let nm = raw_entries[i].name
+            if nm.is_empty() || nm == "." || nm == ".." { continue }
+            let full = std.path.join(norm, nm)
+            let is_dir = match try std.sys.Fs.stat(full) { .Ok(s) => s.kind == .Dir, .Err(_) => false }
+            let is_file = !is_dir
+            if is_file && !include_files { continue }
+            items.push((nm.clone(), host_ascii_lower(nm), full, is_file, nm.byte(0) == '.'))
+        }
+        items.sort_by { a, b =>
+            if a.3 != b.3 { if a.3 { .Greater } else { .Less } }
+            else if a.4 != b.4 { if a.4 { .Greater } else { .Less } }
+            else if a.1 != b.1 { a.1.cmp(b.1) }
+            else { a.0.cmp(b.0) }
+        }
+        let truncated = items.len() > 1000
+        let take_n = if truncated { 1000 } else { items.len() }
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.field_str("path", norm)
+        w.field_str("display", places_display_path(norm, home))
+        w.key("parent")
+        match places_parent_path(norm) {
+            .Some(p) => {
+                w.begin_object()
+                w.field_str("path", p)
+                w.field_str("display", places_display_path(p, home))
+                w.end_object()
+            },
+            .None => w.null(),
+        }
+        w.key("crumbs")
+        w.begin_array()
+        let crumbs = dpl_build_crumbs(norm, home)
+        for ci in 0..crumbs.len() {
+            w.begin_object()
+            w.field_str("name", crumbs[ci].0)
+            w.field_str("path", crumbs[ci].1)
+            w.end_object()
+        }
+        w.end_array()
+        w.key("entries")
+        w.begin_array()
+        for i in 0..take_n {
+            let (nm, _, full, is_file, hidden) = items[i]
+            let is_git = !is_file && places_has_git_marker(full)
+            w.begin_object()
+            w.field_str("path", full)
+            w.field_str("display", places_display_path(full, home))
+            w.field_str("name", nm)
+            if is_file { w.field_str("kind", "file") }
+            w.field_bool("hidden", hidden)
+            w.field_bool("git", is_git)
+            w.field_null("projectId")
+            w.end_object()
+        }
+        w.end_array()
+        w.field_bool("truncated", truncated)
+        w.key("drives")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+        return .Ok(rws_place_ok(w.finish()))
+    }
+
+    if op_name == "mkdir" {
+        let parent_raw = acp_json_opt_str(op_cur, "parent") ?? ""
+        let name = (acp_json_opt_str(op_cur, "name") ?? "").trim()
+        if !places_valid_folder_name(name) {
+            return .Ok(rws_place_fail("invalid", .Some("Invalid folder name")))
+        }
+        let parent = match places_resolve_posix_path(parent_raw, home) {
+            .Ok(p) => p,
+            .Err((code, msg)) => return .Ok(rws_place_fail(code, .Some(msg))),
+        }
+        match try std.sys.Fs.stat(parent) {
+            .Ok(st) if st.kind == .Dir => (),
+            .Ok(_) => return .Ok(rws_place_fail("not_directory", .None)),
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(rws_place_fail("not_found", .None)),
+            .Err(err) => return .Ok(rws_place_fail("other", .Some(err.kind.message()))),
+        }
+        let full = std.path.join(parent, name)
+        match try std.sys.Fs.create_dir(full) {
+            .Ok(_) => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("path", full)
+                w.field_str("display", places_display_path(full, home))
+                w.end_object()
+                return .Ok(rws_place_ok(w.finish()))
+            },
+            .Err(std.sys.IoError { kind: .Exists, .. }) => return .Ok(rws_place_fail("exists", .None)),
+            .Err(std.sys.IoError { kind: .Denied, .. }) | .Err(std.sys.IoError { kind: .NotPermitted, .. }) => {
+                return .Ok(rws_place_fail("denied", .None))
+            },
+            .Err(err) => return .Ok(rws_place_fail("other", .Some(err.kind.message()))),
+        }
+    }
+
+    if op_name == "search" {
+        let query = acp_json_opt_str(op_cur, "query") ?? ""
+        let typed = query.trim()
+        let raw_lim = acp_json_opt_i64(op_cur, "limit") ?? 30
+        let max_res: u64 = if raw_lim < 1 { 1 } else if raw_lim > 50 { 50 } else { raw_lim.to_u64() }
+        if typed.is_empty() {
+            let w = std.json.Writer.with_capacity(96)
+            w.begin_object()
+            w.field_str("query", query)
+            w.key("matches")
+            w.begin_array()
+            w.end_array()
+            w.field_bool("truncated", false)
+            w.end_object()
+            return .Ok(rws_place_ok(w.finish()))
+        }
+        let matches: Vec<str> = []
+        let truncated = false
+        let q_low = host_ascii_lower(typed)
+        if typed.starts_with("/") || typed.starts_with("~") {
+            if places_resolve_posix_path(typed, home) is .Ok(resolved) {
+                if rwt_is_dir(resolved) { matches.push(resolved.clone()) }
+                let ends_sep = typed.ends_with("/") || typed == "~"
+                let parent_opt: Option<str> = if ends_sep && rwt_is_dir(resolved) { .Some(resolved.clone()) } else { places_parent_path(resolved) }
+                let term = if ends_sep { "" } else { host_ascii_lower(places_basename(resolved)) }
+                if parent_opt is .Some(parent) {
+                    if (try std.sys.Fs.list(parent)) is .Ok(es) {
+                        for i in 0..es.len() {
+                            let nm = es[i].name
+                            if nm == "." || nm == ".." { continue }
+                            if !term.starts_with(".") && nm.starts_with(".") { continue }
+                            let full = std.path.join(parent, nm)
+                            if full == resolved { continue }
+                            if rwt_is_dir(full) && (term.is_empty() || dws_contains_substr(host_ascii_lower(nm), term)) {
+                                if matches.len() >= max_res { truncated = true; break }
+                                matches.push(full)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Bounded BFS under `home`
+            let queue: Vec<(str, u64)> = [(home.clone(), 0u64)]
+            let qi: u64 = 0
+            let scanned: u64 = 0
+            while qi < queue.len() && scanned < 20_000 {
+                let dir = queue[qi].0.clone()
+                let depth = queue[qi].1
+                qi += 1
+                let es = match try std.sys.Fs.list(dir) { .Ok(l) => l, .Err(_) => continue }
+                for i in 0..es.len() {
+                    let nm = es[i].name
+                    if nm.is_empty() || nm.starts_with(".") || dws_is_skipped_dir(nm) { continue }
+                    scanned += 1
+                    if scanned >= 20_000 { truncated = true; break }
+                    let child = std.path.join(dir, nm)
+                    let st = match try std.sys.Fs.lstat(child) { .Ok(s) => s, .Err(_) => continue }
+                    if st.kind != .Dir { continue }
+                    if dws_contains_substr(host_ascii_lower(nm), q_low) {
+                        if matches.len() < max_res { matches.push(child.clone()) } else { truncated = true }
+                    }
+                    if depth < 6 { queue.push((child, depth + 1)) }
+                }
+            }
+        }
+        let w = std.json.Writer.with_capacity(256 + matches.len() * 96)
+        w.begin_object()
+        w.field_str("query", query)
+        w.key("matches")
+        w.begin_array()
+        for i in 0..matches.len() {
+            let p = matches[i]
+            w.begin_object()
+            w.field_str("path", p)
+            w.field_str("display", places_display_path(p, home))
+            w.field_str("name", places_basename(p))
+            w.field_bool("git", places_has_git_marker(p))
+            w.field_null("projectId")
+            w.end_object()
+        }
+        w.end_array()
+        w.field_bool("truncated", truncated)
+        w.end_object()
+        return .Ok(rws_place_ok(w.finish()))
+    }
+
+    if op_name == "repos" {
+        let query = (acp_json_opt_str(op_cur, "query") ?? "").trim()
+        if places_find_in_path("gh").is_none() {
+            return .Ok(rws_place_ok("{\"available\":false,\"reason\":\"gh_missing\"}"))
+        }
+        let args: Vec<str> = if query.is_empty() {
+            ["repo", "list", "--limit", "30", "--json", "nameWithOwner,description,updatedAt,url"]
+        } else {
+            ["search", "repos", query.clone(), "--limit", "30", "--json", "fullName,description,updatedAt,url"]
+        }
+        let .Some(raw) = rws_run_cli_json("gh", args, home, remote.login_env, 20_000u64, 1_048_576u64) else {
+            return .Ok(rws_place_ok("{\"available\":false,\"reason\":\"gh_signed_out\"}"))
+        }
+        let b = host_str_bytes(raw)
+        let c = std.json.Cursor.new(b.view_of())
+        let .Some(arr) = (try { c.next_doc()? } catch { std.json.Bad { .. } => .None }) else {
+            return .Ok(rws_place_fail("other", .Some("gh answered with something that is not JSON")))
+        }
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.field_bool("available", true)
+        w.key("repos")
+        w.begin_array()
+        let it = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut it) else { break }
+            let name = acp_json_opt_str(el, "nameWithOwner") ?? (acp_json_opt_str(el, "fullName") ?? "")
+            if name.is_empty() { continue }
+            w.begin_object()
+            w.field_str("id", "gh:$name")
+            w.field_str("nameWithOwner", name)
+            w.field_str("cloneUrl", name)
+            let desc = acp_json_opt_str(el, "description") ?? ""
+            if desc.is_empty() { w.field_null("description") } else { w.field_str("description", desc) }
+            host_json_write_opt_str(mut w, "updatedAt", acp_json_opt_str(el, "updatedAt"))
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Ok(rws_place_ok(w.finish()))
+    }
+
+    .Err("unknown places op: $op_name")
+}
+
+priv fn rws_start_clone_async(
+    mut state: BrokerState,
+    remote: RemoteDaemonExt,
+    mut ws: RemoteWsState,
+    mut client: BrokerClient,
+    req_id: i64,
+    call_id: str,
+    op_cur: std.json.Cursor,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let home = rws_daemon_home(state, remote)
+    let raw_target = acp_json_opt_str(op_cur, "target") ?? ""
+    let url = (acp_json_opt_str(op_cur, "url") ?? "").trim()
+    if url.is_empty() || url.starts_with("-") || host_str_has_nul(url) {
+        remote_send_result(mut state, mut client, req_id, rws_place_fail("invalid", .Some("Invalid repository URL")))
+        return
+    }
+    let target = match places_resolve_posix_path(raw_target, home) {
+        .Ok(p) => p,
+        .Err((code, msg)) => {
+            remote_send_result(mut state, mut client, req_id, rws_place_fail(code, .Some(msg)))
+            return
+        },
+    }
+    let .Some(parent) = places_parent_path(target) else {
+        remote_send_result(mut state, mut client, req_id, rws_place_fail("invalid", .None))
+        return
+    }
+    if !rwt_is_dir(parent) {
+        remote_send_result(mut state, mut client, req_id, rws_place_fail("not_found", .None))
+        return
+    }
+    if (try std.sys.Fs.lstat(target)) is .Ok(_) {
+        remote_send_result(mut state, mut client, req_id, rws_place_fail("exists", .None))
+        return
+    }
+    if places_find_in_path("git").is_none() {
+        remote_send_result(mut state, mut client, req_id, rws_place_fail("no_git", .None))
+        return
+    }
+
+    let args: Vec<str> = ["clone", "--progress"]
+    if acp_json_bool_or(op_cur, "shallow", false) {
+        args.push("--depth")
+        args.push("1")
+    }
+    if acp_json_opt_str(op_cur, "branch") is .Some(br) && !br.trim().is_empty() {
+        let bt = br.trim()
+        if bt.starts_with("-") {
+            remote_send_result(mut state, mut client, req_id, rws_place_fail("invalid", .Some("Invalid branch")))
+            return
+        }
+        args.push("--branch")
+        args.push(bt)
+    }
+    args.push("--")
+    args.push(url)
+    args.push(target.clone())
+
+    let env = login_env_current_map()
+    remote.login_env.overlay.for_each { k, v => env.insert(k.clone(), v.clone()) }
+    env.insert("GIT_TERMINAL_PROMPT", "0")
+    let cmd = std.sys.command("git")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.in_dir(mut cmd, parent)
+    cmd.env = .Some(remote_rust_map_to_env_pairs(env))
+
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(err) => {
+            remote_send_result(mut state, mut client, req_id, rws_place_fail("other", .Some(err.kind.message())))
+            return
+        },
+    }
+    ws.active_places.push(RemoteActivePlaceJob {
+        call_id: call_id.clone(),
+        client_fd: client.fd,
+        client_id: client.id,
+        req_id,
+        target,
+        home,
+        child: move child,
+        stderr_buf: std.bytes.Bytes.with_capacity(1024),
+        stderr_tail: "",
+        last_phase: "",
+        last_percent: -1,
+        deadline_ns: std.sys.Clock.now() + 600_000_000_000u64,
+    })
+}
+
+pub fn remote_ws_cancel_place(
+    mut state: BrokerState,
+    mut ws: RemoteWsState,
+    mut client: BrokerClient,
+    call_id: str,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if call_id.is_empty() { return false }
+    let cancelled = false
+    let prev = std.mem.replace(mut ws.active_places, [])
+    for job in move prev {
+        if !cancelled && job.call_id == call_id {
+            cancelled = true
+            let RemoteActivePlaceJob { client_fd, client_id, req_id, target, child, .. } = move job
+            child.abort()
+            std.sys.Fs.remove_tree(target) ?? ()
+            if client_id == client.id {
+                remote_send_result(mut state, mut client, req_id, rws_place_fail("cancelled", .None))
+            } else {
+                remote_reply_async_client(mut state, client_fd, client_id, req_id, rws_place_fail("cancelled", .None))
+            }
+        } else {
+            ws.active_places.push(move job)
+        }
+    }
+    cancelled
+}
+
+pub fn remote_ws_on_client_disconnect(
+    mut ws: RemoteWsState,
+    client_id: u64,
+) needs { std.sys.Fs, std.sys.Process } {
+    if ws.active_places.is_empty() { return }
+    let prev = std.mem.replace(mut ws.active_places, [])
+    for job in move prev {
+        if job.client_id == client_id {
+            let RemoteActivePlaceJob { target, child, .. } = move job
+            child.abort()
+            std.sys.Fs.remove_tree(target) ?? ()
+        } else {
+            ws.active_places.push(move job)
+        }
+    }
+}
+
+pub fn remote_ws_shutdown_all(move ws: RemoteWsState) needs { std.sys.Fs, std.sys.Process } {
+    let RemoteWsState { active_places, .. } = move ws
+    for job in move active_places {
+        let RemoteActivePlaceJob { target, child, .. } = move job
+        child.abort()
+        std.sys.Fs.remove_tree(target) ?? ()
+    }
+}
+
+pub fn remote_ws_poll_places(
+    mut state: BrokerState,
+    mut ws: RemoteWsState,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if ws.active_places.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let prev = std.mem.replace(mut ws.active_places, [])
+    for job in move prev {
+        let eof = false
+        let timed_out = now >= job.deadline_ns
+        if !timed_out {
+            let scratch = std.bytes.Bytes.with_capacity(1024)
+            for _ in 0..16 {
+                scratch.clear()
+                match try job.child.read_stderr_within(mut scratch, 0u64) {
+                    .Ok(0u64) => { eof = true; break },
+                    .Ok(_) => {
+                        job.stderr_buf.push_bytes(scratch.view_of())
+                        let s = job.stderr_buf.view_of()
+                        let last_sep: Option<u64> = .None
+                        let start: u64 = 0
+                        for k in 0..s.len() {
+                            if s[k] == '\r' || s[k] == '\n' {
+                                let lb = std.bytes.Bytes.with_capacity(k - start)
+                                for m in start..k { lb.push_byte(s[m]) }
+                                let line = lb.into_str_lossy()
+                                if !line.trim().is_empty() {
+                                    job.stderr_tail = line.trim().clone()
+                                    if rws_parse_clone_progress(line) is .Some((ph, pct)) {
+                                        if ph != job.last_phase || pct != job.last_percent {
+                                            job.last_phase = ph.clone()
+                                            job.last_percent = pct
+                                            rws_emit_place_event(mut state, job.client_fd, job.client_id, job.call_id, ph, pct)
+                                        }
+                                    }
+                                }
+                                start = k + 1
+                                last_sep = .Some(start)
+                            }
+                        }
+                        if last_sep is .Some(c) && c > 0 { job.stderr_buf.consume(c) }
+                    },
+                    .Err(std.sys.IoError { kind: .TimedOut, .. }) => break,
+                    .Err(_) => { eof = true; break },
+                }
+            }
+        }
+        if !eof && !timed_out {
+            ws.active_places.push(move job)
+            continue
+        }
+        let RemoteActivePlaceJob { client_fd, client_id, req_id, target, home, child, stderr_tail, .. } = move job
+        if timed_out {
+            child.abort()
+            std.sys.Fs.remove_tree(target) ?? ()
+            remote_reply_async_client(mut state, client_fd, client_id, req_id, rws_place_fail("timeout", .None))
+        } else {
+            let ok = match try child.wait() {
+                .Ok(.Code { code: 0u8 }) => true,
+                _ => false,
+            }
+            if ok {
+                let w = std.json.Writer.with_capacity(160)
+                w.begin_object()
+                w.field_str("path", target)
+                w.field_str("display", places_display_path(target, home))
+                w.end_object()
+                remote_reply_async_client(mut state, client_fd, client_id, req_id, rws_place_ok(w.finish()))
+            } else {
+                std.sys.Fs.remove_tree(target) ?? ()
+                remote_reply_async_client(mut state, client_fd, client_id, req_id, rws_place_fail("other", .Some(stderr_tail)))
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Unified W3B-1A Entry Points Called from `remote_daemon.blood`
+// ============================================================================
+
+priv fn rws_is_w3b1a_method(method: str) -> bool {
+    method == "places.serve"
+        || method == "places.cancel"
+        || method == "project.workspace"
+        || method == "repos.scan"
+        || method == "repos.root"
+        || method == "git.run"
+        || method.starts_with("workspace.")
+        || method.starts_with("artifact.")
+        || method.starts_with("worktree.")
+        || method.starts_with("rust.")
+}
+
+/// Primary W3B-1A frame dispatcher with persistent daemon `RemoteWsState`
+/// (supports async `places.serve` clone + `places.event`, `places.cancel` request/notification,
+/// `layerGuard`, and all 32 M-031/M-032/M-036 RPCs). Returns `true` iff handled.
+pub fn remote_w3b1a_try_dispatch(
+    mut state: BrokerState,
+    remote: RemoteDaemonExt,
+    mut ws: RemoteWsState,
+    mut client: BrokerClient,
+    payload: [u8],
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let c = std.json.Cursor.new(payload)
+    let jsonrpc = try { c.str_or("jsonrpc", "")? } catch { std.json.Bad { .. } => return false }
+    if jsonrpc != "2.0" { return false }
+    let .Some(method) = acp_json_opt_str(c, "method") else { return false }
+    if !rws_is_w3b1a_method(method) { return false }
+
+    let id_opt = acp_json_opt_i64(c, "id")
+    let params_opt = acp_json_opt_field(c, "params")
+
+    // Notification path: `places.cancel`
+    let .Some(req_id) = id_opt else {
+        if method == "places.cancel" && params_opt is .Some(pc) {
+            let _ = remote_ws_cancel_place(mut state, mut ws, mut client, acp_json_opt_str(pc, "callId") ?? "")
+            return true
+        }
+        return false
+    }
+
+    let empty_obj = host_str_bytes("{}")
+    let params = match params_opt {
+        .Some(p) => {
+            let is_obj = try { p.kind()? is .Object } catch { std.json.Bad { .. } => false }
+            if !is_obj {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "params must be an object", .None)
+                return true
+            }
+            p
+        },
+        .None => std.json.Cursor.new(empty_obj.view_of()),
+    }
+
+    if method == "places.serve" {
+        let .Some(call_id) = acp_json_opt_str(params, "callId") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "callId must be a string", .None)
+            return true
+        }
+        let .Some(op_cur) = acp_json_opt_field(params, "op") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "op must be an object", .None)
+            return true
+        }
+        let .Some(op_name) = acp_json_opt_str(op_cur, "op") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "op.op must be a string", .None)
+            return true
+        }
+        if op_name == "clone" {
+            rws_start_clone_async(mut state, remote, mut ws, mut client, req_id, call_id, op_cur)
+            return true
+        }
+        match rws_serve_places_sync(state, remote, op_cur, op_name) {
+            .Ok(json) => remote_send_result(mut state, mut client, req_id, json),
+            .Err(msg) => remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None),
+        }
+        return true
+    }
+
+    if method == "places.cancel" {
+        let .Some(call_id) = acp_json_opt_str(params, "callId") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "callId must be a string", .None)
+            return true
+        }
+        let cancelled = remote_ws_cancel_place(mut state, mut ws, mut client, call_id)
+        remote_send_result(mut state, mut client, req_id, if cancelled { "{\"cancelled\":true}" } else { "{\"cancelled\":false}" })
+        return true
+    }
+
+    if method == "project.workspace" {
+        match rws_handle_project_workspace(state.paths.root, params) {
+            .Ok(json) => remote_send_result(mut state, mut client, req_id, json),
+            .Err((code, msg)) => remote_send_error(mut state, mut client, req_id, code, msg, .None),
+        }
+        return true
+    }
+
+    if method == "repos.root" {
+        match rws_handle_repos_root(params) {
+            .Ok(json) => remote_send_result(mut state, mut client, req_id, json),
+            .Err(msg) => remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None),
+        }
+        return true
+    }
+
+    if method == "repos.scan" {
+        match rws_handle_repos_scan(params) {
+            .Ok(json) => remote_send_result(mut state, mut client, req_id, json),
+            .Err(msg) => remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None),
+        }
+        return true
+    }
+
+    if method == "git.run" {
+        match rws_handle_git_run(remote, params) {
+            .Ok(json) => remote_send_result(mut state, mut client, req_id, json),
+            .Err(msg) => remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None),
+        }
+        return true
+    }
+
+    if method == "artifact.pullChunk" {
+        rws_handle_artifact_pull_chunk(mut state, mut client, req_id, params)
+        return true
+    }
+
+    if method == "artifact.writeWorkspace" {
+        rws_handle_artifact_write_workspace(mut state, mut client, req_id, params)
+        return true
+    }
+
+    if remote_ws_dispatch_workspace_git(mut state, remote, mut client, req_id, method, params) {
+        return true
+    }
+
+    if remote_wt_dispatch(mut state, mut ws, mut client, req_id, method, params) {
+        return true
+    }
+
+    if remote_rust_dispatch(mut state, remote, mut client, req_id, method, params) {
+        return true
+    }
+
+    false
+}
+
+/// Sync fallback for direct 5-arg `remote_dispatch_json_frame` callers.
+pub fn remote_w3b1a_dispatch_sync(
+    mut state: BrokerState,
+    remote: RemoteDaemonExt,
+    mut client: BrokerClient,
+    payload: [u8],
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let ws = remote_ws_state_new()
+    let handled = remote_w3b1a_try_dispatch(mut state, remote, mut ws, mut client, payload)
+    if handled && remote_ws_has_pending(ws) {
+        // Complete any async clone synchronously when invoked outside the daemon event loop.
+        let deadline = std.sys.Clock.now() + 30_000_000_000u64
+        while remote_ws_has_pending(ws) && std.sys.Clock.now() < deadline {
+            remote_ws_poll_places(mut state, mut ws)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    remote_ws_shutdown_all(move ws)
+    handled
+}

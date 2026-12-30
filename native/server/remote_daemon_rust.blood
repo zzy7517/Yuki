@@ -1,0 +1,1676 @@
+namespace yuki_server
+
+// ============================================================================
+// M-036: Remote Daemon Rust Build Acceleration (`huacnlee/cargo`) & 5 `rust.*` RPCs
+// (`native/server/remote_daemon_rust.blood`)
+//
+// Mirrors `apps/remote/src/rust-acceleration.ts`, `daemon/rust-rpc.ts`, and
+// `daemon/session-environment.ts`:
+// - Manages private binaries under `<root>/tools/cargo-fork/versions/<version>/cargo`.
+// - NEVER writes to `~/.cargo/bin/cargo`, NEVER modifies `rustup`, NEVER mutates `process.env`.
+// - Verifies SHA256SUMS, checks tar archive paths against traversal/absolute entries,
+//   smoke-tests `cargo -V` for `"huacnlee/cargo"` in staging before atomic activation,
+//   and preserves previous active version on any failure.
+// - Exposes `rust.{status,install,update,rollback,uninstall}` + pure session env helper.
+// ============================================================================
+
+pub const REMOTE_RUST_REPO_DEFAULT: str = "https://github.com/huacnlee/cargo"
+priv const REMOTE_RUST_STATE_FILE: str = "state.json"
+priv const REMOTE_RUST_PROBE_TIMEOUT_MS: u64 = 5_000
+priv const REMOTE_RUST_LOGIN_PATH_TIMEOUT_MS: u64 = 2_500
+priv const REMOTE_RUST_DOWNLOAD_TIMEOUT_MS: u64 = 120_000
+priv const REMOTE_RUST_LATEST_TIMEOUT_MS: u64 = 15_000
+priv const REMOTE_RUST_MAX_ARCHIVE_BYTES: u64 = 268_435_456
+
+pub struct RemoteRustInstalledVersion {
+    pub version: str
+    pub sha256: str
+    pub installed_at: i64
+    pub cargo_version: Option<str>
+}
+
+pub struct RemoteRustStoredState {
+    pub active_version: Option<str>
+    pub previous_version: Option<str>
+    pub installed_versions: Vec<RemoteRustInstalledVersion>
+}
+
+pub struct RemoteRustToolchainInfo {
+    pub cargo_path: Option<str>
+    pub cargo_version: Option<str>
+    pub rustc_path: Option<str>
+    pub rustc_version: Option<str>
+    pub rustup_path: Option<str>
+    pub rustup_version: Option<str>
+}
+
+pub struct RemoteRustCacheUsage {
+    pub path: str
+    pub exists: bool
+    pub total_bytes: u64
+    pub shared_deps_bytes: u64
+    pub projects_bytes: u64
+    pub project_count: u64
+}
+
+pub struct RemoteRustHostProbe {
+    pub supported: bool
+    pub unsupported_reason: Option<str>
+    pub platform: str
+    pub arch: str
+    pub libc: Option<str>
+    pub target_triple: Option<str>
+    pub tool_root: str
+    pub installed: bool
+    pub active_version: Option<str>
+    pub active_binary_path: Option<str>
+    pub active_bin_dir: Option<str>
+    pub active_cargo_version: Option<str>
+    pub previous_version: Option<str>
+    pub installed_versions: Vec<RemoteRustInstalledVersion>
+    pub latest_version: Option<str>
+    pub update_available: bool
+    pub checked_at: Option<i64>
+    pub official: RemoteRustToolchainInfo
+    pub cache: RemoteRustCacheUsage
+    pub path_shadowed: bool
+    pub login_shell_cargo_path: Option<str>
+}
+
+pub struct RemoteRustManagerOptions {
+    pub tool_root: str
+    pub env: Map<str, str>
+    pub home: str
+    pub platform: str
+    pub arch: str
+    pub libc: Option<str>
+    pub repo_url: str
+    pub probe_login_shell: bool
+}
+
+pub struct RemoteRustError {
+    pub code: str
+    pub message: str
+}
+
+pub enum RemoteRustSessionEnv {
+    Active {
+        version: str
+        binary_path: str
+        bin_dir: str
+        cargo_version: Option<str>
+        env: Map<str, str>
+        path_shadowed: bool
+        login_shell_cargo_path: Option<str>
+    }
+    Missing { reason: str }
+}
+
+priv enum RemoteRustTriple {
+    Supported { triple: str, ext: str }
+    Unsupported { reason: str }
+}
+
+// ============================================================================
+// Pure Target, Version, SHA256SUMS, PATH & Prompt Note Helpers
+// ============================================================================
+
+priv fn remote_rust_binary_name(platform: str) -> str {
+    if platform == "win32" { "cargo.exe" } else { "cargo" }
+}
+
+priv fn remote_rust_target_triple(platform: str, arch: str, libc: Option<str>) -> RemoteRustTriple {
+    if platform == "darwin" {
+        if arch == "arm64" { return .Supported { triple: "aarch64-apple-darwin", ext: "tar.gz" } }
+        if arch == "x64" { return .Supported { triple: "x86_64-apple-darwin", ext: "tar.gz" } }
+        return .Unsupported { reason: "macOS $arch is not supported by huacnlee/cargo releases." }
+    }
+    if platform == "linux" {
+        if libc == .Some("musl") {
+            return .Unsupported { reason: "Linux musl is not supported by huacnlee/cargo prebuilt releases (glibc required)." }
+        }
+        if arch == "x64" { return .Supported { triple: "x86_64-unknown-linux-gnu", ext: "tar.gz" } }
+        if arch == "arm64" { return .Supported { triple: "aarch64-unknown-linux-gnu", ext: "tar.gz" } }
+        return .Unsupported { reason: "Linux $arch is not supported by huacnlee/cargo releases." }
+    }
+    if platform == "win32" {
+        if arch == "x64" { return .Supported { triple: "x86_64-pc-windows-msvc", ext: "zip" } }
+        return .Unsupported { reason: "Windows $arch is not supported by huacnlee/cargo releases." }
+    }
+    .Unsupported { reason: "$platform $arch is not supported by huacnlee/cargo releases." }
+}
+
+priv fn remote_rust_strip_v(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("v") { host_str_slice(t, 1u64, t.len()) } else { t.clone() }
+}
+
+priv fn remote_rust_is_valid_version(ver: str) -> bool {
+    if ver.is_empty() || ver.len() > 64 { return false }
+    // `^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$`
+    let n = ver.len()
+    let i: u64 = 0
+    for seg in 0..3 {
+        let start = i
+        while i < n && host_is_ascii_digit(ver.byte(i)) { i += 1 }
+        if i == start { return false }
+        if seg < 2 {
+            if i >= n || ver.byte(i) != '.' { return false }
+            i += 1
+        }
+    }
+    if i == n { return true }
+    let sep = ver.byte(i)
+    if sep != '.' && sep != '-' { return false }
+    i += 1
+    if i >= n { return false }
+    while i < n {
+        let b = ver.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '.' || b == '-'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn remote_rust_is_sha256_hex(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn remote_rust_parse_u64_digits(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        if !host_is_ascii_digit(s.byte(i)) { return .None }
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn remote_rust_parse_release_version(raw: str) -> Option<(u64, u64, u64, u64)> {
+    let clean = remote_rust_strip_v(raw)
+    let cut_opt = host_str_find_byte(clean, '-', 0u64)
+    let semver_part = match cut_opt {
+        .Some(c) => host_str_slice(clean, 0u64, c),
+        .None => clean.clone(),
+    }
+    let rev_part = match cut_opt {
+        .Some(c) => host_str_slice(clean, c + 1u64, clean.len()),
+        .None => "0",
+    }
+    let parts = std.text.split(semver_part, ".")
+    if parts.len() != 3 { return .None }
+    let .Some(major) = remote_rust_parse_u64_digits(parts[0]) else { return .None }
+    let .Some(minor) = remote_rust_parse_u64_digits(parts[1]) else { return .None }
+    let .Some(patch) = remote_rust_parse_u64_digits(parts[2]) else { return .None }
+    let .Some(rev) = remote_rust_parse_u64_digits(rev_part) else { return .None }
+    .Some((major, minor, patch, rev))
+}
+
+pub fn remote_rust_is_newer_version(latest: str, current: str) -> bool {
+    let .Some((a0, a1, a2, ar)) = remote_rust_parse_release_version(latest) else { return false }
+    let .Some((b0, b1, b2, br)) = remote_rust_parse_release_version(current) else { return false }
+    if a0 != b0 { return a0 > b0 }
+    if a1 != b1 { return a1 > b1 }
+    if a2 != b2 { return a2 > b2 }
+    ar > br
+}
+
+pub fn remote_rust_parse_sha256sums(sums: str, asset: str) -> Option<str> {
+    let lines = sums.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() < 66 { continue }
+        let hash = host_str_slice(line, 0u64, 64u64)
+        if !remote_rust_is_sha256_hex(hash) { continue }
+        let b64 = line.byte(64)
+        if b64 != ' ' && b64 != '\t' { continue }
+        let pos: u64 = 64
+        while pos < line.len() && (line.byte(pos) == ' ' || line.byte(pos) == '\t') {
+            pos += 1
+        }
+        if pos < line.len() && line.byte(pos) == '*' {
+            pos += 1
+        }
+        let name = host_str_slice(line, pos, line.len()).trim()
+        if name == asset {
+            return .Some(host_ascii_lower(hash))
+        }
+    }
+    .None
+}
+
+pub fn remote_rust_has_unsafe_archive_entry(listing: str) -> bool {
+    let lines = listing.lines()
+    for i in 0..lines.len() {
+        let entry = lines[i].trim()
+        if entry.is_empty() { continue }
+        if entry.byte(0) == '/' || entry.byte(0) == '\\' { return true }
+        let pos: u64 = 0
+        while pos < entry.len() {
+            let end = pos
+            while end < entry.len() && entry.byte(end) != '/' && entry.byte(end) != '\\' {
+                end += 1
+            }
+            if host_str_slice(entry, pos, end) == ".." {
+                return true
+            }
+            pos = end + 1
+        }
+    }
+    false
+}
+
+pub fn remote_rust_prepend_path(bin_dir: str, existing_path: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(bin_dir.len() + 64)
+    out.push_str(bin_dir)
+    if existing_path is .Some(ep) && !ep.is_empty() {
+        let pos: u64 = 0
+        while pos < ep.len() {
+            let end = pos
+            while end < ep.len() && ep.byte(end) != ':' { end += 1 }
+            let seg = host_str_slice(ep, pos, end)
+            if !seg.is_empty() && seg != bin_dir {
+                out.push_byte(':')
+                out.push_str(seg)
+            }
+            pos = end + 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn remote_rust_build_env(binary_path: str, base_env: Map<str, str>) -> Map<str, str> {
+    let bin_dir = dws_dirname(binary_path)
+    let out: Map<str, str> = Map.new()
+    out.insert("PATH", remote_rust_prepend_path(bin_dir, base_env.lookup("PATH")))
+    out.insert("CARGO", binary_path.clone())
+    out.insert("CARGO_FORK_AUTO_UPDATE", "0")
+    out.insert("CARGO_DEV_CRANELIFT", "0")
+    out.insert("YUKI_RUST_CARGO", binary_path.clone())
+    out
+}
+
+pub fn remote_rust_prompt_note(binary_path: str, path_shadowed: bool) -> str {
+    let bin_dir = dws_dirname(binary_path)
+    if path_shadowed {
+        "Rust build acceleration (huacnlee/cargo) is enabled for this project at $binary_path ($$CARGO). Your login shell reorders PATH so bare `cargo` may resolve to stock Cargo; invoke `\"$$CARGO\"` or run with `PATH=\"$bin_dir:$$PATH\"` when running Cargo commands so shared worktree caching is used."
+    } else {
+        "Rust build acceleration (huacnlee/cargo) is enabled for this project at $binary_path ($$CARGO, auto-update and nightly Cranelift disabled). If a subshell reorders PATH so `command -v cargo` differs from `$$CARGO`, invoke `\"$$CARGO\"` directly."
+    }
+}
+
+// ============================================================================
+// Subprocess, Filesystem, Cache & State Helpers
+// ============================================================================
+
+priv struct RemoteRustCmdOut {
+    code: Option<i32>
+    stdout: std.bytes.Bytes
+    stderr: str
+    missing: bool
+}
+
+priv fn remote_rust_map_to_env_pairs(env: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    env.for_each { k, v =>
+        out.push("$k=$v")
+    }
+    out
+}
+
+priv fn remote_rust_run_cmd(
+    file: str,
+    args: Vec<str>,
+    env: Map<str, str>,
+    timeout_ms: u64,
+    max_stdout: u64,
+) -> RemoteRustCmdOut needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(file)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some(remote_rust_map_to_env_pairs(env))
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            return RemoteRustCmdOut { code: .None, stdout: std.bytes.Bytes.new(), stderr: "", missing: true }
+        },
+        .Err(err) => {
+            return RemoteRustCmdOut { code: .Some(1), stdout: std.bytes.Bytes.new(), stderr: err.kind.message(), missing: false }
+        },
+    }
+    let stdout = std.bytes.Bytes.with_capacity(1024)
+    let stderr_buf = BoundedStderr.new(65_536)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let timed_out = false
+    let too_much = false
+    let out_eof = false
+    let err_eof = false
+    let scratch = std.bytes.Bytes.with_capacity(4096)
+
+    while !out_eof || !err_eof {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            timed_out = true
+            break
+        }
+        let step = if deadline - now > 25_000_000u64 { 25_000_000u64 } else { deadline - now }
+        if !out_eof {
+            scratch.clear()
+            match try child.read_stdout_within(mut scratch, step) {
+                .Ok(0u64) => out_eof = true,
+                .Ok(_) => {
+                    if stdout.len() + scratch.len() > max_stdout {
+                        too_much = true
+                        break
+                    }
+                    stdout.push_bytes(scratch.view_of())
+                },
+                .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
+                .Err(_) => out_eof = true,
+            }
+        }
+        if !err_eof {
+            scratch.clear()
+            match try child.read_stderr_within(mut scratch, if out_eof { step } else { 0u64 }) {
+                .Ok(0u64) => err_eof = true,
+                .Ok(_) => stderr_buf.push(scratch.view_of()),
+                .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
+                .Err(_) => err_eof = true,
+            }
+        }
+    }
+    let exit_code: Option<i32> = if timed_out || too_much {
+        child.abort()
+        .Some(1)
+    } else {
+        match try child.wait() {
+            .Ok(.Code { code }) => .Some(code.to_i32()),
+            .Ok(.Signal { number }) => .Some(-(number.to_i32())),
+            _ => .Some(1),
+        }
+    }
+    RemoteRustCmdOut {
+        code: exit_code,
+        stdout,
+        stderr: stderr_buf.retained.into_str_lossy(),
+        missing: false,
+    }
+}
+
+priv fn remote_rust_is_inside_dir(target: str, root: str) -> bool {
+    let nt = places_normalize_posix_abs(target)
+    let nr = places_normalize_posix_abs(root)
+    nt == nr || host_starts_with(nt, "$nr/")
+}
+
+priv fn remote_rust_cargo_home(env: Map<str, str>, home: str) -> str {
+    if env.lookup("CARGO_HOME") is .Some(ch) {
+        let t = ch.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    std.path.join(home, ".cargo")
+}
+
+priv fn remote_rust_locate_exec_excluding(
+    name: str,
+    env: Map<str, str>,
+    home: str,
+    exclude_root: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if env.lookup("PATH") is .Some(pe) {
+        let pos: u64 = 0
+        while pos < pe.len() {
+            let end = pos
+            while end < pe.len() && pe.byte(end) != ':' { end += 1 }
+            let d = host_str_slice(pe, pos, end)
+            if !d.is_empty() { dirs.push(d) }
+            pos = end + 1
+        }
+    }
+    let cargo_bin = std.path.join(remote_rust_cargo_home(env, home), "bin")
+    if !host_vec_contains_str(dirs, cargo_bin) {
+        dirs.push(cargo_bin)
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..dirs.len() {
+        let dir = dirs[i]
+        let norm = if dir.starts_with("/") { places_normalize_posix_abs(dir) } else { dir.clone() }
+        if !seen.insert(norm.clone()) { continue }
+        if norm.starts_with("/") && remote_rust_is_inside_dir(norm, exclude_root) { continue }
+        let cand = std.path.join(dir, name)
+        if places_is_exec_file(cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn remote_rust_read_version_line(
+    binary_path: Option<str>,
+    args: Vec<str>,
+    env: Map<str, str>,
+) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(bin) = binary_path else { return .None }
+    let run_env = env.clone()
+    run_env.insert("CARGO_FORK_AUTO_UPDATE", "0")
+    run_env.insert("CARGO_DEV_CRANELIFT", "0")
+    let out = remote_rust_run_cmd(bin, args, run_env, REMOTE_RUST_PROBE_TIMEOUT_MS, 65_536)
+    if out.missing || out.code != .Some(0) { return .None }
+    let text = out.stdout.into_str_lossy().trim()
+    if text.is_empty() { return .None }
+    let lines = text.lines()
+    if lines.is_empty() { return .None }
+    let first = lines[0].trim()
+    if first.is_empty() { .None } else { .Some(first.clone()) }
+}
+
+priv fn remote_rust_dir_size_bytes(path: str, depth: u64) -> u64 needs { std.sys.Fs } {
+    if depth > 64 { return 0u64 }
+    let entries = match try std.sys.Fs.list(path) {
+        .Ok(es) => es,
+        .Err(_) => return 0u64,
+    }
+    let total: u64 = 0
+    for i in 0..entries.len() {
+        let nm = entries[i].name
+        if nm == "." || nm == ".." { continue }
+        let child = std.path.join(path, nm)
+        let st = match try std.sys.Fs.lstat(child) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if st.kind == .Symlink { continue }
+        if st.kind == .Dir {
+            total += remote_rust_dir_size_bytes(child, depth + 1)
+        } else if st.kind == .File {
+            total += st.len
+        }
+    }
+    total
+}
+
+pub fn remote_rust_measure_cache(env: Map<str, str>, home: str) -> RemoteRustCacheUsage needs { std.sys.Fs } {
+    let targets_path = std.path.join(remote_rust_cargo_home(env, home), "targets")
+    let entries = match try std.sys.Fs.list(targets_path) {
+        .Ok(es) => es,
+        .Err(_) => return RemoteRustCacheUsage {
+            path: targets_path,
+            exists: false,
+            total_bytes: 0,
+            shared_deps_bytes: 0,
+            projects_bytes: 0,
+            project_count: 0,
+        },
+    }
+    let shared_deps: u64 = 0
+    let projects: u64 = 0
+    let other: u64 = 0
+    let proj_count: u64 = 0
+    for i in 0..entries.len() {
+        let nm = entries[i].name
+        if nm == "." || nm == ".." { continue }
+        let child = std.path.join(targets_path, nm)
+        let st = match try std.sys.Fs.lstat(child) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if st.kind == .Symlink { continue }
+        if st.kind == .Dir {
+            let sz = remote_rust_dir_size_bytes(child, 0)
+            if nm == "shared-deps" {
+                shared_deps += sz
+            } else {
+                projects += sz
+                proj_count += 1
+            }
+        } else if st.kind == .File {
+            other += st.len
+        }
+    }
+    RemoteRustCacheUsage {
+        path: targets_path,
+        exists: true,
+        total_bytes: shared_deps + projects + other,
+        shared_deps_bytes: shared_deps,
+        projects_bytes: projects,
+        project_count: proj_count,
+    }
+}
+
+priv fn remote_rust_version_bin_path(tool_root: str, version: str, platform: str) -> str {
+    std.path.join(std.path.join(std.path.join(tool_root, "versions"), version), remote_rust_binary_name(platform))
+}
+
+priv fn remote_rust_read_state(tool_root: str) -> RemoteRustStoredState needs { std.sys.Fs } {
+    let empty = RemoteRustStoredState {
+        active_version: .None,
+        previous_version: .None,
+        installed_versions: [],
+    }
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(std.path.join(tool_root, REMOTE_RUST_STATE_FILE))?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else { return empty }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return empty,
+    }
+    let active: Option<str> = match acp_json_opt_str(doc, "activeVersion") {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+    let prev: Option<str> = match acp_json_opt_str(doc, "previousVersion") {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+    let installed: Vec<RemoteRustInstalledVersion> = []
+    if acp_json_opt_field(doc, "installedVersions") is .Some(arr) {
+        let it = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut it) else { break }
+            let v_opt = acp_json_opt_str(el, "version")
+            let s_opt = acp_json_opt_str(el, "sha256")
+            let t_opt = acp_json_opt_i64(el, "installedAt")
+            if v_opt is .Some(v) && s_opt is .Some(sha) && t_opt is .Some(at) {
+                installed.push(RemoteRustInstalledVersion {
+                    version: v,
+                    sha256: sha,
+                    installed_at: at,
+                    cargo_version: acp_json_opt_str(el, "cargoVersion"),
+                })
+            }
+        }
+    }
+    RemoteRustStoredState {
+        active_version: active,
+        previous_version: prev,
+        installed_versions: installed,
+    }
+}
+
+priv fn remote_rust_write_state_atomic(
+    tool_root: str,
+    st: RemoteRustStoredState,
+) -> Result<(), RemoteRustError> needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(tool_root)) is .Err(err) {
+        return .Err(RemoteRustError { code: "download_failed", message: "Failed to create toolRoot: ${err.kind.message()}" })
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    host_json_write_opt_str(mut w, "activeVersion", st.active_version)
+    host_json_write_opt_str(mut w, "previousVersion", st.previous_version)
+    w.key("installedVersions")
+    w.begin_array()
+    for i in 0..st.installed_versions.len() {
+        let iv = st.installed_versions[i]
+        w.begin_object()
+        w.field_str("version", iv.version)
+        w.field_str("sha256", iv.sha256)
+        w.field_i64("installedAt", iv.installed_at)
+        if iv.cargo_version is .Some(cv) {
+            w.field_str("cargoVersion", cv)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let body = "${w.finish()}\n"
+    match try std.sys.Fs.write_atomic(std.path.join(tool_root, REMOTE_RUST_STATE_FILE), host_str_bytes(body).view_of()) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(RemoteRustError { code: "download_failed", message: "Failed to write state.json: ${err.kind.message()}" }),
+    }
+}
+
+priv fn remote_rust_same_file_path(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let ra = match try std.sys.Fs.resolve(a) { .Ok(p) => p, .Err(_) => places_normalize_posix_abs(a) }
+    let rb = match try std.sys.Fs.resolve(b) { .Ok(p) => p, .Err(_) => places_normalize_posix_abs(b) }
+    ra == rb
+}
+
+priv fn remote_rust_probe_path_shadowing(
+    active_binary_path: str,
+    env: Map<str, str>,
+    platform: str,
+) -> (bool, Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if platform == "win32" { return (false, .None) }
+    let shell = login_env_profile_shell(env)
+    let bin_dir = dws_dirname(active_binary_path)
+    let injected = env.clone()
+    injected.insert("PATH", remote_rust_prepend_path(bin_dir, env.lookup("PATH")))
+    injected.insert("YUKI_SHELL_PROBE", "1")
+    injected.insert("ORCA_SHELL_PATH_PROBE", "1")
+    let marker = "__YUKI_RUST_CARGO_PROBE__"
+    let base = places_basename(shell)
+    let cmd_str = if base == "fish" {
+        "printf '%s' '$marker'; command -s cargo 2>/dev/null; printf '%s' '$marker'"
+    } else {
+        "printf '%s' '$marker'; command -v cargo 2>/dev/null || true; printf '%s' '$marker'"
+    }
+    let out = remote_rust_run_cmd(shell, ["-lc", cmd_str], injected, REMOTE_RUST_LOGIN_PATH_TIMEOUT_MS, 65_536)
+    if out.missing || out.code != .Some(0) { return (false, .None) }
+    let s = out.stdout.into_str_lossy()
+    let .Some(first) = dws_find_substr(s, marker, 0u64) else { return (false, .None) }
+    let body_start = first + marker.len()
+    let .Some(second) = dws_find_substr(s, marker, body_start) else { return (false, .None) }
+    let resolved = host_str_slice(s, body_start, second).trim()
+    if resolved.is_empty() { return (false, .None) }
+    let same = remote_rust_same_file_path(resolved, active_binary_path)
+    (!same, .Some(resolved))
+}
+
+// ============================================================================
+// HTTP / Local Fixture Release Fetching & Archive Verification
+// ============================================================================
+
+priv fn remote_rust_strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    host_str_slice(s, 0u64, end)
+}
+
+priv fn remote_rust_local_file_path(url: str) -> Option<str> {
+    if host_starts_with(url, "file://") {
+        return .Some(host_str_slice(url, 7u64, url.len()))
+    }
+    if url.starts_with("/") {
+        return .Some(url.clone())
+    }
+    .None
+}
+
+priv fn remote_rust_download_bytes(
+    url: str,
+    env: Map<str, str>,
+    timeout_ms: u64,
+) -> Result<(std.bytes.Bytes, str), RemoteRustError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if remote_rust_local_file_path(url) is .Some(local_path) {
+        match try std.sys.Fs.read_regular_bounded_nofollow(local_path, REMOTE_RUST_MAX_ARCHIVE_BYTES) {
+            .Ok(b) => return .Ok((move b, url.clone())),
+            .Err(err) => return .Err(RemoteRustError {
+                code: "download_failed",
+                message: "Failed to download $url: ${err.kind.message()}",
+            }),
+        }
+    }
+    let secs = (timeout_ms / 1000u64)
+    let eff_secs = if secs < 1u64 { 1u64 } else { secs }
+    let out = remote_rust_run_cmd(
+        "curl",
+        [
+            "-fsSL",
+            "--max-time",
+            "$eff_secs",
+            "-A",
+            "yuki-rust-acceleration",
+            "-w",
+            "\n__YUKI_CURL_URL__%{url_effective}",
+            "--",
+            url.clone(),
+        ],
+        env,
+        timeout_ms + 2_000u64,
+        REMOTE_RUST_MAX_ARCHIVE_BYTES + 4096u64,
+    )
+    if out.missing {
+        return .Err(RemoteRustError { code: "download_failed", message: "Required command `curl` is missing on this machine." })
+    }
+    if out.code != .Some(0) {
+        return .Err(RemoteRustError { code: "download_failed", message: "Failed to download $url: ${out.stderr.trim()}" })
+    }
+    // Strip trailing `\n__YUKI_CURL_URL__<effective_url>` trailer without corrupting binary bytes.
+    let raw = out.stdout.view_of()
+    let marker = host_str_bytes("\n__YUKI_CURL_URL__")
+    let mlen = marker.len()
+    let cut: Option<u64> = .None
+    if raw.len() >= mlen {
+        let search_from = if raw.len() > 2048u64 { raw.len() - 2048u64 } else { 0u64 }
+        let idx = search_from
+        while idx + mlen <= raw.len() {
+            let matched = for j in 0..mlen {
+                if raw[idx + j] != marker.view_of()[j] { break false }
+            } else { true }
+            if matched {
+                cut = .Some(idx)
+                break
+            }
+            idx += 1
+        }
+    }
+    match cut {
+        .Some(pos) => {
+            let body = std.bytes.Bytes.with_capacity(pos)
+            body.push_bytes(out.stdout.view_range(0u64, pos))
+            let url_b = std.bytes.Bytes.with_capacity(raw.len() - pos - mlen)
+            url_b.push_bytes(out.stdout.view_range(pos + mlen, raw.len()))
+            .Ok((move body, url_b.into_str_lossy().trim().clone()))
+        },
+        .None => .Ok((move out.stdout, url.clone())),
+    }
+}
+
+priv fn remote_rust_extract_tag_from_url(url: str) -> Option<str> {
+    let marker = "/tag/"
+    let .Some(pos) = dws_find_substr(url, marker, 0u64) else { return .None }
+    let rest = host_str_slice(url, pos + marker.len(), url.len())
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let tag = remote_rust_strip_v(host_str_slice(rest, 0u64, end))
+    if tag.is_empty() { .None } else { .Some(tag) }
+}
+
+priv fn remote_rust_fetch_latest(opts: RemoteRustManagerOptions) -> Result<str, RemoteRustError> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
+    let repo = remote_rust_strip_trailing_slashes(opts.repo_url)
+    let latest_url = "$repo/releases/latest"
+    let (body_bytes, final_url) = match remote_rust_download_bytes(latest_url, opts.env, REMOTE_RUST_LATEST_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let version = remote_rust_extract_tag_from_url(final_url) ?? ""
+    if version.is_empty() {
+        let body = body_bytes.into_str_lossy().trim()
+        if body.starts_with("{") {
+            let b = host_str_bytes(body)
+            let cur = std.json.Cursor.new(b.view_of())
+            if host_json_parse_object(mut cur) is .Ok(doc) {
+                let tag = acp_json_opt_str(doc, "tag_name") ?? (acp_json_opt_str(doc, "version") ?? "")
+                version = remote_rust_strip_v(tag)
+            }
+        } else {
+            let cand = remote_rust_strip_v(body)
+            if remote_rust_is_valid_version(cand) {
+                version = cand
+            }
+        }
+    }
+    version = remote_rust_strip_v(version)
+    if !remote_rust_is_valid_version(version) {
+        return .Err(RemoteRustError {
+            code: "invalid_version",
+            message: "Unexpected huacnlee/cargo release version: $version",
+        })
+    }
+    .Ok(version)
+}
+
+priv fn remote_rust_extract_verified_archive(
+    archive_path: str,
+    ext: str,
+    dest_dir: str,
+    env: Map<str, str>,
+) -> Result<(), RemoteRustError> needs { std.sys.Process, std.sys.Clock } {
+    if ext == "tar.gz" {
+        let list = remote_rust_run_cmd("tar", ["-tzf", archive_path.clone()], env, 30_000u64, 4_194_304u64)
+        if list.missing {
+            return .Err(RemoteRustError { code: "download_failed", message: "Required command `tar` is missing on this machine." })
+        }
+        if list.code != .Some(0) {
+            return .Err(RemoteRustError { code: "unsafe_archive", message: "Failed to inspect archive: ${list.stderr.trim()}" })
+        }
+        if remote_rust_has_unsafe_archive_entry(list.stdout.into_str_lossy()) {
+            return .Err(RemoteRustError { code: "unsafe_archive", message: "Release archive contains an unsafe path." })
+        }
+        let unpack = remote_rust_run_cmd("tar", ["-xzf", archive_path.clone(), "-C", dest_dir.clone()], env, 30_000u64, 1_048_576u64)
+        if unpack.code != .Some(0) {
+            return .Err(RemoteRustError { code: "unsafe_archive", message: "Failed to extract archive: ${unpack.stderr.trim()}" })
+        }
+        return .Ok(())
+    }
+    let unpack = remote_rust_run_cmd("tar", ["-xf", archive_path.clone(), "-C", dest_dir.clone()], env, 30_000u64, 1_048_576u64)
+    if unpack.code != .Some(0) {
+        return .Err(RemoteRustError { code: "unsafe_archive", message: "Failed to extract archive: ${unpack.stderr.trim()}" })
+    }
+    .Ok(())
+}
+
+priv fn remote_rust_verify_binary(
+    binary_path: str,
+    env: Map<str, str>,
+) -> Result<str, RemoteRustError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !places_is_exec_file(binary_path) {
+        return .Err(RemoteRustError {
+            code: "invalid_binary",
+            message: "Cargo binary is missing or not executable at $binary_path.",
+        })
+    }
+    let ver = remote_rust_read_version_line(.Some(binary_path.clone()), ["-V"], env)
+    match ver {
+        .Some(line) if dws_contains_substr(line, "huacnlee/cargo") => .Ok(line),
+        .Some(line) => .Err(RemoteRustError {
+            code: "invalid_binary",
+            message: "Downloaded binary did not report huacnlee/cargo on `cargo -V` (got: $line).",
+        }),
+        .None => .Err(RemoteRustError {
+            code: "invalid_binary",
+            message: "Downloaded binary did not report huacnlee/cargo on `cargo -V`.",
+        }),
+    }
+}
+
+priv fn remote_rust_chmod_exec(path: str, env: Map<str, str>) needs { std.sys.Process, std.sys.Clock } {
+    let _ = remote_rust_run_cmd("chmod", ["755", path.clone()], env, 5_000u64, 4096u64)
+}
+
+// ============================================================================
+// Core Operations: detect, install, update, rollback, uninstall, resolveSessionEnv
+// ============================================================================
+
+pub fn remote_rust_detect(
+    opts: RemoteRustManagerOptions,
+    check_latest: bool,
+) -> RemoteRustHostProbe needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let triple_res = remote_rust_target_triple(opts.platform, opts.arch, opts.libc)
+    let (supported, unsupported_reason, target_triple): (bool, Option<str>, Option<str>) = match triple_res {
+        .Supported { triple, .. } => (true, .None, .Some(triple)),
+        .Unsupported { reason } => (false, .Some(reason), .None),
+    }
+
+    let st = remote_rust_read_state(opts.tool_root)
+    let existing: Vec<RemoteRustInstalledVersion> = []
+    for i in 0..st.installed_versions.len() {
+        let item = st.installed_versions[i]
+        let bin = remote_rust_version_bin_path(opts.tool_root, item.version, opts.platform)
+        if places_is_exec_file(bin) {
+            existing.push(RemoteRustInstalledVersion {
+                version: item.version.clone(),
+                sha256: item.sha256.clone(),
+                installed_at: item.installed_at,
+                cargo_version: item.cargo_version.clone(),
+            })
+        }
+    }
+
+    let active_version: Option<str> = .None
+    let active_binary_path: Option<str> = .None
+    let active_bin_dir: Option<str> = .None
+    let active_cargo_version: Option<str> = .None
+    if st.active_version is .Some(av) {
+        let cand = remote_rust_version_bin_path(opts.tool_root, av, opts.platform)
+        if places_is_exec_file(cand) {
+            if remote_rust_read_version_line(.Some(cand.clone()), ["-V"], opts.env) is .Some(ver_line) {
+                if dws_contains_substr(ver_line, "huacnlee/cargo") {
+                    active_version = .Some(av)
+                    active_binary_path = .Some(cand.clone())
+                    active_bin_dir = .Some(dws_dirname(cand))
+                    active_cargo_version = .Some(ver_line)
+                }
+            }
+        }
+    }
+
+    let previous_version: Option<str> = .None
+    if st.previous_version is .Some(pv) && Option.Some(pv.clone()) != active_version {
+        for i in 0..existing.len() {
+            if existing[i].version == pv {
+                previous_version = .Some(pv)
+                break
+            }
+        }
+    }
+    if previous_version.is_none() {
+        for i in 0..existing.len() {
+            if Option.Some(existing[i].version.clone()) != active_version {
+                previous_version = .Some(existing[i].version.clone())
+                break
+            }
+        }
+    }
+
+    let cargo_path = remote_rust_locate_exec_excluding("cargo", opts.env, opts.home, opts.tool_root)
+    let rustc_path = remote_rust_locate_exec_excluding("rustc", opts.env, opts.home, opts.tool_root)
+    let rustup_path = remote_rust_locate_exec_excluding("rustup", opts.env, opts.home, opts.tool_root)
+    let official = RemoteRustToolchainInfo {
+        cargo_path: cargo_path.clone(),
+        cargo_version: remote_rust_read_version_line(cargo_path, ["-V"], opts.env),
+        rustc_path: rustc_path.clone(),
+        rustc_version: remote_rust_read_version_line(rustc_path, ["-V"], opts.env),
+        rustup_path: rustup_path.clone(),
+        rustup_version: remote_rust_read_version_line(rustup_path, ["--version"], opts.env),
+    }
+    let cache = remote_rust_measure_cache(opts.env, opts.home)
+
+    let latest_version: Option<str> = .None
+    let checked_at: Option<i64> = .None
+    if check_latest && supported {
+        if remote_rust_fetch_latest(opts) is .Ok(lv) {
+            latest_version = .Some(lv)
+            checked_at = .Some(host_now_ms())
+        }
+    }
+    let update_available = match (latest_version.clone(), active_version.clone()) {
+        (.Some(lv), .Some(av)) => remote_rust_is_newer_version(lv, av),
+        _ => false,
+    }
+
+    let (path_shadowed, login_shell_cargo_path): (bool, Option<str>) =
+        if opts.probe_login_shell && active_binary_path is .Some(abp) {
+            remote_rust_probe_path_shadowing(abp, opts.env, opts.platform)
+        } else {
+            (false, .None)
+        }
+
+    RemoteRustHostProbe {
+        supported,
+        unsupported_reason,
+        platform: opts.platform.clone(),
+        arch: opts.arch.clone(),
+        libc: opts.libc.clone(),
+        target_triple,
+        tool_root: opts.tool_root.clone(),
+        installed: active_version.is_some(),
+        active_version,
+        active_binary_path,
+        active_bin_dir,
+        active_cargo_version,
+        previous_version,
+        installed_versions: existing,
+        latest_version,
+        update_available,
+        checked_at,
+        official,
+        cache,
+        path_shadowed,
+        login_shell_cargo_path,
+    }
+}
+
+pub fn remote_rust_install(
+    opts: RemoteRustManagerOptions,
+    requested_version: Option<str>,
+) -> Result<RemoteRustHostProbe, RemoteRustError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let (triple, ext) = match remote_rust_target_triple(opts.platform, opts.arch, opts.libc) {
+        .Supported { triple, ext } => (triple, ext),
+        .Unsupported { reason } => return .Err(RemoteRustError { code: "unsupported_platform", message: reason }),
+    }
+    let version = match requested_version {
+        .Some(rv) => {
+            let clean = remote_rust_strip_v(rv)
+            if clean.is_empty() || clean == "latest" {
+                match remote_rust_fetch_latest(opts) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                clean
+            }
+        },
+        .None => match remote_rust_fetch_latest(opts) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        },
+    }
+    if !remote_rust_is_valid_version(version) {
+        return .Err(RemoteRustError { code: "invalid_version", message: "Invalid huacnlee/cargo version \"$version\"." })
+    }
+
+    let asset = "cargo-$version-$triple.$ext"
+    let repo = remote_rust_strip_trailing_slashes(opts.repo_url)
+    let base_url = "$repo/releases/download/v$version"
+
+    if (try std.sys.Fs.make_dir_all(opts.tool_root)) is .Err(err) {
+        return .Err(RemoteRustError { code: "download_failed", message: "Failed to prepare toolRoot: ${err.kind.message()}" })
+    }
+    let nonce = match try host_random_id("", 4u64) { .Ok(s) => s, .Err(_) => "0000" }
+    let pid = std.os.current_pid()
+    let staging = std.path.join(opts.tool_root, ".staging-$pid-$nonce")
+    let unpacked_dir = std.path.join(staging, "unpacked")
+    if (try std.sys.Fs.make_dir_all(unpacked_dir)) is .Err(err) {
+        return .Err(RemoteRustError { code: "download_failed", message: "Failed to create staging dir: ${err.kind.message()}" })
+    }
+    defer {
+        std.sys.Fs.remove_tree(staging) ?? ()
+    }
+
+    let (archive_bytes, _) = match remote_rust_download_bytes("$base_url/$asset", opts.env, REMOTE_RUST_DOWNLOAD_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let (sums_bytes, _) = match remote_rust_download_bytes("$base_url/SHA256SUMS", opts.env, REMOTE_RUST_DOWNLOAD_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(expected) = remote_rust_parse_sha256sums(sums_bytes.into_str_lossy(), asset) else {
+        return .Err(RemoteRustError {
+            code: "checksum_mismatch",
+            message: "Missing or invalid SHA-256 entry for $asset in SHA256SUMS.",
+        })
+    }
+    let actual = host_sha256_hex(archive_bytes.view_of())
+    if !host_eq_ci(actual, expected) {
+        return .Err(RemoteRustError {
+            code: "checksum_mismatch",
+            message: "SHA-256 mismatch for $asset: expected $expected, got $actual. Previous version was kept.",
+        })
+    }
+
+    let archive_path = std.path.join(staging, asset)
+    if (try std.sys.Fs.write(archive_path, archive_bytes.into_vec())) is .Err(err) {
+        return .Err(RemoteRustError { code: "download_failed", message: "Failed to stage archive: ${err.kind.message()}" })
+    }
+    if remote_rust_extract_verified_archive(archive_path, ext, unpacked_dir, opts.env) is .Err(e) {
+        return .Err(e)
+    }
+
+    let bin_name = remote_rust_binary_name(opts.platform)
+    let extracted_bin = std.path.join(unpacked_dir, bin_name)
+    if opts.platform != "win32" {
+        remote_rust_chmod_exec(extracted_bin, opts.env)
+    }
+    let cargo_ver = match remote_rust_verify_binary(extracted_bin, opts.env) {
+        .Ok(cv) => cv,
+        .Err(e) => return .Err(e),
+    }
+
+    let ver_dir = std.path.join(std.path.join(opts.tool_root, "versions"), version)
+    if (try std.sys.Fs.make_dir_all(ver_dir)) is .Err(err) {
+        return .Err(RemoteRustError { code: "download_failed", message: "Failed to create version dir: ${err.kind.message()}" })
+    }
+    let target_bin = std.path.join(ver_dir, bin_name)
+    let staged_target = std.path.join(ver_dir, ".$bin_name-$pid-$nonce.tmp")
+    if (try std.sys.Fs.rename(extracted_bin, staged_target)) is .Err(err) {
+        return .Err(RemoteRustError { code: "download_failed", message: "Failed to stage binary: ${err.kind.message()}" })
+    }
+    if opts.platform != "win32" {
+        remote_rust_chmod_exec(staged_target, opts.env)
+    }
+    if (try std.sys.Fs.rename(staged_target, target_bin)) is .Err(err) {
+        std.sys.Fs.remove(staged_target) ?? ()
+        return .Err(RemoteRustError { code: "download_failed", message: "Failed to activate binary: ${err.kind.message()}" })
+    }
+
+    let prev_st = remote_rust_read_state(opts.tool_root)
+    let previous_version: Option<str> = match prev_st.active_version {
+        .Some(av) if av != version => .Some(av),
+        _ => match prev_st.previous_version {
+            .Some(pv) if pv != version => .Some(pv),
+            _ => .None,
+        },
+    }
+    let next_installed: Vec<RemoteRustInstalledVersion> = [
+        RemoteRustInstalledVersion {
+            version: version.clone(),
+            sha256: host_ascii_lower(actual),
+            installed_at: host_now_ms(),
+            cargo_version: .Some(cargo_ver),
+        },
+    ]
+    for i in 0..prev_st.installed_versions.len() {
+        let item = prev_st.installed_versions[i]
+        if item.version != version {
+            next_installed.push(RemoteRustInstalledVersion {
+                version: item.version.clone(),
+                sha256: item.sha256.clone(),
+                installed_at: item.installed_at,
+                cargo_version: item.cargo_version.clone(),
+            })
+        }
+    }
+    if remote_rust_write_state_atomic(opts.tool_root, RemoteRustStoredState {
+        active_version: .Some(version),
+        previous_version,
+        installed_versions: next_installed,
+    }) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(remote_rust_detect(opts, false))
+}
+
+pub fn remote_rust_update(
+    opts: RemoteRustManagerOptions,
+    requested_version: Option<str>,
+) -> Result<(RemoteRustHostProbe, bool), RemoteRustError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let before = remote_rust_read_state(opts.tool_root)
+    let target = match requested_version {
+        .Some(rv) => {
+            let clean = remote_rust_strip_v(rv)
+            if clean.is_empty() || clean == "latest" {
+                match remote_rust_fetch_latest(opts) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            } else {
+                clean
+            }
+        },
+        .None => match remote_rust_fetch_latest(opts) { .Ok(v) => v, .Err(e) => return .Err(e) },
+    }
+    if before.active_version == .Some(target.clone())
+        && places_is_exec_file(remote_rust_version_bin_path(opts.tool_root, target, opts.platform))
+    {
+        let probe = remote_rust_detect(opts, false)
+        probe.latest_version = .Some(target)
+        probe.update_available = false
+        probe.checked_at = .Some(host_now_ms())
+        return .Ok((probe, false))
+    }
+    let probe = match remote_rust_install(opts, .Some(target.clone())) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    probe.latest_version = .Some(target)
+    probe.update_available = false
+    probe.checked_at = .Some(host_now_ms())
+    .Ok((probe, true))
+}
+
+pub fn remote_rust_rollback(
+    opts: RemoteRustManagerOptions,
+    requested_version: Option<str>,
+) -> Result<RemoteRustHostProbe, RemoteRustError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let st = remote_rust_read_state(opts.tool_root)
+    let target_opt: Option<str> = match requested_version {
+        .Some(rv) => {
+            let clean = remote_rust_strip_v(rv)
+            if !clean.is_empty() { .Some(clean) } else { .None }
+        },
+        .None => .None,
+    }
+    if target_opt.is_none() {
+        target_opt = st.previous_version.clone()
+    }
+    if target_opt.is_none() {
+        for i in 0..st.installed_versions.len() {
+            if Option.Some(st.installed_versions[i].version.clone()) != st.active_version {
+                target_opt = .Some(st.installed_versions[i].version.clone())
+                break
+            }
+        }
+    }
+    let .Some(target) = target_opt else {
+        return .Err(RemoteRustError {
+            code: "rollback_unavailable",
+            message: "No previous huacnlee/cargo version is available to roll back to.",
+        })
+    }
+    if Option.Some(target.clone()) == st.active_version {
+        return .Err(RemoteRustError {
+            code: "rollback_unavailable",
+            message: "No previous huacnlee/cargo version is available to roll back to.",
+        })
+    }
+    let bin = remote_rust_version_bin_path(opts.tool_root, target, opts.platform)
+    if remote_rust_verify_binary(bin, opts.env) is .Err(e) {
+        return .Err(e)
+    }
+    if remote_rust_write_state_atomic(opts.tool_root, RemoteRustStoredState {
+        active_version: .Some(target),
+        previous_version: st.active_version,
+        installed_versions: st.installed_versions,
+    }) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(remote_rust_detect(opts, false))
+}
+
+pub fn remote_rust_uninstall(
+    opts: RemoteRustManagerOptions,
+    remove_cache: bool,
+) -> RemoteRustHostProbe needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    std.sys.Fs.remove_tree(opts.tool_root) ?? ()
+    if remove_cache {
+        let targets_path = std.path.join(remote_rust_cargo_home(opts.env, opts.home), "targets")
+        std.sys.Fs.remove_tree(targets_path) ?? ()
+    }
+    remote_rust_detect(opts, false)
+}
+
+pub fn remote_rust_resolve_session_env(
+    opts: RemoteRustManagerOptions,
+) -> RemoteRustSessionEnv needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let st = remote_rust_read_state(opts.tool_root)
+    let .Some(ver) = st.active_version else {
+        return .Missing { reason: "huacnlee/cargo is not installed on this host." }
+    }
+    let bin = remote_rust_version_bin_path(opts.tool_root, ver, opts.platform)
+    if !places_is_exec_file(bin) {
+        return .Missing { reason: "Managed huacnlee/cargo $ver binary is missing at $bin." }
+    }
+    let cargo_ver: Option<str> = .None
+    for i in 0..st.installed_versions.len() {
+        if st.installed_versions[i].version == ver {
+            cargo_ver = st.installed_versions[i].cargo_version.clone()
+            break
+        }
+    }
+    let (shadowed, login_cargo): (bool, Option<str>) = if opts.probe_login_shell {
+        remote_rust_probe_path_shadowing(bin, opts.env, opts.platform)
+    } else {
+        (false, Option.None)
+    }
+    .Active {
+        version: ver,
+        binary_path: bin.clone(),
+        bin_dir: dws_dirname(bin),
+        cargo_version: cargo_ver,
+        env: remote_rust_build_env(bin, opts.env),
+        path_shadowed: shadowed,
+        login_shell_cargo_path: login_cargo,
+    }
+}
+
+// ============================================================================
+// JSON Encoding & RPC Dispatch (`rust.{status,install,update,rollback,uninstall}`)
+// ============================================================================
+
+priv fn remote_rust_write_probe(mut w: std.json.Writer, p: RemoteRustHostProbe) {
+    w.begin_object()
+    w.field_bool("supported", p.supported)
+    host_json_write_opt_str(mut w, "unsupportedReason", p.unsupported_reason)
+    w.field_str("platform", p.platform)
+    w.field_str("arch", p.arch)
+    host_json_write_opt_str(mut w, "libc", p.libc)
+    host_json_write_opt_str(mut w, "targetTriple", p.target_triple)
+    w.field_str("toolRoot", p.tool_root)
+    w.field_bool("installed", p.installed)
+    host_json_write_opt_str(mut w, "activeVersion", p.active_version)
+    host_json_write_opt_str(mut w, "activeBinaryPath", p.active_binary_path)
+    host_json_write_opt_str(mut w, "activeBinDir", p.active_bin_dir)
+    host_json_write_opt_str(mut w, "activeCargoVersion", p.active_cargo_version)
+    host_json_write_opt_str(mut w, "previousVersion", p.previous_version)
+    w.key("installedVersions")
+    w.begin_array()
+    for i in 0..p.installed_versions.len() {
+        let iv = p.installed_versions[i]
+        w.begin_object()
+        w.field_str("version", iv.version)
+        w.field_str("sha256", iv.sha256)
+        w.field_i64("installedAt", iv.installed_at)
+        if iv.cargo_version is .Some(cv) {
+            w.field_str("cargoVersion", cv)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    host_json_write_opt_str(mut w, "latestVersion", p.latest_version)
+    w.field_bool("updateAvailable", p.update_available)
+    host_json_write_opt_i64(mut w, "checkedAt", p.checked_at)
+    w.key("official")
+    w.begin_object()
+    host_json_write_opt_str(mut w, "cargoPath", p.official.cargo_path)
+    host_json_write_opt_str(mut w, "cargoVersion", p.official.cargo_version)
+    host_json_write_opt_str(mut w, "rustcPath", p.official.rustc_path)
+    host_json_write_opt_str(mut w, "rustcVersion", p.official.rustc_version)
+    host_json_write_opt_str(mut w, "rustupPath", p.official.rustup_path)
+    host_json_write_opt_str(mut w, "rustupVersion", p.official.rustup_version)
+    w.end_object()
+    w.key("cache")
+    w.begin_object()
+    w.field_str("path", p.cache.path)
+    w.field_bool("exists", p.cache.exists)
+    w.field_u64("totalBytes", p.cache.total_bytes)
+    w.field_u64("sharedDepsBytes", p.cache.shared_deps_bytes)
+    w.field_u64("projectsBytes", p.cache.projects_bytes)
+    w.field_u64("projectCount", p.cache.project_count)
+    w.end_object()
+    w.field_bool("pathShadowed", p.path_shadowed)
+    host_json_write_opt_str(mut w, "loginShellCargoPath", p.login_shell_cargo_path)
+    w.end_object()
+}
+
+priv fn remote_rust_encode_probe(p: RemoteRustHostProbe) -> str {
+    let w = std.json.Writer.with_capacity(768)
+    remote_rust_write_probe(mut w, p)
+    w.finish()
+}
+
+priv fn remote_rust_send_err(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    req_id: i64,
+    err: RemoteRustError,
+) {
+    let dw = std.json.Writer.with_capacity(96)
+    dw.begin_object()
+    dw.field_str("code", err.code)
+    dw.end_object()
+    remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err.message, .Some(dw.finish()))
+}
+
+priv fn remote_rust_daemon_opts(
+    state: BrokerState,
+    remote: RemoteDaemonExt,
+) -> RemoteRustManagerOptions needs { std.sys.Env, std.sys.Fs } {
+    let env = login_env_current_map()
+    remote.login_env.overlay.for_each { k, v =>
+        env.insert(k.clone(), v.clone())
+    }
+    let home = env.lookup("HOME") ?? state.config.home
+    let repo_url = match env.lookup("YUKI_RUST_CARGO_REPO_URL") {
+        .Some(u) if !u.trim().is_empty() => u.trim().clone(),
+        _ => REMOTE_RUST_REPO_DEFAULT,
+    }
+    let probe_shell = env.lookup("YUKI_RUST_SKIP_LOGIN_PROBE") != .Some("1")
+    RemoteRustManagerOptions {
+        tool_root: std.path.join(std.path.join(state.paths.root, "tools"), "cargo-fork"),
+        env,
+        home,
+        platform: server_platform(),
+        arch: broker_arch_str(),
+        libc: broker_detect_libc(),
+        repo_url,
+        probe_login_shell: probe_shell,
+    }
+}
+
+pub fn remote_rust_dispatch(
+    mut state: BrokerState,
+    remote: RemoteDaemonExt,
+    mut client: BrokerClient,
+    req_id: i64,
+    method: str,
+    params: std.json.Cursor,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !method.starts_with("rust.") {
+        return false
+    }
+    let opts = remote_rust_daemon_opts(state, remote)
+    if method == "rust.status" {
+        let check_latest = acp_json_bool_or(params, "checkLatest", false)
+        let probe = remote_rust_detect(opts, check_latest)
+        remote_send_result(mut state, mut client, req_id, remote_rust_encode_probe(probe))
+        return true
+    }
+    if method == "rust.install" {
+        let ver = acp_json_opt_str(params, "version")
+        match remote_rust_install(opts, ver) {
+            .Ok(probe) => remote_send_result(mut state, mut client, req_id, remote_rust_encode_probe(probe)),
+            .Err(err) => remote_rust_send_err(mut state, mut client, req_id, err),
+        }
+        return true
+    }
+    if method == "rust.update" {
+        let ver = acp_json_opt_str(params, "version")
+        match remote_rust_update(opts, ver) {
+            .Ok((probe, changed)) => {
+                let w = std.json.Writer.with_capacity(800)
+                w.begin_object()
+                w.key("probe")
+                remote_rust_write_probe(mut w, probe)
+                w.field_bool("changed", changed)
+                w.end_object()
+                remote_send_result(mut state, mut client, req_id, w.finish())
+            },
+            .Err(err) => remote_rust_send_err(mut state, mut client, req_id, err),
+        }
+        return true
+    }
+    if method == "rust.rollback" {
+        let ver = acp_json_opt_str(params, "version")
+        match remote_rust_rollback(opts, ver) {
+            .Ok(probe) => remote_send_result(mut state, mut client, req_id, remote_rust_encode_probe(probe)),
+            .Err(err) => remote_rust_send_err(mut state, mut client, req_id, err),
+        }
+        return true
+    }
+    if method == "rust.uninstall" {
+        let remove_cache = acp_json_bool_or(params, "removeCache", false)
+        let probe = remote_rust_uninstall(opts, remove_cache)
+        remote_send_result(mut state, mut client, req_id, remote_rust_encode_probe(probe))
+        return true
+    }
+    false
+}
+
+priv fn remote_rust_write_cursor_raw(mut w: std.json.Writer, cur: std.json.Cursor) {
+    let raw_s: str = try {
+        let sl = cur.raw()?
+        let b = std.bytes.Bytes.with_capacity(sl.len)
+        b.push_bytes(sl)
+        b.into_str_lossy()
+    } catch {
+        std.json.Bad { .. } => "null",
+    }
+    w.raw(raw_s) ?? w.null()
+}
+
+/// Injects `huacnlee/cargo` session env (`PATH`, `CARGO`, `CARGO_FORK_AUTO_UPDATE=0`,
+/// `CARGO_DEV_CRANELIFT=0`, `YUKI_RUST_CARGO`) and optional `appendSystemPrompt` note into
+/// `session.start` payloads when `params.rustAcceleration.enabled == true`.
+/// Aligns with `session-environment.ts` (`{ ...login.overlay, ...rust.env, ...given.env }`):
+/// `orig_payload` identifies true caller-supplied `blood.envPairs` and isolated-profile guards
+/// (fail-closed when empty `envPairs`), while `current_payload` carries any already-merged
+/// `login.overlay` so `cargo-fork` always stays ahead of login-shell `PATH`.
+pub fn remote_rust_inject_session_start(
+    root: str,
+    login: LoginShellCapture,
+    orig_payload: [u8],
+    current_payload: [u8],
+) -> Option<std.bytes.Bytes> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let orig_cur = std.json.Cursor.new(orig_payload)
+    let .Some(orig_params) = acp_json_opt_field(orig_cur, "params") else { return .None }
+    let .Some(ra) = acp_json_opt_field(orig_params, "rustAcceleration") else { return .None }
+    if !acp_json_bool_or(ra, "enabled", false) {
+        return .None
+    }
+    let include_hint = acp_json_bool_or(ra, "includePromptHint", true)
+    let runtime_id = acp_json_opt_str(orig_params, "runtimeId") ?? ""
+
+    // Inspect original payload for isolated-profile flags & strict caller `blood.envPairs`.
+    // Fail-closed: malformed `envPairs` or isolated profile with empty `envPairs` returns `.None`.
+    let is_isolated_profile = acp_json_opt_str(orig_params, "profileId").is_some()
+        || acp_json_opt_field(orig_params, "profile").is_some()
+    if acp_json_opt_field(orig_params, "options") is .Some(opts_c) {
+        if acp_json_opt_str(opts_c, "profileId").is_some() || acp_json_opt_field(opts_c, "profile").is_some() {
+            is_isolated_profile = true
+        }
+    }
+    let caller_keys: Set<str> = Set.new()
+    let caller_pair_count: u64 = 0
+    if acp_json_opt_field(orig_params, "blood") is .Some(bopts) {
+        if acp_json_bool_or(bopts, "hasProfileEnv", false) {
+            is_isolated_profile = true
+        }
+        if acp_json_opt_field(bopts, "envPairs") is .Some(ep) {
+            let it = ep
+            let is_arr = try { it.kind()? is .Array } catch { std.json.Bad { .. } => false }
+            if !is_arr { return .None }
+            loop {
+                let .Some(el) = acp_json_next_elem(mut it) else { break }
+                let .Some(pair) = acp_json_as_str_opt(el) else { return .None }
+                let .Some(eq) = host_str_find_byte(pair, '=', 0u64) else { return .None }
+                if eq == 0 { return .None }
+                let _ = caller_keys.insert(host_str_slice(pair, 0u64, eq))
+                caller_pair_count += 1
+            }
+        }
+    }
+    if is_isolated_profile && caller_pair_count == 0 {
+        return .None
+    }
+
+    let base_env = login_env_current_map()
+    login.overlay.for_each { k, v =>
+        base_env.insert(k.clone(), v.clone())
+    }
+    let home = base_env.lookup("HOME") ?? ""
+    let probe_shell = base_env.lookup("YUKI_RUST_SKIP_LOGIN_PROBE") != .Some("1")
+    let resolved = remote_rust_resolve_session_env(RemoteRustManagerOptions {
+        tool_root: std.path.join(std.path.join(root, "tools"), "cargo-fork"),
+        env: base_env,
+        home,
+        platform: server_platform(),
+        arch: broker_arch_str(),
+        libc: broker_detect_libc(),
+        repo_url: REMOTE_RUST_REPO_DEFAULT,
+        probe_login_shell: probe_shell,
+    })
+    let (rust_env, bin_dir, note_opt): (Map<str, str>, str, Option<str>) = match resolved {
+        .Active { binary_path, env, path_shadowed, .. } => {
+            let note: Option<str> = if include_hint && (path_shadowed || runtime_id == "codex") {
+                .Some(remote_rust_prompt_note(binary_path, path_shadowed))
+            } else {
+                .None
+            }
+            (env, dws_dirname(binary_path), note)
+        },
+        .Missing { .. } => return .None,
+    }
+
+    // Read base `blood.envPairs` from `current_payload` (after `login_env_inject_acp_session_start`).
+    let cur = std.json.Cursor.new(current_payload)
+    let .Some(cur_params) = acp_json_opt_field(cur, "params") else { return .None }
+    let base_pairs: Vec<str> = []
+    let cur_path_opt: Option<str> = .None
+    if acp_json_opt_field(cur_params, "blood") is .Some(cbopts) {
+        if acp_json_opt_field(cbopts, "envPairs") is .Some(cep) {
+            let cit = cep
+            loop {
+                let .Some(el) = acp_json_next_elem(mut cit) else { break }
+                if acp_json_as_str_opt(el) is .Some(pair) {
+                    if host_str_find_byte(pair, '=', 0u64) is .Some(eq) && eq > 0 {
+                        let k = host_str_slice(pair, 0u64, eq)
+                        if k == "PATH" {
+                            cur_path_opt = .Some(host_str_slice(pair, eq + 1u64, pair.len()))
+                        }
+                    }
+                    base_pairs.push(pair)
+                }
+            }
+        }
+    }
+
+    // Precedence: `{ ...login.overlay, ...rust.env, ...given.env }`
+    // - Non-caller keys in `rust_env` override login-overlay entries (and `PATH` prepends `bin_dir`
+    //   ahead of login-injected `PATH`).
+    // - Caller keys (`caller_keys`) from `orig_payload` always win intact.
+    let override_keys: Set<str> = Set.new()
+    rust_env.for_each { k, _ =>
+        if !caller_keys.contains(k) {
+            let _ = override_keys.insert(k.clone())
+        }
+    }
+    let merged_pairs: Vec<str> = []
+    for i in 0..base_pairs.len() {
+        let pair = base_pairs[i]
+        let keep = match host_str_find_byte(pair, '=', 0u64) {
+            .Some(eq) if eq > 0 => !override_keys.contains(host_str_slice(pair, 0u64, eq)),
+            _ => true,
+        }
+        if keep {
+            merged_pairs.push(pair.clone())
+        }
+    }
+    rust_env.for_each { k, v =>
+        if !caller_keys.contains(k) {
+            if k == "PATH" {
+                let eff_path = match cur_path_opt {
+                    .Some(cp) => remote_rust_prepend_path(bin_dir, .Some(cp.clone())),
+                    .None => v.clone(),
+                }
+                merged_pairs.push("PATH=$eff_path")
+            } else {
+                merged_pairs.push("$k=$v")
+            }
+        }
+    }
+
+    // Rebuild JSON request from `current_payload` with merged `blood.envPairs` and optional `options.appendSystemPrompt`.
+    let w = std.json.Writer.with_capacity(current_payload.len + 512)
+    w.begin_object()
+    let top_it = std.json.Cursor.new(current_payload)
+    loop {
+        let entry_opt = try { top_it.next_field()? } catch { std.json.Bad { .. } => .None }
+        let .Some(entry) = entry_opt else { break }
+        let k = entry.key_str() ?? ""
+        if k == "params" {
+            w.key("params")
+            w.begin_object()
+            let saw_blood = false
+            let saw_opts = false
+            let p_it = entry.value
+            loop {
+                let pe_opt = try { p_it.next_field()? } catch { std.json.Bad { .. } => .None }
+                let .Some(pe) = pe_opt else { break }
+                let pk = pe.key_str() ?? ""
+                if pk == "blood" {
+                    saw_blood = true
+                    w.key("blood")
+                    w.begin_object()
+                    let b_it = pe.value
+                    loop {
+                        let be_opt = try { b_it.next_field()? } catch { std.json.Bad { .. } => .None }
+                        let .Some(be) = be_opt else { break }
+                        let bk = be.key_str() ?? ""
+                        if bk != "envPairs" {
+                            w.key(bk)
+                            remote_rust_write_cursor_raw(mut w, be.value)
+                        }
+                    }
+                    host_json_write_str_array(mut w, "envPairs", merged_pairs)
+                    w.end_object()
+                } else if pk == "options" && note_opt is .Some(note) {
+                    saw_opts = true
+                    w.key("options")
+                    w.begin_object()
+                    let saw_asp = false
+                    let o_it = pe.value
+                    loop {
+                        let oe_opt = try { o_it.next_field()? } catch { std.json.Bad { .. } => .None }
+                        let .Some(oe) = oe_opt else { break }
+                        let ok = oe.key_str() ?? ""
+                        if ok == "appendSystemPrompt" {
+                            saw_asp = true
+                            let cur_asp = acp_json_as_str_opt(oe.value) ?? ""
+                            if cur_asp.is_empty() {
+                                w.field_str("appendSystemPrompt", note)
+                            } else {
+                                w.field_str("appendSystemPrompt", "$cur_asp\n\n$note")
+                            }
+                        } else {
+                            w.key(ok)
+                            remote_rust_write_cursor_raw(mut w, oe.value)
+                        }
+                    }
+                    if !saw_asp {
+                        w.field_str("appendSystemPrompt", note)
+                    }
+                    w.end_object()
+                } else {
+                    w.key(pk)
+                    remote_rust_write_cursor_raw(mut w, pe.value)
+                }
+            }
+            if !saw_blood {
+                w.key("blood")
+                w.begin_object()
+                host_json_write_str_array(mut w, "envPairs", merged_pairs)
+                w.end_object()
+            }
+            if !saw_opts && note_opt is .Some(note) {
+                w.key("options")
+                w.begin_object()
+                w.field_str("appendSystemPrompt", note)
+                w.end_object()
+            }
+            w.end_object()
+        } else {
+            w.key(k)
+            remote_rust_write_cursor_raw(mut w, entry.value)
+        }
+    }
+    w.end_object()
+    .Some(host_str_bytes(w.finish()))
+}

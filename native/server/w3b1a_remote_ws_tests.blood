@@ -1,0 +1,853 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3B Track 1A Revert-Fails Unit & In-Process RPC Tests
+// (`native/server/w3b1a_remote_ws_tests.blood`)
+//
+// Covers:
+// - M-031: All 14 Remote Workspace/Places/Git/Repos/Artifact RPCs + streaming
+//          `places.event` + `places.cancel` (request & notification) + disconnect cancel
+// - M-032: All 13 Remote Worktree/LayerFS RPCs + `layerGuard` + `WorktreeFailure`
+//          mapping + hourly `.deps` tidy (`remote_wt_evict_kept_deps`)
+// - M-036: Remote Rust Acceleration `cargo-fork` manager + all 5 `rust.*` RPCs
+//          + `session.start` env & prompt note injection
+//
+// Strictly uses isolated `std.r#test.TempDir` only — NEVER touches `~/.yuki` or `~/.ssh`
+// and NEVER makes live internet requests.
+// ============================================================================
+
+priv fn w3b1a_make_broker(
+    root: str,
+) -> (BrokerState, BrokerDrivers, RemoteDaemonExt, BrokerClient) needs { std.sys.Clock } {
+    let paths = BrokerPaths.for_root(root)
+    let cfg = BrokerConfig.default_for(root, "w3b1a-test-fp")
+    cfg.home = root.clone()
+    let now_ms = host_now_ms()
+    let now_ns = std.sys.Clock.now()
+    let state = BrokerState.new(move cfg, move paths, 4242u32, now_ms, now_ns)
+    let drivers = BrokerDrivers.new()
+    let remote = remote_new_ext()
+    let cli = BrokerClient.new(1u64, 100i32, now_ms)
+    (move state, move drivers, move remote, move cli)
+}
+
+priv fn w3b1a_pop_all_frames(mut cli: BrokerClient) -> Vec<str> fails { ServerError } {
+    let out: Vec<str> = []
+    loop {
+        match decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES)? {
+            .Incomplete => break,
+            .Ready { frame, consumed } => {
+                cli.outbox.consume(consumed)
+                out.push(frame.payload.into_str_lossy())
+                continue
+            },
+        }
+    }
+    out
+}
+
+priv fn w3b1a_rpc(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    mut remote: RemoteDaemonExt,
+    mut cli: BrokerClient,
+    req_json: str,
+) -> str needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { ServerError } {
+    let b = host_str_bytes(req_json)
+    remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli, b.view_of())
+    let frames = w3b1a_pop_all_frames(mut cli)?
+    if frames.is_empty() { "" } else { frames[frames.len() - 1].clone() }
+}
+
+priv fn w3b1a_git_init_repo(dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let r1 = ws_git_run(dir, ["init", "-b", "main"], 15_000)?
+    assert r1.ok
+    let r2 = ws_git_run(dir, ["config", "user.email", "test@yuki.local"], 15_000)?
+    assert r2.ok
+    let r3 = ws_git_run(dir, ["config", "user.name", "Yuki Test"], 15_000)?
+    assert r3.ok
+    std.sys.Fs.write(std.path.join(dir, "README.md"), std.bytes.of_str("hello world\nline two\n")) ?? ()
+    let r4 = ws_git_run(dir, ["add", "README.md"], 15_000)?
+    assert r4.ok
+    let r5 = ws_git_run(dir, ["commit", "-m", "initial commit"], 15_000)?
+    assert r5.ok
+}
+
+priv fn w3b1a_write_exec(path: str, body: str) needs { std.sys.Fs } fails { ServerError } {
+    let bytes = host_str_bytes(body)
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 493u32)?
+    } catch {
+        err => fail io_err("w3b1a.open_exec", err),
+    }
+    let write_err: Option<ServerError> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        .None
+    } catch {
+        err => .Some(io_err("w3b1a.write_exec", err)),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if write_err is .Some(err) { fail err }
+}
+
+// ============================================================================
+// M-031 Tests: Hello Capabilities, Places, Project Workspace, Repos, Git,
+// Workspace Status/Diff/DiffBatch/PR, Artifact PullChunk & WriteWorkspace
+// ============================================================================
+
+test "W3B-1A: hello advertises all 32 M-031, M-032, and M-036 RPC capabilities" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1a-hello")?
+        defer tmp.close_quiet()
+        let (state, drivers, remote, cli) = w3b1a_make_broker(tmp.path())
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+
+        let resp = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")?
+        let expected: Vec<str> = [
+            "places.serve", "places.cancel", "project.workspace", "repos.scan", "repos.root", "git.run",
+            "workspace.status", "workspace.diff", "workspace.diffBatch",
+            "workspace.pullRequest", "workspace.pullRequestDiff", "workspace.pullRequestDetails",
+            "artifact.pullChunk", "artifact.writeWorkspace",
+            "worktree.create", "worktree.remove", "worktree.layerGuide", "worktree.layerfs",
+            "worktree.captureSnapshot", "worktree.verifySnapshot", "worktree.layerLimit",
+            "worktree.unmountLayer", "worktree.checkpoint", "worktree.list", "worktree.inspect",
+            "worktree.leftovers", "worktree.removeDead",
+            "rust.status", "rust.install", "rust.update", "rust.rollback", "rust.uninstall",
+        ]
+        for i in 0..expected.len() {
+            assert dws_contains_substr(resp, "\"${expected[i]}\"")
+        }
+    }
+}
+
+test "M-031: places.serve (capabilities, resolve, mkdir, list, search, files, workspace read/search/save), repos.{scan,root}, project.workspace, git.run" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1a-m031-core")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+
+        let scan_dir = std.path.join(root, "workspace-area")
+        let repo_a = std.path.join(scan_dir, "alpha-repo")
+        let repo_b = std.path.join(scan_dir, "beta-repo")
+        w3b1a_git_init_repo(repo_a)?
+        w3b1a_git_init_repo(repo_b)?
+
+        // 1. places.serve: capabilities, mkdir, resolve, list, search, files
+        let cap_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"places.serve\",\"params\":{\"callId\":\"c1\",\"op\":{\"op\":\"capabilities\"}}}")?
+        assert dws_contains_substr(cap_r, "\"ok\":true")
+        assert dws_contains_substr(cap_r, "\"flavor\":\"posix\"")
+        assert dws_contains_substr(cap_r, "\"git\":true")
+
+        let mk_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"places.serve\",\"params\":{\"callId\":\"c2\",\"op\":{\"op\":\"mkdir\",\"parent\":${std.json.encode<str>(scan_dir)},\"name\":\"gamma-dir\"}}}")?
+        assert dws_contains_substr(mk_r, "\"ok\":true")
+        assert dws_contains_substr(mk_r, "gamma-dir")
+
+        let res_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"places.serve\",\"params\":{\"callId\":\"c3\",\"op\":{\"op\":\"resolve\",\"path\":${std.json.encode<str>(repo_a)}}}}")?
+        assert dws_contains_substr(res_r, "\"exists\":true")
+        assert dws_contains_substr(res_r, "\"directory\":true")
+
+        let list_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"places.serve\",\"params\":{\"callId\":\"c4\",\"op\":{\"op\":\"list\",\"path\":${std.json.encode<str>(scan_dir)}}}}")?
+        assert dws_contains_substr(list_r, "\"alpha-repo\"")
+        assert dws_contains_substr(list_r, "\"git\":true")
+
+        let search_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"places.serve\",\"params\":{\"callId\":\"c5\",\"op\":{\"op\":\"search\",\"query\":${std.json.encode<str>(std.path.join(scan_dir, "alp"))}}}}")?
+        assert dws_contains_substr(search_r, "alpha-repo")
+
+        let files_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"places.serve\",\"params\":{\"callId\":\"c6\",\"op\":{\"op\":\"files\",\"path\":${std.json.encode<str>(repo_a)},\"limit\":50}}}")?
+        assert dws_contains_substr(files_r, "\"README.md\"")
+
+        // 2. places.serve op: "workspace" (root, read, save with optimistic version, stale version reject, search)
+        let ws_root_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"places.serve\",\"params\":{\"callId\":\"c7\",\"op\":{\"op\":\"workspace\",\"root\":${std.json.encode<str>(repo_a)},\"scope\":\"s1\"}}}")?
+        assert dws_contains_substr(ws_root_r, "\"root\":true")
+        assert dws_contains_substr(ws_root_r, "\"git\":true")
+
+        let ws_read_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"places.serve\",\"params\":{\"callId\":\"c8\",\"op\":{\"op\":\"workspace\",\"root\":${std.json.encode<str>(repo_a)},\"scope\":\"s1\",\"path\":\"README.md\"}}}")?
+        assert dws_contains_substr(ws_read_r, "\"hello world\"")
+        // Extract edit.version for optimistic save
+        let rb = host_str_bytes(ws_read_r)
+        let rc = std.json.Cursor.new(rb.view_of())
+        let .Some(res_obj) = acp_json_opt_field(rc, "result") else { assert false; return }
+        let .Some(val_obj) = acp_json_opt_field(res_obj, "value") else { assert false; return }
+        let .Some(file_obj) = acp_json_opt_field(val_obj, "file") else { assert false; return }
+        let .Some(edit_obj) = acp_json_opt_field(file_obj, "edit") else { assert false; return }
+        let .Some(ver_tok) = acp_json_opt_str(edit_obj, "version") else { assert false; return }
+        assert !ver_tok.is_empty()
+
+        let ws_save_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"places.serve\",\"params\":{\"callId\":\"c9\",\"op\":{\"op\":\"workspace\",\"root\":${std.json.encode<str>(repo_a)},\"scope\":\"s1\",\"path\":\"README.md\",\"save\":{\"version\":${std.json.encode<str>(ver_tok)},\"text\":\"hello edited\\nline two\\n\"}}}}")?
+        assert dws_contains_substr(ws_save_r, "\"hello edited\"")
+
+        // Stale version MUST fail with file_changed
+        let ws_stale_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"places.serve\",\"params\":{\"callId\":\"c10\",\"op\":{\"op\":\"workspace\",\"root\":${std.json.encode<str>(repo_a)},\"scope\":\"s1\",\"path\":\"README.md\",\"save\":{\"version\":${std.json.encode<str>(ver_tok)},\"text\":\"overwrite\"}}}}")?
+        assert dws_contains_substr(ws_stale_r, "\"file_changed\"")
+
+        let ws_search_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"places.serve\",\"params\":{\"callId\":\"c11\",\"op\":{\"op\":\"workspace\",\"root\":${std.json.encode<str>(repo_a)},\"scope\":\"s1\",\"search\":{\"query\":\"edited\",\"mode\":\"text\"}}}}")?
+        assert dws_contains_substr(ws_search_r, "\"README.md\"")
+
+        // 3. repos.root & repos.scan
+        let rr_inside = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"repos.root\",\"params\":{\"path\":${std.json.encode<str>(repo_a)}}}")?
+        assert dws_contains_substr(rr_inside, "\"repository\":true")
+        assert dws_contains_substr(rr_inside, "alpha-repo")
+
+        let rs_scan = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"repos.scan\",\"params\":{\"path\":${std.json.encode<str>(scan_dir)}}}")?
+        assert dws_contains_substr(rs_scan, "\"itself\":false")
+        assert dws_contains_substr(rs_scan, "\"alpha-repo\"")
+        assert dws_contains_substr(rs_scan, "\"beta-repo\"")
+
+        // 4. project.workspace (creates deterministic symlinked hub + AGENTS.md)
+        let pw_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"project.workspace\",\"params\":{\"projectId\":\"proj-multi\",\"directories\":[${std.json.encode<str>(repo_a)},${std.json.encode<str>(repo_b)}]}}")?
+        assert dws_contains_substr(pw_r, "\"links\":[")
+        assert dws_contains_substr(pw_r, "\"alpha-repo\"")
+        assert dws_contains_substr(pw_r, "\"beta-repo\"")
+
+        // 5. git.run
+        let gr_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"git.run\",\"params\":{\"cwd\":${std.json.encode<str>(repo_a)},\"args\":[\"rev-parse\",\"--abbrev-ref\",\"HEAD\"]}}")?
+        assert dws_contains_substr(gr_r, "\"code\":0")
+        assert dws_contains_substr(gr_r, "main")
+        assert dws_contains_substr(gr_r, "\"missing\":false")
+    }
+}
+
+test "M-031: workspace.{status,diff,diffBatch,pullRequest,pullRequestDiff,pullRequestDetails} & async places.serve clone + places.cancel/disconnect" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1a-m031-ws")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+
+        let repo = std.path.join(root, "repo")
+        w3b1a_git_init_repo(repo)?
+        std.sys.Fs.write(std.path.join(repo, "README.md"), std.bytes.of_str("hello world\nline modified\n"))?
+        std.sys.Fs.write(std.path.join(repo, "new.txt"), std.bytes.of_str("brand new line\n"))?
+
+        // 1. workspace.status
+        let st_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace.status\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\"}}")?
+        assert dws_contains_substr(st_r, "\"isGit\":true")
+        assert dws_contains_substr(st_r, "\"README.md\"")
+        assert dws_contains_substr(st_r, "\"new.txt\"")
+
+        // 2. workspace.diff (modified + untracked)
+        let d1 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace.diff\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"path\":\"README.md\"}}")?
+        assert dws_contains_substr(d1, "line modified")
+        let d2 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace.diff\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"path\":\"new.txt\"}}")?
+        assert dws_contains_substr(d2, "brand new line")
+
+        // 3. workspace.diffBatch
+        let db = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace.diffBatch\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"items\":[{\"path\":\"README.md\"},{\"path\":\"new.txt\"},{\"path\":\"../escape\"}]}}")?
+        assert dws_contains_substr(db, "\"results\":{")
+        assert dws_contains_substr(db, "\"bad_path\"")
+        assert dws_contains_substr(db, "line modified")
+
+        // 4. workspace.pullRequest / pullRequestDiff / pullRequestDetails (fail-closed without remote/mismatch)
+        let pr1 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace.pullRequest\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\"}}")?
+        assert dws_contains_substr(pr1, "\"pullRequest\":null")
+        let prd = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"workspace.pullRequestDiff\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"url\":\"https://evil.example/a/b/pull/1\"}}")?
+        assert dws_contains_substr(prd, "\"error\":\"unsupported\"")
+        let prdet = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"workspace.pullRequestDetails\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"branch\":\"wrong-branch\"}}")?
+        assert dws_contains_substr(prdet, "\"branch_changed\"")
+
+        // 5. Async places.serve clone + places.cancel & disconnect cancel using persistent RemoteWsState
+        let ws = remote_ws_state_new()
+        defer remote_ws_shutdown_all(move ws)
+        let clone_target = std.path.join(root, "cloned-repo")
+        let clone_req = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"places.serve\",\"params\":{\"callId\":\"clone-1\",\"op\":{\"op\":\"clone\",\"url\":${std.json.encode<str>(repo)},\"target\":${std.json.encode<str>(clone_target)}}}}"
+        assert remote_w3b1a_try_dispatch(mut state, remote, mut ws, mut cli, host_str_bytes(clone_req).view_of())
+        assert remote_ws_has_pending(ws)
+        // Put cli into state.clients so async poll delivers notifications & reply
+        let cfd = cli.fd
+        state.clients.insert(cfd, move cli)
+        let deadline = std.sys.Clock.now() + 15_000_000_000u64
+        while remote_ws_has_pending(ws) && std.sys.Clock.now() < deadline {
+            remote_ws_poll_places(mut state, mut ws)
+        }
+        assert !remote_ws_has_pending(ws)
+        let .Some(cli_after) = state.clients.remove(cfd) else { assert false; return }
+        let frames = w3b1a_pop_all_frames(mut cli_after)?
+        assert !frames.is_empty()
+        let final_reply = frames[frames.len() - 1]
+        assert dws_contains_substr(final_reply, "\"ok\":true")
+        assert dws_contains_substr(final_reply, "cloned-repo")
+        assert std.sys.Fs.exists(std.path.join(clone_target, "README.md"))?
+
+        // Explicit places.cancel RPC aborts active clone job and returns cancelled reply
+        let clone_target_c = std.path.join(root, "cloned-repo-cancel")
+        let clone_req_c = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"places.serve\",\"params\":{\"callId\":\"clone-cancel\",\"op\":{\"op\":\"clone\",\"url\":${std.json.encode<str>(repo)},\"target\":${std.json.encode<str>(clone_target_c)}}}}"
+        assert remote_w3b1a_try_dispatch(mut state, remote, mut ws, mut cli_after, host_str_bytes(clone_req_c).view_of())
+        assert remote_ws_client_has_pending(ws, cli_after.id)
+        let cancel_req = "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"places.cancel\",\"params\":{\"callId\":\"clone-cancel\"}}"
+        assert remote_w3b1a_try_dispatch(mut state, remote, mut ws, mut cli_after, host_str_bytes(cancel_req).view_of())
+        let cframes = w3b1a_pop_all_frames(mut cli_after)?
+        assert cframes.len() >= 2
+        assert dws_contains_substr(cframes[0], "\"code\":\"cancelled\"")
+        assert dws_contains_substr(cframes[1], "\"cancelled\":true")
+        assert !remote_ws_has_pending(ws)
+
+        // places.cancel JSON-RPC notification (no id) also aborts active clone and replies cancelled
+        let clone_target_n = std.path.join(root, "cloned-repo-notif-cancel")
+        let clone_req_n = "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"places.serve\",\"params\":{\"callId\":\"clone-notif\",\"op\":{\"op\":\"clone\",\"url\":${std.json.encode<str>(repo)},\"target\":${std.json.encode<str>(clone_target_n)}}}}"
+        assert remote_w3b1a_try_dispatch(mut state, remote, mut ws, mut cli_after, host_str_bytes(clone_req_n).view_of())
+        assert remote_ws_client_has_pending(ws, cli_after.id)
+        let cancel_notif = "{\"jsonrpc\":\"2.0\",\"method\":\"places.cancel\",\"params\":{\"callId\":\"clone-notif\"}}"
+        assert remote_w3b1a_try_dispatch(mut state, remote, mut ws, mut cli_after, host_str_bytes(cancel_notif).view_of())
+        let nframes = w3b1a_pop_all_frames(mut cli_after)?
+        assert nframes.len() == 1
+        assert dws_contains_substr(nframes[0], "\"code\":\"cancelled\"")
+        assert !remote_ws_has_pending(ws)
+
+        // Cancel on client disconnect aborts active clone job cleanly
+        let clone_target2 = std.path.join(root, "cloned-repo-2")
+        let clone_req2 = "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"places.serve\",\"params\":{\"callId\":\"clone-2\",\"op\":{\"op\":\"clone\",\"url\":${std.json.encode<str>(repo)},\"target\":${std.json.encode<str>(clone_target2)}}}}"
+        assert remote_w3b1a_try_dispatch(mut state, remote, mut ws, mut cli_after, host_str_bytes(clone_req2).view_of())
+        assert remote_ws_client_has_pending(ws, cli_after.id)
+        remote_ws_on_client_disconnect(mut ws, cli_after.id)
+        assert !remote_ws_has_pending(ws)
+    }
+}
+
+test "M-031: artifact.pullChunk TOCTOU expectedStat & symlink confinement + artifact.writeWorkspace atomic no-overwrite" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1a-m031-art")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+
+        let ws_root = std.path.join(root, "ws")
+        std.sys.Fs.make_dir_all(ws_root)?
+        let outside = std.path.join(root, "secret.txt")
+        std.sys.Fs.write(outside, std.bytes.of_str("top-secret"))?
+        std.sys.Fs.symlink(outside, std.path.join(ws_root, "escape-link"))?
+
+        // 1. artifact.writeWorkspace creates nested file cleanly, rejects overwrite=false on existing
+        let payload = "0123456789abcdef"
+        let b64 = host_base64_encode(host_str_bytes(payload).view_of())
+        let w1 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"artifact.writeWorkspace\",\"params\":{\"root\":${std.json.encode<str>(ws_root)},\"path\":\"out/data.bin\",\"dataBase64\":${std.json.encode<str>(b64)}}}")?
+        assert dws_contains_substr(w1, "\"size\":16")
+
+        let w_dup = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"artifact.writeWorkspace\",\"params\":{\"root\":${std.json.encode<str>(ws_root)},\"path\":\"out/data.bin\",\"dataBase64\":${std.json.encode<str>(b64)},\"overwrite\":false}}")?
+        assert dws_contains_substr(w_dup, "\"file_exists\"")
+
+        // Symlink target & .. traversal MUST be rejected with bad_path
+        let w_sym = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"artifact.writeWorkspace\",\"params\":{\"root\":${std.json.encode<str>(ws_root)},\"path\":\"escape-link\",\"dataBase64\":${std.json.encode<str>(b64)},\"overwrite\":true}}")?
+        assert dws_contains_substr(w_sym, "\"bad_path\"")
+        let w_dot = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"artifact.writeWorkspace\",\"params\":{\"root\":${std.json.encode<str>(ws_root)},\"path\":\"../escape.bin\",\"dataBase64\":${std.json.encode<str>(b64)}}}")?
+        assert dws_contains_substr(w_dot, "\"bad_path\"")
+
+        // 2. artifact.pullChunk bounded read + expectedStat match + TOCTOU mismatch detection
+        let p1 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"artifact.pullChunk\",\"params\":{\"root\":${std.json.encode<str>(ws_root)},\"path\":\"out/data.bin\",\"offset\":0,\"limit\":8}}")?
+        assert dws_contains_substr(p1, "\"nextOffset\":8")
+        assert dws_contains_substr(p1, "\"done\":false")
+        let p1b = host_str_bytes(p1)
+        let p1c = std.json.Cursor.new(p1b.view_of())
+        let .Some(r_obj) = acp_json_opt_field(p1c, "result") else { assert false; return }
+        let .Some(st_obj) = acp_json_opt_field(r_obj, "stat") else { assert false; return }
+        let s_dev = acp_json_opt_str(st_obj, "dev") ?? ""
+        let s_ino = acp_json_opt_str(st_obj, "ino") ?? ""
+        let s_sz = acp_json_opt_i64(st_obj, "size") ?? 0
+        let s_ct = acp_json_opt_str(st_obj, "ctimeNs") ?? ""
+        let stat_json = "{\"dev\":${std.json.encode<str>(s_dev)},\"ino\":${std.json.encode<str>(s_ino)},\"size\":$s_sz,\"ctimeNs\":${std.json.encode<str>(s_ct)}}"
+
+        let p2 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"artifact.pullChunk\",\"params\":{\"root\":${std.json.encode<str>(ws_root)},\"path\":\"out/data.bin\",\"offset\":8,\"limit\":8,\"expectedStat\":$stat_json}}")?
+        assert dws_contains_substr(p2, "\"done\":true")
+        assert dws_contains_substr(p2, "\"nextOffset\":16")
+
+        // Mutate file -> expectedStat MUST fail with file_changed!
+        let new_b64 = host_base64_encode(host_str_bytes("mutated-content-longer").view_of())
+        let w_ov = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"artifact.writeWorkspace\",\"params\":{\"root\":${std.json.encode<str>(ws_root)},\"path\":\"out/data.bin\",\"dataBase64\":${std.json.encode<str>(new_b64)},\"overwrite\":true}}")?
+        assert dws_contains_substr(w_ov, "\"size\":22")
+        let p_stale = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"artifact.pullChunk\",\"params\":{\"root\":${std.json.encode<str>(ws_root)},\"path\":\"out/data.bin\",\"offset\":8,\"limit\":8,\"expectedStat\":$stat_json}}")?
+        assert dws_contains_substr(p_stale, "\"file_changed\"")
+
+        // Symlink pull MUST fail with bad_path
+        let p_sym = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"artifact.pullChunk\",\"params\":{\"root\":${std.json.encode<str>(ws_root)},\"path\":\"escape-link\"}}")?
+        assert dws_contains_substr(p_sym, "\"bad_path\"")
+    }
+}
+
+// ============================================================================
+// M-032 Tests: All 13 Worktree/LayerFS RPCs + layerGuard + WorktreeFailure + .deps Tidy
+// ============================================================================
+
+test "M-032: worktree.{create,list,inspect,captureSnapshot,verifySnapshot,remove,leftovers,removeDead} + WorktreeFailure" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1a-m032-wt")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+
+        let repo = std.path.join(root, "repo")
+        let wt_root = std.path.join(root, "worktrees")
+        w3b1a_git_init_repo(repo)?
+
+        // 1. WorktreeFailure on non-git directory returns runtime_error with code=worktree_failed & said
+        let non_git = std.path.join(root, "plain-dir")
+        std.sys.Fs.make_dir_all(non_git)?
+        let fail_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"worktree.create\",\"params\":{\"projectPath\":${std.json.encode<str>(non_git)},\"projectId\":\"p1\",\"number\":1,\"root\":${std.json.encode<str>(wt_root)}}}")?
+        assert dws_contains_substr(fail_r, "\"worktree_failed\"")
+        assert dws_contains_substr(fail_r, "\"said\"")
+
+        // 2. worktree.create + worktree.list + worktree.inspect
+        let cr = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"worktree.create\",\"params\":{\"projectPath\":${std.json.encode<str>(repo)},\"projectId\":\"proj-1\",\"number\":7,\"root\":${std.json.encode<str>(wt_root)}}}")?
+        assert dws_contains_substr(cr, "\"created\":true")
+        assert dws_contains_substr(cr, "\"yuki/task-7\"")
+        let wt_path = std.path.join(wt_root, "task-7")
+        assert std.sys.Fs.exists(std.path.join(wt_path, "README.md"))?
+
+        let lr = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"worktree.list\",\"params\":{\"projectPath\":${std.json.encode<str>(repo)},\"root\":${std.json.encode<str>(wt_root)}}}")?
+        assert dws_contains_substr(lr, "task-7")
+
+        let ir = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"worktree.inspect\",\"params\":{\"path\":${std.json.encode<str>(wt_path)},\"projectPath\":${std.json.encode<str>(repo)}}}")?
+        assert dws_contains_substr(ir, "\"state\":\"present\"")
+        assert dws_contains_substr(ir, "\"branch\":\"yuki/task-7\"")
+        assert dws_contains_substr(ir, "\"ahead\":0")
+
+        // 3. worktree.captureSnapshot + mutate + worktree.verifySnapshot restores exact state!
+        let cap_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"worktree.captureSnapshot\",\"params\":{\"path\":${std.json.encode<str>(wt_path)}}}")?
+        assert dws_contains_substr(cap_r, "\"headSha\"")
+        assert dws_contains_substr(cap_r, "\"treeOid\"")
+        let cb = host_str_bytes(cap_r)
+        let cc = std.json.Cursor.new(cb.view_of())
+        let .Some(snap_cur) = acp_json_opt_field(cc, "result") else { assert false; return }
+        let snap_raw_bytes = std.bytes.Bytes.new()
+        snap_raw_bytes.push_bytes(snap_cur.raw()?)
+        let snap_json = snap_raw_bytes.into_str_lossy()
+
+        // Clean verify -> mutated: false
+        let ver_clean = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"worktree.verifySnapshot\",\"params\":{\"path\":${std.json.encode<str>(wt_path)},\"snapshot\":$snap_json}}")?
+        assert dws_contains_substr(ver_clean, "\"mutated\":false")
+
+        // Mutate tracked file + add untracked file -> verifySnapshot detects mutated: true and restores!
+        std.sys.Fs.write(std.path.join(wt_path, "README.md"), std.bytes.of_str("dirty!\n"))?
+        std.sys.Fs.write(std.path.join(wt_path, "stray.txt"), std.bytes.of_str("untracked\n"))?
+        let ver_mut = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"worktree.verifySnapshot\",\"params\":{\"path\":${std.json.encode<str>(wt_path)},\"snapshot\":$snap_json}}")?
+        assert dws_contains_substr(ver_mut, "\"mutated\":true")
+        assert std.sys.Fs.read_text(std.path.join(wt_path, "README.md"))? == "hello world\nline two\n"
+        assert !(std.sys.Fs.exists(std.path.join(wt_path, "stray.txt"))?)
+
+        // 4. worktree.remove (dirty kept unless discardChanges, clean removed + deleteBranch)
+        std.sys.Fs.write(std.path.join(wt_path, "README.md"), std.bytes.of_str("uncommitted\n"))?
+        let rm_kept = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"worktree.remove\",\"params\":{\"path\":${std.json.encode<str>(wt_path)},\"projectPath\":${std.json.encode<str>(repo)},\"discardChanges\":false}}")?
+        assert dws_contains_substr(rm_kept, "\"result\":\"kept\"")
+
+        let rm_ok = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"worktree.remove\",\"params\":{\"path\":${std.json.encode<str>(wt_path)},\"projectPath\":${std.json.encode<str>(repo)},\"branch\":\"yuki/task-7\",\"discardChanges\":true,\"deleteBranch\":true}}")?
+        assert dws_contains_substr(rm_ok, "\"result\":\"removed\"")
+        assert dws_contains_substr(rm_ok, "\"branch\":\"deleted\"")
+
+        // 5. worktree.leftovers + worktree.removeDead (only removes unreadable worktree dir)
+        let dead_wt = std.path.join(wt_root, "task-99")
+        std.sys.Fs.make_dir_all(dead_wt)?
+        std.sys.Fs.write(std.path.join(dead_wt, "orphan.txt"), std.bytes.of_str("dead"))?
+        let lo_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"worktree.leftovers\",\"params\":{\"root\":${std.json.encode<str>(wt_root)},\"claimed\":[]}}")?
+        assert dws_contains_substr(lo_r, "task-99")
+        assert dws_contains_substr(lo_r, "\"number\":99")
+
+        let dead_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"worktree.removeDead\",\"params\":{\"path\":${std.json.encode<str>(dead_wt)},\"root\":${std.json.encode<str>(wt_root)}}}")?
+        assert dws_contains_substr(dead_r, "\"removed\":true")
+        assert !(std.sys.Fs.exists(dead_wt)?)
+    }
+}
+
+test "M-032: worktree LayerFS RPCs (layerGuide, layerfs, layerLimit, unmountLayer, checkpoint), layerGuard, and hourly evictKeptDeps" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1a-m032-lfs")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+
+        let wt_root = std.path.join(root, "worktrees")
+        std.sys.Fs.make_dir_all(wt_root)?
+
+        // 1. LayerFS guide / status / disable / limit / unmount / checkpoint
+        let lg = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"worktree.layerGuide\",\"params\":{\"packages\":{}}}")?
+        assert dws_contains_substr(lg, "\"installDir\"")
+        assert dws_contains_substr(lg, "\"status\"")
+
+        let dis = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"worktree.layerfs\",\"params\":{\"action\":\"disable\",\"packages\":{}}}")?
+        assert dws_contains_substr(dis, "\"disabled\"")
+
+        let bad_lim = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"worktree.layerLimit\",\"params\":{\"maxWorkspaces\":999}}")?
+        assert dws_contains_substr(bad_lim, "\"reason\":\"invalid\"")
+
+        let unm = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"worktree.unmountLayer\",\"params\":{\"path\":${std.json.encode<str>(std.path.join(wt_root, "task-5"))},\"root\":${std.json.encode<str>(wt_root)}}}")?
+        assert dws_contains_substr(unm, "\"skipped\"")
+
+        let cp = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"worktree.checkpoint\",\"params\":{\"path\":${std.json.encode<str>(std.path.join(wt_root, "task-5"))}}}")?
+        assert dws_contains_substr(cp, "\"saved\":false")
+
+        // 2. layerGuard blocks concurrent install/status on the same root -> "installing"
+        let ws = remote_ws_state_new()
+        defer remote_ws_shutdown_all(move ws)
+        let _ = ws.layer_guard.insert(wt_root.clone())
+        let busy_req = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"worktree.layerfs\",\"params\":{\"action\":\"status\",\"packages\":{}}}"
+        assert remote_w3b1a_try_dispatch(mut state, remote, mut ws, mut cli, host_str_bytes(busy_req).view_of())
+        let bf = w3b1a_pop_all_frames(mut cli)?
+        assert dws_contains_substr(bf[0], "\"installing\"")
+        let _ = ws.layer_guard.remove(wt_root)
+
+        // 3. Hourly `.deps` eviction: evicts unfinished (no marker), keeps live-locked, enforces 3-per-dir LRU cap
+        let deps_proj = std.path.join(std.path.join(wt_root, ".deps"), "proj-1")
+        let unfinished = std.path.join(deps_proj, "root@dead01")
+        let locked_dir = std.path.join(deps_proj, "root@live02")
+        std.sys.Fs.make_dir_all(unfinished)?
+        std.sys.Fs.make_dir_all(locked_dir)?
+        std.sys.Fs.write("$locked_dir.lock", std.bytes.of_str("1234"))?
+
+        // Create 4 finished entries in same group -> oldest 1 evicted by max_per_dir=3!
+        for k in 1..5 {
+            let d = std.path.join(deps_proj, "root@k000$k")
+            std.sys.Fs.make_dir_all(d)?
+            std.sys.Fs.write(std.path.join(d, ".yuki-deps.json"), std.bytes.of_str("{\"version\":3,\"directory\":\".\",\"lockfile\":\"pnpm-lock.yaml\"}"))?
+        }
+        let now_ms = host_now_ms()
+        let evicted = remote_wt_evict_kept_deps(wt_root, 2_592_000_000i64, now_ms, 3u64)
+        assert evicted == 2u64
+        assert !(std.sys.Fs.exists(unfinished)?)
+        assert std.sys.Fs.exists(locked_dir)?
+    }
+}
+
+// ============================================================================
+// M-036 Tests: Remote Rust Acceleration (`cargo-fork`) + 5 `rust.*` RPCs + Session Env
+// ============================================================================
+
+test "M-036: pure version compare, SHA256SUMS, tar path safety, PATH prepend & prompt note" {
+    assert remote_rust_is_newer_version("0.104.0-1", "0.103.0-3")
+    assert remote_rust_is_newer_version("0.103.0-4", "0.103.0-3")
+    assert !remote_rust_is_newer_version("0.103.0-3", "0.103.0-3")
+    assert !remote_rust_is_newer_version("0.102.9-9", "0.103.0-1")
+
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let sums = "$sha  cargo-0.103.0-3-x86_64-unknown-linux-gnu.tar.gz\n"
+    assert remote_rust_parse_sha256sums(sums, "cargo-0.103.0-3-x86_64-unknown-linux-gnu.tar.gz") == .Some(sha)
+    assert remote_rust_parse_sha256sums(sums, "other.tar.gz").is_none()
+
+    assert !remote_rust_has_unsafe_archive_entry("cargo\nREADME.md\n")
+    assert remote_rust_has_unsafe_archive_entry("../evil\n")
+    assert remote_rust_has_unsafe_archive_entry("/etc/passwd\n")
+
+    assert remote_rust_prepend_path("/opt/fork", .Some("/usr/bin:/opt/fork:/bin")) == "/opt/fork:/usr/bin:/bin"
+    assert dws_contains_substr(remote_rust_prompt_note("/opt/fork/cargo", true), "reorders PATH")
+    assert dws_contains_substr(remote_rust_prompt_note("/opt/fork/cargo", false), "auto-update and nightly Cranelift disabled")
+}
+
+test "M-036: rust.{status,install,update,rollback,uninstall}, SHA256 failure keeps active version, and session.start env injection" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1a-m036-rust")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        // Build mock release repo under file://<root>/mock-repo for current platform/arch
+        let plat = server_platform()
+        let arch = broker_arch_str()
+        let triple = if plat == "darwin" {
+            if arch == "arm64" { "aarch64-apple-darwin" } else { "x86_64-apple-darwin" }
+        } else {
+            if arch == "arm64" { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" }
+        }
+        let mock_repo = std.path.join(root, "mock-repo")
+        let rel_dir = std.path.join(mock_repo, "releases")
+        std.sys.Fs.make_dir_all(rel_dir)?
+        std.sys.Fs.write(std.path.join(rel_dir, "latest"), std.bytes.of_str("{\"tag_name\":\"v0.103.0-2\"}"))?
+
+        // Helper to pack a valid huacnlee/cargo tarball + SHA256SUMS
+        let versions: Vec<str> = ["0.103.0-1", "0.103.0-2"]
+        for vi in 0..versions.len() {
+            let ver = versions[vi]
+            let vstage = std.path.join(root, "pack-$ver")
+            std.sys.Fs.make_dir_all(vstage)?
+            w3b1a_write_exec(std.path.join(vstage, "cargo"), "#!/bin/sh\necho 'cargo $ver (huacnlee/cargo test)'\n")?
+            let dl_dir = std.path.join(std.path.join(rel_dir, "download"), "v$ver")
+            std.sys.Fs.make_dir_all(dl_dir)?
+            let asset = "cargo-$ver-$triple.tar.gz"
+            let tar_path = std.path.join(dl_dir, asset)
+            let tar_cmd = std.sys.command("tar")
+            std.sys.arg(mut tar_cmd, "-czf")
+            std.sys.arg(mut tar_cmd, tar_path)
+            std.sys.arg(mut tar_cmd, "-C")
+            std.sys.arg(mut tar_cmd, vstage)
+            std.sys.arg(mut tar_cmd, "cargo")
+            let _ = std.sys.Process.run(tar_cmd)?
+            let tar_bytes = std.sys.Fs.read(tar_path)?
+            let b = std.bytes.Bytes.with_capacity(tar_bytes.len())
+            for bi in 0..tar_bytes.len() { b.push_byte(tar_bytes[bi]) }
+            let sha = host_sha256_hex(b.view_of())
+            std.sys.Fs.write(std.path.join(dl_dir, "SHA256SUMS"), std.bytes.of_str("$sha  $asset\n"))?
+        }
+
+        // Also build a bad-checksum release v0.103.0-9 to verify previous active version stays intact
+        let bad_dl = std.path.join(std.path.join(rel_dir, "download"), "v0.103.0-9")
+        std.sys.Fs.make_dir_all(bad_dl)?
+        let bad_asset = "cargo-0.103.0-9-$triple.tar.gz"
+        std.sys.Fs.write(std.path.join(bad_dl, bad_asset), std.bytes.of_str("corrupt"))?
+        std.sys.Fs.write(std.path.join(bad_dl, "SHA256SUMS"), std.bytes.of_str("0000000000000000000000000000000000000000000000000000000000000000  $bad_asset\n"))?
+
+        // Create fake CARGO_HOME/targets to test cache measurement & removal
+        let fake_cargo_home = std.path.join(root, "cargo-home")
+        let shared_dir = std.path.join(std.path.join(fake_cargo_home, "targets"), "shared-deps")
+        let proj_cache = std.path.join(std.path.join(fake_cargo_home, "targets"), "proj-alpha")
+        std.sys.Fs.make_dir_all(shared_dir)?
+        std.sys.Fs.make_dir_all(proj_cache)?
+        std.sys.Fs.write(std.path.join(shared_dir, "a.rlib"), std.bytes.of_str("1234567890"))?
+        std.sys.Fs.write(std.path.join(proj_cache, "b.rlib"), std.bytes.of_str("12345"))?
+
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+        remote.login_env.overlay.insert("YUKI_RUST_CARGO_REPO_URL", "file://$mock_repo")
+        remote.login_env.overlay.insert("YUKI_RUST_SKIP_LOGIN_PROBE", "1")
+        remote.login_env.overlay.insert("CARGO_HOME", fake_cargo_home.clone())
+
+        // 1. rust.status (before install)
+        let s0 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rust.status\",\"params\":{\"checkLatest\":true}}")?
+        assert dws_contains_substr(s0, "\"installed\":false")
+        assert dws_contains_substr(s0, "\"latestVersion\":\"0.103.0-2\"")
+        assert dws_contains_substr(s0, "\"sharedDepsBytes\":10")
+        assert dws_contains_substr(s0, "\"projectsBytes\":5")
+
+        // 2. rust.install v0.103.0-1
+        let i1 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"rust.install\",\"params\":{\"version\":\"0.103.0-1\"}}")?
+        assert dws_contains_substr(i1, "\"installed\":true")
+        assert dws_contains_substr(i1, "\"activeVersion\":\"0.103.0-1\"")
+
+        // 3. Bad checksum install fails with checksum_mismatch & preserves active 0.103.0-1
+        let bad = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"rust.install\",\"params\":{\"version\":\"0.103.0-9\"}}")?
+        assert dws_contains_substr(bad, "\"checksum_mismatch\"")
+        let s_after_bad = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"rust.status\",\"params\":{}}")?
+        assert dws_contains_substr(s_after_bad, "\"activeVersion\":\"0.103.0-1\"")
+
+        // 4. rust.update to latest (0.103.0-2) -> changed: true; repeat -> changed: false
+        let u1 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"rust.update\",\"params\":{}}")?
+        assert dws_contains_substr(u1, "\"changed\":true")
+        assert dws_contains_substr(u1, "\"activeVersion\":\"0.103.0-2\"")
+        assert dws_contains_substr(u1, "\"previousVersion\":\"0.103.0-1\"")
+
+        let u2 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"rust.update\",\"params\":{}}")?
+        assert dws_contains_substr(u2, "\"changed\":false")
+
+        // 5. Session env injection helper (explicit envPairs win over Rust overlay; prompt note appended for codex)
+        let req_s = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session.start\",\"params\":{\"runtimeId\":\"codex\",\"rustAcceleration\":{\"enabled\":true},\"blood\":{\"envPairs\":[\"CARGO_FORK_AUTO_UPDATE=custom\"]}}}"
+        let req_s_b = host_str_bytes(req_s)
+        let .Some(rewritten) = remote_rust_inject_session_start(root, remote.login_env, req_s_b.view_of(), req_s_b.view_of()) else {
+            assert false
+            return
+        }
+        let rw = rewritten.into_str_lossy()
+        assert dws_contains_substr(rw, "CARGO_FORK_AUTO_UPDATE=custom")
+        assert !dws_contains_substr(rw, "CARGO_FORK_AUTO_UPDATE=0")
+        assert dws_contains_substr(rw, "CARGO_DEV_CRANELIFT=0")
+        assert dws_contains_substr(rw, "YUKI_RUST_CARGO=")
+        assert dws_contains_substr(rw, "huacnlee/cargo")
+
+        // Malformed blood.envPairs must NOT be silently stripped (returns .None for strict broker rejection)
+        let bad_env_req = "{\"jsonrpc\":\"2.0\",\"id\":98,\"method\":\"session.start\",\"params\":{\"runtimeId\":\"codex\",\"rustAcceleration\":{\"enabled\":true},\"blood\":{\"envPairs\":[\"NO_EQUALS\",123]}}}"
+        let bad_env_b = host_str_bytes(bad_env_req)
+        assert remote_rust_inject_session_start(root, remote.login_env, bad_env_b.view_of(), bad_env_b.view_of()).is_none()
+
+        // Isolated-profile with params.profile and empty envPairs MUST fail closed (.None)
+        let iso_empty_req = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session.start\",\"params\":{\"runtimeId\":\"codex\",\"profile\":{\"id\":\"p1\"},\"rustAcceleration\":{\"enabled\":true},\"blood\":{\"envPairs\":[]}}}"
+        let iso_empty_b = host_str_bytes(iso_empty_req)
+        assert remote_rust_inject_session_start(root, remote.login_env, iso_empty_b.view_of(), iso_empty_b.view_of()).is_none()
+
+        // Isolated-profile ACP session with login.overlay PATH: login_env runs FIRST, Rust SECOND,
+        // so cargo-fork bin_dir stays AHEAD of login.overlay PATH!
+        let iso_login = remote.login_env.clone()
+        iso_login.overlay.insert("PATH", "/login/stock-bin:/usr/bin")
+        iso_login.path_segments = ["/login/stock-bin", "/usr/bin"]
+        let iso_acp = "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"session.start\",\"params\":{\"runtimeId\":\"acp.codex\",\"rustAcceleration\":{\"enabled\":true},\"blood\":{\"driverProtocol\":\"acp\",\"hasProfileEnv\":true,\"envPairs\":[\"PROFILE_KEEP=yes\"]}}}"
+        let iso_acp_b = host_str_bytes(iso_acp)
+        let after_login = login_env_inject_acp_session_start(iso_acp_b.view_of(), iso_login) ?? host_str_bytes(iso_acp)
+        let .Some(after_rust) = remote_rust_inject_session_start(root, iso_login, iso_acp_b.view_of(), after_login.view_of()) else {
+            assert false
+            return
+        }
+        let iso_rw = after_rust.into_str_lossy()
+        let fork_root = std.path.join(std.path.join(root, "tools"), "cargo-fork")
+        let .Some(fork_pos) = dws_find_substr(iso_rw, "PATH=$fork_root/", 0u64) else {
+            assert false
+            return
+        }
+        let .Some(login_pos) = dws_find_substr(iso_rw, "/login/stock-bin", fork_pos) else {
+            assert false
+            return
+        }
+        assert fork_pos < login_pos
+        assert dws_contains_substr(iso_rw, "PROFILE_KEEP=yes")
+
+        // 6. rust.rollback back to 0.103.0-1
+        let rb = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"rust.rollback\",\"params\":{}}")?
+        assert dws_contains_substr(rb, "\"activeVersion\":\"0.103.0-1\"")
+        assert dws_contains_substr(rb, "\"previousVersion\":\"0.103.0-2\"")
+
+        // 7. rust.uninstall (with removeCache: true)
+        let un = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"rust.uninstall\",\"params\":{\"removeCache\":true}}")?
+        assert dws_contains_substr(un, "\"installed\":false")
+        assert dws_contains_substr(un, "\"exists\":false")
+    }
+}
+
+test "W3B-1A #1044 regressions: LayerFS local unpack/checksum, removeDead confinement, drain/stop active-clone guard" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1a-1044-wt")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+
+        // 1. LayerFS install unpacks <daemon_root>/tools/layerfs/<sha256>.tar.gz and rejects bad checksum
+        let key = "${server_platform()}-${broker_arch_str()}"
+        let stage = std.path.join(root, "lfs-stage")
+        std.sys.Fs.make_dir_all(std.path.join(stage, "bin"))?
+        w3b1a_write_exec(std.path.join(std.path.join(stage, "bin"), "layerfs"), "#!/bin/sh\necho '{\"ok\":true}'\n")?
+        let pkg_dir = std.path.join(std.path.join(root, "tools"), "layerfs")
+        std.sys.Fs.make_dir_all(pkg_dir)?
+        let raw_tar = std.path.join(root, "raw-layerfs.tar.gz")
+        let tcmd = std.sys.command("tar")
+        std.sys.arg(mut tcmd, "-czf")
+        std.sys.arg(mut tcmd, raw_tar)
+        std.sys.arg(mut tcmd, "-C")
+        std.sys.arg(mut tcmd, stage)
+        std.sys.arg(mut tcmd, "bin/layerfs")
+        let _ = std.sys.Process.run(tcmd)?
+        let tb = std.sys.Fs.read(raw_tar)?
+        let tbytes = std.bytes.Bytes.with_capacity(tb.len())
+        for i in 0..tb.len() { tbytes.push_byte(tb[i]) }
+        let good_sha = host_sha256_hex(tbytes.view_of())
+        std.sys.Fs.write(std.path.join(pkg_dir, "$good_sha.tar.gz"), tb)?
+
+        let bad_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        std.sys.Fs.write(std.path.join(pkg_dir, "$bad_sha.tar.gz"), std.bytes.of_str("corrupted-archive"))?
+        let bad_inst = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"worktree.layerfs\",\"params\":{\"action\":\"install\",\"packages\":{\"$key\":{\"url\":\"\",\"sha256\":\"$bad_sha\"}}}}")?
+        assert dws_contains_substr(bad_inst, "\"checksumFailed\"")
+
+        let ok_inst = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"worktree.layerfs\",\"params\":{\"action\":\"install\",\"packages\":{\"$key\":{\"url\":\"\",\"sha256\":\"$good_sha\"}}}}")?
+        assert dws_contains_substr(ok_inst, "\"enabled\"")
+        let wt_root = std.path.join(root, "worktrees")
+        let settings_txt = std.sys.Fs.read_text(std.path.join(std.path.join(wt_root, ".layerfs"), "settings.json"))?
+        assert dws_contains_substr(settings_txt, good_sha)
+
+        // 2. worktree.removeDead rejects .deps/task-N, .layerfs/task-N, and symlink escape
+        let deps_fake = std.path.join(std.path.join(wt_root, ".deps"), "task-99")
+        let lfs_fake = std.path.join(std.path.join(wt_root, ".layerfs"), "task-99")
+        std.sys.Fs.make_dir_all(deps_fake)?
+        std.sys.Fs.make_dir_all(lfs_fake)?
+        let rd1 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"worktree.removeDead\",\"params\":{\"path\":${std.json.encode<str>(deps_fake)},\"root\":${std.json.encode<str>(wt_root)}}}")?
+        assert dws_contains_substr(rd1, "not a worktree")
+        assert std.sys.Fs.exists(deps_fake)?
+        let rd2 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"worktree.removeDead\",\"params\":{\"path\":${std.json.encode<str>(lfs_fake)},\"root\":${std.json.encode<str>(wt_root)}}}")?
+        assert dws_contains_substr(rd2, "not a worktree")
+        assert std.sys.Fs.exists(lfs_fake)?
+
+        let outside = std.path.join(root, "victim-dir")
+        std.sys.Fs.make_dir_all(outside)?
+        let sym_parent = std.path.join(wt_root, "proj-sym")
+        std.sys.Fs.make_dir_all(sym_parent)?
+        let sym_wt = std.path.join(sym_parent, "task-88")
+        std.sys.Fs.symlink(outside, sym_wt)?
+        let rd3 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"worktree.removeDead\",\"params\":{\"path\":${std.json.encode<str>(sym_wt)},\"root\":${std.json.encode<str>(wt_root)}}}")?
+        assert dws_contains_substr(rd3, "not a worktree")
+        assert std.sys.Fs.exists(outside)?
+
+        // 3. drain & daemon.stop({ifIdle:true}) refuse idle-stop while async clone is active
+        let repo = std.path.join(root, "src-repo")
+        w3b1a_git_init_repo(repo)?
+        let ws = remote_ws_state_new()
+        defer remote_ws_shutdown_all(move ws)
+        let target = std.path.join(root, "busy-clone")
+        let clone_req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"places.serve\",\"params\":{\"callId\":\"busy-1\",\"op\":{\"op\":\"clone\",\"url\":${std.json.encode<str>(repo)},\"target\":${std.json.encode<str>(target)}}}}"
+        assert remote_w3b1a_try_dispatch(mut state, remote, mut ws, mut cli, host_str_bytes(clone_req).view_of())
+        assert remote_ws_has_pending(ws)
+
+        let drain_req = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"drain\",\"params\":{\"stopWhenIdle\":true}}"
+        remote_dispatch_json_frame_inner(mut state, mut drivers, mut remote, mut cli, host_str_bytes(drain_req).view_of(), remote_ws_has_pending(ws))
+        let df = w3b1a_pop_all_frames(mut cli)?
+        assert dws_contains_substr(df[0], "\"idle\":false")
+        assert !state.stopping
+
+        let stop_req = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}"
+        remote_dispatch_json_frame_inner(mut state, mut drivers, mut remote, mut cli, host_str_bytes(stop_req).view_of(), remote_ws_has_pending(ws))
+        let sf = w3b1a_pop_all_frames(mut cli)?
+        assert dws_contains_substr(sf[0], "-32007")
+        assert !state.stopping
+    }
+}
+
+test "W3B-1A #1044 regressions: pullRequestDiff pagination/drift/integrity & pullRequestDetails GitHub+GitLab checks/comments/mergeState" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1a-1044-pr")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+
+        let repo = std.path.join(root, "pr-repo")
+        w3b1a_git_init_repo(repo)?
+        let _ = ws_git_run(repo, ["remote", "add", "origin", "https://github.com/acme/demo.git"], 10_000)?
+
+        // Fake `gh` and `glab` scripts in a dedicated bin dir prepended to remote.login_env.overlay["PATH"]
+        let fake_bin = std.path.join(root, "fake-bin")
+        std.sys.Fs.make_dir_all(fake_bin)?
+        let drift_flag = std.path.join(root, "drift.flag")
+        let meta_count_file = std.path.join(root, "meta.count")
+        let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let sha_c = "cccccccccccccccccccccccccccccccccccccccc"
+
+        let gh_script = "#!/bin/sh\nif [ \"$$1\" = \"api\" ]; then\n  ep=\"$$4\"\n  case \"$$ep\" in\n    repos/acme/demo/pulls/7)\n      if [ -f \"$drift_flag\" ] && [ -f \"$meta_count_file\" ]; then\n        echo '{\"number\":7,\"html_url\":\"https://github.com/acme/demo/pull/7\",\"head\":{\"sha\":\"$sha_c\"},\"base\":{\"sha\":\"$sha_b\"},\"changed_files\":1}'\n      else\n        echo 1 > \"$meta_count_file\"\n        echo '{\"number\":7,\"html_url\":\"https://github.com/acme/demo/pull/7\",\"head\":{\"sha\":\"$sha_a\"},\"base\":{\"sha\":\"$sha_b\"},\"changed_files\":101}'\n      fi\n      exit 0 ;;\n    repos/acme/demo/pulls/7/files?per_page=100)\n      printf '['\n      i=1\n      while [ $$i -le 100 ]; do\n        if [ $$i -gt 1 ]; then printf ','; fi\n        printf '{\"filename\":\"f%d.txt\",\"status\":\"added\",\"additions\":1,\"deletions\":0,\"patch\":\"@@ -0,0 +1,1 @@\\\\n+hi\"}' $$i\n        i=$$((i+1))\n      done\n      printf ']\\n'\n      exit 0 ;;\n    'repos/acme/demo/pulls/7/files?per_page=100&page=2')\n      echo '[{\"filename\":\"f101.txt\",\"status\":\"modified\",\"additions\":99,\"deletions\":0,\"patch\":\"@@ -1,1 +1,1 @@\\n-old\\n+new\"}]'\n      exit 0 ;;\n  esac\nfi\nif [ \"$$1\" = \"pr\" ] && [ \"$$2\" = \"view\" ]; then\n  echo '{\"number\":7,\"url\":\"https://github.com/acme/demo/pull/7\",\"state\":\"OPEN\",\"isDraft\":false,\"title\":\"Fix all\",\"updatedAt\":\"2026-01-02T03:04:05Z\",\"baseRefName\":\"main\",\"headRefOid\":\"$sha_a\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"statusCheckRollup\":[{\"name\":\"ci/test\",\"state\":\"SUCCESS\",\"detailsUrl\":\"https://github.com/acme/demo/runs/1\"}],\"comments\":[{\"author\":{\"login\":\"alice\"},\"body\":\"LGTM\",\"createdAt\":\"2026-01-02T03:00:00Z\"}],\"reviews\":[{\"author\":{\"login\":\"bob\"},\"body\":\"Ship it\",\"submittedAt\":\"2026-01-02T04:00:00Z\"}]}'\n  exit 0\nfi\nexit 1\n"
+        w3b1a_write_exec(std.path.join(fake_bin, "gh"), gh_script)?
+
+        let glab_script = "#!/bin/sh\nif [ \"$$1\" = \"api\" ]; then\n  ep=\"$$4\"\n  case \"$$ep\" in\n    *merge_requests/9)\n      echo '{\"iid\":9,\"web_url\":\"https://gitlab.com/acme/demo/-/merge_requests/9\",\"diff_refs\":{\"head_sha\":\"$sha_a\",\"base_sha\":\"$sha_b\"},\"changes_count\":\"1\"}'\n      exit 0 ;;\n    *merge_requests/9/diffs?per_page=100)\n      echo '[{\"new_path\":\"a.txt\",\"old_path\":\"a.txt\",\"diff\":\"@@ -1,1 +1,1 @@\\n-x\\n+y\"}]'\n      exit 0 ;;\n  esac\nfi\nif [ \"$$1\" = \"mr\" ] && [ \"$$2\" = \"view\" ]; then\n  echo '{\"iid\":9,\"web_url\":\"https://gitlab.com/acme/demo/-/merge_requests/9\",\"state\":\"opened\",\"draft\":false,\"title\":\"GL MR\",\"updated_at\":\"2026-01-02T03:04:05Z\",\"target_branch\":\"main\",\"sha\":\"$sha_a\",\"detailed_merge_status\":\"ci_must_pass\",\"changes_count\":\"1\",\"head_pipeline\":{\"name\":\"gitlab-ci\",\"status\":\"failed\",\"web_url\":\"https://gitlab.com/acme/demo/-/pipelines/1\"},\"notes\":[{\"author\":{\"username\":\"carol\"},\"body\":\"Needs fix\",\"created_at\":\"2026-01-02T03:00:00Z\"}]}'\n  exit 0\nfi\nexit 1\n"
+        w3b1a_write_exec(std.path.join(fake_bin, "glab"), glab_script)?
+
+        let cur_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        remote.login_env.overlay.insert("PATH", "$fake_bin:$cur_path")
+
+        // 1. GitHub pullRequestDiff: pages 1 + 2 (101 files!) AND additions mismatch marks truncated:true
+        let pd1 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace.pullRequestDiff\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"url\":\"https://github.com/acme/demo/pull/7\"}}")?
+        assert dws_contains_substr(pd1, "\"f101.txt\"")
+        assert dws_contains_substr(pd1, "\"truncated\":true")
+
+        // 2. Mid-read drift returns {"error":"changed"}
+        std.sys.Fs.remove(meta_count_file) ?? ()
+        std.sys.Fs.write(drift_flag, std.bytes.of_str("1"))?
+        let pd_drift = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace.pullRequestDiff\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"url\":\"https://github.com/acme/demo/pull/7\"}}")?
+        assert dws_contains_substr(pd_drift, "\"error\":\"changed\"")
+
+        // 3. GitLab pullRequestDiff parses string changes_count: "1" cleanly
+        let pd_gl = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace.pullRequestDiff\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"url\":\"https://gitlab.com/acme/demo/-/merge_requests/9\"}}")?
+        assert dws_contains_substr(pd_gl, "\"a.txt\"")
+        assert dws_contains_substr(pd_gl, "\"truncated\":false")
+
+        // 4. GitHub pullRequestDetails: canonical mergeState="mergeable", checks, comments, delivery mergeReady/ciPassed
+        let det_gh = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace.pullRequestDetails\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"branch\":\"main\",\"delivery\":true}}")?
+        assert dws_contains_substr(det_gh, "\"mergeState\":\"mergeable\"")
+        assert dws_contains_substr(det_gh, "\"ci/test\"")
+        assert dws_contains_substr(det_gh, "\"passed\"")
+        assert dws_contains_substr(det_gh, "\"Ship it\"")
+        assert dws_contains_substr(det_gh, "\"LGTM\"")
+        assert dws_contains_substr(det_gh, "\"mergeReady\":true")
+        assert dws_contains_substr(det_gh, "\"ciPassed\":true")
+        assert dws_contains_substr(det_gh, "\"ciFailed\":false")
+
+        // 5. GitLab pullRequestDetails: detects GitLab remote -> calls glab, canonical mergeState="blocked", ciFailed=true
+        let _ = ws_git_run(repo, ["remote", "set-url", "origin", "https://gitlab.com/acme/demo.git"], 10_000)?
+        let det_gl = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace.pullRequestDetails\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"branch\":\"main\",\"delivery\":true}}")?
+        assert dws_contains_substr(det_gl, "\"mergeState\":\"blocked\"")
+        assert dws_contains_substr(det_gl, "\"gitlab-ci\"")
+        assert dws_contains_substr(det_gl, "\"Needs fix\"")
+        assert dws_contains_substr(det_gl, "\"mergeReady\":false")
+        assert dws_contains_substr(det_gl, "\"ciFailed\":true")
+    }
+}
