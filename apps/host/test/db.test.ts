@@ -693,7 +693,9 @@ it("0085 backfills all 22 blood-native tables, guards orphan FKs and corrupt JSO
       INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, created_at, updated_at)
         VALUES ('s1', 'a1', 'c1', 'p1', 'claude', 'nat1', '/tmp', 100, 100);
       INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at)
-        VALUES ('dev1', 'Phone', 'ed25519:abc', 100, 100);
+        VALUES ('dev1', 'Phone', 'ed25519:abc', 100, 100),
+               ('dev2', 'DevboxClient', 'ed25519:def', 100, 100),
+               ('dev3', 'DualClient', 'ed25519:ghi', 100, 100);
       INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at)
         VALUES ('h1', 'm-ssh', 'Devbox', '10.0.0.2', 22, 'dev', 'manual', 100, 100);
       INSERT INTO channel (id, platform, name, conversation_id, allowed_senders, enabled, token, mirror, created_at, updated_at)
@@ -816,6 +818,28 @@ it("0085 backfills all 22 blood-native tables, guards orphan FKs and corrupt JSO
         tokenHash: "th-1",
         expiresAt: 999,
         inviteId: "inv1",
+      }),
+      200,
+    );
+    put.run(
+      "paired_device.meta.dev2",
+      JSON.stringify({
+        scopes: ["*"],
+        transport: "devbox",
+        tokenHash: null,
+        expiresAt: null,
+        inviteId: null,
+      }),
+      200,
+    );
+    put.run(
+      "paired_device.meta.dev3",
+      JSON.stringify({
+        scopes: ["*"],
+        transport: "relay+devbox",
+        tokenHash: null,
+        expiresAt: null,
+        inviteId: null,
       }),
       200,
     );
@@ -1147,10 +1171,14 @@ it("0085 backfills all 22 blood-native tables, guards orphan FKs and corrupt JSO
     expect(
       db
         .prepare(
-          "SELECT device_id, transport, token_hash FROM paired_device_meta",
+          "SELECT device_id, transport, token_hash FROM paired_device_meta ORDER BY device_id",
         )
         .all(),
-    ).toEqual([{ device_id: "dev1", transport: "bearer", token_hash: "th-1" }]);
+    ).toEqual([
+      { device_id: "dev1", transport: "bearer", token_hash: "th-1" },
+      { device_id: "dev2", transport: "devbox", token_hash: null },
+      { device_id: "dev3", transport: "relay+devbox", token_hash: null },
+    ]);
     expect(
       db
         .prepare(
@@ -1289,5 +1317,38 @@ it("0085 backfills all 22 blood-native tables, guards orphan FKs and corrupt JSO
     ]);
   } finally {
     db.close();
+  }
+});
+
+it("0085 defaults missing or null relay.live_state relayEpoch to 1 without NOT NULL failure", () => {
+  for (const payload of [
+    JSON.stringify({ connected: false, url: "wss://relay.test" }),
+    JSON.stringify({
+      connected: true,
+      url: "wss://relay.test",
+      relayEpoch: null,
+    }),
+    JSON.stringify({
+      connected: true,
+      url: "wss://relay.test",
+      relayEpoch: 0,
+    }),
+  ]) {
+    const db = openDatabase(":memory:");
+    try {
+      applyMigrations(db, shipped.slice(0, at("0085-blood-native-tables")));
+      db.prepare(
+        "INSERT INTO setting (key, value, updated_at) VALUES (?, ?, ?)",
+      ).run("relay.live_state", payload, 123);
+      expect(applyMigrations(db, shipped)).toEqual([
+        "0085-blood-native-tables",
+      ]);
+      expect(
+        db.prepare("SELECT id, relay_epoch FROM relay_live_state").all(),
+      ).toEqual([{ id: 1, relay_epoch: 1 }]);
+      expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      db.close();
+    }
   }
 });

@@ -332,7 +332,7 @@ WHERE key LIKE 'swarm.state.%'
 CREATE TABLE IF NOT EXISTS paired_device_meta (
   device_id TEXT PRIMARY KEY REFERENCES paired_device (id) ON DELETE CASCADE,
   scopes_json TEXT NOT NULL,
-  transport TEXT NOT NULL CHECK (transport IN ('relay', 'bearer', 'local')),
+  transport TEXT NOT NULL CHECK (transport IN ('relay', 'devbox', 'bearer', 'relay+devbox', 'local')),
   token_hash TEXT,
   expires_at INTEGER,
   invite_id TEXT,
@@ -359,7 +359,7 @@ SELECT
   substr(s.key, 20),
   CASE WHEN json_type(s.value, '$.scopes') = 'array' THEN json_extract(s.value, '$.scopes') ELSE '[]' END,
   CASE
-    WHEN json_extract(s.value, '$.transport') IN ('relay', 'bearer', 'local')
+    WHEN json_extract(s.value, '$.transport') IN ('relay', 'devbox', 'bearer', 'relay+devbox', 'local')
       THEN json_extract(s.value, '$.transport')
     ELSE 'relay'
   END,
@@ -454,7 +454,12 @@ SELECT
   1,
   CASE WHEN json_extract(value, '$.connected') THEN 1 ELSE 0 END,
   COALESCE(json_extract(value, '$.url'), ''),
-  CASE WHEN COALESCE(json_extract(value, '$.relayEpoch'), 1) > 0 THEN json_extract(value, '$.relayEpoch') ELSE 1 END,
+  CASE
+    WHEN typeof(json_extract(value, '$.relayEpoch')) = 'integer'
+     AND json_extract(value, '$.relayEpoch') > 0
+      THEN json_extract(value, '$.relayEpoch')
+    ELSE 1
+  END,
   COALESCE(json_extract(value, '$.relayHostId'), ''),
   CASE WHEN json_type(value, '$.connectedDeviceIds') = 'array' THEN json_extract(value, '$.connectedDeviceIds') ELSE '[]' END,
   COALESCE(json_extract(value, '$.updatedAt'), updated_at)
