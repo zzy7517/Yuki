@@ -1,0 +1,434 @@
+namespace yuki_server
+
+// Retained temporarily for `domain_tests.blood` (owned by Wave 3); delegates to `host_str_bytes`.
+priv fn domain_conv_str_bytes(raw: str) -> std.bytes.Bytes {
+    host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+}
+
+// ============================================================================
+// Wave 12 P1 Unit Tests (`D19 Conversations` P1, ALL 20 ops + PM 142/150/157)
+// ============================================================================
+
+test "D19 P1 domain_conversations_ops exports exact 50 canonical ops (30 P0 + 20 P1)" {
+    let ops = domain_conversations_ops()
+    assert ops.len() == 50u64
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..ops.len() {
+        assert ops[i].target == "conversations"
+        assert seen.lookup(ops[i].name).is_none()
+        seen.insert(ops[i].name.clone(), true)
+    }
+    let p1 = [
+        "conversations.invite",
+        "conversations.remove",
+        "conversations.setSteward",
+        "conversations.setSettings",
+        "conversations.setArchiveSettings",
+        "conversations.regenerateName",
+        "conversations.tryTitle",
+        "conversations.setReplySuggestions",
+        "conversations.suggestReply",
+        "conversations.dictation",
+        "conversations.inventory",
+        "conversations.setMemory",
+        "conversations.testMemory",
+        "conversations.readMemory",
+        "conversations.readMemoryEvents",
+        "conversations.searchMemory",
+        "conversations.listMemoryCache",
+        "conversations.setMemoryCache",
+        "conversations.invalidateMemoryCache",
+        "conversations.restoreMemoryCache",
+    ]
+    for i in 0..p1.len() {
+        assert seen.lookup(p1[i]).is_some()
+    }
+}
+
+test "D19 P1 conversations membership, settings, archiveSettings, naming, replySuggestions, dictation, inventory" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d19-p1a")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alice', 'claude', 'm1', 100, 100),
+                      ('a2', 'Bob', 'codex', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, steward_id, created_at, updated_at)
+               VALUES ('c-grp', 'p1', 'group', 'Topic', 'free', 'a1', 100, 100),
+                      ('c-solo', 'p1', 'group', 'Solo', 'free', 'a1', 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('c-grp', 'a1', 0, 100), ('c-solo', 'a1', 0, 100);
+             INSERT INTO message (id, conversation_id, seq, author, kind, text, status, created_at, updated_at)
+               VALUES ('m-u1', 'c-solo', 1, 'user', 'message', 'Fix the login sidebar bug please', 'done', 200, 200);",
+        )?
+
+        // 1. invite + setSteward + remove
+        let r_inv = domain_conversations_dispatch(
+            db, mut rt, "conversations", "invite",
+            "{\"conversationId\":\"c-grp\",\"agentId\":\"a2\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: inv_j, .. }) = r_inv else { assert false; return }
+        assert inv_j.contains("\"a2\"")
+
+        let r_st = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setSteward",
+            "{\"conversationId\":\"c-grp\",\"agentId\":\"a2\"}",
+            caller, 1050i64,
+        )
+        let .Some(.Ok { result_json: st_j, .. }) = r_st else { assert false; return }
+        assert st_j.contains("\"stewardId\":\"a2\"")
+
+        let r_rm = domain_conversations_dispatch(
+            db, mut rt, "conversations", "remove",
+            "{\"conversationId\":\"c-grp\",\"agentId\":\"a2\"}",
+            caller, 1100i64,
+        )
+        let .Some(.Ok { result_json: rm_j, .. }) = r_rm else { assert false; return }
+        assert rm_j.contains("\"stewardId\":null")
+
+        // 2. setSettings + tryTitle + regenerateName
+        let r_set = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setSettings",
+            "{\"adhdMode\":true,\"mode\":\"derived\",\"agentId\":\"a1\"}",
+            caller, 1200i64,
+        )
+        let .Some(.Ok { result_json: set_j, .. }) = r_set else { assert false; return }
+        assert set_j.contains("\"adhdMode\":true")
+        assert set_j.contains("\"mode\":\"derived\"")
+
+        let r_try = domain_conversations_dispatch(
+            db, mut rt, "conversations", "tryTitle",
+            "{\"text\":\"Refactor payment retry queue\"}",
+            caller, 1250i64,
+        )
+        let .Some(.Ok { result_json: try_j, .. }) = r_try else { assert false; return }
+        assert try_j.contains("\"title\":\"Refactor payment retry queue\"")
+
+        let r_reg = domain_conversations_dispatch(
+            db, mut rt, "conversations", "regenerateName",
+            "{\"conversationId\":\"c-solo\"}",
+            caller, 1300i64,
+        )
+        let .Some(.Ok { result_json: reg_j, .. }) = r_reg else { assert false; return }
+        assert reg_j.contains("\"name\":\"Fix the login sidebar bug please\"")
+
+        // 3. setArchiveSettings + setReplySuggestions + suggestReply
+        let r_arch = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setArchiveSettings",
+            "{\"deleteAfterDays\":30}",
+            caller, 1400i64,
+        )
+        let .Some(.Ok { result_json: arch_j, .. }) = r_arch else { assert false; return }
+        assert arch_j == "{\"settings\":{\"deleteAfterDays\":30}}"
+
+        let r_rs = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setReplySuggestions",
+            "{\"enabled\":true}",
+            caller, 1450i64,
+        )
+        let .Some(.Ok { result_json: rs_j, .. }) = r_rs else { assert false; return }
+        assert rs_j == "{\"enabled\":true}"
+
+        let r_sug = domain_conversations_dispatch(
+            db, mut rt, "conversations", "suggestReply",
+            "{\"conversationId\":\"c-solo\",\"messageId\":\"m-u1\",\"revision\":0}",
+            caller, 1500i64,
+        )
+        let .Some(.Ok { result_json: sug_j, .. }) = r_sug else { assert false; return }
+        assert sug_j == "{\"text\":null}"
+
+        // 4. dictation + inventory
+        let r_dic = domain_conversations_dispatch(
+            db, mut rt, "conversations", "dictation",
+            "{\"conversationId\":\"c-solo\",\"agentId\":\"a1\"}",
+            caller, 1600i64,
+        )
+        let .Some(.Ok { result_json: dic_j, .. }) = r_dic else { assert false; return }
+        assert dic_j.contains("\"kind\":\"unsupported\"")
+
+        let r_inv_list = domain_conversations_dispatch(
+            db, mut rt, "conversations", "inventory",
+            "{\"agentId\":\"a1\",\"projectId\":\"p1\",\"kind\":\"commands\"}",
+            caller, 1650i64,
+        )
+        let .Some(.Ok { result_json: inv_list_j, .. }) = r_inv_list else { assert false; return }
+        assert inv_list_j.contains("\"kind\":\"ok\"")
+        assert inv_list_j.contains("\"view\":\"commands\"")
+
+        // 5. Security & group/single-seat/Global Leader invariants (regression tests)
+        // Cannot remove last remaining participant (`one_agent`)
+        let r_rm_last = domain_conversations_dispatch(
+            db, mut rt, "conversations", "remove",
+            "{\"conversationId\":\"c-grp\",\"agentId\":\"a1\"}",
+            caller, 1700i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_rm_last), .. }) = r_rm_last else { assert false; return }
+        assert c_rm_last == "one_agent"
+
+        // Cannot clear steward to null on a 1-member persisted chat (`steward_required`)
+        let r_st_null = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setSteward",
+            "{\"conversationId\":\"c-solo\",\"agentId\":null}",
+            caller, 1710i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_st_null), .. }) = r_st_null else { assert false; return }
+        assert c_st_null == "steward_required"
+
+        // On 1-member free chat, setSteward replaces sole seat (stays 1 participant, not 2!)
+        let r_st_rep = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setSteward",
+            "{\"conversationId\":\"c-solo\",\"agentId\":\"a2\"}",
+            caller, 1720i64,
+        )
+        assert r_st_rep is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM participant WHERE conversation_id = 'c-solo';")? == 1i64
+
+        // On 2-member group, setSteward rejects non-member (`steward_not_member`)
+        db.exec(
+            "INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a3', 'Carol', 'claude', 'm1', 100, 100),
+                      ('a-sys', 'Sys', 'claude', 'm1', 100, 100);
+             UPDATE agent SET system_role = 'helper' WHERE id = 'a-sys';",
+        )?
+        assert domain_conversations_dispatch(db, mut rt, "conversations", "invite", "{\"conversationId\":\"c-grp\",\"agentId\":\"a2\"}", caller, 1730i64) is .Some(.Ok { .. })
+        let r_st_nm = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setSteward",
+            "{\"conversationId\":\"c-grp\",\"agentId\":\"a3\"}",
+            caller, 1740i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_st_nm), .. }) = r_st_nm else { assert false; return }
+        assert c_st_nm == "steward_not_member"
+
+        // invite rejects system_role agent
+        let r_inv_sys = domain_conversations_dispatch(
+            db, mut rt, "conversations", "invite",
+            "{\"conversationId\":\"c-grp\",\"agentId\":\"a-sys\"}",
+            caller, 1745i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_inv_sys), .. }) = r_inv_sys else { assert false; return }
+        assert c_inv_sys == "unknown_agent"
+
+        // Global Leader protection: invite, remove, and setSteward(null) ALL refused!
+        let r_gl = domain_conversations_dispatch(
+            db, mut rt, "conversations", "ensureGlobalLeader",
+            "{\"agentId\":\"a1\"}",
+            caller, 1750i64,
+        )
+        let .Some(.Ok { result_json: gl_j, .. }) = r_gl else { assert false; return }
+        let gl_b = host_str_bytes(gl_j)
+        let gl_c = std.json.Cursor.new(gl_b.view_of())
+        let .Ok(.Some(gl_doc)) = try gl_c.next_doc() else { assert false; return }
+        let .Some(gl_obj) = acp_json_opt_field(gl_doc, "globalLeader") else { assert false; return }
+        let gl_cid = acp_json_opt_str(gl_obj, "conversationId") ?? ""
+        assert !gl_cid.is_empty()
+
+        let r_gl_inv = domain_conversations_dispatch(
+            db, mut rt, "conversations", "invite",
+            "{\"conversationId\":${std.json.encode<str>(gl_cid)},\"agentId\":\"a2\"}",
+            caller, 1760i64,
+        )
+        assert r_gl_inv is .Some(.Err { .. })
+
+        let r_gl_rm = domain_conversations_dispatch(
+            db, mut rt, "conversations", "remove",
+            "{\"conversationId\":${std.json.encode<str>(gl_cid)},\"agentId\":\"a1\"}",
+            caller, 1765i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_gl_rm), .. }) = r_gl_rm else { assert false; return }
+        assert c_gl_rm == "global_leader_chat"
+
+        let r_gl_null = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setSteward",
+            "{\"conversationId\":${std.json.encode<str>(gl_cid)},\"agentId\":null}",
+            caller, 1770i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_gl_null), .. }) = r_gl_null else { assert false; return }
+        assert c_gl_null == "global_leader_chat"
+    }
+}
+
+test "D19 P1 conversations 9 Memory ops enforce PM 142/150/157 redaction and scope isolation" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d19-p1m")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alice', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100),
+                      ('p2', 'm1', 'Proj2', 'project', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, steward_id, direct_agent_id, created_at, updated_at)
+               VALUES ('c-p1', 'p1', 'group', 'P1Chat', 'project', 'a1', 'a1', 100, 100),
+                      ('c-p2', 'p2', 'group', 'P2Chat', 'project', 'a1', 'a1', 100, 100),
+                      ('c-free', 'p1', 'group', 'UnboundFree', 'free', 'a1', NULL, 100, 100);",
+        )?
+
+        // 1. setMemory + testMemory
+        let r_sm = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setMemory",
+            "{\"enabled\":true,\"provider\":\"mastra\",\"agentId\":\"a1\",\"logIndexEnabled\":true}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: sm_j, .. }) = r_sm else { assert false; return }
+        assert sm_j.contains("\"enabled\":true")
+        assert sm_j.contains("\"provider\":\"mastra\"")
+
+        let r_tm = domain_conversations_dispatch(
+            db, mut rt, "conversations", "testMemory",
+            "{\"provider\":\"sqlite\"}",
+            caller, 1050i64,
+        )
+        let .Some(.Ok { result_json: tm_j, .. }) = r_tm else { assert false; return }
+        assert tm_j == "{\"ok\":true}"
+
+        // 2. Scope isolation: unbound non-leader free chat MUST be refused (`memory_scope`)
+        let r_free_refuse = domain_conversations_dispatch(
+            db, mut rt, "conversations", "listMemoryCache",
+            "{\"conversationId\":\"c-free\"}",
+            caller, 1100i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_ms), .. }) = r_free_refuse else { assert false; return }
+        assert c_ms == "memory_scope"
+
+        // 3. setMemoryCache redacts secrets (PM 142/150/157: ASCII + fullwidth space)
+        let r_setc = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setMemoryCache",
+            "{\"conversationId\":\"c-p1\",\"key\":\"db_creds\",\"value\":\"deploy ok; 密码\u{3000}：top_secret_999\"}",
+            caller, 1200i64,
+        )
+        let .Some(.Ok { result_json: setc_j, .. }) = r_setc else { assert false; return }
+        assert !setc_j.contains("top_secret_999")
+        assert setc_j.contains("deploy ok")
+
+        // Extract created cache entry id
+        let cb = host_str_bytes(setc_j)
+        let ccur = std.json.Cursor.new(cb.view_of())
+        let .Ok(.Some(cdoc)) = try ccur.next_doc() else { assert false; return }
+        let .Some(ent) = acp_json_opt_field(cdoc, "entry") else { assert false; return }
+        let note_id = acp_json_opt_str(ent, "id") ?? ""
+        assert !note_id.is_empty()
+
+        // 4. listMemoryCache in c-p1 sees entry; c-p2 does NOT see c-p1's note (project isolation!)
+        let r_list1 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "listMemoryCache",
+            "{\"conversationId\":\"c-p1\"}",
+            caller, 1250i64,
+        )
+        let .Some(.Ok { result_json: l1_j, .. }) = r_list1 else { assert false; return }
+        assert l1_j.contains(note_id)
+
+        let r_list2 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "listMemoryCache",
+            "{\"conversationId\":\"c-p2\"}",
+            caller, 1250i64,
+        )
+        let .Some(.Ok { result_json: l2_j, .. }) = r_list2 else { assert false; return }
+        assert !l2_j.contains(note_id)
+
+        // 5. invalidateMemoryCache + restoreMemoryCache
+        let r_inv_c = domain_conversations_dispatch(
+            db, mut rt, "conversations", "invalidateMemoryCache",
+            "{\"conversationId\":\"c-p1\",\"id\":${std.json.encode<str>(note_id)}}",
+            caller, 1300i64,
+        )
+        let .Some(.Ok { result_json: invc_j, .. }) = r_inv_c else { assert false; return }
+        assert invc_j == "{\"invalidated\":true}"
+
+        let r_rest_c = domain_conversations_dispatch(
+            db, mut rt, "conversations", "restoreMemoryCache",
+            "{\"conversationId\":\"c-p1\",\"id\":${std.json.encode<str>(note_id)}}",
+            caller, 1350i64,
+        )
+        let .Some(.Ok { result_json: restc_j, .. }) = r_rest_c else { assert false; return }
+        assert restc_j.contains("\"restored\":true")
+        assert restc_j.contains(note_id)
+
+        // 6. readMemory + searchMemory + readMemoryEvents (seed an event in memory.sqlite under project:p1)
+        let r_rm = domain_conversations_dispatch(
+            db, mut rt, "conversations", "readMemory",
+            "{\"conversationId\":\"c-p1\",\"source\":\"log_index\"}",
+            caller, 1400i64,
+        )
+        let .Some(.Ok { result_json: rm_j, .. }) = r_rm else { assert false; return }
+        assert rm_j.contains("\"provider\":\"sqlite\"")
+        assert rm_j.contains("db_creds")
+
+        // Seed an indexed session + event in memory.sqlite via `mem_replay_session_entries`
+        let mdb = SqliteDb.open(std.path.join(tmp.path(), "memory.sqlite"), 5000)?
+        defer mdb.close_quiet()
+        mem_init_schema(mdb)?
+        let _ = mem_replay_session_entries(mdb, [
+            MemReplayEntry {
+                scope: "project:p1",
+                project_id: .Some("p1"),
+                project_name: .Some("Proj1"),
+                conversation_id: "c-p1",
+                session_title: "P1 Debugging",
+                source_session_id: "msess-1",
+                source_entry_seq: 1i64,
+                ts: 1450i64,
+                role: "assistant",
+                kind: "text",
+                tool_name: .None,
+                content: "Investigated quantum_flux_capacitor issue with password=hidden_pw_42",
+            },
+        ])?
+        let ev_id = mdb.query_i64("SELECT id FROM memory_events LIMIT 1;")?
+
+        let r_srch = domain_conversations_dispatch(
+            db, mut rt, "conversations", "searchMemory",
+            "{\"conversationId\":\"c-p1\",\"query\":\"quantum_flux_capacitor\"}",
+            caller, 1500i64,
+        )
+        let .Some(.Ok { result_json: srch_j, .. }) = r_srch else { assert false; return }
+        assert srch_j.contains("quantum_flux_capacitor")
+        assert !srch_j.contains("hidden_pw_42")
+
+        // Cross-project search from c-p2 MUST NOT see project:p1 events!
+        let r_srch2 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "searchMemory",
+            "{\"conversationId\":\"c-p2\",\"query\":\"quantum_flux_capacitor\"}",
+            caller, 1500i64,
+        )
+        let .Some(.Ok { result_json: srch2_j, .. }) = r_srch2 else { assert false; return }
+        assert srch2_j == "{\"hits\":[]}"
+
+        // readMemoryEvents in c-p1 returns redacted text; c-p2 returns empty
+        let r_ev1 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "readMemoryEvents",
+            "{\"conversationId\":\"c-p1\",\"eventIds\":[$ev_id]}",
+            caller, 1550i64,
+        )
+        let .Some(.Ok { result_json: ev1_j, .. }) = r_ev1 else { assert false; return }
+        assert ev1_j.contains("quantum_flux_capacitor")
+        assert !ev1_j.contains("hidden_pw_42")
+
+        let r_ev2 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "readMemoryEvents",
+            "{\"conversationId\":\"c-p2\",\"eventIds\":[$ev_id]}",
+            caller, 1550i64,
+        )
+        let .Some(.Ok { result_json: ev2_j, .. }) = r_ev2 else { assert false; return }
+        assert ev2_j == "{\"events\":[]}"
+    }
+}
+

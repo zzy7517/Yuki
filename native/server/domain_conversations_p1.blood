@@ -1,0 +1,1678 @@
+namespace yuki_server
+
+// ============================================================================
+// D19 Conversations Wave 12 P1 Handlers (20 ops)
+// (`native/server/domain_conversations_p1.blood` · Tier L5)
+//
+// Membership, settings, archiveSettings, naming, replySuggestions, dictation,
+// inventory, and 9 Memory ops.
+// ============================================================================
+
+// ============================================================================
+// Wave 12 P1 Handlers (20 ops: membership, settings, naming, reply suggestions,
+// dictation, inventory, and 9 `*Memory*` ops reusing `memory_engine` & `domain_memory`)
+// ============================================================================
+
+priv fn domain_conv_derive_title(raw_text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let prev_ws = true
+    let count: u64 = 0
+    for i in 0..raw_text.len() {
+        let b = raw_text.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_ws {
+            if !prev_ws && count > 0u64 && count < 60u64 {
+                out.push_byte(' ')
+                count += 1u64
+                prev_ws = true
+            }
+        } else {
+            if count >= 60u64 {
+                break
+            }
+            out.push_byte(b)
+            count += 1u64
+            prev_ws = false
+        }
+    }
+    out.into_str_lossy().trim()
+}
+
+priv fn domain_conv_project_kind(db: SqliteDb, project_id: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    host_sql_query_opt_text_1(db, "SELECT kind FROM project WHERE id = ?1 LIMIT 1;", project_id)?
+}
+
+priv fn domain_conv_handle_invite(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.invite requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    if domain_conv_is_task_or_swarm(conv) {
+        return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
+    }
+    if conv.archived {
+        return .Err { message: "This conversation is archived.", problem_code: .Some("archived") }
+    }
+    let is_direct = match conv.direct_agent_id {
+        .Some(da) => !da.is_empty(),
+        .None => false,
+    }
+    if is_direct || conv.workspace_task_id.is_some() {
+        return .Err { message: "Single-agent chats cannot add participants.", problem_code: .Some("one_agent") }
+    }
+    let pkind = match try domain_conv_project_kind(db, conv.project_id) {
+        .Ok(k) => k ?? "",
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if pkind == "agent_home" {
+        return .Err { message: "An agent home chat belongs to its owner agent alone.", problem_code: .Some("not_your_home") }
+    }
+    let gl_opt = match try domain_conv_get_global_leader(db) {
+        .Ok(g) => g,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if gl_opt is .Some((gl_cid, _)) {
+        if gl_cid == cid {
+            return .Err {
+                message: "This chat is the global Leader's door.",
+                problem_code: .Some("global_leader_chat"),
+            }
+        }
+    }
+
+    let joining: Vec<str> = []
+    if acp_json_opt_str(doc, "agentId") is .Some(one) {
+        let t = one.trim()
+        if !t.is_empty() {
+            joining.push(t.clone())
+        }
+    } else {
+        let list = domain_conv_dedup_strs(domain_conv_json_str_array(doc, "agentIds"))
+        for i in 0..list.len() {
+            joining.push(list[i].clone())
+        }
+    }
+    if joining.is_empty() {
+        return .Err { message: "conversations.invite requires agentId or agentIds", problem_code: .Some("bad_args") }
+    }
+
+    let tx_res: Result<Result<str, (str, str)>, ServerError> = try {
+        db.exec("BEGIN IMMEDIATE;")?
+        let inner: Result<Result<str, (str, str)>, ServerError> = try {
+            let bad_agent: Option<(str, str)> = .None
+            for i in 0..joining.len() {
+                match domain_conv_get_agent(db, joining[i])? {
+                    .None => {
+                        bad_agent = .Some(("Unknown agent: ${joining[i]}", "unknown_agent"))
+                        break
+                    },
+                    .Some(ag) if ag.system_role.is_some() => {
+                        bad_agent = .Some(("Choose a regular agent.", "unknown_agent"))
+                        break
+                    },
+                    .Some(_) => (),
+                }
+            }
+            match bad_agent {
+                .Some(err_pair) => .Ok(.Err(err_pair)),
+                .None => {
+                    for i in 0..joining.len() {
+                        let ins = db.prepare(
+                            "INSERT OR IGNORE INTO participant (conversation_id, agent_id, last_seq, invited_at)
+                             VALUES (?1, ?2, 0, ?3);",
+                        )?
+                        defer ins.finalize_quiet()
+                        ins.bind_text(1, cid)?
+                        ins.bind_text(2, joining[i])?
+                        ins.bind_i64(3, now_ms)?
+                        let _ = ins.step()?
+                    }
+                    let u = db.prepare("UPDATE conversation SET updated_at = ?1 WHERE id = ?2;")?
+                    defer u.finalize_quiet()
+                    u.bind_i64(1, now_ms)?
+                    u.bind_text(2, cid)?
+                    let _ = u.step()?
+                    let .Some(fresh) = domain_conv_load_persisted(db, cid)? else {
+                        fail ServerError.InvalidArg { detail: "conversation vanished during invite" }
+                    }
+                    .Ok(.Ok(domain_conv_encode_summary(db, fresh)?))
+                },
+            }
+        } catch {
+            err => .Err(err),
+        }
+        match move inner {
+            .Ok(.Ok(summary)) => {
+                db.exec("COMMIT;")?
+                .Ok(.Ok(summary))
+            },
+            .Ok(.Err(refusal)) => {
+                db.exec("ROLLBACK;") ?? ()
+                .Ok(.Err(refusal))
+            },
+            .Err(err) => {
+                db.exec("ROLLBACK;") ?? ()
+                fail err.clone()
+            },
+        }
+    } catch {
+        err => .Err(err),
+    }
+
+    let _ = rt
+    match tx_res {
+        .Ok(.Ok(summary)) => {
+            let result_json = "{\"conversation\":$summary}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent {
+                    target: "conversations.$cid",
+                    name: "conversation:updated",
+                    data_json: result_json.clone(),
+                    at_ms: now_ms,
+                },
+            ]
+            .Ok { result_json, events: move evs }
+        },
+        .Ok(.Err((msg, code))) => .Err { message: msg, problem_code: .Some(code) },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn domain_conv_handle_remove(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let aid = (acp_json_opt_str(doc, "agentId") ?? "").trim()
+    if cid.is_empty() || aid.is_empty() {
+        return .Err { message: "conversations.remove requires conversationId and agentId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    if domain_conv_is_task_or_swarm(conv) {
+        return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
+    }
+    if conv.archived {
+        return .Err { message: "This conversation is archived.", problem_code: .Some("archived") }
+    }
+    let gl_opt = match try domain_conv_get_global_leader(db) {
+        .Ok(g) => g,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if gl_opt is .Some((gl_cid, _)) {
+        if gl_cid == cid {
+            return .Err {
+                message: "This chat is the global Leader's door.",
+                problem_code: .Some("global_leader_chat"),
+            }
+        }
+    }
+    let is_direct = match conv.direct_agent_id {
+        .Some(da) => !da.is_empty(),
+        .None => false,
+    }
+    let pkind = match try domain_conv_project_kind(db, conv.project_id) {
+        .Ok(k) => k ?? "",
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if is_direct || conv.workspace_task_id.is_some() || pkind == "agent_home" {
+        return .Err { message: "Single-agent chats cannot remove their participant.", problem_code: .Some("one_agent") }
+    }
+
+    let tx_res: Result<Result<str, (str, str)>, ServerError> = try {
+        db.exec("BEGIN IMMEDIATE;")?
+        let inner: Result<Result<str, (str, str)>, ServerError> = try {
+            // Historical project topics preserve past participants; non-project groups remove the member
+            // only if at least one participant remains (`one_agent`).
+            if conv.scope != "project" {
+                let members = domain_conv_participants(db, conv)?
+                let is_member = for i in 0..members.len() {
+                    if members[i].agent_id == aid { break true }
+                } else { false }
+                if is_member && members.len() <= 1u64 {
+                    .Ok(.Err(("A conversation needs at least one member.", "one_agent")))
+                } else {
+                    let d = db.prepare("DELETE FROM participant WHERE conversation_id = ?1 AND agent_id = ?2;")?
+                    defer d.finalize_quiet()
+                    d.bind_text(1, cid)?
+                    d.bind_text(2, aid)?
+                    let _ = d.step()?
+                    if conv.steward_id == .Some(aid.clone()) {
+                        let u = db.prepare("UPDATE conversation SET steward_id = NULL, updated_at = ?1 WHERE id = ?2;")?
+                        defer u.finalize_quiet()
+                        u.bind_i64(1, now_ms)?
+                        u.bind_text(2, cid)?
+                        let _ = u.step()?
+                    } else {
+                        let u = db.prepare("UPDATE conversation SET updated_at = ?1 WHERE id = ?2;")?
+                        defer u.finalize_quiet()
+                        u.bind_i64(1, now_ms)?
+                        u.bind_text(2, cid)?
+                        let _ = u.step()?
+                    }
+                    let .Some(fresh) = domain_conv_load_persisted(db, cid)? else {
+                        fail ServerError.InvalidArg { detail: "conversation vanished during remove" }
+                    }
+                    .Ok(.Ok(domain_conv_encode_summary(db, fresh)?))
+                }
+            } else {
+                let .Some(fresh) = domain_conv_load_persisted(db, cid)? else {
+                    fail ServerError.InvalidArg { detail: "conversation vanished during remove" }
+                }
+                .Ok(.Ok(domain_conv_encode_summary(db, fresh)?))
+            }
+        } catch {
+            err => .Err(err),
+        }
+        match move inner {
+            .Ok(.Ok(summary)) => {
+                db.exec("COMMIT;")?
+                .Ok(.Ok(summary))
+            },
+            .Ok(.Err(refusal)) => {
+                db.exec("ROLLBACK;") ?? ()
+                .Ok(.Err(refusal))
+            },
+            .Err(err) => {
+                db.exec("ROLLBACK;") ?? ()
+                fail err.clone()
+            },
+        }
+    } catch {
+        err => .Err(err),
+    }
+
+    let _ = rt
+    match tx_res {
+        .Ok(.Ok(summary)) => {
+            let result_json = "{\"conversation\":$summary}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent {
+                    target: "conversations.$cid",
+                    name: "conversation:updated",
+                    data_json: result_json.clone(),
+                    at_ms: now_ms,
+                },
+            ]
+            .Ok { result_json, events: move evs }
+        },
+        .Ok(.Err((msg, code))) => .Err { message: msg, problem_code: .Some(code) },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn domain_conv_handle_set_steward(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.setSteward requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let agent_id_found = false
+    let agent_id_opt: Option<str> = .None
+    {
+        let scan = doc
+        loop {
+            let entry_opt = try { scan.next_field()? } catch { std.json.Bad { .. } => break }
+            let .Some(entry) = entry_opt else { break }
+            if (entry.key_str() ?? "") == "agentId" {
+                agent_id_found = true
+                let k = acp_json_kind_or_null(entry.value)
+                if k == .Null {
+                    agent_id_opt = .None
+                } else {
+                    match try entry.value.as_str() {
+                        .Ok(s) => {
+                            let t = s.trim()
+                            agent_id_opt = if t.is_empty() { .None } else { .Some(t.clone()) }
+                        },
+                        .Err(_) => return .Err { message: "agentId must be a string or null", problem_code: .Some("bad_args") },
+                    }
+                }
+                break
+            }
+        }
+    }
+    if !agent_id_found {
+        return .Err { message: "conversations.setSteward requires agentId (string or null)", problem_code: .Some("bad_args") }
+    }
+
+    let conv_opt = match try domain_conv_load_any(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    if conv.task_id.is_some() {
+        return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
+    }
+    if conv.swarm_id is .Some(sw) {
+        if !sw.is_empty() {
+            return .Err { message: "Cannot switch agent on a Swarm worker conversation.", problem_code: .Some("swarm_active") }
+        }
+    }
+    if conv.scope == "project" {
+        return .Err {
+            message: "A project's chat is the agent it is with. Open that agent's own chat instead.",
+            problem_code: .Some("leader_is_project_wide"),
+        }
+    }
+    if conv.archived {
+        return .Err { message: "This conversation is archived.", problem_code: .Some("archived") }
+    }
+    if conv.workspace_task_id.is_some() && agent_id_opt.is_none() {
+        return .Err { message: "A task-workspace chat requires an agent.", problem_code: .Some("bad_args") }
+    }
+
+    // Check Global Leader protection unconditionally (including `agentId: null`!).
+    let gl_opt = match try domain_conv_get_global_leader(db) {
+        .Ok(g) => g,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if gl_opt is .Some((gl_cid, _)) {
+        if gl_cid == cid && conv.steward_id != agent_id_opt {
+            return .Err {
+                message: "This chat is the global Leader's door. Choose another door, or end it, before changing who it is with.",
+                problem_code: .Some("global_leader_chat"),
+            }
+        }
+    }
+
+    let pkind = match try domain_conv_project_kind(db, conv.project_id) {
+        .Ok(k) => k ?? "",
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let members = match try domain_conv_participants(db, conv) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let is_single_seat = conv.is_draft || members.len() <= 1u64 || pkind == "agent_home"
+    if agent_id_opt.is_none() && is_single_seat {
+        return .Err {
+            message: "a bot answers as its one agent; there is nobody else to name",
+            problem_code: .Some("steward_required"),
+        }
+    }
+
+    if agent_id_opt is .Some(new_aid) {
+        let ag_opt = match try domain_conv_get_agent(db, new_aid) {
+            .Ok(a) => a,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let .Some(ag) = ag_opt else {
+            return .Err { message: "Unknown agent: $new_aid", problem_code: .Some("unknown_agent") }
+        }
+        if ag.system_role.is_some() {
+            return .Err { message: "Choose a regular agent.", problem_code: .Some("unknown_agent") }
+        }
+        // In multi-member groups, steward MUST already be a participant (`steward_not_member`).
+        if !is_single_seat {
+            let is_member = for i in 0..members.len() {
+                if members[i].agent_id == new_aid { break true }
+            } else { false }
+            if !is_member {
+                return .Err {
+                    message: "Choose a member of this conversation.",
+                    problem_code: .Some("steward_not_member"),
+                }
+            }
+        }
+    }
+
+    let tx_res: Result<str, ServerError> = try {
+        db.exec("BEGIN IMMEDIATE;")?
+        let inner: Result<str, ServerError> = try {
+            if conv.is_draft {
+                let next_aid = agent_id_opt ?? ""
+                let next_name = if conv.name_source == "agent" && !next_aid.is_empty() {
+                    match domain_conv_get_agent(db, next_aid)? {
+                        .Some(a) => a.name,
+                        .None => conv.name.clone(),
+                    }
+                } else {
+                    conv.name.clone()
+                }
+                let u = db.prepare(
+                    "UPDATE _conv_drafts SET steward_id = ?1, name = ?2, updated_at = ?3 WHERE id = ?4;",
+                )?
+                defer u.finalize_quiet()
+                u.bind_text(1, next_aid)?
+                u.bind_text(2, next_name)?
+                u.bind_i64(3, now_ms)?
+                u.bind_text(4, cid)?
+                let _ = u.step()?
+                let .Some(fresh) = domain_conv_load_draft(db, cid)? else {
+                    fail ServerError.InvalidArg { detail: "draft vanished during setSteward" }
+                }
+                .Ok(domain_conv_encode_summary(db, fresh)?)
+            } else {
+                if is_single_seat {
+                    if agent_id_opt is .Some(new_aid) {
+                        // Replace the sole seat rather than accumulating a 2nd participant!
+                        let del_p = db.prepare("DELETE FROM participant WHERE conversation_id = ?1;")?
+                        defer del_p.finalize_quiet()
+                        del_p.bind_text(1, cid)?
+                        let _ = del_p.step()?
+                        let ins = db.prepare(
+                            "INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+                             VALUES (?1, ?2, 0, ?3);",
+                        )?
+                        defer ins.finalize_quiet()
+                        ins.bind_text(1, cid)?
+                        ins.bind_text(2, new_aid)?
+                        ins.bind_i64(3, now_ms)?
+                        let _ = ins.step()?
+                        if pkind == "agent_home" && conv.workspace_task_id.is_none() {
+                            if domain_conv_get_agent(db, new_aid)? is .Some(new_ag) {
+                                let (home_pid, home_did) = domain_conv_ensure_agent_home(db, rt.subs.data_dir, new_ag, now_ms)?
+                                let upd_home = db.prepare("UPDATE conversation SET project_id = ?1 WHERE id = ?2;")?
+                                defer upd_home.finalize_quiet()
+                                upd_home.bind_text(1, home_pid)?
+                                upd_home.bind_text(2, cid)?
+                                let _ = upd_home.step()?
+                                let del_cd = db.prepare("DELETE FROM conversation_directory WHERE conversation_id = ?1;")?
+                                defer del_cd.finalize_quiet()
+                                del_cd.bind_text(1, cid)?
+                                let _ = del_cd.step()?
+                                let ins_cd = db.prepare("INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?1, ?2, 0);")?
+                                defer ins_cd.finalize_quiet()
+                                ins_cd.bind_text(1, cid)?
+                                ins_cd.bind_text(2, home_did)?
+                                let _ = ins_cd.step()?
+                            }
+                        }
+                    }
+                }
+                let u = db.prepare("UPDATE conversation SET steward_id = ?1, updated_at = ?2 WHERE id = ?3;")?
+                defer u.finalize_quiet()
+                u.bind_opt_text(1, agent_id_opt)?
+                u.bind_i64(2, now_ms)?
+                u.bind_text(3, cid)?
+                let _ = u.step()?
+                let .Some(fresh) = domain_conv_load_persisted(db, cid)? else {
+                    fail ServerError.InvalidArg { detail: "conversation vanished during setSteward" }
+                }
+                .Ok(domain_conv_encode_summary(db, fresh)?)
+            }
+        } catch {
+            err => .Err(err),
+        }
+        match move inner {
+            .Ok(summary) => {
+                db.exec("COMMIT;")?
+                .Ok(summary)
+            },
+            .Err(err) => {
+                db.exec("ROLLBACK;") ?? ()
+                fail err.clone()
+            },
+        }
+    } catch {
+        err => .Err(err),
+    }
+
+    match tx_res {
+        .Ok(summary) => {
+            let result_json = "{\"conversation\":$summary}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent {
+                    target: "conversations.$cid",
+                    name: "conversation:updated",
+                    data_json: result_json.clone(),
+                    at_ms: now_ms,
+                },
+            ]
+            .Ok { result_json, events: move evs }
+        },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn domain_conv_handle_set_settings(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let adhd_opt = acp_json_opt_bool(doc, "adhdMode")
+    let mode_opt = acp_json_opt_str(doc, "mode")
+    if mode_opt is .Some(m) {
+        if m != "off" && m != "session" && m != "derived" && m != "refined" {
+            return .Err {
+                message: "mode must be one of off, session, derived, refined",
+                problem_code: .Some("bad_args"),
+            }
+        }
+    }
+    let agent_present = acp_json_opt_field(doc, "agentId").is_some()
+    let agent_val: Option<str> = match acp_json_opt_field(doc, "agentId") {
+        .None => .None,
+        .Some(f) => if acp_json_kind_or_null(f) == .Null {
+            .None
+        } else {
+            match try f.as_str() {
+                .Ok(s) => if s.trim().is_empty() { .None } else { .Some(s.trim().clone()) },
+                .Err(_) => return .Err { message: "agentId must be a string or null", problem_code: .Some("bad_args") },
+            }
+        },
+    }
+    let model_present = acp_json_opt_field(doc, "model").is_some()
+    let model_val: Option<str> = match acp_json_opt_field(doc, "model") {
+        .None => .None,
+        .Some(f) => if acp_json_kind_or_null(f) == .Null {
+            .None
+        } else {
+            match try f.as_str() {
+                .Ok(s) => if s.trim().is_empty() { .None } else { .Some(s.trim().clone()) },
+                .Err(_) => return .Err { message: "model must be a string or null", problem_code: .Some("bad_args") },
+            }
+        },
+    }
+
+    let tx_res: Result<str, ServerError> = try {
+        db.exec("BEGIN IMMEDIATE;")?
+        let inner: Result<str, ServerError> = try {
+            // Read current settings JSON
+            let cur_json = domain_conv_project_naming_settings_json(db)?
+            let cb = host_str_bytes(cur_json)
+            let ccur = std.json.Cursor.new(cb.view_of())
+            let cur_adhd = false
+            let cur_mode = "session"
+            let cur_aid: Option<str> = .None
+            let cur_model: Option<str> = .None
+            if (try ccur.next_doc()) is .Ok(.Some(cdoc)) {
+                cur_adhd = acp_json_opt_bool(cdoc, "adhdMode") ?? false
+                cur_mode = acp_json_opt_str(cdoc, "mode") ?? "session"
+                cur_aid = acp_json_opt_str(cdoc, "agentId")
+                cur_model = acp_json_opt_str(cdoc, "model")
+            }
+            let next_adhd = adhd_opt ?? cur_adhd
+            let next_mode = mode_opt ?? cur_mode
+            let next_aid = if agent_present { agent_val } else { cur_aid }
+            let next_model = if model_present { model_val } else { cur_model }
+
+            if adhd_opt.is_some() {
+                host_db_set_setting(db, "chat.adhdMode", if next_adhd { "true" } else { "false" }, now_ms)?
+            }
+            if mode_opt.is_some() || agent_present || model_present {
+                let nw = std.json.Writer.with_capacity(128)
+                nw.begin_object()
+                nw.field_str("mode", next_mode)
+                match next_aid {
+                    .Some(a) => nw.field_str("agentId", a),
+                    .None => nw.field_null("agentId"),
+                }
+                match next_model {
+                    .Some(m) => nw.field_str("model", m),
+                    .None => nw.field_null("model"),
+                }
+                nw.end_object()
+                host_db_set_setting(db, "chat.naming", nw.finish(), now_ms)?
+            }
+            .Ok(domain_conv_project_naming_settings_json(db)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move inner {
+            .Ok(s) => {
+                db.exec("COMMIT;")?
+                .Ok(s)
+            },
+            .Err(err) => {
+                db.exec("ROLLBACK;") ?? ()
+                fail err.clone()
+            },
+        }
+    } catch {
+        err => .Err(err),
+    }
+
+    match tx_res {
+        .Ok(settings_json) => {
+            let result_json = "{\"settings\":$settings_json}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent {
+                    target: "conversations",
+                    name: "conversations:settings",
+                    data_json: result_json.clone(),
+                    at_ms: now_ms,
+                },
+            ]
+            .Ok { result_json, events: move evs }
+        },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn domain_conv_handle_set_archive_settings(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let .Some(field) = acp_json_opt_field(doc, "deleteAfterDays") else {
+        return .Err {
+            message: "Choose a chat retention period or null.",
+            problem_code: .Some("bad_args"),
+        }
+    }
+    let days_opt: Option<i64> = if acp_json_kind_or_null(field) == .Null {
+        .None
+    } else {
+        match try field.as_i64() {
+            .Ok(d) if d == 7i64 || d == 30i64 || d == 90i64 => .Some(d),
+            _ => return .Err {
+                message: "Choose a chat retention period or null.",
+                problem_code: .Some("bad_args"),
+            },
+        }
+    }
+
+    let val_str = match days_opt {
+        .Some(d) => "$d",
+        .None => "null",
+    }
+    let tx_res: Result<(), ServerError> = try {
+        db.exec("BEGIN IMMEDIATE;")?
+        host_db_set_setting(db, "conversations.deleteAfterDays", val_str, now_ms)?
+        if days_opt is .Some(d) {
+            let cutoff = now_ms - d * 86_400_000i64
+            let sweep = db.prepare(
+                "UPDATE conversation SET deleted_at = ?1, updated_at = ?1
+                 WHERE archived = 1 AND deleted_at IS NULL AND task_id IS NULL AND swarm_id IS NULL
+                   AND COALESCE(archived_at, updated_at) <= ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM message m
+                     WHERE m.conversation_id = conversation.id AND m.author = 'agent'
+                       AND m.status IN ('queued', 'working', 'waiting_for_input', 'stopping')
+                   );",
+            )?
+            defer sweep.finalize_quiet()
+            sweep.bind_i64(1, now_ms)?
+            sweep.bind_i64(2, cutoff)?
+            let _ = sweep.step()?
+        }
+        db.exec("COMMIT;")?
+        .Ok(())
+    } catch {
+        err => {
+            db.exec("ROLLBACK;") ?? ()
+            .Err(err)
+        },
+    }
+    if tx_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let result_json = "{\"settings\":{\"deleteAfterDays\":$val_str}}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "conversations",
+            name: "conversations:archiveSettings",
+            data_json: result_json.clone(),
+            at_ms: now_ms,
+        },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn domain_conv_handle_regenerate_name(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.regenerateName requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    if domain_conv_is_task_or_swarm(conv) {
+        return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
+    }
+
+    let tx_res: Result<str, ServerError> = try {
+        let first_text: Option<str> = {
+            let ms = db.prepare(
+                "SELECT text FROM message
+                 WHERE conversation_id = ?1 AND author = 'user' AND trim(text) <> ''
+                 ORDER BY seq ASC LIMIT 1;",
+            )?
+            defer ms.finalize_quiet()
+            ms.bind_text(1, cid)?
+            match ms.step()? {
+                .Row => .Some(ms.column_text(0)?),
+                .Done => .None,
+            }
+        }
+        let derived = match first_text {
+            .Some(t) => domain_conv_derive_title(t),
+            .None => "",
+        }
+        let next_name = if !derived.is_empty() { derived } else { conv.name.clone() }
+        let next_src = if !derived.is_empty() { "derived" } else { conv.name_source.clone() }
+        let u = db.prepare(
+            "UPDATE conversation SET name = ?1, name_source = ?2, name_generated_at = ?3, updated_at = ?3
+             WHERE id = ?4;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_text(1, next_name)?
+        u.bind_text(2, next_src)?
+        u.bind_i64(3, now_ms)?
+        u.bind_text(4, cid)?
+        let _ = u.step()?
+        let .Some(fresh) = domain_conv_load_persisted(db, cid)? else {
+            fail ServerError.InvalidArg { detail: "conversation vanished during regenerateName" }
+        }
+        .Ok(domain_conv_encode_summary(db, fresh)?)
+    } catch {
+        err => .Err(err),
+    }
+
+    let _ = rt
+    match tx_res {
+        .Ok(summary) => {
+            let result_json = "{\"conversation\":$summary}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent {
+                    target: "conversations.$cid",
+                    name: "conversation:updated",
+                    data_json: result_json.clone(),
+                    at_ms: now_ms,
+                },
+            ]
+            .Ok { result_json, events: move evs }
+        },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn domain_conv_handle_try_title(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let explicit_aid = acp_json_opt_str(doc, "agentId")
+    let chosen_res: Result<Option<str>, ServerError> = try {
+        match explicit_aid {
+            .Some(a) if !a.trim().is_empty() => .Ok(.Some(a.trim().clone())),
+            _ => {
+                let sjson = domain_conv_project_naming_settings_json(db)?
+                let sb = host_str_bytes(sjson)
+                let sc = std.json.Cursor.new(sb.view_of())
+                match try sc.next_doc() {
+                    .Ok(.Some(sdoc)) => .Ok(acp_json_opt_str(sdoc, "agentId")),
+                    _ => .Ok(.None),
+                }
+            },
+        }
+    } catch {
+        err => .Err(err),
+    }
+    let chosen_opt = match chosen_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(agent_id) = chosen_opt else {
+        return .Err { message: "no agent was chosen to name a chat", problem_code: .Some("no_agent") }
+    }
+    let ag_opt = match try domain_conv_get_agent(db, agent_id) {
+        .Ok(a) => a,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if ag_opt.is_none() {
+        return .Err { message: "Unknown agent: $agent_id", problem_code: .Some("unknown_agent") }
+    }
+    let sample = acp_json_opt_str(doc, "text") ?? "The sidebar shows two chats with the same name after the update; can we tell them apart?"
+    let title = domain_conv_derive_title(sample)
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    if title.is_empty() {
+        w.field_null("title")
+    } else {
+        w.field_str("title", title)
+    }
+    w.field_i64("elapsedMs", 1i64)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn domain_conv_handle_set_reply_suggestions(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let .Some(enabled) = acp_json_opt_bool(doc, "enabled") else {
+        return .Err { message: "Choose whether to suggest replies.", problem_code: .Some("bad_args") }
+    }
+    if (try host_db_set_setting(db, "chat.replySuggestions", if enabled { "true" } else { "false" }, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let result_json = if enabled { "{\"enabled\":true}" } else { "{\"enabled\":false}" }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "conversations",
+            name: "conversations:replySuggestions",
+            data_json: result_json.clone(),
+            at_ms: now_ms,
+        },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn domain_conv_handle_suggest_reply(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let mid = acp_json_opt_str(doc, "messageId") ?? ""
+    let rev_opt = acp_json_opt_i64(doc, "revision")
+    if cid.is_empty() || mid.is_empty() || rev_opt.is_none() {
+        return .Err {
+            message: "conversations.suggestReply requires conversationId, messageId, and revision",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let enabled = match try domain_conv_project_reply_suggestions_json(db) {
+        .Ok(v) => v == "true",
+        .Err(_) => false,
+    }
+    if !enabled {
+        return .Ok { result_json: "{\"text\":null}", events: [] }
+    }
+    // Headless host without live oneshot suggestion runtime returns null cleanly per contract.
+    .Ok { result_json: "{\"text\":null}", events: [] }
+}
+
+priv fn domain_conv_handle_dictation(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let aid = acp_json_opt_str(doc, "agentId") ?? ""
+    if cid.is_empty() || aid.is_empty() {
+        return .Err { message: "conversations.dictation requires conversationId and agentId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_any(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    let members = match try domain_conv_participants(db, conv) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let is_member = for i in 0..members.len() {
+        if members[i].agent_id == aid { break true }
+    } else { false }
+    let leader_matches = domain_conv_leader_of(conv) == .Some(aid.clone())
+    if conv.archived || members.len() > 1u64 || (!leader_matches && !is_member) {
+        return .Err { message: "Choose an agent of this chat", problem_code: .Some("wrong_agent") }
+    }
+    if acp_json_opt_str(doc, "data") is .Some(audio_b64) {
+        let loc = acp_json_opt_str(doc, "location") ?? ""
+        if loc != "cloud" && loc != "host-local" && loc != "unknown" {
+            return .Err { message: "Select the recognizer location", problem_code: .Some("invalid_location") }
+        }
+        // Validate non-empty bounded base64 recording (<= MAX_DICTATION_BYTES = 2,950,000 -> ~3,933,336 b64 chars).
+        if audio_b64.is_empty() || audio_b64.len() > 3_933_336u64 {
+            return .Ok { result_json: "{\"kind\":\"unavailable\",\"code\":\"invalid_audio\"}", events: [] }
+        }
+    }
+    .Ok { result_json: "{\"kind\":\"unsupported\",\"reason\":\"dictation_unavailable\"}", events: [] }
+}
+
+priv fn domain_conv_handle_inventory(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let aid = acp_json_opt_str(doc, "agentId") ?? ""
+    let pid = acp_json_opt_str(doc, "projectId") ?? ""
+    let kind = acp_json_opt_str(doc, "kind") ?? ""
+    if kind != "commands" && kind != "skills" && kind != "mcpServers" && kind != "tools" {
+        return .Err { message: "Unknown inventory", problem_code: .Some("bad_inventory") }
+    }
+    if aid.is_empty() || pid.is_empty() {
+        return .Err { message: "conversations.inventory requires agentId and projectId", problem_code: .Some("invalid_args") }
+    }
+    let ag_opt = match try domain_conv_get_agent(db, aid) {
+        .Ok(a) => a,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if ag_opt.is_none() {
+        return .Err { message: "Unknown agent: $aid", problem_code: .Some("unknown_agent") }
+    }
+    let proj_ok: Result<bool, ServerError> = try {
+        let ps = db.prepare("SELECT 1 FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+        defer ps.finalize_quiet()
+        ps.bind_text(1, pid)?
+        .Ok(ps.step()? is .Row)
+    } catch {
+        err => .Err(err),
+    }
+    match proj_ok {
+        .Ok(true) => (),
+        .Ok(false) => return .Err { message: "Unknown project: $pid", problem_code: .Some("unknown_project") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let items_res: Result<str, ServerError> = try {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("kind", "ok")
+        w.field_str("view", kind)
+        w.field_str("observedAt", "$now_ms")
+        w.field_bool("partial", false)
+        w.key("items")
+        w.begin_array()
+        if kind == "mcpServers" {
+            let ms = db.prepare("SELECT id, name, enabled FROM mcp_server ORDER BY name ASC;")?
+            defer ms.finalize_quiet()
+            while ms.step()? is .Row {
+                let mid = ms.column_text(0)?
+                let mname = ms.column_text(1)?
+                let men = ms.column_i64(2) != 0i64
+                w.begin_object()
+                w.field_str("name", mname)
+                w.field_str("mcpServerId", mid)
+                w.field_bool("enabled", men)
+                w.end_object()
+            }
+        } else if kind == "skills" {
+            let ss = db.prepare("SELECT name, description, path FROM skill ORDER BY name ASC;")?
+            defer ss.finalize_quiet()
+            while ss.step()? is .Row {
+                w.begin_object()
+                w.field_str("name", ss.column_text(0)?)
+                if ss.column_text_opt(1)? is .Some(desc) {
+                    if !desc.is_empty() { w.field_str("description", desc) }
+                }
+                if ss.column_text_opt(2)? is .Some(sp) {
+                    if !sp.is_empty() { w.field_str("path", sp) }
+                }
+                w.end_object()
+            }
+        } else if kind == "commands" {
+            let cs = db.prepare("SELECT slug, description FROM prompt_shortcut ORDER BY slug ASC;")?
+            defer cs.finalize_quiet()
+            while cs.step()? is .Row {
+                w.begin_object()
+                w.field_str("name", cs.column_text(0)?)
+                if cs.column_text_opt(1)? is .Some(desc) {
+                    if !desc.is_empty() { w.field_str("description", desc) }
+                }
+                w.field_str("source", "prompt")
+                w.end_object()
+            }
+        }
+        w.end_array()
+        w.end_object()
+        .Ok(w.finish())
+    } catch {
+        err => .Err(err),
+    }
+    match items_res {
+        .Ok(j) => .Ok { result_json: j, events: [] },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 9 `conversations.*Memory*` P1 Ops (PM 142 / PM 150 / PM 157 scope & redaction)
+// ----------------------------------------------------------------------------
+
+/// Resolves the authorized memory scope for a conversation matching
+/// `apps/host/src/memory/product.ts:visibleMemoryScope` & PM 142/166:
+/// - Global Leader door (non-archived, non-deleted) -> `"personal"`
+/// - Legacy main project chat (non-archived, active project) -> `"project:<projectId>"`
+/// - Ordinary project chat (non-archived, active project, `log_index` enabled & source != `"long_term"`) -> `"project:<projectId>"`
+/// - Task chats, swarm workers, archived/deleted chats, free non-leader chats -> `.None` (refused!)
+priv fn domain_conv_visible_memory_scope(
+    db: SqliteDb,
+    conv_id: str,
+    source_opt: Option<str>,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let .Some(conv) = domain_conv_load_persisted(db, conv_id)? else {
+        return .None
+    }
+    if conv.archived || conv.task_id.is_some() || conv.workspace_task_id.is_some() {
+        return .None
+    }
+    if conv.swarm_id is .Some(sw) {
+        if !sw.is_empty() {
+            return .None
+        }
+    }
+    let gl_opt = domain_conv_get_global_leader(db)?
+    if gl_opt is .Some((gl_cid, _)) {
+        if gl_cid == conv.id {
+            return .Some("personal")
+        }
+    }
+    if conv.scope != "project" {
+        return .None
+    }
+    let ps = db.prepare(
+        "SELECT id FROM project
+         WHERE id = ?1 AND kind = 'project' AND archived = 0 AND deleted_at IS NULL
+         LIMIT 1;",
+    )?
+    defer ps.finalize_quiet()
+    ps.bind_text(1, conv.project_id)?
+    if !(ps.step()? is .Row) {
+        return .None
+    }
+    if conv.main {
+        return .Some("project:${conv.project_id}")
+    }
+    if source_opt == .Some("long_term") {
+        return .None
+    }
+    let log_enabled = match host_db_get_setting(db, "memory.logIndexEnabled")? {
+        .Some(r) => r.value.trim() != "false",
+        .None => true,
+    }
+    if !log_enabled {
+        return .None
+    }
+    .Some("project:${conv.project_id}")
+}
+
+priv fn domain_conv_search_scopes_for(
+    db: SqliteDb,
+    conv_id: str,
+) -> Option<Vec<str>> needs { SqliteFfi } fails { ServerError } {
+    let .Some(scope) = domain_conv_visible_memory_scope(db, conv_id, .Some("log_index"))? else {
+        return .None
+    }
+    let scopes: Vec<str> = [scope.clone()]
+    if scope == "personal" {
+        let ps = db.prepare(
+            "SELECT id FROM project
+             WHERE kind = 'project' AND archived = 0 AND deleted_at IS NULL
+             ORDER BY name ASC;",
+        )?
+        defer ps.finalize_quiet()
+        while ps.step()? is .Row {
+            let pid = ps.column_text(0)?
+            scopes.push("project:$pid")
+        }
+    }
+    .Some(scopes)
+}
+
+priv fn domain_conv_handle_set_memory(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let enabled_opt = acp_json_opt_bool(doc, "enabled")
+    let provider_opt = acp_json_opt_str(doc, "provider")
+    if provider_opt is .Some(p) {
+        if p != "mastra" && p != "everos" {
+            return .Err { message: "Unknown memory provider", problem_code: .Some("bad_args") }
+        }
+    }
+    let agent_present = acp_json_opt_field(doc, "agentId").is_some()
+    let agent_val: Option<str> = match acp_json_opt_field(doc, "agentId") {
+        .None => .None,
+        .Some(f) => if acp_json_kind_or_null(f) == .Null {
+            .None
+        } else {
+            match try f.as_str() {
+                .Ok(s) => if s.trim().is_empty() { .None } else { .Some(s.trim().clone()) },
+                .Err(_) => return .Err { message: "agentId must be a string or null", problem_code: .Some("bad_args") },
+            }
+        },
+    }
+    let api_key_opt = acp_json_opt_str(doc, "apiKey")
+    let log_idx_opt = acp_json_opt_bool(doc, "logIndexEnabled")
+
+    let tx_res: Result<str, ServerError> = try {
+        db.exec("BEGIN IMMEDIATE;")?
+        if enabled_opt is .Some(en) {
+            host_db_set_setting(db, "memory.enabled", if en { "true" } else { "false" }, now_ms)?
+        }
+        if provider_opt is .Some(p) {
+            host_db_set_setting(db, "memory.provider", std.json.encode<str>(p), now_ms)?
+        }
+        if agent_present {
+            match agent_val {
+                .Some(a) => host_db_set_setting(db, "memory.agentId", std.json.encode<str>(a), now_ms)?,
+                .None => { let _ = host_db_delete_setting(db, "memory.agentId")? },
+            }
+        }
+        if api_key_opt is .Some(key) {
+            if key.trim().is_empty() {
+                let _ = host_db_delete_setting(db, "memory.apiKey")?
+            } else {
+                host_db_set_setting(db, "memory.apiKey", std.json.encode<str>(key.trim()), now_ms)?
+            }
+        }
+        if log_idx_opt is .Some(li) {
+            host_db_set_setting(db, "memory.logIndexEnabled", if li { "true" } else { "false" }, now_ms)?
+        }
+        db.exec("COMMIT;")?
+        .Ok(domain_conv_project_memory_settings_json(db)?)
+    } catch {
+        err => {
+            db.exec("ROLLBACK;") ?? ()
+            .Err(err)
+        },
+    }
+    match tx_res {
+        .Ok(mem_json) => {
+            let result_json = "{\"memory\":$mem_json}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent {
+                    target: "conversations",
+                    name: "conversations:memory",
+                    data_json: result_json.clone(),
+                    at_ms: now_ms,
+                },
+            ]
+            .Ok { result_json, events: move evs }
+        },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn domain_conv_handle_test_memory(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let provider = acp_json_opt_str(doc, "provider") ?? ""
+    if provider != "mastra" && provider != "everos" && provider != "sqlite" {
+        return .Err { message: "Unknown memory provider", problem_code: .Some("bad_args") }
+    }
+    if provider == "sqlite" {
+        let mdb_path = std.path.join(rt.subs.data_dir, "memory.sqlite")
+        let ok_res: Result<bool, ServerError> = try {
+            let mdb = SqliteDb.open(mdb_path, 5000)?
+            defer mdb.close_quiet()
+            mem_init_schema(mdb)?
+            .Ok(true)
+        } catch {
+            err => .Err(err),
+        }
+        let ok = match ok_res {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        return .Ok { result_json: if ok { "{\"ok\":true}" } else { "{\"ok\":false}" }, events: [] }
+    }
+    if provider == "everos" {
+        let key_opt = acp_json_opt_str(doc, "apiKey")
+        let has_key = match key_opt {
+            .Some(k) if !k.trim().is_empty() => true,
+            _ => match try host_db_get_setting(db, "memory.apiKey") {
+                .Ok(.Some(r)) => !domain_conv_unquote_setting_str(r.value).is_empty(),
+                _ => false,
+            },
+        }
+        return .Ok { result_json: if has_key { "{\"ok\":true}" } else { "{\"ok\":false}" }, events: [] }
+    }
+    // mastra: verify agent exists
+    let aid_opt: Option<str> = match acp_json_opt_str(doc, "agentId") {
+        .Some(a) if !a.trim().is_empty() => .Some(a.trim().clone()),
+        _ => match try host_db_get_setting(db, "memory.agentId") {
+            .Ok(.Some(r)) => {
+                let v = domain_conv_unquote_setting_str(r.value)
+                if v.is_empty() { .None } else { .Some(v) }
+            },
+            _ => .None,
+        },
+    }
+    let ok = match aid_opt {
+        .Some(aid) => match try domain_conv_get_agent(db, aid) {
+            .Ok(a) => a.is_some(),
+            .Err(_) => false,
+        },
+        .None => false,
+    }
+    .Ok { result_json: if ok { "{\"ok\":true}" } else { "{\"ok\":false}" }, events: [] }
+}
+
+priv fn domain_conv_handle_read_memory(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.readMemory requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let page = acp_json_opt_i64(doc, "page") ?? 1i64
+    if page < 1i64 {
+        return .Err { message: "Choose a valid memory page.", problem_code: .Some("invalid_page") }
+    }
+    let source_opt = acp_json_opt_str(doc, "source")
+    if source_opt is .Some(src) {
+        if src != "long_term" && src != "log_index" {
+            return .Err { message: "Choose a valid memory source.", problem_code: .Some("invalid_source") }
+        }
+    }
+    let scope_opt = match try domain_conv_visible_memory_scope(db, cid, source_opt) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(scope) = scope_opt else {
+        return .Err { message: "Open a Leader chat.", problem_code: .Some("memory_scope") }
+    }
+
+    let is_log = source_opt != .Some("long_term")
+    if is_log {
+        let log_enabled = match try host_db_get_setting(db, "memory.logIndexEnabled") {
+            .Ok(.Some(r)) => r.value.trim() != "false",
+            _ => true,
+        }
+        let rw = std.json.Writer.with_capacity(128)
+        rw.begin_object()
+        rw.field_str("scope", scope)
+        rw.field_bool("includeInactive", false)
+        rw.field_i64("sessionLimit", 20i64)
+        rw.end_object()
+        let text_out = std.bytes.Bytes.with_capacity(256)
+        if domain_memory_dispatch(db, mut rt, "memory", "readScope", rw.finish(), caller, now_ms) is .Some(.Ok { result_json: sc_json, .. }) {
+            let sb = host_str_bytes(sc_json)
+            let scur = std.json.Cursor.new(sb.view_of())
+            if (try scur.next_doc()) is .Ok(.Some(sdoc)) {
+                if acp_json_opt_field(sdoc, "entries") is .Some(efield) {
+                    let earr = efield
+                    loop {
+                        let .Some(el) = acp_json_next_elem(mut earr) else { break }
+                        let k = acp_json_opt_str(el, "key") ?? ""
+                        let v = acp_json_opt_str(el, "value") ?? ""
+                        if !k.is_empty() {
+                            if text_out.len() > 0u64 { text_out.push_byte('\n') }
+                            text_out.push_str("- ")
+                            text_out.push_str(k)
+                            text_out.push_str(": ")
+                            text_out.push_str(v)
+                        }
+                    }
+                }
+            }
+        }
+        let w = std.json.Writer.with_capacity(128 + text_out.len())
+        w.begin_object()
+        w.field_str("provider", "sqlite")
+        w.field_bool("enabled", log_enabled)
+        w.field_str("text", text_out.into_str_lossy())
+        w.field_bool("hasMore", false)
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+
+    let enabled = match try host_db_get_setting(db, "memory.enabled") {
+        .Ok(.Some(r)) => r.value.trim() == "true",
+        _ => false,
+    }
+    let provider = match try host_db_get_setting(db, "memory.provider") {
+        .Ok(.Some(r)) => {
+            let p = domain_conv_unquote_setting_str(r.value)
+            if p == "everos" { "everos" } else { "mastra" }
+        },
+        _ => "mastra",
+    }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("provider", provider)
+    w.field_bool("enabled", enabled)
+    w.field_str("text", "")
+    w.field_bool("hasMore", false)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn domain_conv_handle_read_memory_events(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.readMemoryEvents requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let scopes_opt = match try domain_conv_search_scopes_for(db, cid) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(scopes) = scopes_opt else {
+        return .Err { message: "Open a Leader or project chat.", problem_code: .Some("memory_scope") }
+    }
+    let .Some(ids_field) = acp_json_opt_field(doc, "eventIds") else {
+        return .Err { message: "Choose between 1 and 5 valid memory events.", problem_code: .Some("invalid_event") }
+    }
+    if acp_json_kind_or_null(ids_field) != .Array {
+        return .Err { message: "Choose between 1 and 5 valid memory events.", problem_code: .Some("invalid_event") }
+    }
+    let event_ids: Vec<i64> = []
+    let arr = ids_field
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        match try item.as_i64() {
+            .Ok(v) if v >= 1i64 => event_ids.push(v),
+            _ => return .Err { message: "Choose valid memory events.", problem_code: .Some("invalid_event") },
+        }
+    }
+    if event_ids.is_empty() || event_ids.len() > 5u64 {
+        return .Err { message: "Choose between 1 and 5 valid memory events.", problem_code: .Some("invalid_event") }
+    }
+    let offset_opt = acp_json_opt_i64(doc, "offset")
+    let limit_opt = acp_json_opt_i64(doc, "limit")
+
+    let merged = std.bytes.Bytes.with_capacity(512)
+    merged.push_str("{\"events\":[")
+    let emitted: u64 = 0
+    let seen: Map<str, bool> = Map.new()
+    for si in 0..scopes.len() {
+        let rw = std.json.Writer.with_capacity(128)
+        rw.begin_object()
+        rw.field_str("scope", scopes[si])
+        rw.key("eventIds")
+        rw.begin_array()
+        for ei in 0..event_ids.len() {
+            rw.i64(event_ids[ei])
+        }
+        rw.end_array()
+        if offset_opt is .Some(off) { rw.field_i64("offset", off) }
+        if limit_opt is .Some(lim) { rw.field_i64("limit", lim) }
+        rw.end_object()
+        match domain_memory_dispatch(db, mut rt, "memory", "readEvents", rw.finish(), caller, now_ms) {
+            .Some(.Ok { result_json: ev_json, .. }) => {
+                let eb = host_str_bytes(ev_json)
+                let ecur = std.json.Cursor.new(eb.view_of())
+                if (try ecur.next_doc()) is .Ok(.Some(edoc)) {
+                    if acp_json_opt_field(edoc, "events") is .Some(efield) {
+                        let earr = efield
+                        loop {
+                            let .Some(el) = acp_json_next_elem(mut earr) else { break }
+                            let eid_val = acp_json_opt_i64(el, "eventId") ?? 0i64
+                            let eid_key = "$eid_val"
+                            if seen.lookup(eid_key).is_none() {
+                                seen.insert(eid_key, true)
+                                if (try acp_cursor_raw_str(el)) is .Ok(raw_el) {
+                                    if emitted > 0u64 { merged.push_byte(',') }
+                                    merged.push_str(raw_el)
+                                    emitted += 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            .Some(.Err { message, problem_code }) => {
+                if problem_code == .Some("invalid_range") || problem_code == .Some("invalid_event") {
+                    return .Err { message, problem_code }
+                }
+            },
+            .None => (),
+        }
+    }
+    merged.push_str("]}")
+    .Ok { result_json: merged.into_str_lossy(), events: [] }
+}
+
+priv fn domain_conv_handle_search_memory(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let query = (acp_json_opt_str(doc, "query") ?? "").trim()
+    let raw_limit = acp_json_opt_i64(doc, "limit") ?? 20i64
+    let limit = if raw_limit < 1i64 { 1i64 } else if raw_limit > 50i64 { 50i64 } else { raw_limit }
+    if cid.is_empty() {
+        return .Err { message: "conversations.searchMemory requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let scopes_opt = match try domain_conv_search_scopes_for(db, cid) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(scopes) = scopes_opt else {
+        return .Err { message: "Open a Leader or project chat.", problem_code: .Some("memory_scope") }
+    }
+    if query.is_empty() {
+        return .Ok { result_json: "{\"hits\":[]}", events: [] }
+    }
+
+    let merged = std.bytes.Bytes.with_capacity(512)
+    merged.push_str("{\"hits\":[")
+    let emitted: i64 = 0
+    let seen: Map<str, bool> = Map.new()
+    for si in 0..scopes.len() {
+        if emitted >= limit { break }
+        let rw = std.json.Writer.with_capacity(128 + query.len())
+        rw.begin_object()
+        rw.field_str("scope", scopes[si])
+        rw.field_str("query", query)
+        rw.field_i64("limit", limit - emitted)
+        rw.end_object()
+        if domain_memory_dispatch(db, mut rt, "memory", "searchSessions", rw.finish(), caller, now_ms) is .Some(.Ok { result_json: hjson, .. }) {
+            let hb = host_str_bytes(hjson)
+            let hcur = std.json.Cursor.new(hb.view_of())
+            if (try hcur.next_doc()) is .Ok(.Some(hdoc)) {
+                if acp_json_opt_field(hdoc, "hits") is .Some(hfield) {
+                    let harr = hfield
+                    loop {
+                        if emitted >= limit { break }
+                        let .Some(el) = acp_json_next_elem(mut harr) else { break }
+                        let eid_val = acp_json_opt_i64(el, "eventId") ?? 0i64
+                        let eid_key = "$eid_val"
+                        if seen.lookup(eid_key).is_none() {
+                            seen.insert(eid_key, true)
+                            if (try acp_cursor_raw_str(el)) is .Ok(raw_el) {
+                                if emitted > 0i64 { merged.push_byte(',') }
+                                merged.push_str(raw_el)
+                                emitted += 1i64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    merged.push_str("]}")
+    .Ok { result_json: merged.into_str_lossy(), events: [] }
+}
+
+priv fn domain_conv_handle_list_memory_cache(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.listMemoryCache requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let scope_opt = match try domain_conv_visible_memory_scope(db, cid, .Some("log_index")) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(scope) = scope_opt else {
+        return .Err { message: "Open a Leader or project chat.", problem_code: .Some("memory_scope") }
+    }
+    let include_inactive = acp_json_opt_bool(doc, "includeInactive") ?? false
+    let rw = std.json.Writer.with_capacity(128)
+    rw.begin_object()
+    rw.field_str("scope", scope)
+    rw.field_bool("includeInactive", include_inactive)
+    rw.field_i64("sessionLimit", 1i64)
+    rw.end_object()
+    match domain_memory_dispatch(db, mut rt, "memory", "readScope", rw.finish(), caller, now_ms) {
+        .Some(.Ok { result_json: sc_json, .. }) => {
+            let sb = host_str_bytes(sc_json)
+            let scur = std.json.Cursor.new(sb.view_of())
+            if (try scur.next_doc()) is .Ok(.Some(sdoc)) {
+                if acp_json_opt_field(sdoc, "entries") is .Some(efield) {
+                    if (try acp_cursor_raw_str(efield)) is .Ok(raw_entries) {
+                        return .Ok { result_json: "{\"entries\":$raw_entries}", events: [] }
+                    }
+                }
+            }
+            .Ok { result_json: "{\"entries\":[]}", events: [] }
+        },
+        .Some(.Err { message, problem_code }) => .Err { message, problem_code },
+        .None => .Err { message: "Memory backend unavailable", problem_code: .Some("memory_unavailable") },
+    }
+}
+
+priv fn domain_conv_handle_set_memory_cache(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.setMemoryCache requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let scope_opt = match try domain_conv_visible_memory_scope(db, cid, .Some("log_index")) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(scope) = scope_opt else {
+        return .Err { message: "Open a Leader or project chat.", problem_code: .Some("memory_scope") }
+    }
+    let key = acp_json_opt_str(doc, "key") ?? ""
+    let value = acp_json_opt_str(doc, "value") ?? ""
+    let rw = std.json.Writer.with_capacity(256 + key.len() + value.len())
+    rw.begin_object()
+    rw.field_str("scope", scope)
+    rw.field_str("key", key)
+    rw.field_str("value", value)
+    if acp_json_opt_field(doc, "sourceEventIds") is .Some(sf) {
+        if acp_json_kind_or_null(sf) == .Array {
+            rw.key("sourceEventIds")
+            rw.begin_array()
+            let sarr = sf
+            loop {
+                let .Some(el) = acp_json_next_elem(mut sarr) else { break }
+                if (try el.as_i64()) is .Ok(idv) {
+                    rw.i64(idv)
+                }
+            }
+            rw.end_array()
+        }
+    }
+    if acp_json_opt_field(doc, "expiresAt") is .Some(ef) {
+        if acp_json_kind_or_null(ef) == .Null {
+            rw.field_null("expiresAt")
+        } else if (try ef.as_i64()) is .Ok(ex) {
+            rw.field_i64("expiresAt", ex)
+        }
+    }
+    rw.end_object()
+    match domain_memory_dispatch(db, mut rt, "memory", "setNote", rw.finish(), caller, now_ms) {
+        .Some(res) => res,
+        .None => .Err { message: "Memory backend unavailable", problem_code: .Some("memory_unavailable") },
+    }
+}
+
+priv fn domain_conv_handle_invalidate_memory_cache(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let cache_id = (acp_json_opt_str(doc, "id") ?? "").trim()
+    if cid.is_empty() || cache_id.is_empty() {
+        return .Err { message: "conversations.invalidateMemoryCache requires conversationId and id", problem_code: .Some("invalid_args") }
+    }
+    let scope_opt = match try domain_conv_visible_memory_scope(db, cid, .Some("log_index")) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(scope) = scope_opt else {
+        return .Err { message: "Open a Leader or project chat.", problem_code: .Some("memory_scope") }
+    }
+    let rw = std.json.Writer.with_capacity(128)
+    rw.begin_object()
+    rw.field_str("scope", scope)
+    rw.field_str("id", cache_id)
+    rw.end_object()
+    match domain_memory_dispatch(db, mut rt, "memory", "removeNote", rw.finish(), caller, now_ms) {
+        .Some(.Ok { result_json: rem_json, events }) => {
+            let invalidated = rem_json.contains("\"removed\":true")
+            let out_json = if invalidated { "{\"invalidated\":true}" } else { "{\"invalidated\":false}" }
+            .Ok { result_json: out_json, events }
+        },
+        .Some(.Err { message, problem_code }) => .Err { message, problem_code },
+        .None => .Err { message: "Memory backend unavailable", problem_code: .Some("memory_unavailable") },
+    }
+}
+
+priv fn domain_conv_handle_restore_memory_cache(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let cache_id = (acp_json_opt_str(doc, "id") ?? "").trim()
+    if cid.is_empty() {
+        return .Err { message: "conversations.restoreMemoryCache requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    if cache_id.is_empty() {
+        return .Err { message: "Choose a valid cache entry.", problem_code: .Some("invalid_cache_entry") }
+    }
+    let scope_opt = match try domain_conv_visible_memory_scope(db, cid, .Some("log_index")) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(scope) = scope_opt else {
+        return .Err { message: "Open a Leader or project chat.", problem_code: .Some("memory_scope") }
+    }
+    let rw = std.json.Writer.with_capacity(128)
+    rw.begin_object()
+    rw.field_str("scope", scope)
+    rw.field_str("id", cache_id)
+    rw.end_object()
+    match domain_memory_dispatch(db, mut rt, "memory", "restoreNote", rw.finish(), caller, now_ms) {
+        .Some(res) => res,
+        .None => .Err { message: "Memory backend unavailable", problem_code: .Some("memory_unavailable") },
+    }
+}
+

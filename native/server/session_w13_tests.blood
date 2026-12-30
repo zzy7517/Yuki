@@ -754,3 +754,188 @@ test "W13-04 PM180 5-tuple approval matching, pending approval across restart, a
         assert eng_bg.can_retire_idle(4020i64 + SESSION_DEFAULT_IDLE_MS + 1000i64)
     }
 }
+
+// ============================================================================
+// Wave 12 P1 Unit Tests (`D13 Sessions` P1) — isolated TempDir, ZERO ~/.yuki
+// ============================================================================
+
+test "D13 P1 domain_sessions_ops exports exact 11 active ops including 4 P1 ops" {
+    let ops = domain_sessions_ops()
+    assert ops.len() == 11u64
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..ops.len() {
+        assert ops[i].target == "sessions"
+        seen.insert(ops[i].name.clone(), true)
+    }
+    assert seen.lookup("sessions.fork").is_some()
+    assert seen.lookup("sessions.exportVoyage").is_some()
+    assert seen.lookup("sessions.nativeActions").is_some()
+    assert seen.lookup("sessions.structuredOutput").is_some()
+}
+
+test "D13 P1 sessions nativeActions, fork, exportVoyage redaction, and structuredOutput schema validation" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d13-p1")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'ClaudeBot', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, steward_id, direct_agent_id, created_at, updated_at)
+               VALUES ('c1', 'p1', 'group', 'MainChat', 'project', 'a1', 'a1', 100, 100);
+             INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, model, retired, purpose, created_at, updated_at)
+               VALUES ('s1', 'a1', 'c1', 'p1', 'claude', 'native-123', '/tmp/p1', 'claude-sonnet', 0, 'chat', 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+               VALUES ('c1', 'a1', 's1', 0, 100);
+             INSERT INTO session_entry (session_id, seq, entry_id, message, created_at)
+               VALUES ('s1', 1, 'e1', '{\"text\":\"password=supersecret_token_99\"}', 200);",
+        )?
+
+        // 1. nativeActions -> fork=true, structuredOutput=true
+        let r_na = domain_sessions_dispatch(db, mut rt, "sessions", "nativeActions", "{\"session\":\"s1\"}", caller, 1000i64)
+        let .Some(.Ok { result_json: na_json, .. }) = r_na else { assert false; return }
+        assert na_json.contains("\"fork\":true")
+        assert na_json.contains("\"structuredOutput\":true")
+
+        // 2. fork creates a draft inheriting project scope
+        let r_fork = domain_sessions_dispatch(
+            db, mut rt, "sessions", "fork",
+            "{\"session\":\"s1\",\"name\":\"Forked Branch\"}",
+            caller, 1100i64,
+        )
+        let .Some(.Ok { result_json: fork_json, .. }) = r_fork else { assert false; return }
+        assert fork_json.contains("\"name\":\"Forked Branch\"")
+        assert fork_json.contains("\"draft\":true")
+        assert fork_json.contains("\"conversationId\":\"conv-fork-")
+        // Verify both _conv_drafts and _conv_fork_meta rows committed atomically
+        assert db.query_i64("SELECT COUNT(*) FROM _conv_drafts WHERE id LIKE 'conv-fork-%';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM _conv_fork_meta WHERE source_session_id = 's1';")? == 1i64
+
+        // 3. exportVoyage requires confirmed=true, writes secret-redacted JSONL
+        let r_unconf = domain_sessions_dispatch(
+            db, mut rt, "sessions", "exportVoyage",
+            "{\"session\":\"s1\",\"confirmed\":false}",
+            caller, 1200i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_unconf), .. }) = r_unconf else { assert false; return }
+        assert c_unconf == "confirmation_required"
+
+        let r_exp = domain_sessions_dispatch(
+            db, mut rt, "sessions", "exportVoyage",
+            "{\"session\":\"s1\",\"confirmed\":true}",
+            caller, 1200i64,
+        )
+        let .Some(.Ok { result_json: exp_json, .. }) = r_exp else { assert false; return }
+        assert exp_json.contains("\"count\":1")
+        let eb = host_str_bytes(exp_json)
+        let ecur = std.json.Cursor.new(eb.view_of())
+        let .Ok(.Some(edoc)) = try ecur.next_doc() else { assert false; return }
+        let exported_path = acp_json_opt_str(edoc, "path") ?? ""
+        assert !exported_path.is_empty()
+        let raw_voyage = std.sys.Fs.read_text(exported_path)?
+        assert raw_voyage.contains("\"recorder\":\"Yuki\"")
+        assert !raw_voyage.contains("supersecret_token_99")
+
+        // 4. structuredOutput validates schema strictly and rejects bad keywords
+        let r_bad_schema = domain_sessions_dispatch(
+            db, mut rt, "sessions", "structuredOutput",
+            "{\"session\":\"s1\",\"prompt\":\"hi\",\"schema\":\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{},\\\"patternProperties\\\":{}}\"}",
+            caller, 1300i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_sch), .. }) = r_bad_schema else { assert false; return }
+        assert c_sch == "invalid_schema"
+
+        // Valid schema with deterministic test response
+        host_db_set_setting(db, "sessions.structuredOutput.s1", "{\"ok\":true}", 1300i64)?
+        let r_so = domain_sessions_dispatch(
+            db, mut rt, "sessions", "structuredOutput",
+            "{\"session\":\"s1\",\"prompt\":\"check\",\"schema\":\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"ok\\\":{\\\"type\\\":\\\"boolean\\\"}},\\\"required\\\":[\\\"ok\\\"],\\\"additionalProperties\\\":false}\"}",
+            caller, 1300i64,
+        )
+        let .Some(.Ok { result_json: so_json, .. }) = r_so else { assert false; return }
+        assert so_json.contains("\"json\":\"{\\\"ok\\\":true}\"")
+    }
+}
+
+test "D13 0085 session_goal table persistence, update, clear, and cascade delete" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d13-goal")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w13_04_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. setGoal writes to `session_goal` and NEVER writes `session.goal.%` to `setting`.
+        let r1 = domain_sessions_dispatch(
+            db, mut rt, "sessions", "setGoal",
+            "{\"session\":\"sess-1\",\"objective\":\"Finish 0085 cutover\",\"status\":\"active\",\"tokenBudget\":42000}",
+            caller, 1000i64,
+        )
+        assert r1 is .Some(.Ok { result_json: "{\"set\":true}", .. })
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'session.goal.%';")? == 0i64
+        assert db.query_text("SELECT objective FROM session_goal WHERE session_id = 'sess-1';")? == "Finish 0085 cutover"
+        assert db.query_i64("SELECT token_budget FROM session_goal WHERE session_id = 'sess-1';")? == 42000i64
+
+        let .Some(snap1) = domain_sessions_project_state(db, rt, "sessions.sess-1", false, 1001i64) else {
+            assert false
+            return
+        }
+        let goal1 = for s in snap1.sections {
+            if s.name == "nativeGoal" { break s.json.clone() }
+        } else { "" }
+        assert goal1.contains("\"objective\":\"Finish 0085 cutover\"")
+        assert goal1.contains("\"status\":\"active\"")
+        assert goal1.contains("\"tokenBudget\":42000")
+
+        // 2. Updating goal overwrites row cleanly (including NULL token_budget when omitted).
+        let r2 = domain_sessions_dispatch(
+            db, mut rt, "sessions", "setGoal",
+            "{\"session\":\"sess-1\",\"objective\":\"Updated objective\",\"status\":\"paused\"}",
+            caller, 1010i64,
+        )
+        assert r2 is .Some(.Ok { result_json: "{\"set\":true}", .. })
+        assert db.query_i64("SELECT COUNT(*) FROM session_goal WHERE session_id = 'sess-1' AND token_budget IS NULL;")? == 1i64
+        let .Some(snap2) = domain_sessions_project_state(db, rt, "sessions.sess-1", false, 1011i64) else {
+            assert false
+            return
+        }
+        let goal2 = for s in snap2.sections {
+            if s.name == "nativeGoal" { break s.json.clone() }
+        } else { "" }
+        assert goal2.contains("\"objective\":\"Updated objective\"")
+        assert goal2.contains("\"status\":\"paused\"")
+        assert !goal2.contains("tokenBudget")
+
+        // 3. clearGoal deletes from `session_goal` and is idempotent on second call.
+        let c1 = domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-1\"}", caller, 1020i64)
+        assert c1 is .Some(.Ok { result_json: "{\"cleared\":true}", .. })
+        assert db.query_i64("SELECT COUNT(*) FROM session_goal WHERE session_id = 'sess-1';")? == 0i64
+        let c2 = domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-1\"}", caller, 1021i64)
+        assert c2 is .Some(.Ok { result_json: "{\"cleared\":false}", .. })
+
+        // 4. FK ON DELETE CASCADE removes `session_goal` when parent `session` is deleted.
+        let r3 = domain_sessions_dispatch(
+            db, mut rt, "sessions", "setGoal",
+            "{\"session\":\"sess-1\",\"objective\":\"Cascade check\"}",
+            caller, 1030i64,
+        )
+        assert r3 is .Some(.Ok { result_json: "{\"set\":true}", .. })
+        assert db.query_i64("SELECT COUNT(*) FROM session_goal WHERE session_id = 'sess-1';")? == 1i64
+        db.exec("DELETE FROM participant WHERE session_id = 'sess-1'; DELETE FROM session WHERE id = 'sess-1';")?
+        assert db.query_i64("SELECT COUNT(*) FROM session_goal WHERE session_id = 'sess-1';")? == 0i64
+    }
+}
+
