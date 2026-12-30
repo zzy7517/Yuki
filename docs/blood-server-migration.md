@@ -5,6 +5,7 @@
 **所有步骤以现有的 `blood-migration-guide` 为开发和集成分支。** 该分支已同步 #455–#459。开工时由 T01 按 N0 核验并发布实际开发基线 SHA。可直接在该分支开发，也可从这个 SHA 切出[临时 worktree](#native-branch) 并行开发。每项完成后都合回 `blood-migration-guide`，不单独向 `main` 交付。
 
 - [第三阶段 · 将 Yuki 服务端迁移到 Blood（N0–N7）](#native-server)
+- [后续待办 · Windows 原生 Blood Host](#windows-native-host)
 - [N2 · Blood ACP Client、Lody 扩展与 Adapter 接入](#native-acp)
 - [13 个任务与联合验收](#native-parallel) · [按任务生成文件清单](#native-files)
 - [分支与临时 worktree](#native-branch) · [单项任务提示词](#native-prompt)
@@ -433,6 +434,18 @@ pnpm exec vitest run \
 - [ ] 切换数据库前停止旧写入，排空或隔离旧代会话，验证备份可恢复。迁移失败不发布新服务。成功后核对行数、关联、游标及旧客户端行为。旧版本读不了新库时，先提供可验证的降级或数据转换方案，禁止用旧备份直接覆盖升级后新增的数据。
 - [ ] 桌面包逐架构检查签名、公证、安装后首次启动及升级。Linux 检查实际 libc 下限。若 SSH 远端随包增加原生文件，先提交版本协商、平台选择、校验、缓存与原子回滚方案并更新部署测试。保留未升级远端的两文件通道及中继体积约束。
 - [ ] 在干净安装环境检查依赖树、桌面与 SSH 产物、进程树，确认无直接或间接 OAR 依赖、旧适配进程或回退入口。分别验证标准 ACP 直连和外部 Lody Adapter，记录实际启动命令及运行依赖。关闭 Node Host 自动启动，经 Blood Host 和 Blood ACP 完成聊天、任务、工具审批、取消、重启和接回。终止 JS 插件宿主，确认无关会话继续。清除旧启动器、打包项、依赖和回退开关。
+
+<a id="windows-native-host"></a>
+
+#### 后续待办 · Windows 原生 Blood Host
+
+**暂缓，先完成 macOS 和 Linux 的开发与验收。** Windows 单独排期，目标是让桌面客户端直接启动 `yuki-server.exe host`，无需安装 WSL2。建议先做 x64，ARM64 单独验证。现阶段保留 Windows 现有入口和[启动器](../apps/host/src/blood-host-launcher.ts)的限制。
+
+- [ ] **构建原型**。在干净的 Windows x64 环境用仓库锁定的 Blood 版本构建服务端，记录首个失败点和工具链版本。用临时数据目录验证 `--version`、`db-check`、启动、`/up` 和正常退出。
+- [ ] **隔离平台差异**。优先复用 Blood 标准库。将本机通信与身份校验、文件锁、子进程回收、ConPTY、资源采样、SQLite 和 TLS 加载集中在平台适配层。三端共用会话、任务和协议实现。
+- [ ] **验证真实执行**。从 Windows 客户端连接原生 Host，跑通 ACP 聊天、工具审批、任务取消、终端缩放和重启接回。覆盖中文及含空格的路径，确认退出后无孤儿进程。
+- [ ] **补齐 Windows CI**。在 [构建脚本](../scripts/native.mjs) 和 [平台工作流](../.github/workflows/blood.yml) 中实际构建并启动原生 Host，检查二进制缺失或集成测试跳过时能明确报错。现有 Wasm 测试单独计数。
+- [ ] **交付安装包**。验证签名、全新安装、升级、失败回滚和数据库单写交接。按已验收架构开放启动器，更新[平台矩阵](blood-platform-matrix.md)，再评估旧入口能否删除。
 
 <a id="native-acceptance"></a>
 
