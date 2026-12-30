@@ -1,0 +1,555 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3B Track 7 (`w3b-7-inbox`) Revert-Fails Unit Tests (`M-072` & `M-073`)
+// Isolated TempDir + embedded migrations ONLY — NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn w3b7_contains(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0..limit {
+        let matched = for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn w3b7_open_db(tmp: std.r#test.TempDir) -> SqliteDb needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+    errdefer db.close_quiet()
+    let _ = host_apply_migrations(db, host_embedded_migrations())?
+    let _ = host_db_create_project(db, "proj-1", "Alpha", "", 1000)?
+    db.exec(
+        "INSERT OR IGNORE INTO machine (id, kind, name, status, created_at)
+           VALUES ('primary', 'primary', 'local', 'online', 1000);
+         INSERT INTO agent (id, name, runtime, created_at, updated_at)
+           VALUES ('ag-1', 'ExecAgent', 'claude', 1000, 1000),
+                  ('ag-2', 'OtherAgent', 'claude', 1000, 1000);",
+    )?
+    db
+}
+
+// ============================================================================
+// Test 1: M-072 All 11 Canonical `inbox.*` Ops & Snooze/Wake/Bulk Semantics
+// ============================================================================
+
+test "w3b7 M-072: all 11 canonical inbox.* ops (archive, unarchive, snooze, wake, markAllRead, archiveRead, archiveCompleted, archiveAll)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b7-ops")?
+        defer tmp.close_quiet()
+        let db = w3b7_open_db(tmp)?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 5000)
+
+        // Exact 11 canonical ops matching OPERATION_ACTIONS.inbox
+        let ops = domain_inbox_ops()
+        assert ops.len() == 11u64
+        let expected: Vec<str> = [
+            "inbox.review",
+            "inbox.answer",
+            "inbox.markRead",
+            "inbox.archive",
+            "inbox.unarchive",
+            "inbox.snooze",
+            "inbox.wake",
+            "inbox.markAllRead",
+            "inbox.archiveRead",
+            "inbox.archiveCompleted",
+            "inbox.archiveAll",
+        ]
+        for i in 0..expected.len() {
+            assert ops[i].name == expected[i]
+            assert ops[i].target == "inbox"
+        }
+
+        // Seed tasks (open, done, cancelled, archived) and inbox rows
+        db.exec(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at, archived_at)
+               VALUES ('t-open', 'Open Task', '', 'in_progress', 'ag-1', 'proj-1', 'local', 'single', 1000, 1000, NULL),
+                      ('t-done', 'Done Task', '', 'done', 'ag-1', 'proj-1', 'local', 'single', 1000, 1000, NULL),
+                      ('t-canc', 'Cancelled Task', '', 'cancelled', 'ag-1', 'proj-1', 'local', 'single', 1000, 1000, NULL),
+                      ('t-arch', 'Archived Task', '', 'in_progress', 'ag-1', 'proj-1', 'local', 'single', 1000, 1000, 2000);
+             INSERT INTO inbox_item (id, task_id, kind, unread, archived, snooze_until, held, woke, title, number, detail, status, at, surfaced_at)
+               VALUES ('t-open', 't-open', 'comment', 1, 0, NULL, 0, NULL, 'Open Task', 1, 'hi', 'in_progress', 1000, 1000),
+                      ('t-done', 't-done', 'review', 1, 0, NULL, 0, NULL, 'Done Task', 2, 'done', 'done', 1100, 1100),
+                      ('t-canc', 't-canc', 'failed', 0, 0, NULL, 0, NULL, 'Cancelled Task', 3, 'err', 'cancelled', 1200, 1200),
+                      ('t-arch', 't-arch', 'review', 1, 0, NULL, 0, NULL, 'Archived Task', 4, 'arch', 'in_progress', 1300, 1300),
+                      ('sched-1', NULL, 'schedule', 1, 0, NULL, 0, NULL, 'Nightly', NULL, 'ok', 'succeeded', 1400, 1400);",
+        )?
+
+        // 1. snooze rejects past/equal `until` (no-op returning empty ids), accepts future `until`
+        let past_sn = domain_inbox_dispatch(db, mut rt, "inbox", "snooze", "{\"ids\":[\"t-open\"],\"until\":5000}", caller, 5000)
+        assert past_sn is .Some(.Ok { result_json: "{\"ids\":[]}", .. })
+        assert db.query_i64("SELECT COALESCE(snooze_until, 0) FROM inbox_item WHERE id = 't-open';")? == 0
+
+        let ok_sn = domain_inbox_dispatch(db, mut rt, "inbox", "snooze", "{\"ids\":[\"t-open\",\"sched-1\"],\"until\":9000}", caller, 5000)
+        assert ok_sn is .Some(.Ok { result_json: "{\"ids\":[\"t-open\",\"sched-1\"]}", .. })
+        assert db.query_i64("SELECT snooze_until FROM inbox_item WHERE id = 't-open';")? == 9000
+
+        // 2. wake ends snooze early -> unread=1, snooze_until=NULL, woke=NULL, surfaced_at=now
+        let wk = domain_inbox_dispatch(db, mut rt, "inbox", "wake", "{\"ids\":[\"t-open\",\"t-done\"]}", caller, 5500)
+        assert wk is .Some(.Ok { result_json: "{\"ids\":[\"t-open\"]}", .. })
+        assert db.query_i64("SELECT CASE WHEN snooze_until IS NULL THEN 1 ELSE 0 END FROM inbox_item WHERE id = 't-open';")? == 1
+        assert db.query_i64("SELECT unread FROM inbox_item WHERE id = 't-open';")? == 1
+        assert db.query_i64("SELECT surfaced_at FROM inbox_item WHERE id = 't-open';")? == 5500
+
+        // 3. archive & unarchive (archive clears snooze_until)
+        let ar = domain_inbox_dispatch(db, mut rt, "inbox", "archive", "{\"ids\":[\"sched-1\",\"missing\"]}", caller, 5600)
+        assert ar is .Some(.Ok { result_json: "{\"ids\":[\"sched-1\"]}", .. })
+        assert db.query_i64("SELECT archived FROM inbox_item WHERE id = 'sched-1';")? == 1
+        assert db.query_i64("SELECT CASE WHEN snooze_until IS NULL THEN 1 ELSE 0 END FROM inbox_item WHERE id = 'sched-1';")? == 1
+
+        let un = domain_inbox_dispatch(db, mut rt, "inbox", "unarchive", "{\"ids\":[\"sched-1\",\"t-open\"]}", caller, 5700)
+        assert un is .Some(.Ok { result_json: "{\"ids\":[\"sched-1\"]}", .. })
+        assert db.query_i64("SELECT archived FROM inbox_item WHERE id = 'sched-1';")? == 0
+
+        // Re-snooze sched-1 until 9500 so bulk ops must leave future-snoozed row alone
+        let _ = domain_inbox_dispatch(db, mut rt, "inbox", "snooze", "{\"ids\":[\"sched-1\"],\"until\":9500}", caller, 5800)
+
+        // 4. archiveCompleted archives done, cancelled, and archived tasks, leaving t-open & future-snoozed sched-1
+        let ac = domain_inbox_dispatch(db, mut rt, "inbox", "archiveCompleted", "{}", caller, 6000)
+        let ac_json = match ac { .Some(.Ok { result_json, .. }) => result_json, _ => { assert false; "" } }
+        assert w3b7_contains(ac_json, "\"t-done\"")
+        assert w3b7_contains(ac_json, "\"t-canc\"")
+        assert w3b7_contains(ac_json, "\"t-arch\"")
+        assert !w3b7_contains(ac_json, "\"t-open\"")
+        assert db.query_i64("SELECT archived FROM inbox_item WHERE id = 't-done';")? == 1
+        assert db.query_i64("SELECT archived FROM inbox_item WHERE id = 't-open';")? == 0
+
+        // 5. markAllRead marks open unread rows read, keeps future-snoozed sched-1 unread
+        let mar = domain_inbox_dispatch(db, mut rt, "inbox", "markAllRead", "{}", caller, 6100)
+        assert mar is .Some(.Ok { result_json: "{\"ids\":[\"t-open\"]}", .. })
+        assert db.query_i64("SELECT unread FROM inbox_item WHERE id = 't-open';")? == 0
+        assert db.query_i64("SELECT unread FROM inbox_item WHERE id = 'sched-1';")? == 1
+
+        // 6. archiveRead archives open read t-open, keeps future-snoozed sched-1
+        let aread = domain_inbox_dispatch(db, mut rt, "inbox", "archiveRead", "{}", caller, 6200)
+        assert aread is .Some(.Ok { result_json: "{\"ids\":[\"t-open\"]}", .. })
+        assert db.query_i64("SELECT archived FROM inbox_item WHERE id = 't-open';")? == 1
+        assert db.query_i64("SELECT archived FROM inbox_item WHERE id = 'sched-1';")? == 0
+
+        // 7. archiveAll at now=10000 wakes due sched-1 (snooze_until=9500) and archives it!
+        let aall = domain_inbox_dispatch(db, mut rt, "inbox", "archiveAll", "{}", caller, 10000)
+        assert aall is .Some(.Ok { result_json: "{\"ids\":[\"sched-1\"]}", .. })
+        assert db.query_i64("SELECT archived FROM inbox_item WHERE id = 'sched-1';")? == 1
+    }
+}
+
+// ============================================================================
+// Test 2: M-072 `wakeDue` Persistence & `reminderFor` Snooze Rules
+// ============================================================================
+
+test "w3b7 M-072: wakeDue persists to SQLite on project_state and reminderFor honors snooze interruption rules" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b7-wake")?
+        defer tmp.close_quiet()
+        let db = w3b7_open_db(tmp)?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 2000)
+
+        // Write initial note, mark read, then snooze until 8000
+        let wrote = domain_inbox_note(db, InboxNoteInput {
+            id: "t-1",
+            task_id: .Some("t-1"),
+            kind: "review",
+            source_id: "src-1",
+            title: "Original Title",
+            number: .Some(1),
+            detail: "Ready for review",
+            status: .Some("in_review"),
+            actor_agent_id: .Some("ag-1"),
+            conversation_id: .None,
+            message_id: .None,
+            at: 1000,
+        }, 1000)?
+        assert wrote
+
+        let _ = domain_inbox_dispatch(db, mut rt, "inbox", "markRead", "{\"ids\":[\"t-1\"]}", caller, 1100)
+        assert db.query_i64("SELECT unread FROM inbox_item WHERE id = 't-1';")? == 0
+
+        // Same source_id refreshes title WITHOUT flipping unread back to 1
+        let refreshed = domain_inbox_note(db, InboxNoteInput {
+            id: "t-1",
+            task_id: .Some("t-1"),
+            kind: "review",
+            source_id: "src-1",
+            title: "Renamed Title",
+            number: .Some(1),
+            detail: "Ready for review",
+            status: .Some("in_review"),
+            actor_agent_id: .Some("ag-1"),
+            conversation_id: .None,
+            message_id: .None,
+            at: 1200,
+        }, 1200)?
+        assert refreshed
+        assert db.query_text("SELECT title FROM inbox_item WHERE id = 't-1';")? == "Renamed Title"
+        assert db.query_i64("SELECT unread FROM inbox_item WHERE id = 't-1';")? == 0
+
+        // Snooze until 8000
+        let _ = domain_inbox_dispatch(db, mut rt, "inbox", "snooze", "{\"ids\":[\"t-1\"],\"until\":8000}", caller, 2000)
+
+        // Non-urgent new event while snoozed keeps snooze and increments held
+        let _ = domain_inbox_note(db, InboxNoteInput {
+            id: "t-1",
+            task_id: .Some("t-1"),
+            kind: "comment",
+            source_id: "src-2",
+            title: "Renamed Title",
+            number: .Some(1),
+            detail: "New comment",
+            status: .Some("in_review"),
+            actor_agent_id: .Some("ag-1"),
+            conversation_id: .None,
+            message_id: .None,
+            at: 2500,
+        }, 2500)?
+        assert db.query_i64("SELECT snooze_until FROM inbox_item WHERE id = 't-1';")? == 8000
+        assert db.query_i64("SELECT held FROM inbox_item WHERE id = 't-1';")? == 1
+
+        // Urgent `failed` event interrupts snooze immediately
+        let _ = domain_inbox_note(db, InboxNoteInput {
+            id: "t-1",
+            task_id: .Some("t-1"),
+            kind: "failed",
+            source_id: "src-3",
+            title: "Renamed Title",
+            number: .Some(1),
+            detail: "Build crashed",
+            status: .Some("in_progress"),
+            actor_agent_id: .None,
+            conversation_id: .None,
+            message_id: .None,
+            at: 3000,
+        }, 3000)?
+        assert db.query_i64("SELECT CASE WHEN snooze_until IS NULL THEN 1 ELSE 0 END FROM inbox_item WHERE id = 't-1';")? == 1
+        assert db.query_i64("SELECT unread FROM inbox_item WHERE id = 't-1';")? == 1
+        assert db.query_i64("SELECT surfaced_at FROM inbox_item WHERE id = 't-1';")? == 3000
+
+        // Re-snooze until 5000, then project_state at 6000 MUST persist wakeDue to SQLite!
+        let _ = domain_inbox_dispatch(db, mut rt, "inbox", "snooze", "{\"ids\":[\"t-1\"],\"until\":5000}", caller, 4000)
+        let .Some(_) = domain_inbox_project_state(db, rt, "inbox", false, 6000) else { assert false; return }
+        assert db.query_i64("SELECT CASE WHEN snooze_until IS NULL THEN 1 ELSE 0 END FROM inbox_item WHERE id = 't-1';")? == 1
+        assert db.query_i64("SELECT unread FROM inbox_item WHERE id = 't-1';")? == 1
+        assert db.query_text("SELECT woke FROM inbox_item WHERE id = 't-1';")? == "due"
+        assert db.query_i64("SELECT surfaced_at FROM inbox_item WHERE id = 't-1';")? == 6000
+    }
+}
+
+// ============================================================================
+// Test 3: M-072 `inbox-rules.ts` (`syncTask`), Drafts, Schedules, Enrichment & `nextAction`
+// ============================================================================
+
+test "w3b7 M-072: syncTask rules, bug_review filtering, scanDrafts, schedule, draft enrichment & nextAction waitingOn" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b7-prod")?
+        defer tmp.close_quiet()
+        let db = w3b7_open_db(tmp)?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        // Seed tasks, conversations, drafts, schedule_run, and upstream dependency
+        db.exec(
+            "INSERT INTO conversation (id, project_id, scope, kind, name, archived, deleted_at, created_at, updated_at)
+               VALUES ('conv-live', 'proj-1', 'free', 'group', 'Live Chat', 0, NULL, 1000, 1000),
+                      ('conv-arch', 'proj-1', 'task', 'group', 'Archived Task Chat', 1, NULL, 1000, 1000),
+                      ('conv-del', 'proj-1', 'free', 'group', 'Deleted Chat', 1, 1500, 1000, 1500),
+                      ('conv-sched', 'proj-1', 'free', 'group', 'Sched Chat', 0, NULL, 1000, 1000);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('t-dep', 'Upstream Dep', '', 'in_progress', 'ag-1', 'proj-1', 'local', 'single', 1000, 1000),
+                      ('t-main', 'Main Task', '', 'in_progress', 'ag-1', 'proj-1', 'local', 'single', 1000, 1000),
+                      ('t-br-sub', 'Bug Review Subtask', '', 'in_review', 'ag-2', 'proj-1', 'local', 'single', 1000, 1000);
+             UPDATE conversation SET task_id = 't-main' WHERE id = 'conv-arch';
+             INSERT INTO task_dependency (task_id, depends_on_id, require_done, created_at) VALUES ('t-main', 't-dep', 1, 1000);
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, review_task_id, phase, round, max_rounds, updated_at)
+               VALUES ('t-main', '{\"enabled\":true}', 'ag-2', 't-br-sub', 'reviewing', 1, 2, 1000);
+             INSERT INTO task_run (id, task_id, status, role, created_at)
+               VALUES ('run-br-1', 't-main', 'failed', 'bug_review', 1100);
+             -- Routine executor_progress & bug_review failure must be ignored by syncTask; leader_note surfaces!
+             INSERT INTO task_activity (id, task_id, run_id, kind, actor, actor_agent, body, data, created_at)
+               VALUES ('a-note', 't-main', NULL, 'comment', 'agent', 'ag-2', 'Leader note here', '{\"taskRole\":\"leader\",\"delivery\":\"record\"}', 1050),
+                      ('a-prog', 't-main', NULL, 'comment', 'agent', 'ag-1', 'Progress ping', '{\"taskRole\":\"executor\",\"progressForRunId\":\"r1\"}', 1060),
+                      ('a-br-fail', 't-main', 'run-br-1', 'run_failed', 'system', NULL, 'Bug review crash', '{}', 1100),
+                      ('a-br-sub-rev', 't-br-sub', NULL, 'status', 'agent', 'ag-2', 'Done', '{\"from\":\"in_progress\",\"to\":\"in_review\"}', 1150);
+             -- Seed 3 task_draft messages: valid with description, missing description, archived task chat, deleted chat
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
+               VALUES ('m-draft-ok', 'conv-live', 1, 'task_draft', 'agent', 'ag-1', 'Draft text', 'done', '{\"title\":\"Good Draft\",\"description\":\"Do the thing\"}', 1200, 1200),
+                      ('m-draft-nodesc', 'conv-live', 2, 'task_draft', 'agent', 'ag-2', 'NoDesc text', 'done', '{\"title\":\"NoDesc Draft\",\"description\":123}', 1210, 1210),
+                      ('m-draft-arch', 'conv-arch', 1, 'task_draft', 'agent', 'ag-1', 'Arch text', 'done', '{\"title\":\"Archived Chat Draft\",\"description\":\"Still linked\"}', 1220, 1220),
+                      ('m-draft-del', 'conv-del', 1, 'task_draft', 'agent', 'ag-1', 'Del text', 'done', '{\"title\":\"Deleted Draft\",\"description\":\"Gone\"}', 1230, 1230);
+             -- Seed a schedule + finished schedule_run
+             INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, cron, timezone, created_at, updated_at)
+               VALUES ('sch-1', 'Daily Audit', 'audit', 'proj-1', 'dir-1', 'primary', '0 9 * * *', 'UTC', 1000, 1000);
+             INSERT INTO schedule_run (id, schedule_id, scheduled_for, started_at, finished_at, status, conversation_id, agent_id, output)
+               VALUES ('srun-1', 'sch-1', 1250, 1250, 1260, 'succeeded', 'conv-sched', 'ag-1', 'All green');",
+        )?
+
+        // 1. syncTask on t-main ignores executor_progress and bug_review run_failed, surfaces leader_note!
+        assert domain_inbox_sync_task(db, "t-main", 1300)?
+        assert db.query_text("SELECT kind FROM inbox_item WHERE id = 't-main';")? == "comment"
+        assert db.query_text("SELECT detail FROM inbox_item WHERE id = 't-main';")? == "Leader note here"
+
+        // 2. syncTask on companion bug-review subtask t-br-sub forgets it (never creates open inbox item)
+        let _ = domain_inbox_sync_task(db, "t-br-sub", 1300)?
+        assert db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE id = 't-br-sub' AND archived = 0;")? == 0
+
+        // 3. project_state scans drafts & schedules, enriches draft actorAgentId/description/draftTaskId & waitingOn nextAction
+        let .Some(snap) = domain_inbox_project_state(db, rt, "inbox", false, 1400) else { assert false; return }
+        let items_json = snap.sections[2].json
+
+        // Good draft: has `draft` object AND `actorAgentId:"ag-1"`
+        assert w3b7_contains(items_json, "\"id\":\"draft:m-draft-ok\"")
+        assert w3b7_contains(items_json, "\"draft\":{\"title\":\"Good Draft\",\"description\":\"Do the thing\"}")
+        // Non-string description draft: omits `draft`, keeps `actorAgentId:"ag-2"`
+        assert w3b7_contains(items_json, "\"id\":\"draft:m-draft-nodesc\"")
+        assert !w3b7_contains(items_json, "\"NoDesc Draft\",\"description\":123")
+        // Archived task chat draft: omits `draft`, keeps `actorAgentId:"ag-1"` and `draftTaskId:"t-main"` (PM 037!)
+        assert w3b7_contains(items_json, "\"id\":\"draft:m-draft-arch\"")
+        assert !w3b7_contains(items_json, "\"Still linked\"")
+        assert w3b7_contains(items_json, "\"draftTaskId\":\"t-main\"")
+        // Soft-deleted chat draft: archived or absent from open items
+        assert db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE id = 'draft:m-draft-del' AND archived = 0;")? == 0
+        // Finished schedule_run materialized as `schedule:srun-1`
+        assert w3b7_contains(items_json, "\"id\":\"schedule:srun-1\"")
+        assert w3b7_contains(items_json, "\"detail\":\"All green\"")
+        // t-main has unfinished upstream dependency t-dep -> nextAction MUST be "queued" (not "in_progress")!
+        assert w3b7_contains(items_json, "\"id\":\"t-main\"")
+        assert w3b7_contains(items_json, "\"nextAction\":\"queued\"")
+
+        // 4. archiveForConversations archives schedule:srun-1 (conv-sched) while keeping task rows intact
+        let arch_conv = domain_inbox_archive_for_conversations(db, ["conv-sched"])?
+        assert arch_conv.len() == 1u64
+        assert arch_conv[0] == "schedule:srun-1"
+        assert db.query_i64("SELECT archived FROM inbox_item WHERE id = 'schedule:srun-1';")? == 1
+        assert db.query_i64("SELECT archived FROM inbox_item WHERE id = 't-main';")? == 0
+    }
+}
+
+// ============================================================================
+// Test 4: M-073 Chat Questions Merge & Answer (`ask:<msgId>:<reqId>`)
+// ============================================================================
+
+test "w3b7 M-073: pending conversation chatQuestions merge into inbox.list and route through inbox.answer" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b7-chatq")?
+        defer tmp.close_quiet()
+        let db = w3b7_open_db(tmp)?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 3000)
+
+        db.exec(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('t-chat', 'Chat Task', '', 'in_progress', 'ag-1', 'proj-1', 'local', 'single', 1000, 1000);
+             INSERT INTO conversation (id, task_id, project_id, scope, kind, name, deleted_at, created_at, updated_at)
+               VALUES ('c-chat', 't-chat', 'proj-1', 'task', 'group', '#1 Chat Task', NULL, 1000, 1000),
+                      ('c-gone', NULL, 'proj-1', 'free', 'group', 'Deleted', 1500, 1000, 1500);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, revision, data, created_at, updated_at)
+               VALUES ('m-ask-1', 'c-chat', 1, 'message', 'agent', 'ag-1', '', 'waiting_for_input', 2,
+                       '{\"ask\":{\"requestId\":\"req-42\",\"requestKind\":\"input\",\"sessionId\":\"sess-9\",\"turnId\":\"m-ask-1\",\"questions\":[{\"id\":\"q1\",\"header\":\"Deploy target\",\"question\":\"Where should I deploy?\",\"options\":[{\"label\":\"Staging\"},{\"label\":\"Prod\"}],\"multiSelect\":false}]}}',
+                       2000, 2100),
+                      ('m-ask-gone', 'c-gone', 1, 'message', 'agent', 'ag-1', '', 'waiting_for_input', 1,
+                       '{\"ask\":{\"requestId\":\"req-99\",\"questions\":[{\"id\":\"q1\",\"question\":\"Hidden?\"}]}}',
+                       2000, 2100);",
+        )?
+
+        let .Some(snap) = domain_inbox_project_state(db, rt, "inbox", false, 3000) else { assert false; return }
+        let list_json = snap.sections[0].json
+        assert w3b7_contains(list_json, "\"id\":\"ask:m-ask-1:req-42\"")
+        assert w3b7_contains(list_json, "\"taskId\":\"t-chat\"")
+        assert w3b7_contains(list_json, "\"replyId\":\"m-ask-1\"")
+        assert w3b7_contains(list_json, "\"context\":\"Deploy target\"")
+        assert w3b7_contains(list_json, "\"options\":[\"Staging\",\"Prod\"]")
+        assert !w3b7_contains(list_json, "ask:m-ask-gone:req-99")
+
+        // Answering a pending chatQuestion with no live runtime session returns `unavailable`
+        let ans = domain_inbox_dispatch(
+            db, mut rt, "inbox", "answer",
+            "{\"id\":\"ask:m-ask-1:req-42\",\"response\":{\"kind\":\"selection\",\"selections\":[\"Staging\"]}}",
+            caller, 3100,
+        )
+        let code = match ans { .Some(.Err { problem_code, .. }) => problem_code ?? "", _ => "" }
+        assert code == "unavailable"
+    }
+}
+
+// ============================================================================
+// Test 5: M-073 Execution Chat Posting, Run Wake, `none` Answer, `accept` `updated_at` & `bug_review` Review Filter
+// ============================================================================
+
+test "w3b7 M-073: answer/review post into execution chat & wake runs, handle kind=none, fix accept updated_at & bug_review filter" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b7-wake-chat")?
+        defer tmp.close_quiet()
+        let db = w3b7_open_db(tmp)?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 5000)
+
+        db.exec(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, pinned, created_at, updated_at)
+               VALUES ('t-q-ans', 'Question Answer Task', '', 'blocked', 'ag-1', 'proj-1', 'local', 'single', 0, 1000, 1000),
+                      ('t-q-none', 'Question Skip Task', '', 'blocked', 'ag-1', 'proj-1', 'local', 'single', 0, 1000, 1000),
+                      ('t-rev', 'Review Delivery Task', '', 'in_review', 'ag-1', 'proj-1', 'local', 'single', 1, 1000, 1000),
+                      ('t-br-sub', 'Bug Review Companion', '', 'in_review', 'ag-2', 'proj-1', 'local', 'single', 0, 1000, 1000);
+             INSERT INTO conversation (id, task_id, project_id, scope, kind, name, last_seq, created_at, updated_at)
+               VALUES ('chat-q-ans', 't-q-ans', 'proj-1', 'task', 'group', '#1 Q', 1, 1000, 1000),
+                      ('chat-q-none', 't-q-none', 'proj-1', 'task', 'group', '#2 Skip', 1, 1000, 1000),
+                      ('chat-rev', 't-rev', 'proj-1', 'task', 'group', '#3 Rev', 1, 1000, 1000);
+             INSERT INTO task_run (id, task_id, status, asked, role, created_at)
+               VALUES ('run-q1', 't-q-ans', 'completed', 1, 'executor', 1050),
+                      ('run-q2', 't-q-none', 'completed', 1, 'executor', 1050),
+                      ('run-br', 't-rev', 'running', 0, 'bug_review', 1200);
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, review_task_id, phase, round, max_rounds, updated_at)
+               VALUES ('t-rev', '{\"enabled\":true}', 'ag-2', 't-br-sub', 'reviewing', 1, 2, 1000);
+             INSERT INTO task_question (id, task_id, run_id, session_id, agent_id, prompt, options, multi, status, revision, created_at, updated_at)
+               VALUES ('q-ans', 't-q-ans', 'run-q1', 's1', 'ag-1', 'Which DB?', '[\"SQLite\",\"Postgres\"]', 0, 'pending', 1, 1100, 1100),
+                      ('q-none', 't-q-none', 'run-q2', 's2', 'ag-1', 'Pick color?', '[\"Red\",\"Blue\"]', 0, 'pending', 1, 1100, 1100);
+             INSERT INTO task_activity (id, task_id, run_id, kind, actor, body, data, created_at)
+               VALUES ('act-rev-move', 't-rev', NULL, 'status', 'agent', 'Ready!', '{\"from\":\"in_progress\",\"to\":\"in_review\"}', 1100),
+                      -- bug_review run_queued AFTER move must NOT suppress t-rev's review delivery!
+                      ('act-br-q', 't-rev', 'run-br', 'run_queued', 'system', NULL, '{}', 1200),
+                      ('act-br-sub-m', 't-br-sub', NULL, 'status', 'agent', 'Sub', '{\"from\":\"in_progress\",\"to\":\"in_review\"}', 1200);",
+        )?
+
+        // 1. Companion bug-review subtask t-br-sub has NO review delivery; t-rev DOES despite bug_review run_queued!
+        assert domain_inbox_compute_task_review(db, "t-br-sub")?.is_none()
+        let rev_opt = domain_inbox_compute_task_review(db, "t-rev")?
+        let .Some(rev) = rev_opt else { assert false; return }
+        assert rev.id == "review:act-rev-move:"
+
+        // 2. Answering q-ans posts user message into chat-q-ans, links task_activity.message_id, and queues continuation run
+        let a1 = domain_inbox_dispatch(
+            db, mut rt, "inbox", "answer",
+            "{\"id\":\"q-ans\",\"response\":{\"kind\":\"selection\",\"selections\":[\"SQLite\"],\"comment\":\"keep it local\"}}",
+            caller, 5000,
+        )
+        assert a1 is .Some(.Ok { .. })
+        assert db.query_text("SELECT status FROM task WHERE id = 't-q-ans';")? == "in_progress"
+        assert db.query_i64("SELECT asked FROM task_run WHERE id = 'run-q1';")? == 0
+        assert db.query_i64("SELECT last_seq FROM conversation WHERE id = 'chat-q-ans';")? == 2
+        assert db.query_text("SELECT text FROM message WHERE conversation_id = 'chat-q-ans' AND seq = 2;")? == "SQLite\n\nkeep it local"
+        assert db.query_i64("SELECT COUNT(*) FROM task_activity WHERE task_id = 't-q-ans' AND kind = 'comment' AND message_id IS NOT NULL;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE task_id = 't-q-ans' AND status = 'queued' AND continues_run_id = 'run-q1';")? == 1
+
+        // 3. Answering q-none with response.kind == "none": canceled, NO user chat message, notAnsweredText queued!
+        let a2 = domain_inbox_dispatch(
+            db, mut rt, "inbox", "answer",
+            "{\"id\":\"q-none\",\"response\":{\"kind\":\"none\"}}",
+            caller, 5100,
+        )
+        assert a2 is .Some(.Ok { .. })
+        assert db.query_text("SELECT status FROM task_question WHERE id = 'q-none';")? == "canceled"
+        assert db.query_i64("SELECT asked FROM task_run WHERE id = 'run-q2';")? == 0
+        // No user message posted into chat-q-none (last_seq still 1)
+        assert db.query_i64("SELECT last_seq FROM conversation WHERE id = 'chat-q-none';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM task_activity WHERE task_id = 't-q-none' AND kind = 'comment';")? == 0
+        // Task stayed blocked because run-q2 was already completed (not actively working)
+        assert db.query_text("SELECT status FROM task WHERE id = 't-q-none';")? == "blocked"
+        // Continuation run queued with notAnsweredText
+        let rq_body = db.query_text("SELECT body FROM task_activity WHERE task_id = 't-q-none' AND kind = 'run_queued' LIMIT 1;")?
+        assert rq_body == domain_inbox_not_answered_text("Pick color?")
+
+        // 4. inbox.review(return) posts feedback into chat-rev and queues follow-up run
+        let r1 = domain_inbox_dispatch(
+            db, mut rt, "inbox", "review",
+            "{\"taskId\":\"t-rev\",\"id\":\"review:act-rev-move:\",\"decision\":\"return\",\"feedback\":\"Fix edge case\"}",
+            caller, 5200,
+        )
+        assert r1 is .Some(.Ok { .. })
+        assert db.query_text("SELECT status FROM task WHERE id = 't-rev';")? == "in_progress"
+        assert db.query_i64("SELECT last_seq FROM conversation WHERE id = 'chat-rev';")? == 2
+        assert db.query_text("SELECT text FROM message WHERE conversation_id = 'chat-rev' AND seq = 2;")? == "Fix edge case"
+        assert db.query_i64("SELECT COUNT(*) FROM task_activity WHERE task_id = 't-rev' AND kind = 'comment' AND message_id IS NOT NULL;")? == 1
+
+        // 5. Move back to in_review and accept -> MUST update task.updated_at to 5500!
+        db.exec(
+            "UPDATE task SET status = 'in_review', updated_at = 5300 WHERE id = 't-rev';
+             INSERT INTO task_activity (id, task_id, kind, actor, body, data, created_at)
+               VALUES ('act-rev-move2', 't-rev', 'status', 'agent', 'Fixed!', '{\"from\":\"in_progress\",\"to\":\"in_review\"}', 5300);",
+        )?
+        let r2 = domain_inbox_dispatch(
+            db, mut rt, "inbox", "review",
+            "{\"taskId\":\"t-rev\",\"id\":\"review:act-rev-move2:\",\"decision\":\"accept\"}",
+            caller, 5500,
+        )
+        assert r2 is .Some(.Ok { result_json: "{\"taskId\":\"t-rev\"}", .. })
+        assert db.query_text("SELECT status FROM task WHERE id = 't-rev';")? == "done"
+        assert db.query_i64("SELECT pinned FROM task WHERE id = 't-rev';")? == 0
+        assert db.query_i64("SELECT updated_at FROM task WHERE id = 't-rev';")? == 5500
+    }
+}
+
+// ============================================================================
+// Test 6: M-073 30-Day Question Prune & `#reconsider`
+// ============================================================================
+
+test "w3b7 M-073: 30-day settled question prune and #reconsider pending cancellation rules" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b7-prune")?
+        defer tmp.close_quiet()
+        let db = w3b7_open_db(tmp)?
+        defer db.close_quiet()
+
+        let now_ms: i64 = 5_000_000_000i64
+        let old_ts = now_ms - DI_KEEP_SETTLED_MS - 1_000i64
+        let fresh_ts = now_ms - 10_000i64
+
+        db.exec(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('t-p1', 'Blocked Task', '', 'blocked', 'ag-1', 'proj-1', 'local', 'single', 1000, 1000),
+                      ('t-p2', 'Moved Task', '', 'in_progress', 'ag-1', 'proj-1', 'local', 'single', 1000, 1000),
+                      ('t-p3', 'Plan Parent', '', 'blocked', 'ag-1', 'proj-1', 'local', 'single', 1000, 1000),
+                      ('t-p3-c', 'Subtask', '', 'todo', 'ag-1', 'proj-1', 'local', 'single', 1000, 1000);
+             UPDATE task SET parent_id = 't-p3' WHERE id = 't-p3-c';
+             INSERT INTO task_run (id, task_id, status, asked, role, created_at)
+               VALUES ('r-p1', 't-p1', 'running', 1, 'executor', 1000),
+                      ('r-p2', 't-p2', 'running', 1, 'executor', 1000),
+                      ('r-p3', 't-p3', 'running', 1, 'executor', 1000);
+             INSERT INTO task_question (id, task_id, run_id, session_id, agent_id, prompt, options, multi, status, revision, created_at, updated_at)
+               VALUES ('q-old-ans', 't-p1', NULL, 's1', 'ag-1', 'Old answered', '[]', 0, 'answered', 2, $old_ts, $old_ts),
+                      ('q-old-canc', 't-p1', NULL, 's1', 'ag-1', 'Old canceled', '[]', 0, 'canceled', 2, $old_ts, $old_ts),
+                      ('q-fresh-ans', 't-p1', NULL, 's1', 'ag-1', 'Fresh answered', '[]', 0, 'answered', 2, $fresh_ts, $fresh_ts),
+                      ('q-old-pend', 't-p1', 'r-p1', 's1', 'ag-1', 'Old pending stays', '[]', 0, 'pending', 1, $old_ts, $old_ts),
+                      ('q-moved', 't-p2', 'r-p2', 's2', 'ag-1', 'Task moved', '[]', 0, 'pending', 1, $fresh_ts, $fresh_ts),
+                      ('q-plan', 't-p3', 'r-p3', 's3', 'ag-1', 'Became plan', '[]', 0, 'pending', 1, $fresh_ts, $fresh_ts);",
+        )?
+
+        // 1. 30-day prune deletes old settled rows, keeps fresh settled AND keeps old pending!
+        let pruned = domain_inbox_prune_questions(db, now_ms)?
+        assert pruned == 2i64
+        assert db.query_i64("SELECT COUNT(*) FROM task_question WHERE id IN ('q-old-ans', 'q-old-canc');")? == 0
+        assert db.query_i64("SELECT COUNT(*) FROM task_question WHERE id = 'q-fresh-ans';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM task_question WHERE id = 'q-old-pend';")? == 1
+
+        // 2. #reconsider on blocked task without executor comment keeps q-old-pend pending
+        assert domain_inbox_reconsider_question(db, "t-p1", false, now_ms)? == 0i64
+        assert db.query_text("SELECT status FROM task_question WHERE id = 'q-old-pend';")? == "pending"
+
+        // 3. #reconsider on blocked task WITH executor comment cancels q-old-pend and resets asked=0
+        assert domain_inbox_reconsider_question(db, "t-p1", true, now_ms)? == 1i64
+        assert db.query_text("SELECT status FROM task_question WHERE id = 'q-old-pend';")? == "canceled"
+        assert db.query_i64("SELECT asked FROM task_run WHERE id = 'r-p1';")? == 0
+
+        // 4. #reconsider cancels pending question when task moved out of blocked/later
+        assert domain_inbox_reconsider_question(db, "t-p2", false, now_ms)? == 1i64
+        assert db.query_text("SELECT status FROM task_question WHERE id = 'q-moved';")? == "canceled"
+        assert db.query_i64("SELECT asked FROM task_run WHERE id = 'r-p2';")? == 0
+
+        // 5. #reconsider cancels pending question when task became a plan parent
+        assert domain_inbox_reconsider_question(db, "t-p3", false, now_ms)? == 1i64
+        assert db.query_text("SELECT status FROM task_question WHERE id = 'q-plan';")? == "canceled"
+        assert db.query_i64("SELECT asked FROM task_run WHERE id = 'r-p3';")? == 0
+    }
+}

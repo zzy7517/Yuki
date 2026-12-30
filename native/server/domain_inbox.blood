@@ -2,21 +2,30 @@ namespace yuki_server
 
 // ============================================================================
 // D22 Inbox (`native/server/domain_inbox.blood` · Layer L5)
-// Canonical `@yuki/client-contracts` 3 P0 Ops + 1 State Target (`inbox`):
-//   Ops (3): inbox.{review, answer, markRead}
+// Canonical `@yuki/client-contracts` 11 Ops + 1 State Target (`inbox`):
+//   Ops (11): inbox.{review, answer, markRead, archive, unarchive, snooze, wake,
+//                    markAllRead, archiveRead, archiveCompleted, archiveAll}
 //   State Target (`inbox`):
-//     - `list`      -> InteractionView[] (task_question pending + bounded history)
+//     - `list`      -> InteractionView[] (pending chatQuestions + task_question pending/history)
 //     - `approvals` -> { tools: [] }
 //     - `items`     -> InboxItemView[] (inbox_item enriched with live task & draft facts)
 //     - `reviews`   -> InboxReview[] (deterministic deliveries awaiting review)
 // ============================================================================
 
-/// Returns the exact 3 P0 canonical `inbox.*` Wire operations (`OPERATION_ACTIONS.inbox`).
+/// Returns all 11 canonical `inbox.*` Wire operations (`OPERATION_ACTIONS.inbox`).
 pub fn domain_inbox_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(3)
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(11)
     ops.push(HostWireOpDesc { name: "inbox.review", target: "inbox", action: "review", description: "Accept or return an in_review task delivery" })
-    ops.push(HostWireOpDesc { name: "inbox.answer", target: "inbox", action: "answer", description: "Answer or skip a pending task question in the inbox" })
+    ops.push(HostWireOpDesc { name: "inbox.answer", target: "inbox", action: "answer", description: "Answer or skip a pending task or chat question in the inbox" })
     ops.push(HostWireOpDesc { name: "inbox.markRead", target: "inbox", action: "markRead", description: "Mark open inbox items as read or unread" })
+    ops.push(HostWireOpDesc { name: "inbox.archive", target: "inbox", action: "archive", description: "Archive open inbox items" })
+    ops.push(HostWireOpDesc { name: "inbox.unarchive", target: "inbox", action: "unarchive", description: "Restore archived inbox items" })
+    ops.push(HostWireOpDesc { name: "inbox.snooze", target: "inbox", action: "snooze", description: "Snooze open inbox items until a future timestamp" })
+    ops.push(HostWireOpDesc { name: "inbox.wake", target: "inbox", action: "wake", description: "End a snooze immediately and surface items unread" })
+    ops.push(HostWireOpDesc { name: "inbox.markAllRead", target: "inbox", action: "markAllRead", description: "Mark all open unread inbox items as read" })
+    ops.push(HostWireOpDesc { name: "inbox.archiveRead", target: "inbox", action: "archiveRead", description: "Archive all open inbox items that are already read" })
+    ops.push(HostWireOpDesc { name: "inbox.archiveCompleted", target: "inbox", action: "archiveCompleted", description: "Archive open inbox items whose tasks are done, cancelled, or archived" })
+    ops.push(HostWireOpDesc { name: "inbox.archiveAll", target: "inbox", action: "archiveAll", description: "Archive all open non-snoozed inbox items" })
     ops
 }
 
@@ -134,7 +143,20 @@ priv fn di_encode_interaction_view(q: DiQuestionRow) -> str {
     out.into_str_lossy()
 }
 
+/// Projects `inbox.list`: pending conversation `chatQuestions` followed by `task_question`
+/// rows (pending first, then newest settled up to 100).
 priv fn di_project_list_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    let chat_asks = domain_inbox_load_pending_chat_asks(db)?
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let count: u64 = 0u64
+    for i in 0..chat_asks.len() {
+        if count > 0 { out.push_byte(',') }
+        count += 1
+        let ca = chat_asks[i]
+        out.push_str(domain_inbox_encode_chat_ask(ca, "pending", .None, ca.revision, ca.updated_at))
+    }
+
     let stmt = db.prepare(
         "SELECT id, task_id, run_id, session_id, agent_id, conversation_id,
                 prompt, context, options, multi, status, answer, revision, created_at, updated_at
@@ -143,9 +165,6 @@ priv fn di_project_list_json(db: SqliteDb) -> str needs { SqliteFfi } fails { Se
          LIMIT MAX(100, (SELECT COUNT(*) FROM task_question WHERE status = 'pending'));",
     )?
     defer stmt.finalize_quiet()
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_byte('[')
-    let count: u64 = 0
     while stmt.step()? is .Row {
         if count > 0 { out.push_byte(',') }
         count += 1
@@ -172,144 +191,6 @@ priv fn di_project_list_json(db: SqliteDb) -> str needs { SqliteFfi } fails { Se
     out.into_str_lossy()
 }
 
-priv struct DiReviewEntry {
-    id: str
-    task_id: str
-    summary: str
-    at: i64
-}
-
-/// Computes the deterministic `InboxReview` delivery identity (`review:<moveId>:<reportId>`)
-/// for one task, matching `reviewFromTask` in `apps/host/src/tasks/inbox-rules.ts`.
-priv fn di_compute_task_review(db: SqliteDb, task_id: str) -> Option<DiReviewEntry> needs { SqliteFfi } fails { ServerError } {
-    let ts = db.prepare(
-        "SELECT t.title, t.status, t.archived_at, t.runs_with_children, t.project_id,
-                (SELECT COUNT(*) FROM task c WHERE c.parent_id = t.id) AS child_cnt,
-                (SELECT p.archived FROM project p WHERE p.id = t.project_id LIMIT 1) AS proj_archived
-         FROM task t WHERE t.id = ?1 LIMIT 1;",
-    )?
-    defer ts.finalize_quiet()
-    ts.bind_text(1, task_id)?
-    if ts.step()? is .Done { return .None }
-    let title = ts.column_text(0)?
-    let status = ts.column_text(1)?
-    let archived_at = ts.column_i64_opt(2)?
-    let rwc = ts.column_i64(3) != 0
-    let proj_id = ts.column_text_opt(4)?
-    let child_cnt = ts.column_i64(5)
-    let proj_archived = ts.column_i64_opt(6)?
-    if archived_at.is_some() || status != "in_review" {
-        return .None
-    }
-    // Plan parents do not produce standalone review deliveries
-    if child_cnt > 0 && !rwc {
-        return .None
-    }
-    // Archived project tasks are not reviewable
-    if proj_id.is_some() && (proj_archived ?? 1) != 0 {
-        return .None
-    }
-
-    // Load activities in insertion order (joined with message.data for taskReport detection)
-    let act_s = db.prepare(
-        "SELECT a.id, a.kind, a.actor, a.body, a.data, a.created_at, m.data, m.text
-         FROM task_activity a LEFT JOIN message m ON m.id = a.message_id
-         WHERE a.task_id = ?1 ORDER BY a.rowid ASC;",
-    )?
-    defer act_s.finalize_quiet()
-    act_s.bind_text(1, task_id)?
-
-    let ids: Vec<str> = []
-    let kinds: Vec<str> = []
-    let actors: Vec<str> = []
-    let bodies: Vec<Option<str>> = []
-    let is_reports: Vec<bool> = []
-    let ats: Vec<i64> = []
-    let move_idx: Option<u64> = .None
-
-    while act_s.step()? is .Row {
-        let idx = ids.len()
-        let aid = act_s.column_text(0)?
-        let kind = act_s.column_text(1)?
-        let actor = act_s.column_text(2)?
-        let abody = act_s.column_text_opt(3)?
-        let adata = act_s.column_text(4)?
-        let at = act_s.column_i64(5)
-        let mdata = act_s.column_text_opt(6)?
-        let mtext = act_s.column_text_opt(7)?
-
-        let eff_body: Option<str> = match abody {
-            .Some(b) if !b.trim().is_empty() => .Some(b),
-            _ => mtext,
-        }
-        let rep = false
-        let check_data = mdata ?? adata
-        if !check_data.is_empty() {
-            let db_bytes = host_str_bytes(check_data)
-            let dc = std.json.Cursor.new(db_bytes.view_of())
-            if (try dc.next_doc()) is .Ok(.Some(ddoc)) {
-                if acp_json_bool_or(ddoc, "taskReport", false) || (acp_json_opt_i64(ddoc, "taskReport") ?? 0) == 1 {
-                    rep = true
-                }
-            }
-        }
-        if kind == "status" || kind == "created" {
-            move_idx = .Some(idx)
-        }
-        ids.push(aid)
-        kinds.push(kind)
-        actors.push(actor)
-        bodies.push(eff_body)
-        is_reports.push(rep)
-        ats.push(at)
-    }
-
-    let .Some(mi) = move_idx else { return .None }
-    let move_id = ids[mi]
-    let move_at = ats[mi]
-    let move_body: Option<str> = match bodies[mi] { .Some(v) => .Some(v.clone()), .None => .None }
-
-    let rep_id = ""
-    let rep_at: i64 = 0
-    let rep_body: Option<str> = .None
-    let idx = ids.len()
-    while idx > 0 {
-        idx -= 1
-        if is_reports[idx] {
-            rep_id = ids[idx].clone()
-            rep_at = ats[idx]
-            rep_body = match bodies[idx] { .Some(v) => .Some(v.clone()), .None => .None }
-            break
-        }
-        let is_run_start = actors[idx] == "system" && (kinds[idx] == "run_queued" || kinds[idx] == "run_started")
-        if is_run_start {
-            if idx > mi {
-                return .None
-            }
-            break
-        }
-        if kinds[idx] == "status" && idx != mi {
-            break
-        }
-    }
-
-    let raw_sum = match rep_body {
-        .Some(b) if !b.trim().is_empty() => b.trim().clone(),
-        _ => match move_body {
-            .Some(b) if !b.trim().is_empty() => b.trim().clone(),
-            _ => "",
-        },
-    }
-    let summary = if raw_sum.is_empty() { title } else { raw_sum }
-    let eff_at = if rep_at > move_at { rep_at } else { move_at }
-    .Some(DiReviewEntry {
-        id: "review:$move_id:$rep_id",
-        task_id: task_id.clone(),
-        summary,
-        at: eff_at,
-    })
-}
-
 priv fn di_project_reviews_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
         "SELECT id FROM task WHERE status = 'in_review' AND archived_at IS NULL ORDER BY updated_at DESC, number DESC;",
@@ -322,7 +203,7 @@ priv fn di_project_reviews_json(db: SqliteDb) -> str needs { SqliteFfi } fails {
     let w = std.json.Writer.with_capacity(256)
     w.begin_array()
     for i in 0..task_ids.len() {
-        if di_compute_task_review(db, task_ids[i])? is .Some(rev) {
+        if domain_inbox_compute_task_review(db, task_ids[i])? is .Some(rev) {
             w.begin_object()
             w.field_str("id", rev.id)
             w.field_str("taskId", rev.task_id)
@@ -335,6 +216,68 @@ priv fn di_project_reviews_json(db: SqliteDb) -> str needs { SqliteFfi } fails {
     w.finish()
 }
 
+priv struct DiDraftEnrichment {
+    actor_agent_id: Option<str>
+    draft_json: Option<str>
+    draft_task_id: Option<str>
+}
+
+/// Resolves live draft metadata for an open draft inbox row (`inbox-wire.ts:91-116`, PM 037).
+/// Preserves `actorAgentId` and `draftTaskId` even when the chat is archived; emits `draft`
+/// only when `!chat.archived` and `typeof proposal.data.description === "string"`.
+priv fn di_lookup_draft_enrichment(
+    db: SqliteDb,
+    conv_id: str,
+    msg_id: str,
+) -> Option<DiDraftEnrichment> needs { SqliteFfi } fails { ServerError } {
+    let dm = db.prepare(
+        "SELECT m.kind, m.agent_id, m.data, c.archived, c.task_id
+         FROM message m
+         JOIN conversation c ON c.id = m.conversation_id
+         WHERE m.id = ?1 AND m.conversation_id = ?2 AND c.deleted_at IS NULL
+         LIMIT 1;",
+    )?
+    defer dm.finalize_quiet()
+    dm.bind_text(1, msg_id)?
+    dm.bind_text(2, conv_id)?
+    if dm.step()? is .Done {
+        return .None
+    }
+    let mkind = dm.column_text(0)?
+    if mkind != "task_draft" {
+        return .None
+    }
+    let magent = dm.column_text_opt(1)?
+    let mdata = dm.column_text(2)?
+    let carch = dm.column_bool(3)
+    let ctid = dm.column_text_opt(4)?
+    if mdata.is_empty() || mdata.byte(0) != '{' {
+        return .None
+    }
+    let info = host_json_with_doc(mdata, { ddoc =>
+        if acp_json_kind_or_null(ddoc) != .Object {
+            return (true, false)
+        }
+        let discarded = acp_json_bool_or(ddoc, "discarded", false)
+        let has_desc_str = acp_json_opt_str(ddoc, "description").is_some()
+        (discarded, has_desc_str)
+    })
+    let (discarded, has_desc_str) = info ?? (true, false)
+    if discarded {
+        return .None
+    }
+    let draft_json: Option<str> = if !carch && has_desc_str { .Some(mdata) } else { .None }
+    let draft_task_id: Option<str> = match ctid {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+    .Some(DiDraftEnrichment {
+        actor_agent_id: magent,
+        draft_json,
+        draft_task_id,
+    })
+}
+
 priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
         "SELECT i.id, i.task_id, i.kind, i.unread, i.archived, i.snooze_until, i.held, i.woke,
@@ -343,9 +286,11 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
                 t.title, t.status, t.pinned, t.archived_at,
                 (SELECT COUNT(*) FROM task_dependency d JOIN task dt ON dt.id = d.task_id
                  WHERE d.depends_on_id = i.task_id AND dt.archived_at IS NULL AND dt.status NOT IN ('done','cancelled')),
-                (SELECT r.status FROM task_run r WHERE r.task_id = i.task_id AND r.agent_id IS NULL
+                (SELECT r.status FROM task_run r WHERE r.task_id = i.task_id AND r.agent_id IS NULL AND r.role = 'executor'
                  ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1),
-                EXISTS (SELECT 1 FROM task_question q WHERE q.task_id = i.task_id AND q.status = 'pending')
+                EXISTS (SELECT 1 FROM task_question q WHERE q.task_id = i.task_id AND q.status = 'pending'),
+                (SELECT COUNT(*) FROM task_dependency d JOIN task p ON p.id = d.depends_on_id
+                 WHERE d.task_id = i.task_id AND NOT (p.status = 'done' OR (p.status = 'in_review' AND d.require_done = 0)))
          FROM inbox_item i
          LEFT JOIN task t ON t.id = i.task_id
          ORDER BY i.surfaced_at DESC, i.rowid DESC;",
@@ -381,6 +326,7 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
         let downstream_cnt = stmt.column_i64(21)
         let latest_run_status = stmt.column_text_opt(22)?
         let has_q = stmt.column_bool(23)
+        let waiting_on_cnt = stmt.column_i64(24)
 
         let due_woke = !archived && match snooze_raw { .Some(su) => su <= now_ms, .None => false }
         let eff_unread = if due_woke { true } else { unread_raw }
@@ -390,7 +336,26 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
         let is_report = host_starts_with(id, "report:")
 
         let eff_title = if is_report { live_title ?? item_title } else { item_title }
-        let eff_status = if is_report { live_status } else { item_status }
+        let eff_status: Option<str> = if is_report {
+            match live_status { .Some(s) => .Some(s.clone()), .None => match item_status { .Some(v) => .Some(v.clone()), .None => .None } }
+        } else {
+            match item_status { .Some(v) => .Some(v.clone()), .None => .None }
+        }
+
+        // Draft enrichment (computed before writing `actorAgentId` so `proposal.row.agentId` applies)
+        let draft_enr: Option<DiDraftEnrichment> = if kind == "draft" && !archived {
+            match (conv_id, msg_id) {
+                (.Some(cid), .Some(mid)) if !cid.is_empty() && !mid.is_empty() =>
+                    di_lookup_draft_enrichment(db, cid, mid)?,
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        let eff_actor_agent: Option<str> = match draft_enr {
+            .Some(enr) => enr.actor_agent_id,
+            .None => actor_agent,
+        }
 
         out.push_str("{\"id\":")
         out.push_str(std.json.encode<str>(id))
@@ -420,7 +385,7 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
         out.push_str(",\"status\":")
         match eff_status { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
         out.push_str(",\"actorAgentId\":")
-        match actor_agent { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+        match eff_actor_agent { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
         out.push_str(",\"conversationId\":")
         match conv_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
         out.push_str(",\"messageId\":")
@@ -430,37 +395,14 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
         out.push_str(",\"surfacedAt\":")
         out.push_i64(eff_surfaced)
 
-        if kind == "draft" && !archived {
-            if msg_id is .Some(mid) {
-                let dm = db.prepare(
-                    "SELECT m.kind, m.agent_id, m.data, c.archived, c.task_id
-                     FROM message m JOIN conversation c ON c.id = m.conversation_id
-                     WHERE m.id = ?1 AND c.deleted_at IS NULL LIMIT 1;",
-                )?
-                defer dm.finalize_quiet()
-                dm.bind_text(1, mid)?
-                if dm.step()? is .Row {
-                    let mkind = dm.column_text(0)?
-                    let mdata = dm.column_text(2)?
-                    let carch = dm.column_i64(3) != 0
-                    let ctid = dm.column_text_opt(4)?
-                    if mkind == "task_draft" && !carch && !mdata.is_empty() && mdata.byte(0) == '{' {
-                        let dbytes = host_str_bytes(mdata)
-                        let dc = std.json.Cursor.new(dbytes.view_of())
-                        if (try dc.next_doc()) is .Ok(.Some(ddoc)) {
-                            if !acp_json_bool_or(ddoc, "discarded", false) {
-                                out.push_str(",\"draft\":")
-                                out.push_str(mdata)
-                                if ctid is .Some(dtid) {
-                                    if !dtid.is_empty() {
-                                        out.push_str(",\"draftTaskId\":")
-                                        out.push_str(std.json.encode<str>(dtid))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        if draft_enr is .Some(enr) {
+            if enr.draft_json is .Some(dj) {
+                out.push_str(",\"draft\":")
+                out.push_str(dj)
+            }
+            if enr.draft_task_id is .Some(dtid) {
+                out.push_str(",\"draftTaskId\":")
+                out.push_str(std.json.encode<str>(dtid))
             }
         }
         if !is_report && task_id.is_some() && live_status is .Some(lst) {
@@ -474,7 +416,7 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
             } else if kind == "blocked" {
                 "unblock"
             } else {
-                domain_tasks_derive_next_action(lst, latest_run_status, has_q, 0)
+                domain_tasks_derive_next_action(lst, latest_run_status, has_q, waiting_on_cnt)
             }
             out.push_str(",\"pinned\":")
             out.push_str(if eff_pinned { "true" } else { "false" })
@@ -495,6 +437,8 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
 
 /// Projects the `inbox` state target with all 4 exact `@yuki/client-contracts` sections:
 /// `list`, `approvals`, `items`, `reviews`.
+/// Persists due snooze wakes (`wakeDue`), reconciles waiting/stale drafts & finished schedules
+/// (`scanDrafts`), and prunes settled `task_question` rows older than 30 days (`prune`).
 pub fn domain_inbox_project_state(
     db: SqliteDb,
     _rt: HostRuntimeState,
@@ -505,35 +449,63 @@ pub fn domain_inbox_project_state(
     if target != "inbox" {
         return .None
     }
-    let list_json = match try di_project_list_json(db) {
-        .Ok(v) => v,
-        .Err(_) => return .None,
+    let snap_res: Result<WireTargetSnapshot, ServerError> = try {
+        let _ = domain_inbox_wake_due(db, now_ms)?
+        let _ = domain_inbox_scan_drafts(db, now_ms)?
+        let _ = domain_inbox_prune_questions(db, now_ms)?
+        let list_json = di_project_list_json(db)?
+        let items_json = di_project_items_json(db, now_ms)?
+        let reviews_json = di_project_reviews_json(db)?
+        WireTargetSnapshot.from_pairs([
+            ("list", list_json),
+            ("approvals", "{\"tools\":[]}"),
+            ("items", items_json),
+            ("reviews", reviews_json),
+        ])
     }
-    let items_json = match try di_project_items_json(db, now_ms) {
-        .Ok(v) => v,
-        .Err(_) => return .None,
+    match snap_res {
+        .Ok(snap) => .Some(snap),
+        .Err(_) => .None,
     }
-    let reviews_json = match try di_project_reviews_json(db) {
-        .Ok(v) => v,
-        .Err(_) => return .None,
-    }
-    .Some(WireTargetSnapshot.from_pairs([
-        ("list", list_json),
-        ("approvals", "{\"tools\":[]}"),
-        ("items", items_json),
-        ("reviews", reviews_json),
-    ]))
 }
 
 // ============================================================================
-// Handlers for all 3 Canonical `inbox.*` P0 Ops
+// Live Run Steer Helper (`M-073`)
+// ============================================================================
+
+/// Attempts to steer an actively running live session for `task_id` (`runner.#hand` steer path).
+priv fn di_try_steer_task_live(
+    mut rt: HostRuntimeState,
+    task_id: str,
+    exec_conv_id: Option<str>,
+    text: str,
+) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let live_idx: Option<u64> = for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        let matches_task = s.task_id == .Some(task_id.clone())
+            || match exec_conv_id {
+                .Some(cid) => s.conversation_id == .Some(cid.clone()),
+                .None => false,
+            }
+        if matches_task && host_api_session_is_live(s) && s.active_turn_id.is_some() && host_api_session_supports_steer(s) {
+            break .Some(i)
+        }
+    } else { .None }
+    let .Some(idx) = live_idx else { return false }
+    let .Some(active_tid) = rt.sessions[idx].active_turn_id else { return false }
+    host_api_session_send_steer(mut rt.sessions[idx], active_tid, text) is .Ok(_)
+}
+
+// ============================================================================
+// Handlers for `inbox.review` and `inbox.answer`
 // ============================================================================
 
 priv fn di_handle_review(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let task_id = match host_json_opt_str_checked(doc, "taskId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "inbox.review requires taskId", problem_code: .Some("invalid_args") },
@@ -561,8 +533,8 @@ priv fn di_handle_review(
         return .Err { message: "Describe the changes needed.", problem_code: .Some("invalid_args") }
     }
 
-    let tx_res: Result<Result<str, (str, str)>, ServerError> = try db.with_transaction() {
-        let cur_rev = di_compute_task_review(db, task_id)?
+    let tx_res: Result<Result<(str, Option<str>), (str, str)>, ServerError> = try db.with_transaction() {
+        let cur_rev = domain_inbox_compute_task_review(db, task_id)?
         let valid = match cur_rev {
             .Some(rev) => rev.id == review_id,
             .None => false,
@@ -570,15 +542,19 @@ priv fn di_handle_review(
         if !valid {
             return .Err(("expired", "This delivery is no longer awaiting review."))
         }
+        let posted_conv: Option<str> = .None
         if decision == "accept" {
-            let ut = db.prepare("UPDATE task SET status = 'done', pinned = 0 WHERE id = ?1;")?
+            let ut = db.prepare("UPDATE task SET status = 'done', pinned = 0, updated_at = ?2 WHERE id = ?1;")?
             defer ut.finalize_quiet()
             ut.bind_text(1, task_id)?
+            ut.bind_i64(2, now_ms)?
             let _ = ut.step()?
             let _ = domain_tasks_log_activity(
                 db, task_id, .None, "status", "user", .None, .None,
                 "{\"from\":\"in_review\",\"to\":\"done\"}", .None, now_ms,
             )?
+            let _ = domain_inbox_reconsider_question(db, task_id, false, now_ms)?
+            let _ = domain_inbox_sync_task(db, task_id, now_ms)?
             let arch = db.prepare(
                 "UPDATE inbox_item SET archived = 1, snooze_until = NULL
                  WHERE (id = ?1 OR task_id = ?1) AND archived = 0;",
@@ -586,16 +562,15 @@ priv fn di_handle_review(
             defer arch.finalize_quiet()
             arch.bind_text(1, task_id)?
             let _ = arch.step()?
-            let cq = db.prepare(
-                "UPDATE task_question SET status = 'canceled', revision = revision + 1, updated_at = ?1
-                 WHERE task_id = ?2 AND status = 'pending';",
-            )?
-            defer cq.finalize_quiet()
-            cq.bind_i64(1, now_ms)?
-            cq.bind_text(2, task_id)?
-            let _ = cq.step()?
             let _ = domain_tasks_propagate_parents_tx(db, now_ms)?
         } else {
+            let msg_id_opt: Option<str> = match domain_inbox_append_task_chat_message_tx(db, task_id, feedback, now_ms)? {
+                .Some((cid, mid)) => {
+                    posted_conv = .Some(cid)
+                    .Some(mid)
+                },
+                .None => .None,
+            }
             let ut = db.prepare("UPDATE task SET status = 'in_progress', updated_at = ?1 WHERE id = ?2;")?
             defer ut.finalize_quiet()
             ut.bind_i64(1, now_ms)?
@@ -607,8 +582,10 @@ priv fn di_handle_review(
             )?
             let _ = domain_tasks_log_activity(
                 db, task_id, .None, "comment", "user", .None, .Some(feedback.clone()),
-                "{\"delivery\":\"steer\"}", .None, now_ms,
+                "{\"delivery\":\"steer\"}", msg_id_opt, now_ms,
             )?
+            let _ = domain_inbox_reconsider_question(db, task_id, true, now_ms)?
+            let _ = domain_inbox_sync_task(db, task_id, now_ms)?
             let arch = db.prepare(
                 "UPDATE inbox_item SET archived = 1, snooze_until = NULL
                  WHERE id = ?1 AND archived = 0;",
@@ -616,47 +593,34 @@ priv fn di_handle_review(
             defer arch.finalize_quiet()
             arch.bind_text(1, task_id)?
             let _ = arch.step()?
-
-            // Queue follow-up run if task has an executor and no currently open run
-            let ts = db.prepare("SELECT assignee_agent, created_by_agent, machine_id FROM task WHERE id = ?1 LIMIT 1;")?
-            defer ts.finalize_quiet()
-            ts.bind_text(1, task_id)?
-            if ts.step()? is .Row {
-                let has_exec = ts.column_text_opt(0)?.is_some() || ts.column_text_opt(1)?.is_some()
-                let mid = ts.column_text_opt(2)?
-                if has_exec && !host_task_running(db, task_id)? {
-                    let rc = db.query_i64("SELECT COALESCE(MAX(rowid), 0) + 1 FROM task_run;")?
-                    let rid_hash = host_sha256_str("revrun:$task_id:$now_ms:$rc")
-                    let rid_buf = std.bytes.Bytes.with_capacity(16)
-                    rid_buf.push_str("run_")
-                    for k in 0u64..12u64 { rid_buf.push_byte(rid_hash.byte(k)) }
-                    let run_id = rid_buf.into_str_lossy()
-                    let ri = db.prepare(
-                        "INSERT INTO task_run (id, task_id, machine_id, agent_id, status, waits_for_deps, role, created_at)
-                         VALUES (?1, ?2, ?3, NULL, 'queued', 0, 'executor', ?4);",
-                    )?
-                    defer ri.finalize_quiet()
-                    ri.bind_text(1, run_id)?
-                    ri.bind_text(2, task_id)?
-                    match mid { .Some(m) => ri.bind_text(3, m)?, .None => ri.bind_null(3)? }
-                    ri.bind_i64(4, now_ms)?
-                    let _ = ri.step()?
-                    let _ = domain_tasks_log_activity(db, task_id, .Some(run_id), "run_queued", "system", .None, .None, "{}", .None, now_ms)?
-                }
-            }
             let _ = domain_tasks_propagate_parents_tx(db, now_ms)?
         }
-        .Ok(task_id.clone())
+        .Ok((task_id.clone(), posted_conv))
     }
 
     match tx_res {
-        .Ok(.Ok(tid)) => {
+        .Ok(.Ok((tid, posted_conv))) => {
+            if decision == "return" {
+                let steered = di_try_steer_task_live(mut rt, tid, posted_conv, feedback)
+                if !steered {
+                    let qres: Result<(), ServerError> = try db.with_transaction() {
+                        let _ = domain_inbox_queue_followup_run_tx(db, tid, .None, .None, "{}", now_ms)?
+                        ()
+                    }
+                    if qres is .Err(err) {
+                        return .Err { message: err.format(), problem_code: .Some("db_error") }
+                    }
+                }
+            }
             let json = "{\"taskId\":${std.json.encode<str>(tid)}}"
             let evs: Vec<HostWireOutboundEvent> = [
                 HostWireOutboundEvent { target: "inbox", name: "inbox:reviewed", data_json: json.clone(), at_ms: now_ms },
                 HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: json.clone(), at_ms: now_ms },
                 HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: json.clone(), at_ms: now_ms },
             ]
+            if posted_conv is .Some(cid) {
+                evs.push(HostWireOutboundEvent { target: "conversations.$cid", name: "message:created", data_json: json.clone(), at_ms: now_ms })
+            }
             .Ok { result_json: json, events: move evs }
         },
         .Ok(.Err((code, message))) => .Err { message, problem_code: .Some(code) },
@@ -747,11 +711,214 @@ priv fn di_answer_text(resp: DiParsedResponse) -> str {
     }
 }
 
+priv fn di_chat_ask_form_args(ask: DiChatAskRow, resp: DiParsedResponse) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("requestId", ask.request_id)
+    w.field_str("turnId", ask.turn_id)
+    if resp is .NoneResp {
+        w.field_str("action", "decline")
+        w.end_object()
+        return w.finish()
+    }
+    // Target question: first question with options, else first question (`inboxAnswer`)
+    let target_idx: Option<u64> = for i in 0..ask.questions.len() {
+        if !ask.questions[i].option_labels.is_empty() {
+            break .Some(i)
+        }
+    } else {
+        if ask.questions.is_empty() { .None } else { .Some(0u64) }
+    }
+    let .Some(tidx) = target_idx else {
+        w.field_str("action", "decline")
+        w.end_object()
+        return w.finish()
+    }
+    let target = ask.questions[tidx]
+    w.field_str("action", "accept")
+    w.key("content")
+    w.begin_object()
+    match resp {
+        .NoneResp => (),
+        .Freeform { text } => {
+            w.field_str(target.id, text)
+        },
+        .Selection { selections, comment } => {
+            if target.multi_select {
+                w.field_raw(target.id, host_json_encode_str_array(selections)) ?? ()
+            } else {
+                let text_val = di_answer_text(resp)
+                w.field_str(target.id, text_val)
+            }
+        },
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn di_chat_ask_approval_decision(resp: DiParsedResponse) -> str {
+    match resp {
+        .NoneResp => "reject_once",
+        .Freeform { text } => {
+            let t = text.trim()
+            if t.is_empty() { "reject_once" } else { t }
+        },
+        .Selection { selections, .. } => {
+            if selections.is_empty() { "reject_once" } else { selections[0].clone() }
+        },
+    }
+}
+
+/// Answers a listed native conversation chat question (`ask:<messageId>:<requestId>`),
+/// matching `ConversationQuestions.answerListed` in `apps/host/src/conversations/questions.ts`.
+priv fn di_answer_chat_question(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    ask: DiChatAskRow,
+    resp: DiParsedResponse,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let cid = ask.conversation_id.clone()
+    let mid = ask.message_id.clone()
+    let req_id = ask.request_id.clone()
+    let ans_json = di_encode_response_json(resp)
+
+    let live_idx: Option<u64> = for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.conversation_id == .Some(cid.clone())
+            && s.active_turn_id == .Some(mid.clone())
+            && (ask.session_id.is_empty() || ask.session_id == s.session_id)
+            && host_api_session_is_live(s)
+        {
+            break .Some(i)
+        }
+    } else { .None }
+    let .Some(idx) = live_idx else {
+        return .Err {
+            message: "the session cannot take an answer now",
+            problem_code: .Some("unavailable"),
+        }
+    }
+
+    let gen = rt.sessions[idx].conn_gen
+    let fence = SessionApprovalReplyFence {
+        conn_gen: gen,
+        session_id: rt.sessions[idx].session_id.clone(),
+        turn_id: mid.clone(),
+        request_id: req_id.clone(),
+        request_kind: ask.request_kind.clone(),
+    }
+    let tool = session_approval_kind_matches(ask.request_kind, "tool_approval")
+    let fence_ok = ask.turn_id == mid
+        && (ask.conn_gen ?? gen) == gen
+        && rt.sessions[idx].engine.check_approval_fenced(fence) is .Accepted { .. }
+    if !fence_ok {
+        let iv = domain_inbox_encode_chat_ask(ask, "pending", .None, ask.revision + 1i64, now_ms)
+        return .Ok {
+            result_json: "{\"interaction\":$iv,\"answered\":false}",
+            events: [],
+        }
+    }
+
+    let claim_res: Result<bool, ServerError> = try db.with_transaction() {
+        let u = db.prepare(
+            "UPDATE message SET status = 'working', revision = revision + 1, updated_at = ?2
+             WHERE id = ?1 AND status = 'waiting_for_input';",
+        )?
+        defer u.finalize_quiet()
+        u.bind_text(1, mid)?
+        u.bind_i64(2, now_ms)?
+        let _ = u.step()?
+        db.query_i64("SELECT changes();")? > 0
+    }
+    let claim_ok = match claim_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !claim_ok {
+        let iv = domain_inbox_encode_chat_ask(ask, "pending", .None, ask.revision + 1i64, now_ms)
+        return .Ok {
+            result_json: "{\"interaction\":$iv,\"answered\":false}",
+            events: [],
+        }
+    }
+
+    let outcome = if tool {
+        host_api_session_answer_approval(
+            mut rt.sessions[idx],
+            gen,
+            DriverApprovalReply {
+                session_id: fence.session_id.clone(),
+                turn_id: mid.clone(),
+                request_id: req_id.clone(),
+                decision: di_chat_ask_approval_decision(resp),
+            },
+        )
+    } else {
+        let form_args = di_chat_ask_form_args(ask, resp)
+        host_api_session_answer_input(mut rt.sessions[idx], gen, form_args)
+    }
+
+    if outcome == "rejected" {
+        if (try host_sql_exec_1_text(
+            db,
+            "UPDATE message SET status = 'waiting_for_input', revision = revision + 1 WHERE id = ?1;",
+            mid,
+        )) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let iv = domain_inbox_encode_chat_ask(ask, "pending", .None, ask.revision + 1i64, now_ms)
+        return .Ok {
+            result_json: "{\"interaction\":$iv,\"answered\":false}",
+            events: [],
+        }
+    }
+    let _ = rt.sessions[idx].engine.resolve_approval_fenced(fence)
+    if (try host_sql_exec_1_text(
+        db,
+        "UPDATE message SET data = json_remove(data, '$.ask'), revision = revision + 1 WHERE id = ?1;",
+        mid,
+    )) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    if outcome != "answered" {
+        return .Err {
+            message: "ACP reply delivery is unknown",
+            problem_code: .Some("unknown_outcome"),
+        }
+    }
+    let next_status = if resp is .NoneResp { "canceled" } else { "answered" }
+    let iv = domain_inbox_encode_chat_ask(ask, next_status, .Some(ans_json), ask.revision + 1i64, now_ms)
+    let resp_json = "{\"interaction\":$iv,\"answered\":true}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "inbox", name: "inbox:answered", data_json: resp_json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent {
+            target: "conversations.$cid",
+            name: "ask:answered",
+            data_json: "{\"messageId\":${std.json.encode<str>(mid)},\"requestId\":${std.json.encode<str>(req_id)}}",
+            at_ms: now_ms,
+        },
+    ]
+    .Ok { result_json: resp_json, events: move evs }
+}
+
+priv struct DiAnswerOutcome {
+    interaction_json: str
+    answered: bool
+    task_id: str
+    exec_conv_id: Option<str>
+    deliver_text: Option<str>
+    continues_run_id: Option<str>
+    is_not_answered: bool
+}
+
 priv fn di_handle_answer(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let qid = match host_json_opt_str_checked(doc, "id") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "inbox.answer requires id", problem_code: .Some("invalid_args") },
@@ -762,21 +929,41 @@ priv fn di_handle_answer(
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
 
-    let tx_res: Result<Result<(str, bool, str), (str, str)>, ServerError> = try db.with_transaction() {
+    // 1. Check pending native conversation chat questions first (`deps.chatQuestions.answerListed`)
+    if host_starts_with(qid, "ask:") {
+        let chat_asks = match try domain_inbox_load_pending_chat_asks(db) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        for i in 0..chat_asks.len() {
+            if chat_asks[i].view_id == qid {
+                return di_answer_chat_question(db, mut rt, chat_asks[i], resp, now_ms)
+            }
+        }
+    }
+
+    // 2. Durable task question (`TaskQuestions.answer`)
+    let tx_res: Result<Result<DiAnswerOutcome, (str, str)>, ServerError> = try db.with_transaction() {
         let .Some(row) = di_read_question(db, qid)? else {
             return .Err(("not_found", "no such question: $qid"))
         }
         if row.status != "pending" {
-            return .Ok((di_encode_interaction_view(row), false, row.task_id))
+            return .Ok(DiAnswerOutcome {
+                interaction_json: di_encode_interaction_view(row),
+                answered: false,
+                task_id: row.task_id,
+                exec_conv_id: .None,
+                deliver_text: .None,
+                continues_run_id: .None,
+                is_not_answered: false,
+            })
         }
 
-        // Validate selection options & non-empty answer text
-        let next_q_status = "answered"
+        let is_none = resp is .NoneResp
+        let next_q_status = if is_none { "canceled" } else { "answered" }
         let text = ""
         match resp {
-            .NoneResp => {
-                next_q_status = "canceled"
-            },
+            .NoneResp => (),
             .Freeform { .. } => {
                 text = di_answer_text(resp)
                 if text.is_empty() {
@@ -815,34 +1002,80 @@ priv fn di_handle_answer(
         uq.bind_i64(3, now_ms)?
         uq.bind_text(4, qid)?
         let _ = uq.step()?
-        let changed = db.query_i64("SELECT changes();")? > 0
-        if !changed {
+        if db.query_i64("SELECT changes();")? == 0 {
             let latest = di_read_question(db, qid)?
             let iv = match latest { .Some(q) => di_encode_interaction_view(q), .None => "{}" }
-            return .Ok((iv, false, row.task_id))
+            return .Ok(DiAnswerOutcome {
+                interaction_json: iv,
+                answered: false,
+                task_id: row.task_id,
+                exec_conv_id: .None,
+                deliver_text: .None,
+                continues_run_id: .None,
+                is_not_answered: false,
+            })
         }
 
-        if row.run_id is .Some(rid) {
+        if row.run_id is .Some(rid) && !rid.is_empty() {
             host_sql_exec_1_text(db, "UPDATE task_run SET asked = 0 WHERE id = ?1;", rid)?
         }
 
-        // Move blocked/later non-plan task back to in_progress
+        let posted_conv: Option<str> = .None
+        let deliver_text: Option<str> = .None
         if host_db_get_task(db, row.task_id)? is .Some(t) {
             let child_cnt = host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task WHERE parent_id = ?1;", t.id)? ?? 0i64
             let rwc = (host_sql_query_opt_i64_1(db, "SELECT runs_with_children FROM task WHERE id = ?1 LIMIT 1;", t.id)? ?? 0i64) != 0i64
             let is_plan = child_cnt > 0 && !rwc
-            if !is_plan && (t.status == "blocked" || t.status == "later") {
-                let ut = db.prepare("UPDATE task SET status = 'in_progress', updated_at = ?1 WHERE id = ?2;")?
-                defer ut.finalize_quiet()
-                ut.bind_i64(1, now_ms)?
-                ut.bind_text(2, t.id)?
-                let _ = ut.step()?
-                let sdata = "{\"from\":${std.json.encode<str>(t.status)},\"to\":\"in_progress\"}"
-                let _ = domain_tasks_log_activity(db, t.id, .None, "status", "user", .None, .None, sdata, .None, now_ms)?
+            if is_none {
+                // `response.kind === "none"`: only transition `later`, or `blocked` when `row.run_id`
+                // is currently working; nothing goes on the user comment timeline.
+                let working_matches = match row.run_id {
+                    .Some(rid) if !rid.is_empty() => {
+                        let ws = db.prepare(
+                            "SELECT 1 FROM task_run WHERE id = ?1 AND task_id = ?2 AND status IN ('starting', 'running') LIMIT 1;",
+                        )?
+                        defer ws.finalize_quiet()
+                        ws.bind_text(1, rid)?
+                        ws.bind_text(2, t.id)?
+                        ws.step()? is .Row
+                    },
+                    _ => false,
+                }
+                if !is_plan && (t.status == "later" || (t.status == "blocked" && working_matches)) {
+                    let ut = db.prepare("UPDATE task SET status = 'in_progress', updated_at = ?1 WHERE id = ?2;")?
+                    defer ut.finalize_quiet()
+                    ut.bind_i64(1, now_ms)?
+                    ut.bind_text(2, t.id)?
+                    let _ = ut.step()?
+                    let sdata = "{\"from\":${std.json.encode<str>(t.status)},\"to\":\"in_progress\"}"
+                    let _ = domain_tasks_log_activity(db, t.id, .None, "status", "user", .None, .None, sdata, .None, now_ms)?
+                }
+                posted_conv = domain_inbox_execution_chat_id(db, t.id)?
+                deliver_text = .Some(domain_inbox_not_answered_text(row.prompt))
+            } else {
+                if !is_plan && (t.status == "blocked" || t.status == "later") {
+                    let ut = db.prepare("UPDATE task SET status = 'in_progress', updated_at = ?1 WHERE id = ?2;")?
+                    defer ut.finalize_quiet()
+                    ut.bind_i64(1, now_ms)?
+                    ut.bind_text(2, t.id)?
+                    let _ = ut.step()?
+                    let sdata = "{\"from\":${std.json.encode<str>(t.status)},\"to\":\"in_progress\"}"
+                    let _ = domain_tasks_log_activity(db, t.id, .None, "status", "user", .None, .None, sdata, .None, now_ms)?
+                }
+                let msg_id_opt: Option<str> = match domain_inbox_append_task_chat_message_tx(db, t.id, text, now_ms)? {
+                    .Some((cid, mid)) => {
+                        posted_conv = .Some(cid)
+                        .Some(mid)
+                    },
+                    .None => .None,
+                }
+                let _ = domain_tasks_log_activity(
+                    db, t.id, .None, "comment", "user", .None, .Some(text.clone()),
+                    "{\"delivery\":\"steer\"}", msg_id_opt, now_ms,
+                )?
+                deliver_text = .Some(text)
             }
-            if !text.is_empty() {
-                let _ = domain_tasks_log_activity(db, t.id, .None, "comment", "user", .None, .Some(text), "{\"delivery\":\"steer\"}", .None, now_ms)?
-            }
+            let _ = domain_inbox_sync_task(db, t.id, now_ms)?
             let ai = db.prepare("UPDATE inbox_item SET archived = 1, snooze_until = NULL WHERE id = ?1 AND kind = 'question' AND archived = 0;")?
             defer ai.finalize_quiet()
             ai.bind_text(1, t.id)?
@@ -852,18 +1085,52 @@ priv fn di_handle_answer(
 
         let after = di_read_question(db, qid)?
         let iv = match after { .Some(q) => di_encode_interaction_view(q), .None => "{}" }
-        .Ok((iv, true, row.task_id))
+        .Ok(DiAnswerOutcome {
+            interaction_json: iv,
+            answered: true,
+            task_id: row.task_id,
+            exec_conv_id: posted_conv,
+            deliver_text,
+            continues_run_id: row.run_id,
+            is_not_answered: is_none,
+        })
     }
 
     match tx_res {
-        .Ok(.Ok((iv_json, answered, tid))) => {
-            let resp_json = "{\"interaction\":$iv_json,\"answered\":${if answered { "true" } else { "false" }}}"
-            let evs: Vec<HostWireOutboundEvent> = if answered {
-                [
+        .Ok(.Ok(out)) => {
+            if out.answered {
+                if out.deliver_text is .Some(dtext) {
+                    let steered = di_try_steer_task_live(mut rt, out.task_id, out.exec_conv_id, dtext)
+                    if !steered {
+                        let act_body: Option<str> = if out.is_not_answered { .Some(dtext.clone()) } else { .None }
+                        let act_data = if out.is_not_answered { "{\"reason\":\"question_not_answered\"}" } else { "{}" }
+                        let qres: Result<(), ServerError> = try db.with_transaction() {
+                            if domain_inbox_queue_followup_run_tx(
+                                db, out.task_id, out.continues_run_id, act_body, act_data, now_ms,
+                            )? {
+                                let _ = domain_inbox_sync_task(db, out.task_id, now_ms)?
+                            }
+                            ()
+                        }
+                        if qres is .Err(err) {
+                            return .Err { message: err.format(), problem_code: .Some("db_error") }
+                        }
+                    }
+                }
+            }
+            let resp_json = "{\"interaction\":${out.interaction_json},\"answered\":${if out.answered { "true" } else { "false" }}}"
+            let evs: Vec<HostWireOutboundEvent> = if out.answered {
+                let list: Vec<HostWireOutboundEvent> = [
                     HostWireOutboundEvent { target: "inbox", name: "inbox:answered", data_json: resp_json.clone(), at_ms: now_ms },
                     HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: resp_json.clone(), at_ms: now_ms },
-                    HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: resp_json.clone(), at_ms: now_ms },
+                    HostWireOutboundEvent { target: "tasks.${out.task_id}", name: "task:updated", data_json: resp_json.clone(), at_ms: now_ms },
                 ]
+                if !out.is_not_answered {
+                    if out.exec_conv_id is .Some(cid) {
+                        list.push(HostWireOutboundEvent { target: "conversations.$cid", name: "message:created", data_json: resp_json.clone(), at_ms: now_ms })
+                    }
+                }
+                move list
             } else {
                 []
             }
@@ -872,6 +1139,20 @@ priv fn di_handle_answer(
         .Ok(.Err((code, message))) => .Err { message, problem_code: .Some(code) },
         .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+}
+
+// ============================================================================
+// Handlers for all 9 Inbox Row Mutation Ops (`TaskInbox` & `inbox-wire.ts`)
+// ============================================================================
+
+priv fn di_ids_result(changed: Vec<str>, woke_any: bool, now_ms: i64) -> HostApiCallResult {
+    let json = "{\"ids\":${host_json_encode_str_array(changed)}}"
+    let evs: Vec<HostWireOutboundEvent> = if changed.is_empty() && !woke_any {
+        []
+    } else {
+        [HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: json.clone(), at_ms: now_ms }]
+    }
+    .Ok { result_json: json, events: move evs }
 }
 
 priv fn di_handle_mark_read(
@@ -890,16 +1171,8 @@ priv fn di_handle_mark_read(
         .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
     }
 
-    let changed_res: Result<Vec<str>, ServerError> = try db.with_transaction() {
-        // Wake due snoozed rows first (exact match to `TaskInbox.markRead`)
-        let wake = db.prepare(
-            "UPDATE inbox_item SET snooze_until = NULL, unread = 1, woke = 'due', surfaced_at = ?1
-             WHERE archived = 0 AND snooze_until IS NOT NULL AND snooze_until <= ?1;",
-        )?
-        defer wake.finalize_quiet()
-        wake.bind_i64(1, now_ms)?
-        let _ = wake.step()?
-
+    let res: Result<(Vec<str>, bool), ServerError> = try db.with_transaction() {
+        let woke = domain_inbox_wake_due(db, now_ms)?
         let out: Vec<str> = []
         let upd = db.prepare(
             "UPDATE inbox_item SET unread = ?1
@@ -918,41 +1191,287 @@ priv fn di_handle_mark_read(
                 out.push(id.clone())
             }
         }
+        (out, !woke.is_empty())
+    }
+    match res {
+        .Ok((changed, woke_any)) => di_ids_result(changed, woke_any, now_ms),
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn di_handle_archive(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let ids = match host_json_opt_str_array(doc, "ids") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err { message: "inbox.archive requires ids array", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let res: Result<Vec<str>, ServerError> = try db.with_transaction() {
+        domain_inbox_archive_ids(db, ids)?
+    }
+    match res {
+        .Ok(changed) => di_ids_result(changed, false, now_ms),
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn di_handle_unarchive(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let ids = match host_json_opt_str_array(doc, "ids") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err { message: "inbox.unarchive requires ids array", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let res: Result<Vec<str>, ServerError> = try db.with_transaction() {
+        let out: Vec<str> = []
+        let upd = db.prepare("UPDATE inbox_item SET archived = 0 WHERE id = ?1 AND archived = 1;")?
+        defer upd.finalize_quiet()
+        for i in 0..ids.len() {
+            let id = ids[i]
+            upd.reset()?
+            upd.bind_text(1, id)?
+            let _ = upd.step()?
+            if db.query_i64("SELECT changes();")? > 0 {
+                out.push(id.clone())
+            }
+        }
         out
     }
-    let changed = match changed_res {
-        .Ok(v) => v,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    match res {
+        .Ok(changed) => di_ids_result(changed, false, now_ms),
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+}
 
-    let json = "{\"ids\":${host_json_encode_str_array(changed)}}"
-    let evs: Vec<HostWireOutboundEvent> = if changed.is_empty() {
-        []
-    } else {
-        [HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: json.clone(), at_ms: now_ms }]
+priv fn di_handle_snooze(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let ids = match host_json_opt_str_array(doc, "ids") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err { message: "inbox.snooze requires ids array", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    .Ok { result_json: json, events: move evs }
+    let until = match host_json_opt_i64_checked(doc, "until") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err { message: "inbox.snooze requires integer until", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    if !(until > now_ms) {
+        return di_ids_result([], false, now_ms)
+    }
+    let res: Result<Vec<str>, ServerError> = try db.with_transaction() {
+        let out: Vec<str> = []
+        let upd = db.prepare(
+            "UPDATE inbox_item SET snooze_until = ?1, held = 0, woke = NULL
+             WHERE id = ?2 AND archived = 0;",
+        )?
+        defer upd.finalize_quiet()
+        for i in 0..ids.len() {
+            let id = ids[i]
+            upd.reset()?
+            upd.bind_i64(1, until)?
+            upd.bind_text(2, id)?
+            let _ = upd.step()?
+            if db.query_i64("SELECT changes();")? > 0 {
+                out.push(id.clone())
+            }
+        }
+        out
+    }
+    match res {
+        .Ok(changed) => di_ids_result(changed, false, now_ms),
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn di_handle_wake(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let ids = match host_json_opt_str_array(doc, "ids") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err { message: "inbox.wake requires ids array", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let res: Result<Vec<str>, ServerError> = try db.with_transaction() {
+        let out: Vec<str> = []
+        let upd = db.prepare(
+            "UPDATE inbox_item SET snooze_until = NULL, unread = 1, woke = NULL, surfaced_at = ?1
+             WHERE id = ?2 AND archived = 0 AND snooze_until > ?1;",
+        )?
+        defer upd.finalize_quiet()
+        for i in 0..ids.len() {
+            let id = ids[i]
+            upd.reset()?
+            upd.bind_i64(1, now_ms)?
+            upd.bind_text(2, id)?
+            let _ = upd.step()?
+            if db.query_i64("SELECT changes();")? > 0 {
+                out.push(id.clone())
+            }
+        }
+        out
+    }
+    match res {
+        .Ok(changed) => di_ids_result(changed, false, now_ms),
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn di_handle_mark_all_read(
+    db: SqliteDb,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let res: Result<(Vec<str>, bool), ServerError> = try db.with_transaction() {
+        let woke = domain_inbox_wake_due(db, now_ms)?
+        let sel = db.prepare(
+            "SELECT id FROM inbox_item
+             WHERE archived = 0 AND unread = 1
+               AND (snooze_until IS NULL OR snooze_until <= ?1);",
+        )?
+        defer sel.finalize_quiet()
+        sel.bind_i64(1, now_ms)?
+        let ids: Vec<str> = []
+        while sel.step()? is .Row {
+            ids.push(sel.column_text(0)?)
+        }
+        if !ids.is_empty() {
+            let upd = db.prepare(
+                "UPDATE inbox_item SET unread = 0
+                 WHERE archived = 0 AND unread = 1
+                   AND (snooze_until IS NULL OR snooze_until <= ?1);",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, now_ms)?
+            let _ = upd.step()?
+        }
+        (ids, !woke.is_empty())
+    }
+    match res {
+        .Ok((changed, woke_any)) => di_ids_result(changed, woke_any, now_ms),
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn di_handle_archive_read(
+    db: SqliteDb,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let res: Result<(Vec<str>, bool), ServerError> = try db.with_transaction() {
+        let woke = domain_inbox_wake_due(db, now_ms)?
+        let sel = db.prepare(
+            "SELECT id FROM inbox_item
+             WHERE archived = 0 AND unread = 0
+               AND (snooze_until IS NULL OR snooze_until <= ?1);",
+        )?
+        defer sel.finalize_quiet()
+        sel.bind_i64(1, now_ms)?
+        let ids: Vec<str> = []
+        while sel.step()? is .Row {
+            ids.push(sel.column_text(0)?)
+        }
+        let changed = domain_inbox_archive_ids(db, ids)?
+        (changed, !woke.is_empty())
+    }
+    match res {
+        .Ok((changed, woke_any)) => di_ids_result(changed, woke_any, now_ms),
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn di_handle_archive_completed(
+    db: SqliteDb,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let res: Result<(Vec<str>, bool), ServerError> = try db.with_transaction() {
+        let woke = domain_inbox_wake_due(db, now_ms)?
+        let sel = db.prepare(
+            "SELECT i.id FROM inbox_item i
+             JOIN task t ON t.id = i.task_id
+             WHERE i.archived = 0
+               AND (i.snooze_until IS NULL OR i.snooze_until <= ?1)
+               AND (t.status IN ('done', 'cancelled') OR t.archived_at IS NOT NULL);",
+        )?
+        defer sel.finalize_quiet()
+        sel.bind_i64(1, now_ms)?
+        let ids: Vec<str> = []
+        while sel.step()? is .Row {
+            ids.push(sel.column_text(0)?)
+        }
+        let changed = domain_inbox_archive_ids(db, ids)?
+        (changed, !woke.is_empty())
+    }
+    match res {
+        .Ok((changed, woke_any)) => di_ids_result(changed, woke_any, now_ms),
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn di_handle_archive_all(
+    db: SqliteDb,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let res: Result<(Vec<str>, bool), ServerError> = try db.with_transaction() {
+        let woke = domain_inbox_wake_due(db, now_ms)?
+        let sel = db.prepare(
+            "SELECT id FROM inbox_item
+             WHERE archived = 0
+               AND (snooze_until IS NULL OR snooze_until <= ?1);",
+        )?
+        defer sel.finalize_quiet()
+        sel.bind_i64(1, now_ms)?
+        let ids: Vec<str> = []
+        while sel.step()? is .Row {
+            ids.push(sel.column_text(0)?)
+        }
+        let changed = domain_inbox_archive_ids(db, ids)?
+        (changed, !woke.is_empty())
+    }
+    match res {
+        .Ok((changed, woke_any)) => di_ids_result(changed, woke_any, now_ms),
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
 }
 
 // ============================================================================
 // Standard Module Dispatch Export
 // ============================================================================
 
-/// Dispatches all 3 canonical P0 `inbox.*` Wire operations.
+/// Dispatches all 11 canonical `inbox.*` Wire operations.
 /// Returns `.None` if `(target, action)` is not owned by `D22 Inbox`.
 pub fn domain_inbox_dispatch(
     db: SqliteDb,
-    mut _rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     target: str,
     action: str,
     args_raw: str,
     _caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     if target != "inbox" {
         return .None
     }
-    if action != "review" && action != "answer" && action != "markRead" {
+    if action != "review"
+        && action != "answer"
+        && action != "markRead"
+        && action != "archive"
+        && action != "unarchive"
+        && action != "snooze"
+        && action != "wake"
+        && action != "markAllRead"
+        && action != "archiveRead"
+        && action != "archiveCompleted"
+        && action != "archiveAll"
+    {
         return .None
     }
     let args_bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
@@ -961,13 +1480,16 @@ pub fn domain_inbox_dispatch(
         .Ok(d) => d,
         .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
     }
-    if action == "review" { return .Some(di_handle_review(db, doc, now_ms)) }
-    if action == "answer" { return .Some(di_handle_answer(db, doc, now_ms)) }
+    if action == "review" { return .Some(di_handle_review(db, mut rt, doc, now_ms)) }
+    if action == "answer" { return .Some(di_handle_answer(db, mut rt, doc, now_ms)) }
     if action == "markRead" { return .Some(di_handle_mark_read(db, doc, now_ms)) }
+    if action == "archive" { return .Some(di_handle_archive(db, doc, now_ms)) }
+    if action == "unarchive" { return .Some(di_handle_unarchive(db, doc, now_ms)) }
+    if action == "snooze" { return .Some(di_handle_snooze(db, doc, now_ms)) }
+    if action == "wake" { return .Some(di_handle_wake(db, doc, now_ms)) }
+    if action == "markAllRead" { return .Some(di_handle_mark_all_read(db, now_ms)) }
+    if action == "archiveRead" { return .Some(di_handle_archive_read(db, now_ms)) }
+    if action == "archiveCompleted" { return .Some(di_handle_archive_completed(db, now_ms)) }
+    if action == "archiveAll" { return .Some(di_handle_archive_all(db, now_ms)) }
     .None
 }
-
-// ============================================================================
-// Comprehensive Unit Tests (TempDir + Embedded 84 Migrations, Never ~/.yuki)
-// ============================================================================
-
