@@ -7,6 +7,8 @@ import {
   UnsupportedOptionError,
   utcInstantFromDate,
   withdrawHeld,
+  type ControlOutcome,
+  type ControlResult,
   type Seat,
 } from "@yuki/runtimes";
 
@@ -35,24 +37,104 @@ export interface RuntimePluginContext {
   readonly kernel: RuntimeKernelNamespace;
 }
 
-const OPTIONAL_SESSION_MEMBERS = [
+const OPTIONAL_SESSION_METHODS = [
   "resources",
-  "compact",
   "answerQuestion",
   "answerApproval",
-  "goal",
   "lastModelRequest",
 ] as const;
+
+const GOAL_METHODS = ["set", "read", "clear"] as const;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isControlResult(value: unknown): value is ControlResult {
+  return (
+    isRecord(value) &&
+    isRecord(value.request) &&
+    typeof value.request.id === "string" &&
+    typeof value.request.seq === "number" &&
+    isRecord(value.response) &&
+    isRecord(value.response.body) &&
+    typeof value.response.body.kind === "string"
+  );
+}
+
+function toControlOutcome(value: unknown): unknown {
+  if (isRecord(value) && typeof value.kind === "string") {
+    return value;
+  }
+  if (!isControlResult(value)) {
+    return value;
+  }
+  const { request, response } = value;
+  const at = { request, response, seq: request.seq, requestId: request.id };
+  if (response.body.kind === "rejected") {
+    const { failure } = response.body;
+    return {
+      kind: "rejected",
+      code: response.body.code,
+      reason: response.body.reason,
+      ...(failure === undefined ? {} : { failure }),
+      ...at,
+    } satisfies ControlOutcome;
+  }
+  if (response.body.kind === "exited" || response.body.kind === "released") {
+    return {
+      kind: "rejected",
+      code:
+        response.body.kind === "released"
+          ? "session_released"
+          : "runtime_exited",
+      reason:
+        response.body.kind === "released"
+          ? "session released; native work may continue"
+          : "runtime exited",
+      ...at,
+    } satisfies ControlOutcome;
+  }
+  return { kind: "accepted", ...at } satisfies ControlOutcome;
+}
+
+function wrapGoalMember(rawGoal: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(rawGoal)) {
+    return undefined;
+  }
+  const wrapped: Record<string, unknown> = {};
+  for (const name of GOAL_METHODS) {
+    const fn: unknown = Reflect.get(rawGoal, name);
+    if (typeof fn === "function") {
+      wrapped[name] = async (...args: unknown[]): Promise<unknown> =>
+        toControlOutcome(await Reflect.apply(fn, rawGoal, args));
+    }
+  }
+  return Object.keys(wrapped).length === 0 ? undefined : wrapped;
+}
 
 const sealPluginSession: typeof sealSession = (adapterSession) => {
   const sealed = sealSession(adapterSession);
   const extras: Record<string, unknown> = {};
-  for (const key of OPTIONAL_SESSION_MEMBERS) {
+  for (const key of OPTIONAL_SESSION_METHODS) {
     if (key in adapterSession && !(key in sealed)) {
       const member: unknown = Reflect.get(adapterSession, key);
       if (typeof member === "function") {
         extras[key] = member.bind(adapterSession);
       }
+    }
+  }
+  if ("compact" in adapterSession && !("compact" in sealed)) {
+    const compactFn: unknown = Reflect.get(adapterSession, "compact");
+    if (typeof compactFn === "function") {
+      extras.compact = async (...args: unknown[]): Promise<unknown> =>
+        toControlOutcome(await Reflect.apply(compactFn, adapterSession, args));
+    }
+  }
+  if ("goal" in adapterSession && !("goal" in sealed)) {
+    const goal = wrapGoalMember(Reflect.get(adapterSession, "goal"));
+    if (goal !== undefined) {
+      extras.goal = goal;
     }
   }
   return Object.keys(extras).length === 0 ? sealed : { ...sealed, ...extras };
