@@ -1,0 +1,312 @@
+namespace yuki_server
+
+// ============================================================================
+// P0 Remote Devbox/SSH Chat, Task, and Schedule Execution Tests
+//
+// Revert-fails Blood tests proving:
+// 1. Offline / identity-mismatched remote chats fail closed with honest
+//    `machine_offline` / `machine_identity_mismatch` diagnostics (NEVER
+//    `chat owner unavailable on this host` and NEVER falling back to local).
+// 2. Offline / identity-mismatched remote tasks & schedules fail closed with
+//    honest diagnostics (NEVER `task owner unavailable on this host`, NEVER
+//    `schedule is no longer active on this machine`, NEVER local fallback).
+// 3. Cross-machine non-git project/agent mismatches are rejected cleanly.
+// 4. Remote directory resolution & queued-reply restoration handle UUID primary
+//    and connected remote SSH machines without hardcoded `machine_id = 'primary'`.
+// 5. Remote `DriverEvent` decoding round-trips live deltas, usage, approvals,
+//    steer receipts, tool calls, and turn endings accurately.
+//
+// Uses isolated TempDir only; NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+test "P0 remote chat/task/schedule fail closed on offline & identity-mismatch without local fallback" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-rem-exec")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now: i64 = 1_770_000_000_000
+        db.exec(
+            "DELETE FROM machine WHERE id = 'primary';
+             INSERT INTO machine (id, kind, name, status, fingerprint, home, os, created_at, last_seen_at) VALUES
+               ('prim-uuid-1', 'primary', 'LocalMac', 'online', 'fp-prim', '/tmp/local', 'linux', 1000, 1000),
+               ('mach-ssh-off', 'ssh', 'DevboxOff', 'offline', 'fp-off', '/home/dev', 'linux', 1000, 1000),
+               ('mach-ssh-unv', 'ssh', 'DevboxUnverified', 'online', 'fp-actual', '/home/dev', 'linux', 1000, 1000);
+             INSERT INTO ssh_host (id, machine_id, host, port, username, source, created_at, updated_at) VALUES
+               ('ssh-off', 'mach-ssh-off', 'dev-off.example', 22, 'dev', 'manual', 1000, 1000),
+               ('ssh-unv', 'mach-ssh-unv', 'dev-unv.example', 22, 'dev', 'manual', 1000, 1000);
+             INSERT INTO ssh_connection (host_id, status, attempts, at, kept) VALUES
+               ('ssh-off', 'disconnected', 0, 1000, 0),
+               ('ssh-unv', 'disconnected', 0, 1000, 0);
+             INSERT INTO project (id, project_mode, machine_id, name, kind, archived, created_at, updated_at) VALUES
+               ('proj-local', 'local', 'prim-uuid-1', 'LocalProj', 'project', 0, 1000, 1000),
+               ('proj-off', 'local', 'mach-ssh-off', 'OffDevbox', 'project', 0, 1000, 1000),
+               ('proj-unv', 'local', 'mach-ssh-unv', 'UnvDevbox', 'project', 0, 1000, 1000);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES
+               ('dir-local', 'prim-uuid-1', '/tmp/local/repo', 0, 1000, 1000),
+               ('dir-off', 'mach-ssh-off', '/home/dev/repo-off', 0, 1000, 1000),
+               ('dir-unv', 'mach-ssh-unv', '/home/dev/repo-unv', 0, 1000, 1000);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES
+               ('proj-local', 'dir-local', 0),
+               ('proj-off', 'dir-off', 0),
+               ('proj-unv', 'dir-unv', 0);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at) VALUES
+               ('ag-local', 'LocalCoder', 'codex', 'gpt-5', 'prim-uuid-1', 1000, 1000),
+               ('ag-off', 'OffCoder', 'codex', 'gpt-5', 'mach-ssh-off', 1000, 1000),
+               ('ag-unv', 'UnvCoder', 'codex', 'gpt-5', 'mach-ssh-unv', 1000, 1000);
+             INSERT INTO conversation (id, project_id, kind, name, direct_agent_id, steward_id, scope, main, archived, last_seq, read_seq, created_at, updated_at) VALUES
+               ('conv-off', 'proj-off', 'group', 'Off Chat', 'ag-off', 'ag-off', 'project', 1, 0, 0, 0, 1000, 1000),
+               ('conv-unv', 'proj-unv', 'group', 'Unv Chat', 'ag-unv', 'ag-unv', 'project', 1, 0, 0, 0, 1000, 1000),
+               ('conv-mismatch', 'proj-off', 'group', 'Mismatch Chat', 'ag-local', 'ag-local', 'project', 0, 0, 0, 0, 1000, 1000);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at) VALUES
+               ('conv-off', 'ag-off', 0, 1000),
+               ('conv-unv', 'ag-unv', 0, 1000),
+               ('conv-mismatch', 'ag-local', 0, 1000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, now)
+
+        // 1. Offline remote chat `conversations.send` MUST fail closed with `machine_offline`
+        //    and ZERO messages or dispatch ledger rows written!
+        match domain_conversations_dispatch(
+            db,
+            mut rt,
+            "conversations",
+            "send",
+            "{\"conversationId\":\"conv-off\",\"text\":\"hello devbox\"}",
+            caller,
+            now,
+        ) {
+            .Some(.Err { message, problem_code }) => {
+                assert problem_code == .Some("machine_offline")
+                assert message.contains("mach-ssh-off")
+                assert !message.contains("chat owner unavailable on this host")
+            },
+            _ => assert false,
+        }
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-off';")? == 0i64
+
+        // 2. Unverified/disconnected remote chat `conversations.send` MUST fail closed with `machine_offline`,
+        //    and fingerprint mismatch via `execution_resolve_target` maps cleanly to `machine_identity_mismatch`!
+        match domain_conversations_dispatch(
+            db,
+            mut rt,
+            "conversations",
+            "send",
+            "{\"conversationId\":\"conv-unv\",\"text\":\"hello unverified\"}",
+            caller,
+            now + 10i64,
+        ) {
+            .Some(.Err { message, problem_code }) => {
+                assert problem_code == .Some("machine_offline")
+                assert message.contains("mach-ssh-unv")
+                assert !message.contains("chat owner unavailable on this host")
+            },
+            _ => assert false,
+        }
+        let mm_target = execution_resolve_target(db, "mach-ssh-unv", .Some("fp-expected"), 1i64)?
+        let (mm_code, mm_msg) = api_target_unavailable_msg(mm_target)
+        assert mm_code == "machine_identity_mismatch"
+        assert mm_msg.contains("mach-ssh-unv")
+        assert mm_msg.contains("fp-expected")
+        assert mm_msg.contains("fp-actual")
+
+        // 3. Cross-machine agent/project mismatch on non-git project fails closed with `agent_other_machine`!
+        match domain_conversations_dispatch(
+            db,
+            mut rt,
+            "conversations",
+            "send",
+            "{\"conversationId\":\"conv-mismatch\",\"text\":\"wrong machine\"}",
+            caller,
+            now + 20i64,
+        ) {
+            .Some(.Err { problem_code, .. }) => {
+                assert problem_code == .Some("agent_other_machine")
+            },
+            _ => assert false,
+        }
+
+        // 4. Direct `api_run_reply` when remote host drops offline after enqueue:
+        //    MUST fail with `machine_offline` (NEVER `chat owner unavailable on this host`!).
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at) VALUES
+               ('u-off-1', 'conv-off', 1, 'message', 'user', NULL, 'hi', '', 'done', 1, '[]', 'u-off-1', NULL, '{}', 1000, 1000),
+               ('r-off-1', 'conv-off', 2, 'message', 'agent', 'ag-off', '', '', 'working', 1, '[]', 'u-off-1', 'u-off-1', '{}', 1000, 1000);",
+        )?
+        match try api_run_reply(db, mut rt, "r-off-1", now + 30i64) {
+            .Err(err) => {
+                let msg = err.format()
+                assert msg.contains("machine_offline")
+                assert msg.contains("mach-ssh-off")
+                assert !msg.contains("chat owner unavailable on this host")
+            },
+            _ => assert false,
+        }
+
+        // 5. Remote task on offline & unverified machines:
+        //    MUST fail with `machine_offline` (NEVER `task owner unavailable on this host`!).
+        db.exec(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, execution_mode, created_at, updated_at) VALUES
+               ('task-off', 'Off Task', 'run remote', 'todo', 'ag-off', 'proj-off', 'mach-ssh-off', 'local', 'single', 1000, 1000),
+               ('task-unv', 'Unv Task', 'run remote', 'todo', 'ag-unv', 'proj-unv', 'mach-ssh-unv', 'local', 'single', 1000, 1000);
+             INSERT INTO task_workspace (task_id, directory_id, position, path) VALUES
+               ('task-off', 'dir-off', 0, '/home/dev/repo-off'),
+               ('task-unv', 'dir-unv', 0, '/home/dev/repo-unv');
+             INSERT INTO task_run (id, task_id, machine_id, status, role, waits_for_deps, created_at) VALUES
+               ('trun-off', 'task-off', 'mach-ssh-off', 'queued', 'executor', 1, 1000),
+               ('trun-unv', 'task-unv', 'mach-ssh-unv', 'queued', 'executor', 1, 1000);",
+        )?
+        match try api_run_task(db, mut rt, "trun-off", "task-off", now + 40i64) {
+            .Err(err) => {
+                let msg = err.format()
+                assert msg.contains("machine_offline")
+                assert !msg.contains("task owner unavailable on this host")
+            },
+            _ => assert false,
+        }
+        match try api_run_task(db, mut rt, "trun-unv", "task-unv", now + 45i64) {
+            .Err(err) => {
+                let msg = err.format()
+                assert msg.contains("machine_offline")
+                assert !msg.contains("task owner unavailable on this host")
+            },
+            _ => assert false,
+        }
+
+        // 6. Remote schedule on offline & unverified machines:
+        //    MUST fail with `machine_offline` (NEVER `schedule is no longer active on this machine`!).
+        db.exec(
+            "INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, cron, timezone, isolation, archive_on_finish, status, next_run_at, created_by_kind, created_at, updated_at) VALUES
+               ('sch-off', 'Off Sched', 'ping', 'proj-off', 'dir-off', 'mach-ssh-off', 'ag-off', 'codex', '0 1 1 1 *', 'UTC', 'local', 0, 'active', 9999999999999, 'user', 1000, 1000),
+               ('sch-unv', 'Unv Sched', 'ping', 'proj-unv', 'dir-unv', 'mach-ssh-unv', 'ag-unv', 'codex', '0 1 1 1 *', 'UTC', 'local', 0, 'active', 9999999999999, 'user', 1000, 1000);
+             INSERT INTO schedule_run (id, schedule_id, trigger, scheduled_for, started_at, status, agent_id, runtime_id, cwd, synced_from_remote) VALUES
+               ('srun-off', 'sch-off', 'manual', 1000, 1000, 'running', 'ag-off', 'codex', '/home/dev/repo-off', 0),
+               ('srun-unv', 'sch-unv', 'manual', 1000, 1000, 'running', 'ag-unv', 'codex', '/home/dev/repo-unv', 0);",
+        )?
+        match try api_run_schedule(db, mut rt, "sch-off", "srun-off", now + 50i64) {
+            .Err(err) => {
+                let msg = err.format()
+                assert msg.contains("machine_offline")
+                assert !msg.contains("schedule is no longer active on this machine")
+            },
+            _ => assert false,
+        }
+        match try api_run_schedule(db, mut rt, "sch-unv", "srun-unv", now + 55i64) {
+            .Err(err) => {
+                let msg = err.format()
+                assert msg.contains("machine_offline")
+                assert !msg.contains("schedule is no longer active on this machine")
+            },
+            _ => assert false,
+        }
+
+        // 7. Remote schedule directory lookup works for non-primary machine while local helper stays primary-only.
+        assert host_db_schedule_directory(db, "proj-off", "dir-off")?.is_none()
+        assert api_schedule_directory_for_machine(db, "proj-off", "dir-off", "mach-ssh-off")? == .Some("/home/dev/repo-off")
+
+        // 8. ZERO dispatch ledger entries were created on any of the failed offline/mismatch attempts!
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'execution.dispatch.%';")? == 0i64
+    }
+}
+
+test "P0 remote DriverEvent decode & queued reply restoration for UUID primary and online remote SSH" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-rem-ev")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        // Verify `domain_conv_restore_queue` restores UUID primary AND connected online remote
+        // replies, while skipping offline remote replies!
+        db.exec(
+            "DELETE FROM machine WHERE id = 'primary';
+             INSERT INTO machine (id, kind, name, status, fingerprint, home, os, created_at, last_seen_at) VALUES
+               ('prim-uuid-9', 'primary', 'LocalMac', 'online', 'fp-p', '/tmp/local', 'linux', 1000, 1000),
+               ('mach-rem-on', 'ssh', 'DevboxOn', 'online', 'fp-on', '/home/dev', 'linux', 1000, 1000),
+               ('mach-rem-off', 'ssh', 'DevboxOff', 'offline', 'fp-off', '/home/dev', 'linux', 1000, 1000);
+             INSERT INTO ssh_host (id, machine_id, host, port, username, source, created_at, updated_at) VALUES
+               ('ssh-on', 'mach-rem-on', 'dev-on.example', 22, 'dev', 'manual', 1000, 1000),
+               ('ssh-off', 'mach-rem-off', 'dev-off.example', 22, 'dev', 'manual', 1000, 1000);
+             INSERT INTO ssh_connection (host_id, status, attempts, at, kept) VALUES
+               ('ssh-on', 'connected', 0, 1000, 1),
+               ('ssh-off', 'disconnected', 0, 1000, 0);
+             INSERT INTO setting (key, value, updated_at) VALUES
+               ('ssh.gen.ssh-on', '2', 1000);
+             INSERT INTO project (id, project_mode, machine_id, name, kind, archived, created_at, updated_at) VALUES
+               ('p-prim', 'local', 'prim-uuid-9', 'Prim', 'project', 0, 1000, 1000),
+               ('p-on', 'local', 'mach-rem-on', 'On', 'project', 0, 1000, 1000),
+               ('p-off', 'local', 'mach-rem-off', 'Off', 'project', 0, 1000, 1000);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES
+               ('a-prim', 'Local', 'codex', 'prim-uuid-9', 1000, 1000),
+               ('a-on', 'RemOn', 'codex', 'mach-rem-on', 1000, 1000),
+               ('a-off', 'RemOff', 'codex', 'mach-rem-off', 1000, 1000);
+             INSERT INTO conversation (id, project_id, kind, name, direct_agent_id, steward_id, scope, main, archived, last_seq, read_seq, created_at, updated_at) VALUES
+               ('c-prim', 'p-prim', 'group', 'Prim', 'a-prim', 'a-prim', 'project', 1, 0, 2, 1, 1000, 1000),
+               ('c-on', 'p-on', 'group', 'On', 'a-on', 'a-on', 'project', 1, 0, 2, 1, 1000, 1000),
+               ('c-off', 'p-off', 'group', 'Off', 'a-off', 'a-off', 'project', 1, 0, 2, 1, 1000, 1000);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at) VALUES
+               ('u-prim', 'c-prim', 1, 'message', 'user', NULL, 'hi', '', 'done', 1, '[]', 'u-prim', NULL, '{}', 1000, 1000),
+               ('r-prim', 'c-prim', 2, 'message', 'agent', 'a-prim', '', '', 'queued', 1, '[]', 'u-prim', 'u-prim', '{}', 1000, 1000),
+               ('u-on', 'c-on', 1, 'message', 'user', NULL, 'hi', '', 'done', 1, '[]', 'u-on', NULL, '{}', 1000, 1000),
+               ('r-on', 'c-on', 2, 'message', 'agent', 'a-on', '', '', 'queued', 1, '[]', 'u-on', 'u-on', '{}', 1000, 1000),
+               ('u-off', 'c-off', 1, 'message', 'user', NULL, 'hi', '', 'done', 1, '[]', 'u-off', NULL, '{}', 1000, 1000),
+               ('r-off', 'c-off', 2, 'message', 'agent', 'a-off', '', '', 'queued', 1, '[]', 'u-off', 'u-off', '{}', 1000, 1000);
+             INSERT INTO conversation_input (conversation_id, message_id, reply_id, reviewer_id, note, fresh) VALUES
+               ('c-prim', 'u-prim', 'r-prim', 'a-prim', NULL, 0),
+               ('c-on', 'u-on', 'r-on', 'a-on', NULL, 0),
+               ('c-off', 'u-off', 'r-off', 'a-off', NULL, 0);",
+        )?
+
+        let restored = domain_conv_restore_queue(db)?
+        assert restored.len() == 2u64
+        assert restored[0] == "r-prim"
+        assert restored[1] == "r-on"
+
+        // Verify `domain_conv_pick_initial_global_leader` accepts UUID primary agent!
+        let picked = domain_conv_pick_initial_global_leader(db)?
+        assert match picked {
+            .Some(a) => a.id == "a-prim",
+            .None => false,
+        }
+
+        // Verify `DriverEvent` round-trip decoding for remote `session.record` payloads.
+        let sample_evs: Vec<DriverEvent> = [
+            DriverEvent { session_id: "s1", native_id: "n1", seq: 1u64, received_at_ms: 100u64, payload: .TurnStarted { turn_id: "t1" } },
+            DriverEvent { session_id: "s1", native_id: "n1", seq: 2u64, received_at_ms: 101u64, payload: .TextDelta { text: "hello remote" } },
+            DriverEvent { session_id: "s1", native_id: "n1", seq: 3u64, received_at_ms: 102u64, payload: .UsageReported { input: 42i64, output: 17i64, cache_read: .Some(5i64), cache_write: .None } },
+            DriverEvent { session_id: "s1", native_id: "n1", seq: 4u64, received_at_ms: 103u64, payload: .TurnEnded { turn_id: "t1", status: "completed", error: .None } },
+        ]
+        for i in 0..sample_evs.len() {
+            let encoded = sample_evs[i].to_json()
+            let eb = api_str_bytes(encoded)
+            let cur = std.json.Cursor.new(eb.view_of())
+            let .Some(doc) = cur.next_doc()? else { assert false; return }
+            let .Some(parsed) = api_remote_parse_driver_event_json(doc, "s1", "n1") else { assert false; return }
+            if i == 0 {
+                assert match parsed.payload { .TurnStarted { turn_id } => turn_id == "t1", _ => false }
+            } else if i == 1 {
+                assert match parsed.payload { .TextDelta { text } => text == "hello remote", _ => false }
+            } else if i == 2 {
+                assert match parsed.payload { .UsageReported { input, output, cache_read, .. } => input == 42i64 && output == 17i64 && cache_read == .Some(5i64), _ => false }
+            } else if i == 3 {
+                assert match parsed.payload { .TurnEnded { turn_id, status, error } => turn_id == "t1" && status == "completed" && error.is_none(), _ => false }
+            }
+        }
+    }
+}

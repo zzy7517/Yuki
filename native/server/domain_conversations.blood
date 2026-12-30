@@ -2152,14 +2152,16 @@ priv fn domain_conv_pick_initial_global_leader(
     if host_db_get_setting(db, "leader.globalChat")?.is_some() {
         return .None
     }
+    let primary_mid = host_db_primary_machine_id(db)?
     let stmt = db.prepare(
         "SELECT id, name, runtime, machine_id, system_role
          FROM agent
          WHERE deleted_at IS NULL AND system_role IS NULL
-           AND (machine_id IS NULL OR machine_id = 'primary')
+           AND (machine_id IS NULL OR machine_id IN ('primary', ?1))
          ORDER BY created_at ASC, rowid ASC;",
     )?
     defer stmt.finalize_quiet()
+    stmt.bind_text(1, primary_mid)?
     let locals: Vec<DomainAgentMini> = []
     while stmt.step()? is .Row {
         locals.push(DomainAgentMini {
@@ -3464,7 +3466,7 @@ priv fn domain_conv_steer_session(rt: HostRuntimeState, cid: str, aid: str, rid:
     for i in 0..rt.sessions.len() {
         let s = rt.sessions[i]
         if s.agent_id == aid && s.conversation_id == .Some(cid.clone()) && s.active_turn_id == .Some(rid.clone())
-            && !s.client.exited && s.client.machine.capabilities.steer {
+            && host_api_session_supports_steer(s) {
             return .Some(i)
         }
     }
@@ -3474,13 +3476,11 @@ priv fn domain_conv_steer_session(rt: HostRuntimeState, cid: str, aid: str, rid:
 // Record the recipient before writing to ACP. A missing receipt never authorizes replay.
 priv fn domain_conv_send_steer(
     db: SqliteDb, mut rt: HostRuntimeState, idx: u64, mid: str, rid: str, text: str, at: i64,
-) needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
-    let w = std.json.Writer.with_capacity(64 + text.len())
-    w.begin_object()
-    w.field_str("turnId", rid)
-    w.field_str("input", text)
-    w.end_object()
-    let (ack, _) = rt.sessions[idx].client.control("steer", std.json.Cursor.new(w.finish()))?
+) needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let ack = match host_api_session_send_steer(mut rt.sessions[idx], rid, text) {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
     let token = ext_str(std.json.Cursor.new(ack), "requestId")
     let update = db.prepare("UPDATE steer_intent SET input_id=?1, seen=?2 WHERE message_id=?3 AND reply_id=?4 AND input_id IS NULL;")?
     defer update.finalize_quiet()
@@ -3525,7 +3525,7 @@ priv fn domain_conv_handle_send(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     if cid.is_empty() {
         return .Err { message: "conversations.send requires conversationId", problem_code: .Some("invalid_args") }
@@ -3750,6 +3750,50 @@ priv fn domain_conv_handle_send(
         } else {
             let parts = domain_conv_participants(db, conv)?
             if parts.len() == 1u64 { [parts[0].agent_id.clone()] } else { [] }
+        }
+
+        // Fail closed when the target agent or project resides on an offline / identity-mismatched
+        // remote SSH machine, or when a non-git project and agent reside on different machines.
+        if !targets.is_empty() {
+            let primary_mid = host_db_primary_machine_id(db)?
+            let has_proj = false
+            let proj_mid = "primary"
+            let proj_mode = "local"
+            if !conv.project_id.is_empty() {
+                let ps = db.prepare("SELECT COALESCE(machine_id, 'primary'), COALESCE(project_mode, 'local') FROM project WHERE id = ?1 LIMIT 1;")?
+                defer ps.finalize_quiet()
+                ps.bind_text(1, conv.project_id)?
+                if ps.step()? is .Row {
+                    has_proj = true
+                    proj_mid = ps.column_text(0)?
+                    proj_mode = ps.column_text(1)?
+                }
+            }
+            for ti in 0..targets.len() {
+                let tid = targets[ti]
+                if domain_conv_get_agent(db, tid)? is .Some(ag) {
+                    let ag_mid = ag.machine_id ?? "primary"
+                    if has_proj && proj_mode != "git" && !api_same_machine(ag_mid, proj_mid, primary_mid) {
+                        db.exec("ROLLBACK") ?? ()
+                        return .Err {
+                            message: "Agent '$tid' runs on machine '$ag_mid', not project machine '$proj_mid'.",
+                            problem_code: .Some("agent_other_machine"),
+                        }
+                    }
+                    let exec_mid = if has_proj && proj_mode != "git" { proj_mid.clone() } else { ag_mid }
+                    if !api_is_primary_machine(exec_mid, primary_mid) {
+                        let resolved = execution_resolve_target(db, exec_mid, .None, rt.writer_epoch)?
+                        match resolved {
+                            .LocalBroker { .. } | .RemoteSsh { .. } => (),
+                            other => {
+                                let (code, msg) = api_target_unavailable_msg(other)
+                                db.exec("ROLLBACK") ?? ()
+                                return .Err { message: msg, problem_code: .Some(code) }
+                            },
+                        }
+                    }
+                }
+            }
         }
 
         // Partition targets into `joined` (steered active turn per ADR-0001) vs `woke` (new reply rows).
@@ -4010,17 +4054,29 @@ priv fn domain_conv_dequeue(db: SqliteDb, reply: str) needs { SqliteFfi } fails 
 
 priv fn domain_conv_restore_queue(db: SqliteDb) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
     domain_conv_ensure_temp_tables(db)?
+    let primary_mid = host_db_primary_machine_id(db)?
     let q = db.prepare(
-        "SELECT m.id FROM conversation_input q JOIN message m ON m.id=q.reply_id
+        "SELECT m.id, COALESCE(a.machine_id,'primary'), COALESCE(p.machine_id,'primary'), COALESCE(p.project_mode,'local')
+         FROM conversation_input q JOIN message m ON m.id=q.reply_id
          JOIN conversation c ON c.id=m.conversation_id JOIN agent a ON a.id=m.agent_id
          LEFT JOIN project p ON p.id=c.project_id
          WHERE m.author='agent' AND m.status='queued' AND c.scope <> 'task'
-           AND COALESCE(a.machine_id,'primary')='primary' AND COALESCE(p.machine_id,'primary')='primary'
          ORDER BY q.seq;",
     )?
     defer q.finalize_quiet()
     let pending: Vec<str> = []
-    while q.step()? is .Row { pending.push(q.column_text(0)?) }
+    while q.step()? is .Row {
+        let rid = q.column_text(0)?
+        let am = q.column_text(1)?
+        let pm = q.column_text(2)?
+        let pmode = q.column_text(3)?
+        let owner_mid = if pmode != "git" { pm } else { am }
+        if api_is_primary_machine(owner_mid, primary_mid) {
+            pending.push(rid)
+        } else if execution_resolve_target(db, owner_mid, .None, 1i64)? is .RemoteSsh { .. } {
+            pending.push(rid)
+        }
+    }
     pending
 }
 
@@ -4081,7 +4137,7 @@ priv fn domain_conv_handle_stop(
     }
     if !stopped_rows.is_empty() {
         for row in stopped_rows {
-            let _ = host_reap_conversation_turn(mut rt, cid, .Some(row.id.clone()), "stopped")
+            let _ = host_api_stop_conversation_turn(db, mut rt, cid, row.id.clone(), now_ms)
         }
     }
     let out = std.bytes.Bytes.with_capacity(256)
@@ -4144,7 +4200,7 @@ priv fn domain_conv_handle_answer_ask(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     let mid = acp_json_opt_str(doc, "messageId") ?? ""
     let req_id = acp_json_opt_str(doc, "requestId") ?? ""
@@ -4220,7 +4276,7 @@ priv fn domain_conv_handle_answer_ask(
         let live_idx: Option<u64> = for i in 0..rt.sessions.len() {
             let s = rt.sessions[i]
             if s.conversation_id == .Some(cid.clone()) && s.active_turn_id == .Some(mid.clone())
-                && pending_session_id == .Some(s.session_id.clone()) && !s.client.exited {
+                && pending_session_id == .Some(s.session_id.clone()) && host_api_session_is_live(s) {
                 break .Some(i)
             }
         } else { .None }
@@ -4251,19 +4307,12 @@ priv fn domain_conv_handle_answer_ask(
         let _ = u.step()?
         db.exec("COMMIT;")?
         let outcome = if tool {
-            match try rt.sessions[idx].client.answer_approval_fenced(gen, DriverApprovalReply {
+            host_api_session_answer_approval(mut rt.sessions[idx], gen, DriverApprovalReply {
                 session_id: fence.session_id.clone(), turn_id: mid.clone(),
                 request_id: req_id.clone(), decision: decision ?? "",
-            }) {
-                .Ok((.Accepted { .. }, _)) => "answered",
-                .Ok((.Unknown { .. }, _)) => "unknown",
-                _ => "rejected",
-            }
+            })
         } else {
-            match try rt.sessions[idx].client.control_fenced(gen, "answerInput", std.json.Cursor.new(form_args)) {
-                .Ok((reply, _)) => ext_str(std.json.Cursor.new(reply), "kind"),
-                .Err(_) => "rejected",
-            }
+            host_api_session_answer_input(mut rt.sessions[idx], gen, form_args)
         }
         if outcome == "rejected" {
             let restore = db.prepare("UPDATE message SET status='waiting_for_input',revision=revision+1 WHERE id=?1;")?
@@ -4942,7 +4991,7 @@ priv fn domain_conv_handle_deliver_now(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     let mid = acp_json_opt_str(doc, "messageId") ?? ""
     if cid.is_empty() || mid.is_empty() {
