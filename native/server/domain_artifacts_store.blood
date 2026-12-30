@@ -1,0 +1,1523 @@
+namespace yuki_server
+
+// ============================================================================
+// Core Write & Immutable Versioning Engine (PM 153)
+// ============================================================================
+
+priv struct ArtDomWriteSpec {
+    artifact_id: Option<str>
+    expected_version: Option<i64>
+    title: Option<str>
+    kind: Option<str>
+    filename: Option<str>
+    content_type: Option<str>
+    bytes: std.bytes.Bytes
+    summary: str
+    project_id: Option<str>
+    task_id: Option<str>
+    conversation_id: Option<str>
+    message_id: Option<str>
+    copy_companions_from: Option<i64>
+    capabilities_json: Option<str> = .None
+}
+
+priv fn art_dom_ensure_real_dir(path: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) if st.kind is .Dir => .Ok(()),
+        .Ok(_) => .Err(("invalid artifact directory", "bad_path")),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            match try std.sys.Fs.create_dir_mode(path, HOST_DIR_MODE) {
+                .Ok(_) => .Ok(()),
+                .Err(std.sys.IoError { kind: .Exists, .. }) => match try std.sys.Fs.lstat(path) {
+                    .Ok(st2) if st2.kind is .Dir => .Ok(()),
+                    _ => .Err(("invalid artifact directory", "bad_path")),
+                },
+                .Err(err) => .Err(("mkdir failed: ${err.kind.message()}", "io_error")),
+            }
+        },
+        .Err(err) => .Err(("lstat failed: ${err.kind.message()}", "io_error")),
+    }
+}
+
+priv fn art_dom_write(
+    db: SqliteDb,
+    data_dir: str,
+    spec: ArtDomWriteSpec,
+    now_ms: i64,
+) -> Result<(ArtDomRow, Vec<ArtDomVersionRow>, ArtDomVersionRow, bool), HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let existing_opt: Option<ArtDomRow> = match spec.artifact_id {
+        .Some(aid) => {
+            let trimmed_aid = aid.trim().clone()
+            if !art_dom_is_safe_id(trimmed_aid) {
+                return .Err(.Err {
+                    message: "artifactId must match [A-Za-z0-9_-]{1,64}",
+                    problem_code: .Some("bad_args"),
+                })
+            }
+            match try art_dom_db_get(db, trimmed_aid, false) {
+                .Ok(.Some(r)) => .Some(r),
+                .Ok(.None) => return .Err(.Err {
+                    message: "no such artifact: $trimmed_aid",
+                    problem_code: .Some("not_found"),
+                }),
+                .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+            }
+        },
+        .None => .None,
+    }
+
+    let prev_ver_opt: Option<ArtDomVersionRow> = match existing_opt {
+        .Some(a) => match try art_dom_db_get_version(db, a.id, a.current_version) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+        },
+        .None => .None,
+    }
+
+    if existing_opt is .Some(a) {
+        if spec.kind is .Some(k) && k != a.kind {
+            return .Err(.Err {
+                message: "cannot change artifact kind from ${a.kind} to $k; create a new artifact instead",
+                problem_code: .Some("kind_immutable"),
+            })
+        }
+        if spec.expected_version is .Some(ev) && ev != a.current_version {
+            return .Err(.Err {
+                message: "version_conflict: expected $ev, current ${a.current_version}",
+                problem_code: .Some("version_conflict"),
+            })
+        }
+    }
+
+    let kind = match existing_opt {
+        .Some(a) => a.kind.clone(),
+        .None => match spec.kind {
+            .Some(k) => {
+                if !art_dom_is_kind(k) {
+                    return .Err(.Err { message: "unknown artifact kind: $k", problem_code: .Some("bad_kind") })
+                }
+                k.clone()
+            },
+            .None => "markdown",
+        },
+    }
+
+    let max_bytes = if art_dom_is_text_kind(kind) { ART_DOM_MAX_TEXT_BYTES } else { ART_DOM_MAX_BINARY_BYTES }
+    if spec.bytes.len() > max_bytes {
+        return .Err(.Err {
+            message: "artifact exceeds maximum size ($max_bytes bytes)",
+            problem_code: .Some("artifact_too_large"),
+        })
+    }
+
+    let title = match spec.title {
+        .Some(t) if !t.trim().is_empty() => t.trim().clone(),
+        _ => match existing_opt {
+            .Some(a) => a.title.clone(),
+            .None => "Untitled Artifact",
+        },
+    }
+
+    let filename_src: Option<str> = match spec.filename {
+        .Some(f) if !f.trim().is_empty() => .Some(f.clone()),
+        _ => match prev_ver_opt {
+            .Some(pv) => .Some(pv.filename.clone()),
+            .None => .None,
+        },
+    }
+    let filename = match art_dom_derive_filename(title, kind, filename_src) {
+        .Ok(f) => f,
+        .Err(err_res) => return .Err(err_res),
+    }
+
+    let content_type = match spec.content_type {
+        .Some(ct) if !ct.trim().is_empty() => ct.trim().clone(),
+        _ => match prev_ver_opt {
+            .Some(pv) if pv.filename == filename => pv.content_type.clone(),
+            _ => art_dom_default_content_type(kind, filename),
+        },
+    }
+
+    let sha256 = host_sha256_hex(spec.bytes.view_of())
+    let size_i64 = spec.bytes.len().to_i64()
+
+    // Determine carried companions (either from `copy_companions_from` for restoreVersion or prev_ver).
+    let companion_src_ver: Option<ArtDomVersionRow> = match (existing_opt, spec.copy_companions_from) {
+        (.Some(a), .Some(src_v)) => match try art_dom_db_get_version(db, a.id, src_v) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+        },
+        _ => prev_ver_opt,
+    }
+    let files_json = match companion_src_ver {
+        .Some(sv) => sv.files_json.clone(),
+        .None => "[]",
+    }
+    let capabilities_json = match spec.capabilities_json {
+        .Some(cj) => cj.clone(),
+        .None => match companion_src_ver {
+            .Some(sv) => sv.capabilities_json.clone(),
+            .None => "[]",
+        },
+    }
+    let companions = art_dom_parse_companions(files_json)
+
+    // PM 153 layout check (entry + companions, case/NFC collision & file-as-folder check) BEFORE disk/DB writes!
+    let comp_paths: Vec<str> = Vec.with_capacity(companions.len())
+    for i in 0..companions.len() {
+        if !art_dom_valid_part_path(companions[i].path) {
+            return .Err(.Err {
+                message: "expected a safe relative artifact path",
+                problem_code: .Some("bad_path"),
+            })
+        }
+        comp_paths.push(companions[i].path.clone())
+    }
+    match art_validate_layout(filename, comp_paths) {
+        .Ok => (),
+        .TooManyCompanions => return .Err(.Err { message: "at most 255 companion files", problem_code: .Some("artifact_too_large") }),
+        .InvalidPartPath => return .Err(.Err { message: "expected a safe relative artifact path", problem_code: .Some("bad_path") }),
+        .ConflictingPaths => return .Err(.Err { message: "conflicting artifact paths", problem_code: .Some("bad_path") }),
+        .FileAsFolder => return .Err(.Err { message: "a file cannot be a folder", problem_code: .Some("bad_path") }),
+    }
+
+    // Unchanged short-circuit when updating existing artifact with identical entry, metadata, & manifest.
+    if existing_opt is .Some(a) && spec.copy_companions_from.is_none() {
+        if prev_ver_opt is .Some(pv) {
+            if pv.filename == filename
+                && pv.sha256 == sha256
+                && pv.content_type == content_type
+                && a.title == title
+            {
+                let aid_copy = a.id.clone()
+                let ver_num = pv.version
+                let row_fresh = match try art_dom_db_get(db, aid_copy, false) {
+                    .Ok(.Some(r)) => r,
+                    .Ok(.None) => return .Err(.Err { message: "artifact not found", problem_code: .Some("not_found") }),
+                    .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+                }
+                let versions = match try art_dom_db_versions(db, aid_copy) {
+                    .Ok(vs) => vs,
+                    .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+                }
+                let pv_fresh = match try art_dom_db_get_version(db, aid_copy, ver_num) {
+                    .Ok(.Some(v)) => v,
+                    .Ok(.None) => return .Err(.Err { message: "artifact version not found", problem_code: .Some("not_found") }),
+                    .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+                }
+                return .Ok((row_fresh, versions, pv_fresh, true))
+            }
+        }
+    }
+
+    let artifact_id = match existing_opt {
+        .Some(a) => a.id.clone(),
+        .None => {
+            let tok = match try host_relay_random_token(6u64) {
+                .Ok(t) => t,
+                .Err(_) => "$now_ms",
+            }
+            "art-$now_ms-$tok"
+        },
+    }
+    let next_version = match existing_opt {
+        .Some(a) => a.current_version + 1i64,
+        .None => 1i64,
+    }
+
+    // PM 153: Assemble into an EXCLUSIVE staging directory under `<dataDir>/artifacts/.staging/`
+    // (created strictly via `create_dir_mode`, NEVER writing directly into `v<next>`), then
+    // atomically rename `stage_abs -> ver_abs_dir` inside the SQLite write lock. On ANY error,
+    // remove ONLY `stage_abs` — NEVER wipe a committed `v<N>` directory!
+    let arts_root = std.path.join(data_dir, "artifacts")
+    if art_dom_ensure_real_dir(arts_root) is .Err((msg, code)) {
+        return .Err(.Err { message: msg, problem_code: .Some(code) })
+    }
+    let staging_parent = std.path.join(arts_root, ".staging")
+    if art_dom_ensure_real_dir(staging_parent) is .Err((msg, code)) {
+        return .Err(.Err { message: msg, problem_code: .Some(code) })
+    }
+    let art_root = std.path.join(arts_root, artifact_id)
+    if art_dom_ensure_real_dir(art_root) is .Err((msg, code)) {
+        return .Err(.Err { message: msg, problem_code: .Some(code) })
+    }
+
+    let stage_salt = match try host_relay_random_token(8u64) {
+        .Ok(t) => t,
+        .Err(_) => "$now_ms",
+    }
+    let stage_abs = std.path.join(staging_parent, "$artifact_id-v$next_version-$now_ms-$stage_salt.part")
+    if (try std.sys.Fs.create_dir_mode(stage_abs, HOST_DIR_MODE)) is .Err(err) {
+        return .Err(.Err {
+            message: "exclusive artifact staging failed: ${err.kind.message()}",
+            problem_code: .Some("io_error"),
+        })
+    }
+
+    // From this point on, `stage_abs` is exclusively ours; clean ONLY `stage_abs` on any error.
+    if art_dom_write_new_file(stage_abs, filename, spec.bytes.view_of()) is .Err((msg, code)) {
+        art_dom_rm_tree_quiet(stage_abs)
+        return .Err(.Err { message: msg, problem_code: .Some(code) })
+    }
+
+    // Copy companion files immutably into `stage_abs` so historical versions are never mutated (PM 153).
+    if companion_src_ver is .Some(sv) {
+        for i in 0..companions.len() {
+            let c = companions[i]
+            let src_rel = "artifacts/$artifact_id/v${sv.version}/${c.path}"
+            let cbytes = match art_dom_read_safe_file(data_dir, src_rel, ART_DOM_MAX_BINARY_BYTES) {
+                .Ok(b) => move b,
+                .Err((msg, code)) => {
+                    art_dom_rm_tree_quiet(stage_abs)
+                    return .Err(.Err { message: msg, problem_code: .Some(code) })
+                },
+            }
+            if art_dom_write_new_file(stage_abs, c.path, cbytes.view_of()) is .Err((msg, code)) {
+                art_dom_rm_tree_quiet(stage_abs)
+                return .Err(.Err { message: msg, problem_code: .Some(code) })
+            }
+        }
+    }
+
+    let ver_abs_dir = std.path.join(art_root, "v$next_version")
+
+    // Commit SQLite rows and atomically publish `stage_abs -> ver_abs_dir` inside the write lock.
+    let db_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            if existing_opt is .Some(a) {
+                let cur_stmt = db.prepare("SELECT current_version FROM artifact WHERE id = ?1 AND deleted_at IS NULL;")?
+                defer cur_stmt.finalize_quiet()
+                cur_stmt.bind_text(1, artifact_id)?
+                match cur_stmt.step()? {
+                    .Row => {
+                        let cur_v = cur_stmt.column_i64(0)
+                        if cur_v != a.current_version {
+                            fail ServerError.InvalidArg { detail: "version_conflict" }
+                        }
+                    },
+                    .Done => fail ServerError.InvalidArg { detail: "not_found" },
+                }
+                let up = db.prepare(
+                    "UPDATE artifact SET title = ?1, current_version = ?2, updated_at = ?3 WHERE id = ?4;",
+                )?
+                defer up.finalize_quiet()
+                up.bind_text(1, title)?
+                up.bind_i64(2, next_version)?
+                up.bind_i64(3, now_ms)?
+                up.bind_text(4, artifact_id)?
+                let _ = up.step()?
+            } else {
+                let ins = db.prepare(
+                    "INSERT INTO artifact
+                     (id, title, kind, current_version, project_id, task_id, conversation_id, origin_message_id,
+                      created_by_kind, created_by_agent, source_machine_id, pinned, kv_bytes, archived_at,
+                      deleted_at, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, 'user', NULL, 'primary', 0, 0, NULL, NULL, ?8, ?8);",
+                )?
+                defer ins.finalize_quiet()
+                ins.bind_text(1, artifact_id)?
+                ins.bind_text(2, title)?
+                ins.bind_text(3, kind)?
+                ins.bind_opt_text(4, spec.project_id)?
+                ins.bind_opt_text(5, spec.task_id)?
+                ins.bind_opt_text(6, spec.conversation_id)?
+                ins.bind_opt_text(7, spec.message_id)?
+                ins.bind_i64(8, now_ms)?
+                let _ = ins.step()?
+            }
+            let vins = db.prepare(
+                "INSERT INTO artifact_version
+                 (artifact_id, version, filename, content_type, size, sha256, summary,
+                  created_by_kind, created_by_agent, conversation_id, message_id, run_id,
+                  source_path, source_commit, created_at, files, capabilities)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'user', NULL, ?8, ?9, NULL, NULL, NULL, ?10, ?11, ?12);",
+            )?
+            defer vins.finalize_quiet()
+            vins.bind_text(1, artifact_id)?
+            vins.bind_i64(2, next_version)?
+            vins.bind_text(3, filename)?
+            vins.bind_text(4, content_type)?
+            vins.bind_i64(5, size_i64)?
+            vins.bind_text(6, sha256)?
+            vins.bind_text(7, spec.summary)?
+            vins.bind_opt_text(8, spec.conversation_id)?
+            vins.bind_opt_text(9, spec.message_id)?
+            vins.bind_i64(10, now_ms)?
+            vins.bind_text(11, files_json)?
+            vins.bind_text(12, capabilities_json)?
+            let _ = vins.step()?
+
+            // Refuse to overwrite or collide with any already-present `v<next>` directory.
+            match try std.sys.Fs.lstat(ver_abs_dir) {
+                .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+                _ => fail ServerError.InvalidArg { detail: "version_conflict: version directory already exists" },
+            }
+            if (try std.sys.Fs.rename(stage_abs, ver_abs_dir)) is .Err(err) {
+                fail ServerError.InvalidArg { detail: "version_conflict: publish rename failed (${err.kind.message()})" }
+            }
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+
+    if db_res is .Err(err) {
+        // NEVER touch `ver_abs_dir`! Clean ONLY our exclusive `stage_abs`.
+        art_dom_rm_tree_quiet(stage_abs)
+        let msg = err.format()
+        let code = if art_dom_str_contains_ci(msg, "version_conflict") {
+            "version_conflict"
+        } else if art_dom_str_contains_ci(msg, "not_found") {
+            "not_found"
+        } else {
+            "db_error"
+        }
+        return .Err(.Err { message: msg, problem_code: .Some(code) })
+    }
+
+    let final_row = match try art_dom_db_get(db, artifact_id, false) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err(.Err { message: "artifact disappeared after commit", problem_code: .Some("db_error") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let versions = match try art_dom_db_versions(db, artifact_id) {
+        .Ok(vs) => vs,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let new_ver = match try art_dom_db_get_version(db, artifact_id, next_version) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err(.Err { message: "artifact version disappeared after commit", problem_code: .Some("db_error") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    .Ok((final_row, versions, new_ver, false))
+}
+
+// ============================================================================
+// Pure Line-Diff Engine producing exact `WorkspaceDiffView`
+// ============================================================================
+
+priv fn art_dom_split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if text.is_empty() { return lines }
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            let end = if i > start && text.byte(i - 1) == '\r' { i - 1 } else { i }
+            lines.push(text[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        let end = if text.byte(text.len() - 1) == '\r' { text.len() - 1 } else { text.len() }
+        lines.push(text[start..end].clone())
+    }
+    lines
+}
+
+priv struct ArtDiffOp {
+    kind: u8 // 0 = context, 1 = del, 2 = add
+    old_idx: u64
+    new_idx: u64
+    text: str
+}
+
+priv fn art_dom_compute_diff_ops(old_lines: Vec<str>, new_lines: Vec<str>) -> Vec<ArtDiffOp> {
+    let m = old_lines.len()
+    let n = new_lines.len()
+    let ops: Vec<ArtDiffOp> = []
+
+    // Trim common prefix and suffix to keep DP matrix tiny and fast.
+    let prefix: u64 = 0
+    while prefix < m && prefix < n && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1
+    }
+    let suffix: u64 = 0
+    while suffix < (m - prefix) && suffix < (n - prefix)
+        && old_lines[m - 1 - suffix] == new_lines[n - 1 - suffix]
+    {
+        suffix += 1
+    }
+
+    for i in 0..prefix {
+        ops.push(ArtDiffOp { kind: 0u8, old_idx: i + 1, new_idx: i + 1, text: old_lines[i].clone() })
+    }
+
+    let dm = m - prefix - suffix
+    let dn = n - prefix - suffix
+    if dm == 0 && dn == 0 {
+        // Identical
+    } else if dm * dn <= 262_144 {
+        // Standard O(dm * dn) LCS DP
+        let cols = dn + 1
+        let dp: Vec<u32> = Vec.with_capacity((dm + 1) * cols)
+        for _ in 0..((dm + 1) * cols) { dp.push(0u32) }
+        let i = dm
+        while i > 0 {
+            i -= 1
+            let j = dn
+            while j > 0 {
+                j -= 1
+                let idx = i * cols + j
+                if old_lines[prefix + i] == new_lines[prefix + j] {
+                    dp[idx] = dp[(i + 1) * cols + (j + 1)] + 1u32
+                } else {
+                    let down = dp[(i + 1) * cols + j]
+                    let right = dp[i * cols + (j + 1)]
+                    dp[idx] = if down >= right { down } else { right }
+                }
+            }
+        }
+        let oi: u64 = 0
+        let nj: u64 = 0
+        while oi < dm || nj < dn {
+            if oi < dm && nj < dn && old_lines[prefix + oi] == new_lines[prefix + nj] {
+                ops.push(ArtDiffOp {
+                    kind: 0u8,
+                    old_idx: prefix + oi + 1,
+                    new_idx: prefix + nj + 1,
+                    text: old_lines[prefix + oi].clone(),
+                })
+                oi += 1
+                nj += 1
+            } else if oi < dm && (nj == dn || dp[(oi + 1) * cols + nj] >= dp[oi * cols + (nj + 1)]) {
+                ops.push(ArtDiffOp {
+                    kind: 1u8,
+                    old_idx: prefix + oi + 1,
+                    new_idx: prefix + nj + 1,
+                    text: old_lines[prefix + oi].clone(),
+                })
+                oi += 1
+            } else {
+                ops.push(ArtDiffOp {
+                    kind: 2u8,
+                    old_idx: prefix + oi + 1,
+                    new_idx: prefix + nj + 1,
+                    text: new_lines[prefix + nj].clone(),
+                })
+                nj += 1
+            }
+        }
+    } else {
+        // Bounded fallback for very large files: emit deletions then additions.
+        for oi in 0..dm {
+            ops.push(ArtDiffOp {
+                kind: 1u8,
+                old_idx: prefix + oi + 1,
+                new_idx: prefix + 1,
+                text: old_lines[prefix + oi].clone(),
+            })
+        }
+        for nj in 0..dn {
+            ops.push(ArtDiffOp {
+                kind: 2u8,
+                old_idx: prefix + dm + 1,
+                new_idx: prefix + nj + 1,
+                text: new_lines[prefix + nj].clone(),
+            })
+        }
+    }
+
+    for k in 0..suffix {
+        let oi = m - suffix + k
+        let ni = n - suffix + k
+        ops.push(ArtDiffOp { kind: 0u8, old_idx: oi + 1, new_idx: ni + 1, text: old_lines[oi].clone() })
+    }
+    ops
+}
+
+priv struct ArtDomDiffInput {
+    from_name: str
+    to_name: str
+    from_text: str
+    to_text: str
+    binary: bool
+}
+
+priv fn art_dom_encode_diff_view(inp: ArtDomDiffInput) -> str {
+    let from_name = inp.from_name
+    let to_name = inp.to_name
+    let from_text = inp.from_text
+    let to_text = inp.to_text
+    let binary = inp.binary
+    let from_opt: Option<str> = if from_name != to_name { .Some(from_name.clone()) } else { .None }
+    if binary {
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        w.field_str("path", to_name)
+        match from_opt {
+            .Some(f) => w.field_str("from", f),
+            .None => w.field_null("from"),
+        }
+        w.field_str("change", "modified")
+        w.field_i64("plus", -1i64)
+        w.field_i64("minus", -1i64)
+        w.field_bool("binary", true)
+        w.field_bool("truncated", false)
+        w.key("hunks")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+        return w.finish()
+    }
+
+    let old_lines = art_dom_split_lines(from_text)
+    let new_lines = art_dom_split_lines(to_text)
+    let ops = art_dom_compute_diff_ops(old_lines, new_lines)
+
+    // Group non-context edits into hunks with ART_DOM_DIFF_CONTEXT context lines.
+    let ranges: Vec<(u64, u64)> = []
+    let nops = ops.len()
+    let idx: u64 = 0
+    while idx < nops {
+        if ops[idx].kind == 0u8 {
+            idx += 1
+            continue
+        }
+        let start = if idx > ART_DOM_DIFF_CONTEXT { idx - ART_DOM_DIFF_CONTEXT } else { 0u64 }
+        let end = idx + 1
+        while end < nops {
+            if ops[end].kind != 0u8 {
+                end += 1
+                continue
+            }
+            // Look ahead up to 2*context to merge nearby changes into one hunk.
+            let look = end
+            let found_more = false
+            while look < nops && look < end + ART_DOM_DIFF_CONTEXT * 2 {
+                if ops[look].kind != 0u8 {
+                    found_more = true
+                    break
+                }
+                look += 1
+            }
+            if found_more {
+                end = look + 1
+            } else {
+                break
+            }
+        }
+        let hunk_end = if end + ART_DOM_DIFF_CONTEXT < nops { end + ART_DOM_DIFF_CONTEXT } else { nops }
+        ranges.push((start, hunk_end))
+        idx = hunk_end
+    }
+
+    let plus: i64 = 0
+    let minus: i64 = 0
+    let total_lines: u64 = 0
+    let truncated = false
+
+    let hunks_buf = std.bytes.Bytes.with_capacity(256)
+    hunks_buf.push_byte('[')
+    let hunk_count: u64 = 0
+
+    for ri in 0..ranges.len() {
+        if truncated { break }
+        let (hstart, hend) = ranges[ri]
+        let old_start = if hstart < nops { ops[hstart].old_idx } else { 1u64 }
+        let new_start = if hstart < nops { ops[hstart].new_idx } else { 1u64 }
+        let old_count: u64 = 0
+        let new_count: u64 = 0
+        let lines_buf = std.bytes.Bytes.with_capacity(256)
+        lines_buf.push_byte('[')
+        let emitted_in_hunk: u64 = 0
+        for oi in hstart..hend {
+            if total_lines >= ART_DOM_MAX_DIFF_LINES {
+                truncated = true
+                break
+            }
+            let op = ops[oi]
+            total_lines += 1
+            if emitted_in_hunk > 0 { lines_buf.push_byte(',') }
+            emitted_in_hunk += 1
+            if op.kind == 2u8 {
+                plus += 1
+                new_count += 1
+                lines_buf.push_str("{\"kind\":\"add\",\"text\":")
+            } else if op.kind == 1u8 {
+                minus += 1
+                old_count += 1
+                lines_buf.push_str("{\"kind\":\"del\",\"text\":")
+            } else {
+                old_count += 1
+                new_count += 1
+                lines_buf.push_str("{\"kind\":\"context\",\"text\":")
+            }
+            lines_buf.push_str(std.json.encode<str>(op.text))
+            lines_buf.push_byte('}')
+        }
+        lines_buf.push_byte(']')
+        if emitted_in_hunk > 0 {
+            if hunk_count > 0 { hunks_buf.push_byte(',') }
+            hunk_count += 1
+            hunks_buf.push_str("{\"oldStart\":")
+            hunks_buf.push_i64(old_start.to_i64())
+            hunks_buf.push_str(",\"oldLines\":")
+            hunks_buf.push_i64(old_count.to_i64())
+            hunks_buf.push_str(",\"newStart\":")
+            hunks_buf.push_i64(new_start.to_i64())
+            hunks_buf.push_str(",\"newLines\":")
+            hunks_buf.push_i64(new_count.to_i64())
+            hunks_buf.push_str(",\"heading\":\"\",\"lines\":")
+            hunks_buf.push_str(lines_buf.into_str_lossy())
+            hunks_buf.push_byte('}')
+        }
+    }
+    hunks_buf.push_byte(']')
+
+    let out = std.bytes.Bytes.with_capacity(256 + hunks_buf.len())
+    out.push_str("{\"path\":")
+    out.push_str(std.json.encode<str>(to_name))
+    out.push_str(",\"from\":")
+    match from_opt {
+        .Some(f) => out.push_str(std.json.encode<str>(f)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"change\":\"modified\",\"plus\":")
+    out.push_i64(plus)
+    out.push_str(",\"minus\":")
+    out.push_i64(minus)
+    out.push_str(",\"binary\":false,\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    out.push_str(",\"hunks\":")
+    out.push_str(hunks_buf.into_str_lossy())
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// Message/Widget Helpers & Workspace Resolution
+// ============================================================================
+
+priv fn art_dom_derive_message_title(text: str, kind: str) -> str {
+    let lines = art_dom_split_lines(text)
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.is_empty() || t.starts_with("```") { continue }
+        let start: u64 = 0
+        while start < t.len() && t.byte(start) == '#' { start += 1 }
+        while start < t.len() && (t.byte(start) == ' ' || t.byte(start) == '\t') { start += 1 }
+        let heading = t[start..t.len()].trim()
+        if !heading.is_empty() {
+            if heading.len() > 60 {
+                let hb = std.bytes.Bytes.with_capacity(60)
+                for j in 0u64..60u64 { hb.push_byte(heading.byte(j)) }
+                let cut = art_dom_trim_incomplete_utf8(hb.view_of())
+                return "${heading[0..cut].trim()}..."
+            }
+            return heading.clone()
+        }
+    }
+    if kind == "mermaid" { "Mermaid Diagram" } else { "Saved Note" }
+}
+
+priv fn art_dom_attach_message_ref(
+    db: SqliteDb,
+    message_id: str,
+    a: ArtDomRow,
+    v: ArtDomVersionRow,
+    now_ms: i64,
+) needs { SqliteFfi } {
+    let data_res: Result<Option<str>, ServerError> = try {
+        let s = db.prepare("SELECT data FROM message WHERE id = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, message_id)?
+        match s.step()? {
+            .Row => .Ok(.Some(s.column_text(0)?)),
+            .Done => .Ok(.None),
+        }
+    } catch {
+        err => .Err(err),
+    }
+    let .Ok(.Some(raw_data)) = data_res else { return }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("artifactId", a.id)
+    w.field_str("title", a.title)
+    w.field_str("kind", a.kind)
+    w.field_i64("version", v.version)
+    w.field_str("filename", v.filename)
+    w.field_i64("size", v.size)
+    w.field_str("summary", v.summary)
+    w.end_object()
+    let ref_json = w.finish()
+
+    // Merge into existing JSON object cleanly via Cursor so no duplicate `"artifacts"` key occurs.
+    let trimmed = raw_data.trim()
+    let updated_json = if trimmed == "{}" || trimmed.is_empty() {
+        "{\"artifacts\":[$ref_json]}"
+    } else {
+        let tb = std.bytes.Bytes.with_capacity(trimmed.len())
+        tb.push_str(trimmed)
+        let tc = std.json.Cursor.new(tb.view_of())
+        let root_opt = try { tc.next_doc()? } catch { std.json.Bad { .. } => return }
+        let .Some(root) = root_opt else { return }
+        if acp_json_kind_or_null(root) != .Object { return }
+        let out = std.bytes.Bytes.with_capacity(trimmed.len() + ref_json.len() + 32)
+        out.push_byte('{')
+        let first = true
+        let existing_arts_raw: Option<str> = .None
+        loop {
+            let f_opt = try { root.next_field()? } catch { std.json.Bad { .. } => return }
+            let .Some(f) = f_opt else { break }
+            let k = match try f.key_str() { .Ok(ks) => ks, .Err(_) => return }
+            let r_bytes = match try f.value.raw() { .Ok(rv) => rv, .Err(_) => return }
+            let rb = std.bytes.Bytes.with_capacity(r_bytes.len)
+            rb.push_bytes(r_bytes)
+            let r = rb.into_str_lossy()
+            if k == "artifacts" {
+                existing_arts_raw = .Some(r)
+                continue
+            }
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str(std.json.encode<str>(k))
+            out.push_byte(':')
+            out.push_str(r)
+            continue
+        }
+        if !first { out.push_byte(',') }
+        out.push_str("\"artifacts\":[")
+        let wrote: u64 = 0
+        if existing_arts_raw is .Some(eraw) {
+            let eb = std.bytes.Bytes.with_capacity(eraw.len())
+            eb.push_str(eraw)
+            let ec = std.json.Cursor.new(eb.view_of())
+            if (try ec.next_doc()) is .Ok(.Some(earr_c)) && acp_json_kind_or_null(earr_c) == .Array {
+                let earr = earr_c
+                loop {
+                    let .Some(el) = acp_json_next_elem(mut earr) else { break }
+                    let same = (acp_json_opt_str(el, "artifactId") == .Some(a.id.clone()))
+                        && (acp_json_opt_i64(el, "version") == .Some(v.version))
+                    if same { continue }
+                    if (try el.raw()) is .Ok(el_raw) {
+                        if wrote > 0 { out.push_byte(',') }
+                        out.push_bytes(el_raw)
+                        wrote += 1
+                    }
+                    continue
+                }
+            }
+        }
+        if wrote > 0 { out.push_byte(',') }
+        out.push_str(ref_json)
+        out.push_str("]}")
+        out.into_str_lossy()
+    }
+
+    let up_res: Result<(), ServerError> = try {
+        let up = db.prepare("UPDATE message SET data = ?1, updated_at = ?2 WHERE id = ?3;")?
+        defer up.finalize_quiet()
+        up.bind_text(1, updated_json)?
+        up.bind_i64(2, now_ms)?
+        up.bind_text(3, message_id)?
+        let _ = up.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match up_res {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn art_dom_extract_widget_from_data(data_json: str, block_id: str) -> (Option<str>, Option<str>) {
+    let b = std.bytes.Bytes.with_capacity(data_json.len())
+    b.push_str(data_json)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { c.next_doc()? } catch { std.json.Bad { .. } => return (.None, .None) }
+    let .Some(doc) = doc_opt else { return (.None, .None) }
+    let .Some(act) = acp_json_opt_field(doc, "activity") else { return (.None, .None) }
+    if acp_json_kind_or_null(act) != .Array { return (.None, .None) }
+    loop {
+        let .Some(item) = acp_json_next_elem(mut act) else { break }
+        if acp_json_opt_str(item, "id") != .Some(block_id.clone()) { continue }
+        let det_opt = acp_json_opt_field(item, "details")
+        let inp_opt = acp_json_opt_field(item, "input")
+        let det_code: Option<str> = match det_opt {
+            .Some(d) => acp_json_opt_str(d, "widget_code"),
+            .None => .None,
+        }
+        let inp_code: Option<str> = match inp_opt {
+            .Some(inp) => acp_json_opt_str(inp, "widget_code"),
+            .None => .None,
+        }
+        let code: Option<str> = match det_code {
+            .Some(s) if !s.trim().is_empty() => .Some(s),
+            _ => match inp_code {
+                .Some(s) if !s.trim().is_empty() => .Some(s),
+                _ => .None,
+            },
+        }
+        let title_det: Option<str> = match det_opt {
+            .Some(d) => acp_json_opt_str(d, "title"),
+            .None => .None,
+        }
+        let title_inp: Option<str> = match inp_opt {
+            .Some(inp) => acp_json_opt_str(inp, "title"),
+            .None => .None,
+        }
+        let title: Option<str> = match title_det {
+            .Some(t) if !t.trim().is_empty() => .Some(t.trim().clone()),
+            _ => match title_inp {
+                .Some(t) if !t.trim().is_empty() => .Some(t.trim().clone()),
+                _ => .None,
+            },
+        }
+        return (code, title)
+    }
+    (.None, .None)
+}
+
+priv fn art_dom_extract_widget_from_transcript(
+    db: SqliteDb,
+    conversation_id: str,
+    task_id: Option<str>,
+    block_id: str,
+) -> (Option<str>, Option<str>) needs { SqliteFfi } {
+    let pat_b = std.bytes.Bytes.with_capacity(block_id.len() + 4)
+    pat_b.push_byte('%')
+    for i in 0..block_id.len() {
+        let c = block_id.byte(i)
+        if c == '%' || c == '_' || c == '\\' { pat_b.push_byte('\\') }
+        pat_b.push_byte(c)
+    }
+    pat_b.push_byte('%')
+    let pat = pat_b.into_str_lossy()
+
+    let msgs_res: Result<Vec<str>, ServerError> = try {
+        let stmt = if task_id.is_some() {
+            db.prepare(
+                "SELECT e.message FROM session_entry e
+                 JOIN session s ON s.id = e.session_id
+                 WHERE (s.conversation_id = ?1 OR s.task_id = ?2)
+                   AND e.message LIKE ?3 ESCAPE '\\'
+                 ORDER BY e.rowid DESC LIMIT 50;",
+            )?
+        } else {
+            db.prepare(
+                "SELECT e.message FROM session_entry e
+                 JOIN session s ON s.id = e.session_id
+                 WHERE s.conversation_id = ?1
+                   AND e.message LIKE ?2 ESCAPE '\\'
+                 ORDER BY e.rowid DESC LIMIT 50;",
+            )?
+        }
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, conversation_id)?
+        if task_id is .Some(tid) {
+            stmt.bind_text(2, tid)?
+            stmt.bind_text(3, pat)?
+        } else {
+            stmt.bind_text(2, pat)?
+        }
+        let rows: Vec<str> = []
+        while stmt.step()? is .Row {
+            rows.push(stmt.column_text(0)?)
+        }
+        .Ok(rows)
+    } catch {
+        err => .Err(err),
+    }
+    let msgs = match msgs_res {
+        .Ok(r) => r,
+        .Err(_) => [],
+    }
+
+    let found_title: Option<str> = .None
+    for i in 0..msgs.len() {
+        let mb = std.bytes.Bytes.with_capacity(msgs[i].len())
+        mb.push_str(msgs[i])
+        let mc = std.json.Cursor.new(mb.view_of())
+        let v_opt = try { mc.next_doc()? } catch { std.json.Bad { .. } => continue }
+        let .Some(v) = v_opt else { continue }
+        let role = acp_json_opt_str(v, "role") ?? ""
+        if role == "toolResult" {
+            if acp_json_opt_str(v, "toolCallId") == .Some(block_id.clone()) {
+                if acp_json_opt_field(v, "details") is .Some(det) {
+                    if acp_json_opt_str(det, "title") is .Some(ts) && !ts.trim().is_empty() {
+                        found_title = .Some(ts.trim().clone())
+                    }
+                    if acp_json_opt_str(det, "widget_code") is .Some(cs) && !cs.trim().is_empty() {
+                        return (.Some(cs), found_title)
+                    }
+                }
+            }
+        } else if role == "assistant" {
+            if acp_json_opt_field(v, "content") is .Some(carr_c) && acp_json_kind_or_null(carr_c) == .Array {
+                let carr = carr_c
+                loop {
+                    let .Some(part) = acp_json_next_elem(mut carr) else { break }
+                    if acp_json_opt_str(part, "type") == .Some("toolCall")
+                        && acp_json_opt_str(part, "id") == .Some(block_id.clone())
+                    {
+                        if acp_json_opt_field(part, "arguments") is .Some(arg_obj) {
+                            if acp_json_opt_str(arg_obj, "title") is .Some(ts) && !ts.trim().is_empty() {
+                                found_title = .Some(ts.trim().clone())
+                            }
+                            if acp_json_opt_str(arg_obj, "widget_code") is .Some(cs) && !cs.trim().is_empty() {
+                                return (.Some(cs), found_title)
+                            }
+                        }
+                    }
+                    continue
+                }
+            }
+        }
+    }
+    (.None, found_title)
+}
+
+priv fn art_dom_resolve_workspace_root(
+    db: SqliteDb,
+    task_id: Option<str>,
+    conversation_id: Option<str>,
+    directory_id: Option<str>,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    // Redirect task execution / task-workspace chats (`conversation.task_id` or `workspace_task_id`)
+    // to the linked task's `task_workspace` worktree (aligned with `apps/host/src/artifacts/wire.ts:1035-1044`).
+    let eff_task_id: Option<str> = match task_id {
+        .Some(t) => .Some(t.clone()),
+        .None => .None,
+    }
+    let eff_dir_id: Option<str> = match directory_id {
+        .Some(d) => .Some(d.clone()),
+        .None => .None,
+    }
+    if eff_task_id.is_none() {
+        if conversation_id is .Some(cid) {
+            let s = db.prepare(
+                "SELECT task_id, workspace_task_id, workspace_directory_id
+                 FROM conversation WHERE id = ?1 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, cid)?
+            if s.step()? is .Row {
+                let c_tid = s.column_text_opt(0)?
+                let c_wtid = s.column_text_opt(1)?
+                let c_wdir = s.column_text_opt(2)?
+                let linked: Option<str> = match c_tid {
+                    .Some(t) if !t.is_empty() => .Some(t),
+                    _ => match c_wtid {
+                        .Some(wt) if !wt.is_empty() => .Some(wt),
+                        _ => .None,
+                    },
+                }
+                if linked is .Some(ltid) {
+                    eff_task_id = .Some(ltid)
+                    if eff_dir_id.is_none() {
+                        if c_wdir is .Some(wd) && !wd.is_empty() {
+                            eff_dir_id = .Some(wd)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if eff_task_id is .Some(tid) {
+        // 1. Check `task_workspace` (strictly matching `eff_dir_id` when supplied).
+        let has_tw = {
+            let cnt = db.prepare("SELECT 1 FROM task_workspace WHERE task_id = ?1 LIMIT 1;")?
+            defer cnt.finalize_quiet()
+            cnt.bind_text(1, tid)?
+            cnt.step()? is .Row
+        }
+        if has_tw {
+            let stmt = if eff_dir_id.is_some() {
+                db.prepare(
+                    "SELECT COALESCE(tw.path, d.path) FROM task_workspace tw
+                     LEFT JOIN directory d ON d.id = tw.directory_id
+                     WHERE tw.task_id = ?1 AND tw.directory_id = ?2
+                     LIMIT 1;",
+                )?
+            } else {
+                db.prepare(
+                    "SELECT COALESCE(tw.path, d.path) FROM task_workspace tw
+                     LEFT JOIN directory d ON d.id = tw.directory_id
+                     WHERE tw.task_id = ?1
+                     ORDER BY tw.position ASC LIMIT 1;",
+                )?
+            }
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, tid)?
+            if eff_dir_id is .Some(did) { stmt.bind_text(2, did)? }
+            if stmt.step()? is .Row {
+                if stmt.column_text_opt(0)? is .Some(p) && !p.is_empty() {
+                    return .Some(p)
+                }
+            }
+            // Task has explicit `task_workspace` rows and explicit `directoryId` was NOT among them -> fail closed!
+            return .None
+        }
+        // 2. Fallback to task's `project_directory` ONLY honoring explicit `eff_dir_id` when given.
+        {
+            let stmt = if eff_dir_id.is_some() {
+                db.prepare(
+                    "SELECT d.path FROM task t
+                     JOIN project_directory pd ON pd.project_id = t.project_id
+                     JOIN directory d ON d.id = pd.directory_id
+                     WHERE t.id = ?1 AND pd.directory_id = ?2
+                     LIMIT 1;",
+                )?
+            } else {
+                db.prepare(
+                    "SELECT d.path FROM task t
+                     JOIN project_directory pd ON pd.project_id = t.project_id
+                     JOIN directory d ON d.id = pd.directory_id
+                     WHERE t.id = ?1
+                     ORDER BY pd.position ASC LIMIT 1;",
+                )?
+            }
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, tid)?
+            if eff_dir_id is .Some(did) { stmt.bind_text(2, did)? }
+            if stmt.step()? is .Row {
+                if stmt.column_text_opt(0)? is .Some(p) && !p.is_empty() {
+                    return .Some(p)
+                }
+            }
+        }
+        return .None
+    }
+
+    if conversation_id is .Some(cid) {
+        let has_cd = {
+            let cnt = db.prepare("SELECT 1 FROM conversation_directory WHERE conversation_id = ?1 LIMIT 1;")?
+            defer cnt.finalize_quiet()
+            cnt.bind_text(1, cid)?
+            cnt.step()? is .Row
+        }
+        if has_cd {
+            let stmt = if eff_dir_id.is_some() {
+                db.prepare(
+                    "SELECT d.path FROM conversation_directory cd
+                     JOIN directory d ON d.id = cd.directory_id
+                     WHERE cd.conversation_id = ?1 AND cd.directory_id = ?2
+                     LIMIT 1;",
+                )?
+            } else {
+                db.prepare(
+                    "SELECT d.path FROM conversation_directory cd
+                     JOIN directory d ON d.id = cd.directory_id
+                     WHERE cd.conversation_id = ?1
+                     ORDER BY cd.position ASC LIMIT 1;",
+                )?
+            }
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, cid)?
+            if eff_dir_id is .Some(did) { stmt.bind_text(2, did)? }
+            if stmt.step()? is .Row {
+                if stmt.column_text_opt(0)? is .Some(p) && !p.is_empty() {
+                    return .Some(p)
+                }
+            }
+            return .None
+        }
+        // Fallback to conversation's `project_directory`, strictly honoring explicit `eff_dir_id`!
+        {
+            let stmt = if eff_dir_id.is_some() {
+                db.prepare(
+                    "SELECT d.path FROM conversation c
+                     JOIN project_directory pd ON pd.project_id = c.project_id
+                     JOIN directory d ON d.id = pd.directory_id
+                     WHERE c.id = ?1 AND pd.directory_id = ?2
+                     LIMIT 1;",
+                )?
+            } else {
+                db.prepare(
+                    "SELECT d.path FROM conversation c
+                     JOIN project_directory pd ON pd.project_id = c.project_id
+                     JOIN directory d ON d.id = pd.directory_id
+                     WHERE c.id = ?1
+                     ORDER BY pd.position ASC LIMIT 1;",
+                )?
+            }
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, cid)?
+            if eff_dir_id is .Some(did) { stmt.bind_text(2, did)? }
+            if stmt.step()? is .Row {
+                if stmt.column_text_opt(0)? is .Some(p) && !p.is_empty() {
+                    return .Some(p)
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Per-Artifact Isolated `<dataDir>/artifacts/<id>/data.sqlite` (KV + Document DB)
+// ============================================================================
+
+priv fn art_dom_data_sqlite_path(data_dir: str, artifact_id: str) -> str {
+    std.path.join(std.path.join(std.path.join(data_dir, "artifacts"), artifact_id), "data.sqlite")
+}
+
+priv fn art_dom_open_isolated_data_db(
+    data_dir: str,
+    artifact_id: str,
+    create_if_missing: bool,
+) -> Result<Option<SqliteDb>, (str, str)> needs { SqliteFfi, std.sys.Fs } {
+    if !art_dom_is_safe_id(artifact_id) {
+        return .Err(("invalid artifactId", "bad_args"))
+    }
+    let arts_root = std.path.join(data_dir, "artifacts")
+    let art_dir = std.path.join(arts_root, artifact_id)
+    match try std.sys.Fs.lstat(arts_root) {
+        .Ok(st) if st.kind is .Dir => (),
+        .Ok(_) => return .Err(("invalid artifacts root directory", "bad_path")),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            if !create_if_missing { return .Ok(.None) }
+            if art_dom_ensure_real_dir(arts_root) is .Err(e) { return .Err(e) }
+        },
+        .Err(err) => return .Err((err.kind.message(), "io_error")),
+    }
+    match try std.sys.Fs.lstat(art_dir) {
+        .Ok(st) if st.kind is .Dir => (),
+        .Ok(_) => return .Err(("invalid artifact directory", "bad_path")),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            if !create_if_missing { return .Ok(.None) }
+            if art_dom_ensure_real_dir(art_dir) is .Err(e) { return .Err(e) }
+        },
+        .Err(err) => return .Err((err.kind.message(), "io_error")),
+    }
+    let db_path = std.path.join(art_dir, "data.sqlite")
+    match try std.sys.Fs.lstat(db_path) {
+        .Ok(st) => {
+            if !(st.kind is .File) || st.nlink != 1 {
+                return .Err(("refusing symlink or hard-linked artifact data file", "bad_path"))
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            if !create_if_missing { return .Ok(.None) }
+        },
+        .Err(err) => return .Err((err.kind.message(), "io_error")),
+    }
+    let adb = match try SqliteDb.open(db_path, 5000) {
+        .Ok(d) => d,
+        .Err(err) => return .Err((err.format(), "unreadable")),
+    }
+    let init_res: Result<(), ServerError> = try {
+        adb.exec("PRAGMA trusted_schema = OFF;")?
+        adb.exec(
+            "CREATE TABLE IF NOT EXISTS kv_entries (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS documents (
+                path TEXT PRIMARY KEY,
+                collection TEXT NOT NULL,
+                body TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                revision INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS collection_path ON documents(collection, path);
+             CREATE TABLE IF NOT EXISTS metadata (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                revision INTEGER NOT NULL
+             );
+             INSERT OR IGNORE INTO metadata (id, revision) VALUES (1, 0);",
+        )?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if init_res is .Err(err) {
+        adb.close_quiet()
+        return .Err((err.format(), "unreadable"))
+    }
+    .Ok(.Some(move adb))
+}
+
+priv fn art_dom_kv_check_key(key: str) -> Result<(), HostApiCallResult> {
+    if key.is_empty() || key.len() > ART_DOM_KV_MAX_KEY_LEN {
+        return .Err(.Err {
+            message: "KV key length must be between 1 and $ART_DOM_KV_MAX_KEY_LEN",
+            problem_code: .Some("bad_kv_key"),
+        })
+    }
+    .Ok(())
+}
+
+/// PM 008: Verifies artifact exists and `expectedVersion` matches `current_version`.
+priv fn art_dom_kv_check_version(
+    db: SqliteDb,
+    artifact_id: str,
+    expected_version: Option<i64>,
+) -> Result<ArtDomRow, HostApiCallResult> needs { SqliteFfi } {
+    if !art_dom_is_safe_id(artifact_id) {
+        return .Err(.Err { message: "invalid artifactId", problem_code: .Some("bad_args") })
+    }
+    let a = match try art_dom_db_get(db, artifact_id, false) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err(.Err { message: "no such artifact: $artifact_id", problem_code: .Some("not_found") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    if expected_version is .Some(ev) && ev != a.current_version {
+        return .Err(.Err {
+            message: "version_conflict: reload the newest version (expected $ev, current ${a.current_version})",
+            problem_code: .Some("version_conflict"),
+        })
+    }
+    .Ok(a)
+}
+
+priv fn art_dom_kv_encode_map_and_bytes(adb: SqliteDb) -> (str, i64) needs { SqliteFfi } fails { ServerError } {
+    let stmt = adb.prepare("SELECT key, value FROM kv_entries ORDER BY key ASC;")?
+    defer stmt.finalize_quiet()
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('{')
+    let first = true
+    while stmt.step()? is .Row {
+        let k = stmt.column_text(0)?
+        let v = stmt.column_text(1)?
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str(std.json.encode<str>(k))
+        out.push_byte(':')
+        out.push_str(v)
+    }
+    out.push_byte('}')
+    let bytes_len = out.len().to_i64()
+    (out.into_str_lossy(), bytes_len)
+}
+
+priv fn art_dom_update_kv_bytes_in_yuki(db: SqliteDb, artifact_id: str, kv_bytes: i64, now_ms: i64) needs { SqliteFfi } {
+    let up_res: Result<(), ServerError> = try {
+        let s = db.prepare("UPDATE artifact SET kv_bytes = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL;")?
+        defer s.finalize_quiet()
+        s.bind_i64(1, kv_bytes)?
+        s.bind_i64(2, now_ms)?
+        s.bind_text(3, artifact_id)?
+        let _ = s.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match up_res { .Ok(_) | .Err(_) => () }
+}
+
+priv fn art_dom_handle_kv_get(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    let key = acp_json_opt_str(doc, "key") ?? ""
+    if art_dom_kv_check_key(key) is .Err(e) { return e }
+    if art_dom_kv_check_version(db, artifact_id, .None) is .Err(e) { return e }
+
+    let adb_opt = match art_dom_open_isolated_data_db(data_dir, artifact_id, false) {
+        .Ok(o) => move o,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let .Some(adb) = move adb_opt else {
+        return .Ok { result_json: "{\"found\":false}", events: [] }
+    }
+    defer adb.close_quiet()
+
+    let found_res: Result<Option<str>, ServerError> = try {
+        let s = adb.prepare("SELECT value FROM kv_entries WHERE key = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, key)?
+        match s.step()? {
+            .Row => .Ok(.Some(s.column_text(0)?)),
+            .Done => .Ok(.None),
+        }
+    } catch {
+        err => .Err(err),
+    }
+    match found_res {
+        .Ok(.Some(raw_val)) => .Ok { result_json: "{\"found\":true,\"value\":$raw_val}", events: [] },
+        .Ok(.None) => .Ok { result_json: "{\"found\":false}", events: [] },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn art_dom_handle_kv_set(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    let key = acp_json_opt_str(doc, "key") ?? ""
+    if art_dom_kv_check_key(key) is .Err(e) { return e }
+    let .Some(val_cur) = acp_json_opt_field(doc, "value") else {
+        return .Err { message: "KV value must be JSON-serializable", problem_code: .Some("bad_kv_value") }
+    }
+    let val_raw_bytes = match try val_cur.raw() {
+        .Ok(b) => b,
+        .Err(_) => return .Err { message: "KV value must be valid JSON", problem_code: .Some("bad_kv_value") },
+    }
+    if val_raw_bytes.len > ART_DOM_KV_MAX_VALUE_BYTES {
+        return .Err {
+            message: "KV value exceeds maximum size ($ART_DOM_KV_MAX_VALUE_BYTES bytes)",
+            problem_code: .Some("kv_value_too_large"),
+        }
+    }
+    let vb = std.bytes.Bytes.with_capacity(val_raw_bytes.len)
+    vb.push_bytes(val_raw_bytes)
+    let val_raw = vb.into_str_lossy()
+
+    let expected_ver = acp_json_opt_i64(doc, "expectedVersion")
+    if art_dom_kv_check_version(db, artifact_id, expected_ver) is .Err(e) { return e }
+
+    let adb_opt = match art_dom_open_isolated_data_db(data_dir, artifact_id, true) {
+        .Ok(o) => move o,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let .Some(adb) = move adb_opt else {
+        return .Err { message: "failed to open isolated artifact data.sqlite", problem_code: .Some("io_error") }
+    }
+    defer adb.close_quiet()
+
+    let write_res: Result<i64, ServerError> = try {
+        let total_bytes: i64 = 0
+        adb.with_transaction() {
+            let up = adb.prepare(
+                "INSERT INTO kv_entries (key, value, size, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, size = excluded.size, updated_at = excluded.updated_at;",
+            )?
+            defer up.finalize_quiet()
+            up.bind_text(1, key)?
+            up.bind_text(2, val_raw)?
+            up.bind_i64(3, val_raw.len().to_i64())?
+            up.bind_i64(4, now_ms)?
+            let _ = up.step()?
+
+            let (_, map_bytes) = art_dom_kv_encode_map_and_bytes(adb)?
+            if map_bytes > ART_DOM_KV_MAX_BYTES {
+                fail ServerError.InvalidArg { detail: "kv_quota_exceeded: artifact KV storage exceeds 256 KiB" }
+            }
+            total_bytes = map_bytes
+        }?
+        .Ok(total_bytes)
+    } catch {
+        err => .Err(err),
+    }
+    let kv_bytes = match write_res {
+        .Ok(n) => n,
+        .Err(err) => {
+            let msg = err.format()
+            let code = if art_dom_str_contains_ci(msg, "kv_quota_exceeded") { "kv_quota_exceeded" } else { "db_error" }
+            return .Err { message: msg, problem_code: .Some(code) }
+        },
+    }
+    art_dom_update_kv_bytes_in_yuki(db, artifact_id, kv_bytes, now_ms)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "artifacts.$artifact_id", name: "artifact:kv", data_json: "{\"kvBytes\":$kv_bytes}", at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"kvBytes\":$kv_bytes}", events: move evs }
+}
+
+priv fn art_dom_handle_kv_delete(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    let key = acp_json_opt_str(doc, "key") ?? ""
+    if art_dom_kv_check_key(key) is .Err(e) { return e }
+    let expected_ver = acp_json_opt_i64(doc, "expectedVersion")
+    if art_dom_kv_check_version(db, artifact_id, expected_ver) is .Err(e) { return e }
+
+    let adb_opt = match art_dom_open_isolated_data_db(data_dir, artifact_id, false) {
+        .Ok(o) => move o,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let kv_bytes: i64 = match move adb_opt {
+        .None => 0i64,
+        .Some(adb) => {
+            defer adb.close_quiet()
+            let del_res: Result<i64, ServerError> = try {
+                let b: i64 = 0
+                adb.with_transaction() {
+                    let del = adb.prepare("DELETE FROM kv_entries WHERE key = ?1;")?
+                    defer del.finalize_quiet()
+                    del.bind_text(1, key)?
+                    let _ = del.step()?
+                    let (_, map_bytes) = art_dom_kv_encode_map_and_bytes(adb)?
+                    b = if map_bytes <= 2i64 { 0i64 } else { map_bytes }
+                }?
+                .Ok(b)
+            } catch {
+                err => .Err(err),
+            }
+            match del_res {
+                .Ok(n) => n,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        },
+    }
+    art_dom_update_kv_bytes_in_yuki(db, artifact_id, kv_bytes, now_ms)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "artifacts.$artifact_id", name: "artifact:kv", data_json: "{\"kvBytes\":$kv_bytes}", at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"kvBytes\":$kv_bytes}", events: move evs }
+}
+
+priv fn art_dom_handle_kv_clear(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    let expected_ver = acp_json_opt_i64(doc, "expectedVersion")
+    if art_dom_kv_check_version(db, artifact_id, expected_ver) is .Err(e) { return e }
+
+    match art_dom_open_isolated_data_db(data_dir, artifact_id, false) {
+        .Ok(.Some(adb)) => {
+            defer adb.close_quiet()
+            match try adb.exec("DELETE FROM kv_entries;") { .Ok(_) | .Err(_) => () }
+        },
+        .Ok(.None) => (),
+        .Err((_, code)) => {
+            // PM 008: clear may safely replace a corrupt regular state file (never a symlink!).
+            if code == "unreadable" {
+                let p = art_dom_data_sqlite_path(data_dir, artifact_id)
+                if (try std.sys.Fs.lstat(p)) is .Ok(st) && (st.kind is .File) && st.nlink == 1 {
+                    match try std.sys.Fs.remove(p) { .Ok(_) | .Err(_) => () }
+                }
+            } else {
+                return .Err { message: "failed to clear artifact KV", problem_code: .Some(code) }
+            }
+        },
+    }
+    art_dom_update_kv_bytes_in_yuki(db, artifact_id, 0i64, now_ms)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "artifacts.$artifact_id", name: "artifact:kv", data_json: "{\"kvBytes\":0}", at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"kvBytes\":0}", events: move evs }
+}
+
+priv fn art_dom_handle_kv_list(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    if art_dom_kv_check_version(db, artifact_id, .None) is .Err(e) { return e }
+
+    let adb_opt = match art_dom_open_isolated_data_db(data_dir, artifact_id, false) {
+        .Ok(o) => move o,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let .Some(adb) = move adb_opt else {
+        return .Ok { result_json: "{\"entries\":{},\"kvBytes\":2}", events: [] }
+    }
+    defer adb.close_quiet()
+
+    match try art_dom_kv_encode_map_and_bytes(adb) {
+        .Ok((entries_json, kv_bytes)) => {
+            .Ok { result_json: "{\"entries\":$entries_json,\"kvBytes\":$kv_bytes}", events: [] }
+        },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+

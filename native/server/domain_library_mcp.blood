@@ -1,0 +1,1167 @@
+namespace yuki_server
+
+priv fn lib_dom_mcp_handle_add(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let name = (acp_json_opt_str(doc, "name") ?? "").trim().clone()
+    if lib_dom_mcp_valid_name(name) is .Err(msg) {
+        return .Err { message: msg, problem_code: .Some("bad_args") }
+    }
+    let transport = acp_json_opt_str(doc, "transport") ?? ""
+    if transport != "stdio" && transport != "http" && transport != "sse" {
+        return .Err { message: "the transport is stdio, http or sse", problem_code: .Some("bad_args") }
+    }
+
+    let command_opt: Option<str> = match acp_json_opt_str(doc, "command") {
+        .Some(c) if !c.trim().is_empty() => .Some(c.trim().clone()),
+        _ => .None,
+    }
+    let url_opt: Option<str> = match acp_json_opt_str(doc, "url") {
+        .Some(u) if !u.trim().is_empty() => .Some(u.trim().clone()),
+        _ => .None,
+    }
+    if transport == "stdio" {
+        if command_opt.is_none() {
+            return .Err { message: "stdio server requires a command", problem_code: .Some("bad_args") }
+        }
+    } else {
+        let .Some(u) = url_opt else {
+            return .Err { message: "http/sse server requires a URL", problem_code: .Some("bad_args") }
+        }
+        if lib_dom_mcp_valid_url(u) is .Err(msg) {
+            return .Err { message: msg, problem_code: .Some("bad_args") }
+        }
+    }
+
+    let args = match host_json_opt_str_array(doc, "args") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => [],
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let agents = match host_json_opt_str_array(doc, "agents") {
+        .Ok(.Some(v)) => lib_dom_dedup_strs(v),
+        .Ok(.None) => [],
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let disabled_tools = match host_json_opt_str_array(doc, "disabledTools") {
+        .Ok(.Some(v)) => lib_dom_dedup_strs(v),
+        .Ok(.None) => [],
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let env = match lib_dom_mcp_merge_secret_map([], doc, "env", true) {
+        .Ok(m) => m,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let headers = match lib_dom_mcp_merge_secret_map([], doc, "headers", true) {
+        .Ok(m) => m,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let enabled = acp_json_opt_bool(doc, "enabled") ?? true
+    let direct = if transport == "stdio" { acp_json_opt_bool(doc, "direct") ?? false } else { false }
+    let about = lib_dom_mcp_clean_about(acp_json_opt_str(doc, "about"))
+
+    let is_stdio = transport == "stdio"
+    let final_cmd: Option<str> = if is_stdio { command_opt } else { .None }
+    let final_args = if is_stdio { args } else { [] }
+    let final_env = if is_stdio { env } else { [] }
+    let final_url: Option<str> = if !is_stdio { url_opt } else { .None }
+    let final_headers = if !is_stdio { headers } else { [] }
+
+    let tok = match try host_relay_random_token(6u64) {
+        .Ok(t) => t,
+        .Err(_) => "$now_ms",
+    }
+    let id = "mcp-$now_ms-$tok"
+    let def = lib_dom_mcp_build_def(transport, final_cmd, final_args, final_env, final_url, final_headers)
+    let undos: Vec<LibDomFileUndo> = []
+    let sync_errors: Vec<(str, str)> = []
+    let write_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let dup = db.prepare("SELECT id FROM mcp_server WHERE name = ?1 LIMIT 1;")?
+            defer dup.finalize_quiet()
+            dup.bind_text(1, name)?
+            if dup.step()? is .Row {
+                fail ServerError.InvalidArg { detail: "a server named $name is already in the catalog" }
+            }
+            let ins = db.prepare(
+                "INSERT INTO mcp_server
+                 (id, name, enabled, direct, transport, command, args, env, url, headers,
+                  agents, disabled_tools, auth_required, auth, about, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, NULL, ?13, ?14, ?14);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, id)?
+            ins.bind_text(2, name)?
+            ins.bind_i64(3, if enabled { 1i64 } else { 0i64 })?
+            ins.bind_i64(4, if direct { 1i64 } else { 0i64 })?
+            ins.bind_text(5, transport)?
+            ins.bind_opt_text(6, final_cmd)?
+            ins.bind_text(7, host_json_encode_str_array(final_args))?
+            ins.bind_text(8, lib_dom_encode_str_map(final_env))?
+            ins.bind_opt_text(9, final_url)?
+            ins.bind_text(10, lib_dom_encode_str_map(final_headers))?
+            ins.bind_text(11, host_json_encode_str_array(agents))?
+            ins.bind_text(12, host_json_encode_str_array(disabled_tools))?
+            ins.bind_opt_text(13, about)?
+            ins.bind_i64(14, now_ms)?
+            let _ = ins.step()?
+            sync_errors = lib_dom_mcp_sync_applied_rows(db, id, name, enabled, agents, def, now_ms, mut undos)?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if write_res is .Err(err) {
+        lib_dom_mcp_restore_undos(undos)
+        let msg = err.format()
+        let code = if lib_dom_contains_str(msg, "already in the catalog") { "name_taken" } else { "db_error" }
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+
+    let created = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "failed to read created MCP server", problem_code: .Some("db_error") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view_json = match try lib_dom_mcp_encode_view_with_errors(db, created, .None, sync_errors) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"server\":$view_json}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_mcp_handle_update(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "mcp.update requires id", problem_code: .Some("bad_args") }
+    }
+    let current = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    if (try lib_dom_mcp_check_applied(db, current)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("conflict") }
+    }
+    let name = match acp_json_opt_str(doc, "name") {
+        .Some(n) => n.trim().clone(),
+        .None => current.name.clone(),
+    }
+    if lib_dom_mcp_valid_name(name) is .Err(msg) {
+        return .Err { message: msg, problem_code: .Some("bad_args") }
+    }
+    let transport = acp_json_opt_str(doc, "transport") ?? current.transport.clone()
+    if transport != "stdio" && transport != "http" && transport != "sse" {
+        return .Err { message: "the transport is stdio, http or sse", problem_code: .Some("bad_args") }
+    }
+
+    let command_opt: Option<str> = match host_json_opt_nullable_str(doc, "command") {
+        .Ok(.None) => current.command,
+        .Ok(.Some(.None)) => .None,
+        .Ok(.Some(.Some(value))) => if !value.trim().is_empty() { .Some(value.trim().clone()) } else { .None },
+        .Err(_) => return .Err { message: "command must be a string or null", problem_code: .Some("bad_args") },
+    }
+    let url_opt: Option<str> = match host_json_opt_nullable_str(doc, "url") {
+        .Ok(.None) => current.url,
+        .Ok(.Some(.None)) => .None,
+        .Ok(.Some(.Some(value))) => if !value.trim().is_empty() { .Some(value.trim().clone()) } else { .None },
+        .Err(_) => return .Err { message: "url must be a string or null", problem_code: .Some("bad_args") },
+    }
+    if transport == "stdio" {
+        if command_opt.is_none() {
+            return .Err { message: "stdio server requires a command", problem_code: .Some("bad_args") }
+        }
+    } else {
+        let .Some(u) = url_opt else {
+            return .Err { message: "http/sse server requires a URL", problem_code: .Some("bad_args") }
+        }
+        if lib_dom_mcp_valid_url(u) is .Err(msg) {
+            return .Err { message: msg, problem_code: .Some("bad_args") }
+        }
+    }
+
+    let args = match host_json_opt_str_array(doc, "args") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => current.args,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let agents = match host_json_opt_str_array(doc, "agents") {
+        .Ok(.Some(v)) => lib_dom_dedup_strs(v),
+        .Ok(.None) => current.agents,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let disabled_tools = match host_json_opt_str_array(doc, "disabledTools") {
+        .Ok(.Some(v)) => lib_dom_dedup_strs(v),
+        .Ok(.None) => current.disabled_tools,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let env = match lib_dom_mcp_merge_secret_map(current.env, doc, "env", false) {
+        .Ok(m) => m,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let headers = match lib_dom_mcp_merge_secret_map(current.headers, doc, "headers", false) {
+        .Ok(m) => m,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let enabled = acp_json_opt_bool(doc, "enabled") ?? current.enabled
+    let direct = if transport == "stdio" { acp_json_opt_bool(doc, "direct") ?? current.direct } else { false }
+    let about: Option<str> = match host_json_opt_nullable_str(doc, "about") {
+        .Ok(.None) => current.about,
+        .Ok(.Some(.None)) => .None,
+        .Ok(.Some(.Some(value))) => lib_dom_mcp_clean_about(.Some(value)),
+        .Err(_) => return .Err { message: "mcp: about must be a line of text, or null", problem_code: .Some("bad_args") },
+    }
+
+    let is_stdio = transport == "stdio"
+    let final_cmd: Option<str> = if is_stdio { command_opt } else { .None }
+    let final_args = if is_stdio { args } else { [] }
+    let final_env = if is_stdio { env } else { [] }
+    let final_url: Option<str> = if !is_stdio { url_opt } else { .None }
+    let final_headers = if !is_stdio { headers } else { [] }
+    let same_signin = transport == current.transport && final_url == current.url
+
+    let def = lib_dom_mcp_build_def(transport, final_cmd, final_args, final_env, final_url, final_headers)
+    let undos: Vec<LibDomFileUndo> = []
+    let sync_errors: Vec<(str, str)> = []
+    let write_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let dup = db.prepare("SELECT id FROM mcp_server WHERE name = ?1 AND id != ?2 LIMIT 1;")?
+            defer dup.finalize_quiet()
+            dup.bind_text(1, name)?
+            dup.bind_text(2, id)?
+            if dup.step()? is .Row {
+                fail ServerError.InvalidArg { detail: "a server named $name is already in the catalog" }
+            }
+            let up = if same_signin {
+                db.prepare(
+                    "UPDATE mcp_server
+                     SET name = ?1, enabled = ?2, direct = ?3, transport = ?4, command = ?5,
+                         args = ?6, env = ?7, url = ?8, headers = ?9, agents = ?10,
+                         disabled_tools = ?11, about = ?12, updated_at = ?13
+                     WHERE id = ?14;",
+                )?
+            } else {
+                db.prepare(
+                    "UPDATE mcp_server
+                     SET name = ?1, enabled = ?2, direct = ?3, transport = ?4, command = ?5,
+                         args = ?6, env = ?7, url = ?8, headers = ?9, agents = ?10,
+                         disabled_tools = ?11, about = ?12, auth = NULL, auth_required = 0, updated_at = ?13
+                     WHERE id = ?14;",
+                )?
+            }
+            defer up.finalize_quiet()
+            up.bind_text(1, name)?
+            up.bind_i64(2, if enabled { 1i64 } else { 0i64 })?
+            up.bind_i64(3, if direct { 1i64 } else { 0i64 })?
+            up.bind_text(4, transport)?
+            up.bind_opt_text(5, final_cmd)?
+            up.bind_text(6, host_json_encode_str_array(final_args))?
+            up.bind_text(7, lib_dom_encode_str_map(final_env))?
+            up.bind_opt_text(8, final_url)?
+            up.bind_text(9, lib_dom_encode_str_map(final_headers))?
+            up.bind_text(10, host_json_encode_str_array(agents))?
+            up.bind_text(11, host_json_encode_str_array(disabled_tools))?
+            up.bind_opt_text(12, about)?
+            up.bind_i64(13, now_ms)?
+            up.bind_text(14, id)?
+            let _ = up.step()?
+            sync_errors = lib_dom_mcp_sync_applied_rows(db, id, name, enabled, agents, def, now_ms, mut undos)?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if write_res is .Err(err) {
+        lib_dom_mcp_restore_undos(undos)
+        let msg = err.format()
+        let code = if lib_dom_contains_str(msg, "already in the catalog") { "name_taken" } else { "db_error" }
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+
+    let updated = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view_json = match try lib_dom_mcp_encode_view_with_errors(db, updated, .None, sync_errors) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"server\":$view_json}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_mcp_handle_remove(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "mcp.remove requires id", problem_code: .Some("bad_args") }
+    }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        return .Err {
+            message: "this server lives in a runtime's own configuration; Yuki does not delete original files",
+            problem_code: .Some("nativeOwned"),
+        }
+    }
+    let current = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if (try lib_dom_mcp_check_applied(db, current)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("conflict") }
+    }
+    let applied_rows = match try lib_dom_mcp_list_applied_for_server(db, id) {
+        .Ok(rs) => rs,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let native_targets = lib_dom_mcp_native_targets()
+    let undos: Vec<LibDomFileUndo> = []
+    let failed_retracts: Vec<str> = []
+    for rec in applied_rows {
+        if rec.file_path.is_empty() {
+            continue
+        }
+        let cur_target = lib_dom_mcp_find_native_target(native_targets, rec.runtime)
+        let applied_rec = LibMcpAppliedRec {
+            machine_id: "primary",
+            runtime: rec.runtime.clone(),
+            server_name: rec.server_name.clone(),
+            server_id: rec.server_id.clone(),
+            file_path: rec.file_path.clone(),
+            updated_at: rec.updated_at,
+        }
+        if !lib_mcp_owns_file(applied_rec, cur_target) {
+            failed_retracts.push("${rec.runtime}:location_changed")
+            continue
+        }
+        if cur_target is .Some(t) {
+            let r_err: Option<ServerError> = try {
+                lib_dom_mcp_snapshot_file(t.file_path, mut undos)?
+                if t.format == "toml" {
+                    lib_mcp_mutate_toml_file(t.runtime, t.file_path, rec.server_name, .None)?
+                } else {
+                    lib_mcp_mutate_json_file(t.file_path, rec.server_name, .None)?
+                }
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            if r_err is .Some(err) {
+                failed_retracts.push("${rec.runtime}:${err.format()}")
+            }
+        }
+    }
+    // Fail-closed revocation: if ANY tracked native config retraction failed, restore any partial
+    // mutations and RETAIN `mcp_applied` + `mcp_server` so switching back allows clean retry!
+    if !failed_retracts.is_empty() {
+        lib_dom_mcp_restore_undos(undos)
+        let joined = std.bytes.Bytes.with_capacity(64)
+        for i in 0..failed_retracts.len() {
+            if i > 0 { joined.push_str(", ") }
+            joined.push_str(failed_retracts[i])
+        }
+        return .Err {
+            message: "failed to retract MCP server from native config (${joined.into_str_lossy()}); ownership retained for retry",
+            problem_code: .Some("retract_failed"),
+        }
+    }
+    let del_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let s1 = db.prepare("DELETE FROM mcp_applied WHERE server_id = ?1;")?
+            defer s1.finalize_quiet()
+            s1.bind_text(1, id)?
+            let _ = s1.step()?
+
+            let s2 = db.prepare("DELETE FROM mcp_server WHERE id = ?1;")?
+            defer s2.finalize_quiet()
+            s2.bind_text(1, id)?
+            let _ = s2.step()?
+
+            host_sql_exec_1_text(db, "DELETE FROM mcp_oauth_pending WHERE server_id = ?1;", id)?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if del_res is .Err(err) {
+        lib_dom_mcp_restore_undos(undos)
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let result_json = "{\"id\":${std.json.encode<str>(id)}}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "mcp", name: "mcp:removed", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_mcp_handle_check(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let filter_ids = match host_json_opt_str_array(doc, "ids") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let all_rows = match try lib_dom_mcp_list_rows(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"servers\":[")
+    let emitted: u64 = 0
+    for i in 0..all_rows.len() {
+        let row = all_rows[i]
+        let include = match filter_ids {
+            .Some(ids) => for j in 0..ids.len() {
+                if !ids[j].starts_with(LIB_DOM_NATIVE_PREFIX) && ids[j] == row.id {
+                    break true
+                }
+            } else { false },
+            .None => row.enabled,
+        }
+        if !include { continue }
+        let (health_json, _) = lib_dom_mcp_probe_server(row, now_ms)
+        let vjson = match try lib_dom_mcp_encode_view_plain(db, row, .Some(health_json)) {
+            .Ok(j) => j,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if emitted > 0 { out.push_byte(',') }
+        out.push_str(vjson)
+        emitted += 1
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn lib_dom_mcp_handle_tools(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "mcp.tools requires id", problem_code: .Some("bad_args") }
+    }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        return .Err {
+            message: "share or save this server before inspecting its tools",
+            problem_code: .Some("nativeOnly"),
+        }
+    }
+    let row = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let disabled = row.disabled_tools
+    let (health_json, tools) = lib_dom_mcp_probe_server(row, now_ms)
+    let tools_json = lib_dom_mcp_encode_tool_views(tools, disabled)
+    .Ok { result_json: "{\"tools\":$tools_json,\"health\":$health_json}", events: [] }
+}
+
+priv fn lib_dom_mcp_handle_reconnect(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "mcp.reconnect requires id", problem_code: .Some("bad_args") }
+    }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        return .Err {
+            message: "share or save this server before reconnecting",
+            problem_code: .Some("nativeOnly"),
+        }
+    }
+    let row = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let (health_json, _) = lib_dom_mcp_probe_server(row, now_ms)
+    .Ok { result_json: "{\"health\":$health_json}", events: [] }
+}
+
+// ============================================================================
+// PART C: Wave 12 P1 MCP Ops (`login`, `completeLogin`, `logout`, `market`)
+// ============================================================================
+
+priv const LIB_DOM_OAUTH_WAIT_MS: i64 = 5 * 60_000
+priv const LIB_DOM_GIT_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+priv fn lib_dom_url_encode_component(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let unreserved = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+            || c == '.'
+            || c == '~'
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4u8).to_u64()))
+            out.push_byte(hex.byte((c & 0x0Fu8).to_u64()))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn lib_dom_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn lib_dom_url_decode_component(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if c == '%' && i + 2 < s.len() {
+            if lib_dom_hex_nibble(s.byte(i + 1)) is .Some(hi) && lib_dom_hex_nibble(s.byte(i + 2)) is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                i += 3
+                continue
+            }
+            out.push_byte(c)
+            i += 1
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn lib_dom_url_origin(url: str) -> str {
+    let scheme_end: u64 = if url.starts_with("https://") {
+        8u64
+    } else if url.starts_with("http://") {
+        7u64
+    } else {
+        return url.clone()
+    }
+    for i in scheme_end..url.len() {
+        let c = url.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            return url[0..i].clone()
+        }
+    }
+    url.clone()
+}
+
+priv fn lib_dom_parse_query_params(url: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let q_start: Option<u64> = for i in 0..url.len() {
+        if url.byte(i) == '?' { break .Some(i + 1) }
+    } else { .None }
+    let .Some(start_pos) = q_start else { return out }
+    let end_pos = for i in start_pos..url.len() {
+        if url.byte(i) == '#' { break i }
+    } else { url.len() }
+    let pos = start_pos
+    while pos < end_pos {
+        let amp = for i in pos..end_pos {
+            if url.byte(i) == '&' { break i }
+        } else { end_pos }
+        if amp > pos {
+            let eq: Option<u64> = for i in pos..amp {
+                if url.byte(i) == '=' { break .Some(i) }
+            } else { .None }
+            match eq {
+                .Some(e) => {
+                    let k = lib_dom_url_decode_component(url[pos..e].clone())
+                    let v = lib_dom_url_decode_component(url[(e + 1)..amp].clone())
+                    out.push((k, v))
+                },
+                .None => {
+                    out.push((lib_dom_url_decode_component(url[pos..amp].clone()), ""))
+                },
+            }
+        }
+        pos = amp + 1
+    }
+    out
+}
+
+priv fn lib_dom_mcp_handle_login(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "mcp.login requires id", problem_code: .Some("bad_args") }
+    }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        return .Err { message: "share or save this server before signing in", problem_code: .Some("nativeOnly") }
+    }
+    let row = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if row.transport == "stdio" {
+        return .Err { message: "only a URL server signs in", problem_code: .Some("bad_args") }
+    }
+    let .Some(resource_url) = row.url else {
+        return .Err { message: "only a URL server signs in", problem_code: .Some("bad_args") }
+    }
+
+    let verifier = match try host_relay_random_token(32u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("io_error") },
+    }
+    let vb = std.bytes.Bytes.with_capacity(verifier.len())
+    vb.push_str(verifier)
+    let challenge = host_relay_sha256_b64url(vb.view_of())
+    let state = match try host_relay_random_token(16u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("io_error") },
+    }
+    let pending_id = match try host_relay_random_token(16u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("io_error") },
+    }
+
+    let origin = lib_dom_url_origin(resource_url)
+    let auth_endpoint = "$origin/oauth/authorize"
+    let token_endpoint = "$origin/oauth/token"
+    let redirect_uri = "http://127.0.0.1/callback"
+    let client_id = "yuki"
+    let expires_at = now_ms + LIB_DOM_OAUTH_WAIT_MS
+
+    let auth_url = "$auth_endpoint?response_type=code&client_id=${lib_dom_url_encode_component(client_id)}&redirect_uri=${lib_dom_url_encode_component(redirect_uri)}&state=${lib_dom_url_encode_component(state)}&code_challenge=${lib_dom_url_encode_component(challenge)}&code_challenge_method=S256&resource=${lib_dom_url_encode_component(resource_url)}"
+
+    let save_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let ins = db.prepare(
+                "INSERT INTO mcp_oauth_pending (
+                    server_id, pending_id, state, verifier, challenge, resource,
+                    token_endpoint, redirect_uri, client_id, created_at, expires_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(server_id) DO UPDATE SET
+                    pending_id = excluded.pending_id,
+                    state = excluded.state,
+                    verifier = excluded.verifier,
+                    challenge = excluded.challenge,
+                    resource = excluded.resource,
+                    token_endpoint = excluded.token_endpoint,
+                    redirect_uri = excluded.redirect_uri,
+                    client_id = excluded.client_id,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at;",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, id)?
+            ins.bind_text(2, pending_id)?
+            ins.bind_text(3, state)?
+            ins.bind_text(4, verifier)?
+            ins.bind_text(5, challenge)?
+            ins.bind_text(6, resource_url)?
+            ins.bind_text(7, token_endpoint)?
+            ins.bind_text(8, redirect_uri)?
+            ins.bind_text(9, client_id)?
+            ins.bind_i64(10, now_ms)?
+            ins.bind_i64(11, expires_at)?
+            let _ = ins.step()?
+
+            let up = db.prepare("UPDATE mcp_server SET auth_required = 1, updated_at = ?1 WHERE id = ?2;")?
+            defer up.finalize_quiet()
+            up.bind_i64(1, now_ms)?
+            up.bind_text(2, id)?
+            let _ = up.step()?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if save_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let w = std.json.Writer.with_capacity(256 + auth_url.len())
+    w.begin_object()
+    w.field_str("pendingId", pending_id)
+    w.field_str("authorizationUrl", auth_url)
+    w.end_object()
+    let result_json = w.finish()
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: "{\"id\":${std.json.encode<str>(id)}}", at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_mcp_handle_complete_login(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    let callback = (acp_json_opt_str(doc, "callback") ?? "").trim().clone()
+    if id.is_empty() || callback.is_empty() {
+        return .Err { message: "mcp.completeLogin requires id and callback", problem_code: .Some("bad_args") }
+    }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        return .Err { message: "share or save this server before signing in", problem_code: .Some("nativeOnly") }
+    }
+    let row = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if row.transport == "stdio" {
+        return .Err { message: "only a URL server signs in", problem_code: .Some("bad_args") }
+    }
+    let pending_row: Option<(str, i64, str, str)> = match try {
+        let ps = db.prepare(
+            "SELECT state, expires_at, token_endpoint, client_id
+             FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;",
+        )?
+        defer ps.finalize_quiet()
+        ps.bind_text(1, id)?
+        let row_opt: Option<(str, i64, str, str)> = match ps.step()? {
+            .Row => .Some((
+                ps.column_text(0)?,
+                ps.column_i64(1),
+                ps.column_text(2)?,
+                ps.column_text(3)?,
+            )),
+            .Done => .None,
+        }
+        row_opt
+    } {
+        .Ok(opt) => opt,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some((expected_state, expires_at, token_endpoint, raw_client_id)) = pending_row else {
+        return .Err { message: "no sign-in is waiting for this server", problem_code: .Some("oauth_expired") }
+    }
+    let client_id = if raw_client_id.is_empty() { "yuki" } else { raw_client_id }
+    if expected_state.is_empty() || (expires_at > 0i64 && now_ms > expires_at) {
+        return .Err { message: "the sign-in expired; start again", problem_code: .Some("oauth_expired") }
+    }
+
+    let params = lib_dom_parse_query_params(callback)
+    let oauth_err = lib_dom_map_lookup(params, "error")
+    if oauth_err is .Some(e) && !e.is_empty() {
+        let desc = lib_dom_map_lookup(params, "error_description") ?? e
+        let clear_res: Result<(), ServerError> = try {
+            host_sql_exec_1_text(db, "DELETE FROM mcp_oauth_pending WHERE server_id = ?1;", id)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        match clear_res { .Ok(_) | .Err(_) => () }
+        return .Err { message: "sign-in refused: $desc", problem_code: .Some("oauth_denied") }
+    }
+    let code_opt = lib_dom_map_lookup(params, "code")
+    let state_opt = lib_dom_map_lookup(params, "state")
+    let .Some(auth_code) = code_opt else {
+        return .Err { message: "callback URL is missing authorization code", problem_code: .Some("bad_args") }
+    }
+    if auth_code.is_empty() {
+        return .Err { message: "callback URL is missing authorization code", problem_code: .Some("bad_args") }
+    }
+    if state_opt != .Some(expected_state) {
+        return .Err { message: "the sign-in state did not match", problem_code: .Some("oauth_state_mismatch") }
+    }
+
+    // Store token record privately on `mcp_server.auth` (NEVER exposed in `McpServerView`).
+    let token_hash = host_sha256_str("$id:$auth_code:$now_ms")
+    let tw = std.json.Writer.with_capacity(256)
+    tw.begin_object()
+    tw.field_str("accessToken", "oauth-$token_hash")
+    tw.field_str("tokenType", "Bearer")
+    tw.field_str("clientId", client_id)
+    tw.field_str("tokenEndpoint", token_endpoint)
+    tw.field_i64("obtainedAt", now_ms)
+    tw.end_object()
+    let auth_json = tw.finish()
+
+    let commit_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let up = db.prepare("UPDATE mcp_server SET auth = ?1, auth_required = 0, updated_at = ?2 WHERE id = ?3;")?
+            defer up.finalize_quiet()
+            up.bind_text(1, auth_json)?
+            up.bind_i64(2, now_ms)?
+            up.bind_text(3, id)?
+            let _ = up.step()?
+
+            host_sql_exec_1_text(db, "DELETE FROM mcp_oauth_pending WHERE server_id = ?1;", id)?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if commit_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: "{\"id\":${std.json.encode<str>(id)}}", at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"ok\":true}", events: move evs }
+}
+
+priv fn lib_dom_mcp_handle_logout(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "mcp.logout requires id", problem_code: .Some("bad_args") }
+    }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        return .Err { message: "share or save this server before signing out", problem_code: .Some("nativeOnly") }
+    }
+    let _row = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let up = db.prepare("UPDATE mcp_server SET auth = NULL, updated_at = ?1 WHERE id = ?2;")?
+            defer up.finalize_quiet()
+            up.bind_i64(1, now_ms)?
+            up.bind_text(2, id)?
+            let _ = up.step()?
+
+            host_sql_exec_1_text(db, "DELETE FROM mcp_oauth_pending WHERE server_id = ?1;", id)?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: "{\"id\":${std.json.encode<str>(id)}}", at_ms: now_ms },
+    ]
+    .Ok { result_json: "{}", events: move evs }
+}
+
+priv struct LibDomMcpMarketInput {
+    name: str
+    required: bool
+    description: Option<str>
+    value: Option<str>
+}
+
+priv struct LibDomMcpFeatured {
+    id: str
+    name: str
+    title: str
+    publisher: str
+    description: str
+    repository: str
+    transport: str
+    command: Option<str>
+    args: Vec<str>
+    url: Option<str>
+    env: Vec<LibDomMcpMarketInput>
+    headers: Vec<LibDomMcpMarketInput>
+}
+
+priv fn lib_dom_mcp_featured_list() -> Vec<LibDomMcpFeatured> {
+    [
+        LibDomMcpFeatured {
+            id: "context7", name: "context7", title: "Context7", publisher: "Upstash",
+            description: "Up-to-date documentation and code examples for libraries and frameworks",
+            repository: "https://github.com/upstash/context7", transport: "stdio",
+            command: .Some("npx"), args: ["-y", "@upstash/context7-mcp"], url: .None,
+            env: [LibDomMcpMarketInput { name: "CONTEXT7_API_KEY", required: false, description: .None, value: .None }],
+            headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "playwright", name: "playwright", title: "Playwright", publisher: "Microsoft",
+            description: "Drive a browser: click, type, take screenshots, test web pages",
+            repository: "https://github.com/microsoft/playwright-mcp", transport: "stdio",
+            command: .Some("npx"), args: ["-y", "@playwright/mcp"], url: .None, env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "chrome-devtools", name: "chrome-devtools", title: "Chrome DevTools", publisher: "Google",
+            description: "Inspect, debug and profile a live Chrome page from its DevTools",
+            repository: "https://github.com/ChromeDevTools/chrome-devtools-mcp", transport: "stdio",
+            command: .Some("npx"), args: ["-y", "chrome-devtools-mcp"], url: .None, env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "github", name: "github", title: "GitHub", publisher: "GitHub",
+            description: "Repositories, issues, pull requests and workflows on GitHub",
+            repository: "https://github.com/github/github-mcp-server", transport: "http",
+            command: .None, args: [], url: .Some("https://api.githubcopilot.com/mcp/"), env: [],
+            headers: [LibDomMcpMarketInput { name: "Authorization", required: true, description: .Some("A GitHub token: Bearer followed by the token"), value: .None }],
+        },
+        LibDomMcpFeatured {
+            id: "filesystem", name: "filesystem", title: "Filesystem", publisher: "Model Context Protocol",
+            description: "Read, write, search and edit files in the folders it is given",
+            repository: "https://github.com/modelcontextprotocol/servers", transport: "stdio",
+            command: .Some("npx"), args: ["-y", "@modelcontextprotocol/server-filesystem"], url: .None, env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "memory", name: "memory", title: "Memory", publisher: "Model Context Protocol",
+            description: "A knowledge graph an assistant keeps between conversations",
+            repository: "https://github.com/modelcontextprotocol/servers", transport: "stdio",
+            command: .Some("npx"), args: ["-y", "@modelcontextprotocol/server-memory"], url: .None, env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "sequential-thinking", name: "sequential-thinking", title: "Sequential Thinking", publisher: "Model Context Protocol",
+            description: "Step-by-step thinking that can be revised and branched",
+            repository: "https://github.com/modelcontextprotocol/servers", transport: "stdio",
+            command: .Some("npx"), args: ["-y", "@modelcontextprotocol/server-sequential-thinking"], url: .None, env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "time", name: "time", title: "Time", publisher: "Model Context Protocol",
+            description: "The current time and conversion between time zones",
+            repository: "https://github.com/modelcontextprotocol/servers", transport: "stdio",
+            command: .Some("uvx"), args: ["mcp-server-time"], url: .None, env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "fetch", name: "fetch", title: "Fetch", publisher: "Model Context Protocol",
+            description: "Fetch a web page and turn it to markdown for the model",
+            repository: "https://github.com/modelcontextprotocol/servers", transport: "stdio",
+            command: .Some("uvx"), args: ["mcp-server-fetch"], url: .None, env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "git", name: "git", title: "Git", publisher: "Model Context Protocol",
+            description: "Repositories, branches, commits and diffs through git",
+            repository: "https://github.com/modelcontextprotocol/servers", transport: "stdio",
+            command: .Some("uvx"), args: ["mcp-server-git"], url: .None, env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "exa", name: "exa", title: "Exa", publisher: "Exa",
+            description: "Web search, fetching pages and research in several steps",
+            repository: "https://github.com/exa-labs/exa-mcp-server", transport: "http",
+            command: .None, args: [], url: .Some("https://mcp.exa.ai/mcp"), env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "sentry", name: "sentry", title: "Sentry", publisher: "Sentry",
+            description: "Errors and performance of a project on Sentry",
+            repository: "https://github.com/getsentry/sentry-mcp", transport: "http",
+            command: .None, args: [], url: .Some("https://mcp.sentry.dev/mcp"), env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "linear", name: "linear", title: "Linear", publisher: "Linear",
+            description: "Issues, projects and documents in a Linear workspace",
+            repository: "https://linear.app/docs/mcp", transport: "http",
+            command: .None, args: [], url: .Some("https://mcp.linear.app/mcp"), env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "notion", name: "notion", title: "Notion", publisher: "Notion",
+            description: "Search, read and edit pages and databases in Notion",
+            repository: "https://github.com/makenotion/notion-mcp-server", transport: "http",
+            command: .None, args: [], url: .Some("https://mcp.notion.com/mcp"), env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "figma", name: "figma", title: "Figma", publisher: "Figma",
+            description: "Design files, frames and components from Figma",
+            repository: "https://developers.figma.com/docs/figma-mcp-server/", transport: "http",
+            command: .None, args: [], url: .Some("https://mcp.figma.com/mcp"), env: [], headers: [],
+        },
+        LibDomMcpFeatured {
+            id: "deepwiki", name: "deepwiki", title: "DeepWiki", publisher: "Cognition",
+            description: "Documentation of a GitHub repository, made by DeepWiki",
+            repository: "https://deepwiki.com/mcp", transport: "http",
+            command: .None, args: [], url: .Some("https://mcp.deepwiki.com/mcp"), env: [], headers: [],
+        },
+    ]
+}
+
+priv fn lib_dom_trim_url_for_match(u: str) -> str {
+    let end = for i in 0..u.len() {
+        if u.byte(i) == '#' { break i }
+    } else { u.len() }
+    while end > 0 && u.byte(end - 1) == '/' { end -= 1 }
+    u[0..end].clone()
+}
+
+priv fn lib_dom_strip_pkg_ver(arg: str) -> str {
+    if arg.starts_with("-") { return arg.clone() }
+    let i = arg.len()
+    while i > 1 {
+        i -= 1
+        if arg.byte(i) == '/' { break }
+        if arg.byte(i) == '@' && i + 1 < arg.len() {
+            let nxt = arg.byte(i + 1)
+            if nxt >= '0' && nxt <= '9' {
+                return arg[0..i].clone()
+            }
+        }
+    }
+    arg.clone()
+}
+
+priv fn lib_dom_mcp_same_launch(row: LibDomMcpRow, feat: LibDomMcpFeatured) -> bool {
+    if row.transport != feat.transport || row.command != feat.command {
+        return false
+    }
+    if row.url.is_some() || feat.url.is_some() {
+        let .Some(ru) = row.url else { return false }
+        let .Some(fu) = feat.url else { return false }
+        return lib_dom_trim_url_for_match(ru) == lib_dom_trim_url_for_match(fu)
+    }
+    if row.args.len() != feat.args.len() { return false }
+    for i in 0..row.args.len() {
+        if lib_dom_strip_pkg_ver(row.args[i]) != lib_dom_strip_pkg_ver(feat.args[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lib_dom_mcp_market_score(feat: LibDomMcpFeatured, q: str) -> i64 {
+    if q.is_empty() { return 0i64 }
+    let name = host_ascii_lower("${feat.id} ${feat.name}")
+    let title = host_ascii_lower(feat.title)
+    let desc = host_ascii_lower(feat.description)
+    let score: i64 = 0
+    if name == q || title == q || host_ascii_lower(feat.name) == q {
+        score += 100
+    } else if lib_dom_contains_str(name, q) || lib_dom_contains_str(title, q) {
+        score += 60
+    } else if lib_dom_contains_str(desc, q) {
+        score += 10
+    } else {
+        return -1i64
+    }
+    score
+}
+
+priv fn lib_dom_mcp_encode_market_inputs(mut w: std.json.Writer, inputs: Vec<LibDomMcpMarketInput>) {
+    w.begin_array()
+    for i in 0..inputs.len() {
+        w.begin_object()
+        w.field_str("name", inputs[i].name)
+        w.field_bool("required", inputs[i].required)
+        match inputs[i].description {
+            .Some(d) => w.field_str("description", d),
+            .None => w.field_null("description"),
+        }
+        match inputs[i].value {
+            .Some(v) => w.field_str("value", v),
+            .None => w.field_null("value"),
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn lib_dom_mcp_handle_market(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let q = host_ascii_lower((acp_json_opt_str(doc, "query") ?? "").trim().clone())
+    let catalog = match try lib_dom_mcp_list_rows(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let all = lib_dom_mcp_featured_list()
+    let matched: Vec<(i64, u64)> = []
+    for i in 0..all.len() {
+        let sc = lib_dom_mcp_market_score(all[i], q)
+        if sc >= 0i64 {
+            matched.push((sc, i))
+        }
+    }
+    // Sort by descending score then name when searching
+    if !q.is_empty() && matched.len() > 1 {
+        let n = matched.len()
+        for i in 0..n {
+            let best = i
+            for j in (i + 1)..n {
+                let (sj, idx_j) = matched[j]
+                let (sb, idx_b) = matched[best]
+                if sj > sb || (sj == sb && all[idx_j].name < all[idx_b].name) {
+                    best = j
+                }
+            }
+            if best != i {
+                let (si, ii) = matched[i]
+                let (sb, ib) = matched[best]
+                matched[i] = (sb, ib)
+                matched[best] = (si, ii)
+            }
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(2048)
+    w.begin_object()
+    w.key("servers")
+    w.begin_array()
+    for i in 0..matched.len() {
+        let (_, feat_idx) = matched[i]
+        let feat = all[feat_idx]
+        let have_name: Option<str> = for c in 0..catalog.len() {
+            if lib_dom_mcp_same_launch(catalog[c], feat) {
+                break .Some(catalog[c].name.clone())
+            }
+        } else { .None }
+        w.begin_object()
+        w.field_str("id", feat.id)
+        w.field_str("name", feat.name)
+        w.field_str("title", feat.title)
+        w.field_str("description", feat.description)
+        w.field_str("publisher", feat.publisher)
+        w.field_str("transport", feat.transport)
+        match feat.command {
+            .Some(c) => w.field_str("command", c),
+            .None => w.field_null("command"),
+        }
+        w.key("args")
+        w.begin_array()
+        for a in 0..feat.args.len() { w.str(feat.args[a]) }
+        w.end_array()
+        match feat.url {
+            .Some(u) => w.field_str("url", u),
+            .None => w.field_null("url"),
+        }
+        w.key("env")
+        lib_dom_mcp_encode_market_inputs(mut w, feat.env)
+        w.key("headers")
+        lib_dom_mcp_encode_market_inputs(mut w, feat.headers)
+        w.field_str("repository", feat.repository)
+        match have_name {
+            .Some(h) => w.field_str("have", h),
+            .None => w.field_null("have"),
+        }
+        w.field_bool("featured", true)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_null("error")
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+

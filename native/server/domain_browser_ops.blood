@@ -1,0 +1,1547 @@
+namespace yuki_server
+
+// ============================================================================
+// Group 1 Handlers: `browserHost.{register, unregister, reply}` (3/3)
+// ============================================================================
+
+priv fn dbrow_is_valid_mode(m: str) -> bool {
+    m == "managed" || m == "attach"
+}
+
+priv fn dbrow_handle_host_register(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    if (try dbrow_ensure_local_host_node(db, now_ms)) is .Err(e) {
+        return .Err { message: e.format(), problem_code: .Some("db_error") }
+    }
+    let label = (acp_json_opt_str(doc, "label") ?? "").trim()
+    let platform = (acp_json_opt_str(doc, "platform") ?? "").trim()
+    let arch = (acp_json_opt_str(doc, "arch") ?? "").trim()
+    let default_mode = acp_json_opt_str(doc, "defaultMode") ?? ""
+    if label.is_empty() || platform.is_empty() || arch.is_empty() {
+        return .Err { message: "label, platform, and arch must be non-empty strings", problem_code: .Some("bad_request") }
+    }
+    if !dbrow_is_valid_mode(default_mode) {
+        return .Err { message: "defaultMode must be 'managed' or 'attach'", problem_code: .Some("bad_request") }
+    }
+
+    // Parse `supportedModes` (non-empty array of "managed" | "attach")
+    let .Some(modes_field) = acp_json_opt_field(doc, "supportedModes") else {
+        return .Err { message: "supportedModes must be a non-empty array", problem_code: .Some("bad_request") }
+    }
+    if acp_json_kind_or_null(modes_field) != .Array {
+        return .Err { message: "supportedModes must be an array", problem_code: .Some("bad_request") }
+    }
+    let modes_iter = modes_field
+    let modes_w = std.json.Writer.with_capacity(32)
+    modes_w.begin_array()
+    let mode_count: u64 = 0
+    let default_in_supported = false
+    loop {
+        let .Some(item) = acp_json_next_elem(mut modes_iter) else { break }
+        let ms = match acp_json_as_str_opt(item) {
+            .Some(v) => v,
+            .None => return .Err { message: "supportedModes entries must be strings", problem_code: .Some("bad_request") },
+        }
+        if !dbrow_is_valid_mode(ms) {
+            return .Err { message: "supportedModes entries must be 'managed' or 'attach'", problem_code: .Some("bad_request") }
+        }
+        if ms == default_mode {
+            default_in_supported = true
+        }
+        modes_w.raw(std.json.encode<str>(ms)) ?? ()
+        mode_count += 1
+    }
+    modes_w.end_array()
+    if mode_count == 0u64 {
+        return .Err { message: "supportedModes must be a non-empty array", problem_code: .Some("bad_request") }
+    }
+    if !default_in_supported {
+        return .Err {
+            message: "defaultMode '$default_mode' must be included in supportedModes",
+            problem_code: .Some("bad_request"),
+        }
+    }
+    let supported_modes_json = modes_w.finish()
+
+    // Parse `capabilities`
+    let .Some(cap_field) = acp_json_opt_field(doc, "capabilities") else {
+        return .Err { message: "capabilities must be an object", problem_code: .Some("bad_request") }
+    }
+    let cap_kind = try { cap_field.kind()? } catch { std.json.Bad { .. } => return .Err { message: "capabilities must be an object", problem_code: .Some("bad_request") } }
+    if cap_kind != .Object {
+        return .Err { message: "capabilities must be an object", problem_code: .Some("bad_request") }
+    }
+    let .Some(cap_managed) = acp_json_opt_bool(cap_field, "managed") else {
+        return .Err { message: "capabilities.managed must be a boolean", problem_code: .Some("bad_request") }
+    }
+    let .Some(cap_attach) = acp_json_opt_bool(cap_field, "attach") else {
+        return .Err { message: "capabilities.attach must be a boolean", problem_code: .Some("bad_request") }
+    }
+    let .Some(cap_headless) = acp_json_opt_bool(cap_field, "headless") else {
+        return .Err { message: "capabilities.headless must be a boolean", problem_code: .Some("bad_request") }
+    }
+    let .Some(cap_persist) = acp_json_opt_bool(cap_field, "persistentProfiles") else {
+        return .Err { message: "capabilities.persistentProfiles must be a boolean", problem_code: .Some("bad_request") }
+    }
+    let cap_max_tabs = match dbrow_parse_strict_u64_field(cap_field, "maxTabs") {
+        .Ok(v) if v >= 1u64 => v,
+        _ => return .Err { message: "capabilities.maxTabs must be an integer >= 1", problem_code: .Some("bad_request") },
+    }
+    let cap_max_frame_bytes = match dbrow_parse_strict_u64_field(cap_field, "maxFrameBytes") {
+        .Ok(v) if v >= DOMAIN_BROWSER_MIN_JPEG_BYTES && v <= DOMAIN_BROWSER_MAX_FRAME_BYTES => v,
+        _ => return .Err {
+            message: "capabilities.maxFrameBytes must be an integer in [16, $DOMAIN_BROWSER_MAX_FRAME_BYTES]",
+            problem_code: .Some("bad_request"),
+        },
+    }
+
+    // Optional `diagnostics` (validated as JSON array if present)
+    let diag_json: Option<str> = match acp_json_opt_field(doc, "diagnostics") {
+        .Some(df) => {
+            let dk = try { df.kind()? } catch { std.json.Bad { .. } => return .Err { message: "diagnostics must be an array", problem_code: .Some("bad_request") } }
+            if dk != .Array {
+                return .Err { message: "diagnostics must be an array", problem_code: .Some("bad_request") }
+            }
+            match dbrow_raw_str(df) {
+                .Ok(r) => .Some(r),
+                .Err(_) => return .Err { message: "invalid diagnostics", problem_code: .Some("bad_request") },
+            }
+        },
+        .None => .None,
+    }
+    let browser_version = acp_json_opt_str(doc, "browserVersion")
+
+    // Resolve or generate `nodeId`
+    let req_node_id = match acp_json_opt_str(doc, "nodeId") {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    let node_id = if !req_node_id.is_empty() {
+        if !domain_browser_is_valid_node_id(req_node_id) {
+            return .Err { message: "Invalid client nodeId: $req_node_id", problem_code: .Some("bad_request") }
+        }
+        req_node_id
+    } else {
+        let seq = dbrow_next_seq(db, "client_node")
+        "client-$now_ms-$seq"
+    }
+
+    // Enforce strict `caller.conn_id` ownership!
+    let events: Vec<HostWireOutboundEvent> = []
+    if dbrow_get_node(db, node_id) is .Some(existing) {
+        if existing.kind != "client" {
+            return .Err {
+                message: "Node id '$node_id' is reserved by a ${existing.kind} node",
+                problem_code: .Some("browser_policy_denied"),
+            }
+        }
+        if existing.owner_conn_id is .Some(owner_cid) && owner_cid != caller.conn_id {
+            return .Err {
+                message: "Client node '$node_id' is already owned by another connection",
+                problem_code: .Some("forbidden"),
+            }
+        }
+        // Same connection re-registering: close stale tabs and clear stale pending commands!
+        let all_tabs = dbrow_list_open_tabs(db)
+        for i in 0..all_tabs.len() {
+            if all_tabs[i].node_id == node_id {
+                let evs = dbrow_close_tab_internal(db, all_tabs[i], "node_disconnected", .Some("Client node re-registered"), now_ms, false)
+                for ev in move evs { events.push(move ev) }
+            }
+        }
+        if (try {
+            let dp = db.prepare("DELETE FROM _domain_browser_pending_cmds WHERE node_id = ?1;")?
+            defer dp.finalize_quiet()
+            dp.bind_text(1, node_id)?
+            let _ = dp.step()?
+        }) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+    }
+
+    if (try {
+        let ins = db.prepare(
+            "INSERT OR REPLACE INTO _domain_browser_nodes
+                (node_id, kind, label, machine_id, platform, arch, status, default_mode,
+                 supported_modes_json, browser_version, cap_managed, cap_attach, cap_headless,
+                 cap_persistent_profiles, cap_max_tabs, cap_max_frame_bytes, diagnostics_json,
+                 owner_conn_id, registered_at)
+             VALUES (?1, 'client', ?2, NULL, ?3, ?4, 'ready', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, node_id)?
+        ins.bind_text(2, label)?
+        ins.bind_text(3, platform)?
+        ins.bind_text(4, arch)?
+        ins.bind_text(5, default_mode)?
+        ins.bind_text(6, supported_modes_json)?
+        ins.bind_opt_text(7, browser_version)?
+        ins.bind_i64(8, if cap_managed { 1 } else { 0 })?
+        ins.bind_i64(9, if cap_attach { 1 } else { 0 })?
+        ins.bind_i64(10, if cap_headless { 1 } else { 0 })?
+        ins.bind_i64(11, if cap_persist { 1 } else { 0 })?
+        ins.bind_i64(12, cap_max_tabs.to_i64())?
+        ins.bind_i64(13, cap_max_frame_bytes.to_i64())?
+        ins.bind_opt_text(14, diag_json)?
+        ins.bind_i64(15, caller.conn_id.to_i64())?
+        ins.bind_i64(16, now_ms)?
+        let _ = ins.step()?
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("nodeId", node_id)
+    w.field_str("commandTarget", dbrow_cmd_target(node_id))
+    w.field_u64("maxFrameBytes", cap_max_frame_bytes)
+    w.field_u64("ackWindow", DOMAIN_BROWSER_STREAM_ACK_WINDOW)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move events }
+}
+
+priv fn dbrow_unregister_client_node_internal(
+    db: SqliteDb,
+    node_id: str,
+    now_ms: i64,
+) -> (bool, Vec<HostWireOutboundEvent>) needs { SqliteFfi } {
+    let .Some(node) = dbrow_get_node(db, node_id) else {
+        return (false, [])
+    }
+    if node.kind != "client" {
+        return (false, [])
+    }
+    let events: Vec<HostWireOutboundEvent> = []
+    let tabs = dbrow_list_open_tabs(db)
+    for i in 0..tabs.len() {
+        if tabs[i].node_id == node_id {
+            let msg = "Browser node '${node.label}' disconnected"
+            let evs = dbrow_close_tab_internal(db, tabs[i], "node_disconnected", .Some(msg), now_ms, false)
+            for ev in move evs { events.push(move ev) }
+        }
+    }
+    let deleted = match try {
+        let dp = db.prepare("DELETE FROM _domain_browser_pending_cmds WHERE node_id = ?1;")?
+        defer dp.finalize_quiet()
+        dp.bind_text(1, node_id)?
+        let _ = dp.step()?
+        let dn = db.prepare("DELETE FROM _domain_browser_nodes WHERE node_id = ?1 AND kind = 'client';")?
+        defer dn.finalize_quiet()
+        dn.bind_text(1, node_id)?
+        let _ = dn.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let _ = deleted
+    (true, move events)
+}
+
+priv fn dbrow_handle_host_unregister(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let node_id = (acp_json_opt_str(doc, "nodeId") ?? "").trim()
+    if node_id.is_empty() {
+        return .Err { message: "nodeId must be a non-empty string", problem_code: .Some("bad_request") }
+    }
+    let .Some(node) = dbrow_get_node(db, node_id) else {
+        return .Ok { result_json: "{\"unregistered\":false}", events: [] }
+    }
+    if node.kind != "client" {
+        return .Ok { result_json: "{\"unregistered\":false}", events: [] }
+    }
+    if node.owner_conn_id is .Some(owner_cid) && owner_cid != caller.conn_id {
+        return .Err {
+            message: "Cannot unregister client browser node '$node_id' owned by another connection",
+            problem_code: .Some("forbidden"),
+        }
+    }
+    let (removed, events) = dbrow_unregister_client_node_internal(db, node_id, now_ms)
+    let json = if removed { "{\"unregistered\":true}" } else { "{\"unregistered\":false}" }
+    .Ok { result_json: json, events: move events }
+}
+
+priv fn dbrow_handle_host_reply(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let kind = acp_json_opt_str(doc, "kind") ?? ""
+    let node_id = (acp_json_opt_str(doc, "nodeId") ?? "").trim()
+    if node_id.is_empty() {
+        return .Err { message: "nodeId must be a non-empty string", problem_code: .Some("bad_request") }
+    }
+    if kind != "result" && kind != "event" {
+        return .Err { message: "browserHost.reply kind must be 'result' or 'event'", problem_code: .Some("bad_request") }
+    }
+    let .Some(node) = dbrow_get_node(db, node_id) else {
+        return .Ok { result_json: "{\"accepted\":false}", events: [] }
+    }
+    if node.kind != "client" {
+        return .Ok { result_json: "{\"accepted\":false}", events: [] }
+    }
+    if node.owner_conn_id is .Some(owner_cid) && owner_cid != caller.conn_id {
+        return .Err {
+            message: "Cannot reply for client browser node '$node_id' owned by another connection",
+            problem_code: .Some("forbidden"),
+        }
+    }
+
+    if kind == "result" {
+        let cmd_id = (acp_json_opt_str(doc, "commandId") ?? "").trim()
+        if cmd_id.is_empty() {
+            return .Err { message: "commandId must be a non-empty string", problem_code: .Some("bad_request") }
+        }
+        let .Some(ok_flag) = acp_json_opt_bool(doc, "ok") else {
+            return .Err { message: "browserHost.reply result requires ok boolean", problem_code: .Some("bad_request") }
+        }
+        let payload_raw = if ok_flag {
+            let .Some(rf) = acp_json_opt_field(doc, "result") else {
+                return .Err { message: "browserHost.reply ok=true requires result", problem_code: .Some("bad_request") }
+            }
+            match dbrow_raw_str(rf) {
+                .Ok(r) => r,
+                .Err(_) => return .Err { message: "invalid result payload", problem_code: .Some("bad_request") },
+            }
+        } else {
+            let .Some(ef) = acp_json_opt_field(doc, "error") else {
+                return .Err { message: "browserHost.reply ok=false requires error", problem_code: .Some("bad_request") }
+            }
+            let _ = acp_json_opt_str(ef, "message")
+                ?? return .Err { message: "error.message must be a string", problem_code: .Some("bad_request") }
+            match dbrow_raw_str(ef) {
+                .Ok(r) => r,
+                .Err(_) => return .Err { message: "invalid error payload", problem_code: .Some("bad_request") },
+            }
+        }
+        // Check pending command belongs to this `node_id` and is still pending
+        let found_pending = match try {
+            let s = db.prepare("SELECT status FROM _domain_browser_pending_cmds WHERE command_id = ?1 AND node_id = ?2 LIMIT 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, cmd_id)?
+            s.bind_text(2, node_id)?
+            match s.step()? {
+                .Row => s.column_text(0)? == "pending",
+                .Done => false,
+            }
+        } {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if !found_pending {
+            return .Ok { result_json: "{\"accepted\":false}", events: [] }
+        }
+        if (try {
+            let u = if ok_flag {
+                db.prepare("UPDATE _domain_browser_pending_cmds SET status = 'ok', result_json = ?1 WHERE command_id = ?2;")?
+            } else {
+                db.prepare("UPDATE _domain_browser_pending_cmds SET status = 'error', error_json = ?1 WHERE command_id = ?2;")?
+            }
+            defer u.finalize_quiet()
+            u.bind_text(1, payload_raw)?
+            u.bind_text(2, cmd_id)?
+            let _ = u.step()?
+        }) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        return .Ok { result_json: "{\"accepted\":true}", events: [] }
+    }
+
+    // `kind == "event"`
+    let .Some(ev_field) = acp_json_opt_field(doc, "event") else {
+        return .Err { message: "browserHost.reply event requires event object", problem_code: .Some("bad_request") }
+    }
+    let ev_kind = acp_json_opt_str(ev_field, "kind") ?? ""
+    let ev_raw = match dbrow_raw_str(ev_field) {
+        .Ok(r) => r,
+        .Err(_) => return .Err { message: "invalid event payload", problem_code: .Some("bad_request") },
+    }
+    let bid = if ev_kind == "state" {
+        let .Some(sf) = acp_json_opt_field(ev_field, "state") else {
+            return .Err { message: "state event requires state object", problem_code: .Some("bad_request") }
+        }
+        acp_json_opt_str(sf, "browserId") ?? ""
+    } else {
+        acp_json_opt_str(ev_field, "browserId") ?? ""
+    }
+    if bid.is_empty() {
+        return .Err { message: "event.browserId must be a non-empty string", problem_code: .Some("bad_request") }
+    }
+    let .Some(tab) = dbrow_get_tab(db, bid) else {
+        return .Ok { result_json: "{\"accepted\":false}", events: [] }
+    }
+    if !tab.open || tab.node_id != node_id {
+        return .Ok { result_json: "{\"accepted\":false}", events: [] }
+    }
+
+    if ev_kind == "frame" {
+        let viewer_id = (acp_json_opt_str(ev_field, "viewerId") ?? "").trim()
+        let jpeg = acp_json_opt_str(ev_field, "jpegBase64") ?? ""
+        let seq = match dbrow_parse_strict_u64_field(ev_field, "seq") {
+            .Ok(v) => v,
+            .Err(m) => return .Err { message: m, problem_code: .Some("bad_request") },
+        }
+        let f_width = match dbrow_parse_strict_u64_field(ev_field, "width") {
+            .Ok(v) if v >= 1u64 => v,
+            _ => return .Err { message: "frame event width must be a positive integer", problem_code: .Some("bad_request") },
+        }
+        let f_height = match dbrow_parse_strict_u64_field(ev_field, "height") {
+            .Ok(v) if v >= 1u64 => v,
+            _ => return .Err { message: "frame event height must be a positive integer", problem_code: .Some("bad_request") },
+        }
+        let _ = f_width
+        let _ = f_height
+        if !dbrow_has_finite_number_field(ev_field, "timestamp") {
+            return .Err { message: "frame event requires finite numeric timestamp", problem_code: .Some("bad_request") }
+        }
+        if viewer_id.is_empty() {
+            return .Err { message: "frame event requires viewerId", problem_code: .Some("bad_request") }
+        }
+        if !domain_browser_fits_frame_data(jpeg, node.cap_max_frame_bytes) {
+            return .Err {
+                message: "Screencast frame exceeds budget or is invalid JPEG",
+                problem_code: .Some("bad_request"),
+            }
+        }
+        // Only deliver frames for an actively attached viewer (prevents global/unattached leak;
+        // auto-ack dropped frame on the node command target so screencast never deadlocks).
+        let viewer_attached = match try {
+            let chk = db.prepare("SELECT 1 FROM _domain_browser_viewers WHERE browser_id = ?1 AND viewer_id = ?2 LIMIT 1;")?
+            defer chk.finalize_quiet()
+            chk.bind_text(1, bid)?
+            chk.bind_text(2, viewer_id)?
+            chk.step()? is .Row
+        } {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if !viewer_attached {
+            let cw = std.json.Writer.with_capacity(128)
+            cw.begin_object()
+            cw.field_str("kind", "streamAck")
+            cw.field_str("browserId", bid)
+            cw.field_str("viewerId", viewer_id)
+            cw.field_u64("seq", seq)
+            cw.end_object()
+            let ack_ev = dbrow_record_reverse_cmd(db, node_id, .Some(bid.clone()), "streamAck", cw.finish(), now_ms)
+            return .Ok { result_json: "{\"accepted\":true}", events: [move ack_ev] }
+        }
+        if (try {
+            let u = db.prepare("UPDATE _domain_browser_viewers SET last_seq = MAX(last_seq, ?1) WHERE browser_id = ?2 AND viewer_id = ?3;")?
+            defer u.finalize_quiet()
+            u.bind_i64(1, seq.to_i64())?
+            u.bind_text(2, bid)?
+            u.bind_text(3, viewer_id)?
+            let _ = u.step()?
+            let ut = db.prepare("UPDATE _domain_browser_tabs SET last_seq = MAX(last_seq, ?1), last_activity_at = ?2 WHERE browser_id = ?3;")?
+            defer ut.finalize_quiet()
+            ut.bind_i64(1, seq.to_i64())?
+            ut.bind_i64(2, now_ms)?
+            ut.bind_text(3, bid)?
+            let _ = ut.step()?
+        }) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let events: Vec<HostWireOutboundEvent> = [HostWireOutboundEvent {
+            target: dbrow_tab_target(bid),
+            name: "frame",
+            data_json: ev_raw,
+            at_ms: now_ms,
+        }]
+        return .Ok { result_json: "{\"accepted\":true}", events: move events }
+    }
+
+    if ev_kind == "state" {
+        let .Some(sf) = acp_json_opt_field(ev_field, "state") else {
+            return .Err { message: "state event requires state object", problem_code: .Some("bad_request") }
+        }
+        let next_url = acp_json_opt_str(sf, "url") ?? tab.url
+        let next_title = acp_json_opt_str(sf, "title") ?? tab.title
+        let next_loading = acp_json_opt_bool(sf, "loading") ?? tab.loading
+        let next_back = acp_json_opt_bool(sf, "canGoBack") ?? tab.can_go_back
+        let next_fwd = acp_json_opt_bool(sf, "canGoForward") ?? tab.can_go_forward
+        let next_errs = acp_json_opt_i64(sf, "consoleErrorCount") ?? tab.console_error_count
+        let incoming_st = acp_json_opt_bool(sf, "secretTaint") ?? tab.secret_taint
+        let incoming_ctrl = acp_json_opt_str(sf, "control") ?? tab.control
+        let (merged_ctrl, merged_st) = if incoming_st || incoming_ctrl == "secretTaint" {
+            ("secretTaint", true)
+        } else if incoming_ctrl == "human" {
+            ("human", false)
+        } else if incoming_ctrl == "agent" || tab.active_agent_ops > 0i64 {
+            ("agent", false)
+        } else {
+            ("idle", false)
+        }
+        if (try {
+            let u = db.prepare(
+                "UPDATE _domain_browser_tabs
+                 SET url = ?1, title = ?2, loading = ?3, can_go_back = ?4, can_go_forward = ?5,
+                     console_error_count = ?6, control = ?7, secret_taint = ?8,
+                     state_rev = state_rev + 1, updated_at = ?9, last_activity_at = ?9
+                 WHERE browser_id = ?10;",
+            )?
+            defer u.finalize_quiet()
+            u.bind_text(1, next_url)?
+            u.bind_text(2, next_title)?
+            u.bind_i64(3, if next_loading { 1 } else { 0 })?
+            u.bind_i64(4, if next_back { 1 } else { 0 })?
+            u.bind_i64(5, if next_fwd { 1 } else { 0 })?
+            u.bind_i64(6, next_errs)?
+            u.bind_text(7, merged_ctrl)?
+            u.bind_i64(8, if merged_st { 1 } else { 0 })?
+            u.bind_i64(9, now_ms)?
+            u.bind_text(10, bid)?
+            let _ = u.step()?
+        }) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let events: Vec<HostWireOutboundEvent> = []
+        if dbrow_get_tab(db, bid) is .Some(updated) {
+            events.push(dbrow_make_state_event(updated, now_ms))
+        }
+        return .Ok { result_json: "{\"accepted\":true}", events: move events }
+    }
+
+    if ev_kind == "dialog" {
+        let dialog_id = (acp_json_opt_str(ev_field, "dialogId") ?? "").trim()
+        let dialog_type = acp_json_opt_str(ev_field, "dialogType") ?? ""
+        if dialog_id.is_empty() {
+            return .Err { message: "dialog event requires non-empty dialogId", problem_code: .Some("bad_request") }
+        }
+        if dialog_type != "alert" && dialog_type != "confirm" && dialog_type != "prompt" && dialog_type != "beforeunload" {
+            return .Err { message: "dialogType must be alert, confirm, prompt, or beforeunload", problem_code: .Some("bad_request") }
+        }
+        if acp_json_opt_str(ev_field, "message").is_none() {
+            return .Err { message: "dialog event requires string message", problem_code: .Some("bad_request") }
+        }
+        let events: Vec<HostWireOutboundEvent> = [HostWireOutboundEvent {
+            target: dbrow_tab_target(bid),
+            name: "dialog",
+            data_json: ev_raw,
+            at_ms: now_ms,
+        }]
+        return .Ok { result_json: "{\"accepted\":true}", events: move events }
+    }
+
+    if ev_kind == "selectPopup" {
+        let popup_id = (acp_json_opt_str(ev_field, "popupId") ?? "").trim()
+        if popup_id.is_empty() {
+            return .Err { message: "selectPopup event requires non-empty popupId", problem_code: .Some("bad_request") }
+        }
+        let .Some(bf) = acp_json_opt_field(ev_field, "bounds") else {
+            return .Err { message: "selectPopup event requires bounds object", problem_code: .Some("bad_request") }
+        }
+        if acp_json_kind_or_null(bf) != .Object
+            || !dbrow_has_finite_number_field(bf, "x")
+            || !dbrow_has_finite_number_field(bf, "y")
+            || !dbrow_has_finite_number_field(bf, "width")
+            || !dbrow_has_finite_number_field(bf, "height")
+        {
+            return .Err { message: "selectPopup bounds requires finite x, y, width, height", problem_code: .Some("bad_request") }
+        }
+        if acp_json_opt_bool(ev_field, "multiple").is_none() {
+            return .Err { message: "selectPopup event requires boolean multiple", problem_code: .Some("bad_request") }
+        }
+        let .Some(of) = acp_json_opt_field(ev_field, "options") else {
+            return .Err { message: "selectPopup event requires options array", problem_code: .Some("bad_request") }
+        }
+        if acp_json_kind_or_null(of) != .Array {
+            return .Err { message: "selectPopup options must be an array", problem_code: .Some("bad_request") }
+        }
+        let opt_iter = of
+        loop {
+            let .Some(opt_item) = acp_json_next_elem(mut opt_iter) else { break }
+            if acp_json_kind_or_null(opt_item) != .Object
+                || dbrow_parse_strict_u64_field(opt_item, "index").is_err()
+                || acp_json_opt_str(opt_item, "label").is_none()
+            {
+                return .Err { message: "selectPopup option requires integer index and string label", problem_code: .Some("bad_request") }
+            }
+        }
+        let events: Vec<HostWireOutboundEvent> = [HostWireOutboundEvent {
+            target: dbrow_tab_target(bid),
+            name: "selectPopup",
+            data_json: ev_raw,
+            at_ms: now_ms,
+        }]
+        return .Ok { result_json: "{\"accepted\":true}", events: move events }
+    }
+
+    if ev_kind == "download" {
+        // Security invariant (`allowAttachment: false` in `browser-ops.ts:91` & `browser-parse.ts:2272`):
+        // Client-originated download events MUST NEVER supply a forged host `attachment`!
+        if dbrow_raw_field(ev_field, "attachment").is_some() {
+            return .Err {
+                message: "Client browser download events must not include attachment",
+                problem_code: .Some("bad_request"),
+            }
+        }
+        let dl_id = (acp_json_opt_str(ev_field, "downloadId") ?? "").trim()
+        let filename = (acp_json_opt_str(ev_field, "filename") ?? "").trim()
+        let dl_state = acp_json_opt_str(ev_field, "state") ?? ""
+        if dl_id.is_empty() || filename.is_empty() {
+            return .Err { message: "download event requires non-empty downloadId and filename", problem_code: .Some("bad_request") }
+        }
+        if dl_state != "started" && dl_state != "completed" && dl_state != "canceled" && dl_state != "failed" {
+            return .Err { message: "download state must be started, completed, canceled, or failed", problem_code: .Some("bad_request") }
+        }
+        let events: Vec<HostWireOutboundEvent> = [HostWireOutboundEvent {
+            target: dbrow_tab_target(bid),
+            name: "download",
+            data_json: ev_raw,
+            at_ms: now_ms,
+        }]
+        return .Ok { result_json: "{\"accepted\":true}", events: move events }
+    }
+
+    if ev_kind == "closed" {
+        let reason = acp_json_opt_str(ev_field, "reason") ?? ""
+        if reason != "user_closed"
+            && reason != "agent_closed"
+            && reason != "idle_timeout"
+            && reason != "evicted_lru"
+            && reason != "node_disconnected"
+            && reason != "process_exited"
+            && reason != "workspace_closed"
+            && reason != "error"
+        {
+            return .Err { message: "invalid browser close reason", problem_code: .Some("bad_request") }
+        }
+        let msg = acp_json_opt_str(ev_field, "message")
+        let events = dbrow_close_tab_internal(db, tab, reason, msg, now_ms, false)
+        return .Ok { result_json: "{\"accepted\":true}", events: move events }
+    }
+
+    .Err { message: "unknown browser event kind '$ev_kind'", problem_code: .Some("bad_request") }
+}
+
+// ============================================================================
+// Group 2 Handlers: `taskWorkspace.browser*` (11/11)
+// ============================================================================
+
+priv fn dbrow_require_owned_tab(
+    db: SqliteDb,
+    where: DomainWorkspaceWhere,
+    doc: std.json.Cursor,
+) -> Result<DbrowTab, (str, str)> needs { SqliteFfi } {
+    let bid = (acp_json_opt_str(doc, "browserId") ?? "").trim()
+    if bid.is_empty() {
+        return .Err(("bad_request", "browserId is required"))
+    }
+    let .Some(tab) = dbrow_get_tab(db, bid) else {
+        return .Err(("unknown_browser", "That browser tab is not this workspace's"))
+    }
+    if !tab.open || tab.scope != where.scope {
+        return .Err(("unknown_browser", "That browser tab is not this workspace's"))
+    }
+    .Ok(tab)
+}
+
+priv fn dbrow_handle_nodes(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if (try dbrow_ensure_local_host_node(db, now_ms)) is .Err(e) {
+        return .Err { message: e.format(), problem_code: .Some("db_error") }
+    }
+    let nodes = dbrow_list_nodes(db)
+    let default_id: Option<str> = match dbrow_default_node_for(db, where) {
+        .Some(dn) => .Some(dn.node_id),
+        .None => .None,
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.key("nodes")
+    w.begin_array()
+    for i in 0..nodes.len() {
+        let is_def = match default_id {
+            .Some(did) => nodes[i].node_id == did,
+            .None => false,
+        }
+        dbrow_write_node_view(db, mut w, nodes[i], is_def)
+    }
+    w.end_array()
+    match default_id {
+        .Some(did) => w.field_str("defaultNodeId", did),
+        .None => w.field_null("defaultNodeId"),
+    }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn dbrow_handle_list(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let (_, sweep_events) = domain_browser_sweep_idle_tabs(db, now_ms)
+    let tabs = dbrow_list_open_tabs(db)
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("browsers")
+    w.begin_array()
+    for i in 0..tabs.len() {
+        if tabs[i].scope == where.scope {
+            w.raw(dbrow_encode_tab_info(db, tabs[i])) ?? ()
+        }
+    }
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move sweep_events }
+}
+
+priv fn dbrow_handle_open(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if (try dbrow_ensure_local_host_node(db, now_ms)) is .Err(e) {
+        return .Err { message: e.format(), problem_code: .Some("db_error") }
+    }
+
+    // 1. Validate URL (EMBRACE allowlist + cloud metadata blocklist; reject non-string `url`!)
+    let url_opt = match host_json_opt_str_checked(doc, "url") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_request") },
+    }
+    let url = match url_opt {
+        .Some(u) => {
+            if !domain_browser_is_allowed_url(u) {
+                return .Err {
+                    message: "Navigation URL is not allowed: $u",
+                    problem_code: .Some("browser_policy_denied"),
+                }
+            }
+            u
+        },
+        .None => "about:blank",
+    }
+
+    // 2. Validate profile (`named` defaulting to `"default"`, or `incognito`; reject non-string `name`!)
+    let (profile_kind, profile_name) = match acp_json_opt_field(doc, "profile") {
+        .None => ("named", DOMAIN_BROWSER_DEFAULT_PROFILE),
+        .Some(pf) => {
+            let pk = try { pf.kind()? } catch { std.json.Bad { .. } => return .Err { message: "profile must be an object", problem_code: .Some("bad_request") } }
+            if pk != .Object {
+                return .Err { message: "profile must be an object", problem_code: .Some("bad_request") }
+            }
+            let pkind = acp_json_opt_str(pf, "kind") ?? ""
+            if pkind == "incognito" {
+                ("incognito", "")
+            } else if pkind == "named" {
+                let pname_opt = match host_json_opt_str_checked(pf, "name") {
+                    .Ok(v) => v,
+                    .Err(m) => return .Err { message: m, problem_code: .Some("bad_request") },
+                }
+                let pname = match pname_opt {
+                    .Some(n) => {
+                        if !domain_browser_is_valid_profile_name(n) {
+                            return .Err { message: "Invalid browser profile name", problem_code: .Some("bad_request") }
+                        }
+                        n
+                    },
+                    .None => DOMAIN_BROWSER_DEFAULT_PROFILE,
+                }
+                ("named", pname)
+            } else {
+                return .Err { message: "profile.kind must be 'named' or 'incognito'", problem_code: .Some("bad_request") }
+            }
+        },
+    }
+
+    // 3. Validate viewport (pure fixed-point, zero floats)
+    let vp = match acp_json_opt_field(doc, "viewport") {
+        .None => dbrow_default_viewport(),
+        .Some(vf) => match dbrow_parse_viewport_obj(vf) {
+            .Ok(v) => v,
+            .Err(m) => return .Err { message: m, problem_code: .Some("bad_request") },
+        },
+    }
+
+    // 4. Validate optional `attachPort` (1..=65535 integer)
+    let attach_port_opt: Option<i64> = match acp_json_opt_field(doc, "attachPort") {
+        .None => .None,
+        .Some(apf) => {
+            let raw = match dbrow_raw_str(apf) {
+                .Ok(r) => r.trim(),
+                .Err(_) => return .Err { message: "Invalid loopback attach port", problem_code: .Some("bad_request") },
+            }
+            let .Some(pv) = dbrow_parse_u64_digits(raw) else {
+                return .Err { message: "Invalid loopback attach port: $raw", problem_code: .Some("bad_request") }
+            }
+            if !domain_browser_is_valid_loopback_port(pv.to_i64()) {
+                return .Err { message: "Invalid loopback attach port: $raw", problem_code: .Some("bad_request") }
+            }
+            .Some(pv.to_i64())
+        },
+    }
+
+    // 5. Resolve target node and validate mode (reject non-string `node`/`mode`!)
+    let node_sel = match host_json_opt_str_checked(doc, "node") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_request") },
+    }
+    let node = match dbrow_resolve_node(db, where, node_sel) {
+        .Ok(n) => n,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let mode_opt = match host_json_opt_str_checked(doc, "mode") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_request") },
+    }
+    let mode = match mode_opt {
+        .Some(m) => {
+            if !dbrow_is_valid_mode(m) {
+                return .Err { message: "mode must be 'managed' or 'attach'", problem_code: .Some("bad_request") }
+            }
+            m
+        },
+        .None => node.default_mode.clone(),
+    }
+    if mode == "managed" && !node.cap_managed {
+        return .Err { message: "Browser node '${node.label}' does not support managed mode", problem_code: .Some("browser_unavailable") }
+    }
+    if mode == "attach" && !node.cap_attach {
+        return .Err { message: "Browser node '${node.label}' does not support attach mode", problem_code: .Some("browser_unavailable") }
+    }
+
+    // 6. Enforce quotas (5/scope, 16/host, node.maxTabs) + 45m idle sweep + LRU eviction
+    let events = match dbrow_enforce_quotas(db, where.scope, node, now_ms) {
+        .Ok(evs) => evs,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+
+    // 7. Create managed tab
+    let seq = dbrow_next_seq(db, "tab")
+    let bid = "br-$now_ms-$seq"
+    if (try {
+        let ins = db.prepare(
+            "INSERT INTO _domain_browser_tabs
+                (browser_id, scope, owner_kind, owner_id, workspace_root, node_id, node_kind,
+                 node_label, machine_id, mode, profile_kind, profile_name, open, control,
+                 secret_taint, active_agent_ops, active_agent_label, url, title, loading,
+                 can_go_back, can_go_forward, console_error_count, vp_width, vp_height,
+                 vp_dpr_x10000, state_rev, started_at, updated_at, last_activity_at, last_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, 'idle', 0, 0, NULL,
+                     ?13, '', 0, 0, 0, 0, ?14, ?15, ?16, 1, ?17, ?17, ?17, 0);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, bid)?
+        ins.bind_text(2, where.scope)?
+        ins.bind_text(3, where.owner_kind)?
+        ins.bind_text(4, where.owner_id)?
+        ins.bind_text(5, where.path)?
+        ins.bind_text(6, node.node_id)?
+        ins.bind_text(7, node.kind)?
+        ins.bind_text(8, node.label)?
+        ins.bind_opt_text(9, node.machine_id)?
+        ins.bind_text(10, mode)?
+        ins.bind_text(11, profile_kind)?
+        ins.bind_text(12, profile_name)?
+        ins.bind_text(13, url)?
+        ins.bind_i64(14, vp.width.to_i64())?
+        ins.bind_i64(15, vp.height.to_i64())?
+        ins.bind_i64(16, vp.dpr_x10000.to_i64())?
+        ins.bind_i64(17, now_ms)?
+        let _ = ins.step()?
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    // If targeting Scenario B desktop reverse node, emit reverse `open` command on `browserHost.commands.<nodeId>`
+    if node.kind == "client" {
+        let cw = std.json.Writer.with_capacity(256)
+        cw.begin_object()
+        cw.field_str("kind", "open")
+        cw.field_str("scope", where.scope)
+        cw.field_str("url", url)
+        cw.field_str("mode", mode)
+        if attach_port_opt is .Some(ap) {
+            cw.field_i64("attachPort", ap)
+        }
+        cw.key("profile")
+        cw.begin_object()
+        if profile_kind == "incognito" {
+            cw.field_str("kind", "incognito")
+        } else {
+            cw.field_str("kind", "named")
+            cw.field_str("name", profile_name)
+        }
+        cw.end_object()
+        cw.key("viewport")
+        dbrow_write_viewport(mut cw, vp)
+        cw.end_object()
+        events.push(dbrow_record_reverse_cmd(db, node.node_id, .Some(bid.clone()), "open", cw.finish(), now_ms))
+    }
+
+    let .Some(tab) = dbrow_get_tab(db, bid) else {
+        return .Err { message: "failed to load created browser tab", problem_code: .Some("internal_error") }
+    }
+    events.push(dbrow_make_state_event(tab, now_ms))
+    let info_json = dbrow_encode_tab_info(db, tab)
+    let w = std.json.Writer.with_capacity(info_json.len() + 32)
+    w.begin_object()
+    w.key("browser")
+    w.raw(info_json) ?? ()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move events }
+}
+
+priv fn dbrow_handle_close(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let tab = match dbrow_require_owned_tab(db, where, doc) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let events = dbrow_close_tab_internal(db, tab, "user_closed", .None, now_ms, true)
+    .Ok { result_json: "{\"closed\":true}", events: move events }
+}
+
+priv fn dbrow_handle_attach(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let tab = match dbrow_require_owned_tab(db, where, doc) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let viewer_id = (acp_json_opt_str(doc, "viewerId") ?? "").trim()
+    if viewer_id.is_empty() {
+        return .Err { message: "viewerId must be a non-empty string", problem_code: .Some("bad_request") }
+    }
+    let .Some(vf) = acp_json_opt_field(doc, "viewport") else {
+        return .Err { message: "viewport is required", problem_code: .Some("bad_request") }
+    }
+    let vp = match dbrow_parse_viewport_obj(vf) {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_request") },
+    }
+    let quality_opt: Option<i64> = match acp_json_opt_field(doc, "quality") {
+        .None => .None,
+        .Some(qf) => {
+            let raw = match dbrow_raw_str(qf) {
+                .Ok(r) => r.trim(),
+                .Err(_) => return .Err { message: "quality must be between 1 and 100", problem_code: .Some("bad_request") },
+            }
+            let .Some(qv) = dbrow_parse_u64_digits(raw) else {
+                return .Err { message: "quality must be between 1 and 100", problem_code: .Some("bad_request") }
+            }
+            if qv < 1u64 || qv > 100u64 {
+                return .Err { message: "quality must be between 1 and 100", problem_code: .Some("bad_request") }
+            }
+            .Some(qv.to_i64())
+        },
+    }
+    let .Some(node) = dbrow_get_node(db, tab.node_id) else {
+        return .Err { message: "Browser node '${tab.node_label}' is offline", problem_code: .Some("browser_unavailable") }
+    }
+    let max_frame = if node.cap_max_frame_bytes < DOMAIN_BROWSER_MAX_FRAME_BYTES {
+        node.cap_max_frame_bytes
+    } else {
+        DOMAIN_BROWSER_MAX_FRAME_BYTES
+    }
+
+    if (try {
+        let ins = db.prepare(
+            "INSERT OR REPLACE INTO _domain_browser_viewers
+                (browser_id, viewer_id, conn_id, vp_width, vp_height, vp_dpr_x10000, quality, last_seq, attached_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, tab.browser_id)?
+        ins.bind_text(2, viewer_id)?
+        ins.bind_i64(3, caller.conn_id.to_i64())?
+        ins.bind_i64(4, vp.width.to_i64())?
+        ins.bind_i64(5, vp.height.to_i64())?
+        ins.bind_i64(6, vp.dpr_x10000.to_i64())?
+        ins.bind_opt_i64(7, quality_opt)?
+        ins.bind_i64(8, tab.last_seq)?
+        ins.bind_i64(9, now_ms)?
+        let _ = ins.step()?
+        let ut = db.prepare(
+            "UPDATE _domain_browser_tabs
+             SET vp_width = ?1, vp_height = ?2, vp_dpr_x10000 = ?3,
+                 state_rev = state_rev + 1, updated_at = ?4, last_activity_at = ?4
+             WHERE browser_id = ?5;",
+        )?
+        defer ut.finalize_quiet()
+        ut.bind_i64(1, vp.width.to_i64())?
+        ut.bind_i64(2, vp.height.to_i64())?
+        ut.bind_i64(3, vp.dpr_x10000.to_i64())?
+        ut.bind_i64(4, now_ms)?
+        ut.bind_text(5, tab.browser_id)?
+        let _ = ut.step()?
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let events: Vec<HostWireOutboundEvent> = []
+    if node.kind == "client" {
+        let cw = std.json.Writer.with_capacity(256)
+        cw.begin_object()
+        cw.field_str("kind", "streamAttach")
+        cw.field_str("browserId", tab.browser_id)
+        cw.field_str("viewerId", viewer_id)
+        cw.key("viewport")
+        dbrow_write_viewport(mut cw, vp)
+        if quality_opt is .Some(q) {
+            cw.field_i64("quality", q)
+        }
+        cw.field_u64("maxFrameBytes", max_frame)
+        cw.end_object()
+        events.push(dbrow_record_reverse_cmd(db, node.node_id, .Some(tab.browser_id.clone()), "streamAttach", cw.finish(), now_ms))
+    }
+
+    let updated = dbrow_get_tab(db, tab.browser_id) ?? tab
+    events.push(dbrow_make_state_event(updated, now_ms))
+    let info_json = dbrow_encode_tab_info(db, updated)
+    let w = std.json.Writer.with_capacity(info_json.len() + 96)
+    w.begin_object()
+    w.key("browser")
+    w.raw(info_json) ?? ()
+    w.field_i64("lastSeq", updated.last_seq)
+    w.field_u64("maxFrameBytes", max_frame)
+    w.field_u64("ackWindow", DOMAIN_BROWSER_STREAM_ACK_WINDOW)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move events }
+}
+
+priv fn dbrow_handle_detach(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let tab = match dbrow_require_owned_tab(db, where, doc) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let viewer_id = (acp_json_opt_str(doc, "viewerId") ?? "").trim()
+    if viewer_id.is_empty() {
+        return .Err { message: "viewerId must be a non-empty string", problem_code: .Some("bad_request") }
+    }
+    let existed = match try {
+        let chk = db.prepare("SELECT 1 FROM _domain_browser_viewers WHERE browser_id = ?1 AND viewer_id = ?2 LIMIT 1;")?
+        defer chk.finalize_quiet()
+        chk.bind_text(1, tab.browser_id)?
+        chk.bind_text(2, viewer_id)?
+        chk.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !existed {
+        return .Ok { result_json: "{\"detached\":false}", events: [] }
+    }
+    if (try {
+        let del = db.prepare("DELETE FROM _domain_browser_viewers WHERE browser_id = ?1 AND viewer_id = ?2;")?
+        defer del.finalize_quiet()
+        del.bind_text(1, tab.browser_id)?
+        del.bind_text(2, viewer_id)?
+        let _ = del.step()?
+        let ut = db.prepare("UPDATE _domain_browser_tabs SET state_rev = state_rev + 1, updated_at = ?1 WHERE browser_id = ?2;")?
+        defer ut.finalize_quiet()
+        ut.bind_i64(1, now_ms)?
+        ut.bind_text(2, tab.browser_id)?
+        let _ = ut.step()?
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let events: Vec<HostWireOutboundEvent> = []
+    if tab.node_kind == "client" && dbrow_get_node(db, tab.node_id).is_some() {
+        let cw = std.json.Writer.with_capacity(128)
+        cw.begin_object()
+        cw.field_str("kind", "streamDetach")
+        cw.field_str("browserId", tab.browser_id)
+        cw.field_str("viewerId", viewer_id)
+        cw.end_object()
+        events.push(dbrow_record_reverse_cmd(db, tab.node_id, .Some(tab.browser_id.clone()), "streamDetach", cw.finish(), now_ms))
+    }
+    if dbrow_get_tab(db, tab.browser_id) is .Some(updated) {
+        events.push(dbrow_make_state_event(updated, now_ms))
+    }
+    .Ok { result_json: "{\"detached\":true}", events: move events }
+}
+
+priv fn dbrow_handle_frame_ack(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let tab = match dbrow_require_owned_tab(db, where, doc) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let viewer_id = (acp_json_opt_str(doc, "viewerId") ?? "").trim()
+    if viewer_id.is_empty() {
+        return .Err { message: "viewerId must be a non-empty string", problem_code: .Some("bad_request") }
+    }
+    let seq = match dbrow_parse_strict_u64_field(doc, "seq") {
+        .Ok(v) => v,
+        .Err(_) => return .Err { message: "Frame ack seq must be a non-negative integer", problem_code: .Some("bad_request") },
+    }
+    if (try {
+        let uv = db.prepare("UPDATE _domain_browser_viewers SET last_seq = MAX(last_seq, ?1) WHERE browser_id = ?2 AND viewer_id = ?3;")?
+        defer uv.finalize_quiet()
+        uv.bind_i64(1, seq.to_i64())?
+        uv.bind_text(2, tab.browser_id)?
+        uv.bind_text(3, viewer_id)?
+        let _ = uv.step()?
+        let ut = db.prepare("UPDATE _domain_browser_tabs SET last_seq = MAX(last_seq, ?1), last_activity_at = ?2 WHERE browser_id = ?3;")?
+        defer ut.finalize_quiet()
+        ut.bind_i64(1, seq.to_i64())?
+        ut.bind_i64(2, now_ms)?
+        ut.bind_text(3, tab.browser_id)?
+        let _ = ut.step()?
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let events: Vec<HostWireOutboundEvent> = []
+    if tab.node_kind == "client" && dbrow_get_node(db, tab.node_id).is_some() {
+        let cw = std.json.Writer.with_capacity(128)
+        cw.begin_object()
+        cw.field_str("kind", "streamAck")
+        cw.field_str("browserId", tab.browser_id)
+        cw.field_str("viewerId", viewer_id)
+        cw.field_u64("seq", seq)
+        cw.end_object()
+        events.push(dbrow_record_reverse_cmd(db, tab.node_id, .Some(tab.browser_id.clone()), "streamAck", cw.finish(), now_ms))
+    }
+    .Ok { result_json: "{\"ok\":true}", events: move events }
+}
+
+priv fn dbrow_handle_navigate(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let tab = match dbrow_require_owned_tab(db, where, doc) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let .Some(af) = acp_json_opt_field(doc, "action") else {
+        return .Err { message: "navigate action must be an object", problem_code: .Some("bad_request") }
+    }
+    let akind = acp_json_opt_str(af, "kind") ?? ""
+    let next_url = tab.url.clone()
+    let next_back = tab.can_go_back
+    let next_fwd = tab.can_go_forward
+    let next_loading = false
+    let cmd_w = std.json.Writer.with_capacity(160)
+    cmd_w.begin_object()
+    if akind == "url" {
+        let target_url = acp_json_opt_str(af, "url") ?? ""
+        if target_url.is_empty() {
+            return .Err { message: "url must be a non-empty string", problem_code: .Some("bad_request") }
+        }
+        if !domain_browser_is_allowed_url(target_url) {
+            return .Err { message: "Navigation URL is not allowed: $target_url", problem_code: .Some("browser_policy_denied") }
+        }
+        if tab.url != target_url {
+            next_back = true
+        }
+        next_url = target_url.clone()
+        next_fwd = false
+        cmd_w.field_str("kind", "navigate")
+        cmd_w.field_str("url", target_url)
+    } else if akind == "back" {
+        next_fwd = true
+        cmd_w.field_str("kind", "back")
+    } else if akind == "forward" {
+        next_back = true
+        cmd_w.field_str("kind", "forward")
+    } else if akind == "reload" {
+        cmd_w.field_str("kind", "reload")
+        if acp_json_opt_bool(af, "ignoreCache") is .Some(ic) {
+            cmd_w.field_bool("ignoreCache", ic)
+        }
+    } else if akind == "stop" {
+        next_loading = false
+        cmd_w.field_str("kind", "stop")
+    } else {
+        return .Err { message: "navigate action kind must be url, back, forward, reload, or stop", problem_code: .Some("bad_request") }
+    }
+    cmd_w.end_object()
+    let inner_cmd_json = cmd_w.finish()
+
+    if (try {
+        let u = db.prepare(
+            "UPDATE _domain_browser_tabs
+             SET url = ?1, can_go_back = ?2, can_go_forward = ?3, loading = ?4,
+                 state_rev = state_rev + 1, updated_at = ?5, last_activity_at = ?5
+             WHERE browser_id = ?6;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_text(1, next_url)?
+        u.bind_i64(2, if next_back { 1 } else { 0 })?
+        u.bind_i64(3, if next_fwd { 1 } else { 0 })?
+        u.bind_i64(4, if next_loading { 1 } else { 0 })?
+        u.bind_i64(5, now_ms)?
+        u.bind_text(6, tab.browser_id)?
+        let _ = u.step()?
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let events: Vec<HostWireOutboundEvent> = []
+    if tab.node_kind == "client" && dbrow_get_node(db, tab.node_id).is_some() {
+        let rw = std.json.Writer.with_capacity(inner_cmd_json.len() + 128)
+        rw.begin_object()
+        rw.field_str("kind", "command")
+        rw.field_str("browserId", tab.browser_id)
+        rw.key("command")
+        rw.raw(inner_cmd_json) ?? ()
+        rw.field_str("actor", "human")
+        rw.end_object()
+        events.push(dbrow_record_reverse_cmd(db, tab.node_id, .Some(tab.browser_id.clone()), "command", rw.finish(), now_ms))
+    }
+
+    let updated = dbrow_get_tab(db, tab.browser_id) ?? tab
+    events.push(dbrow_make_state_event(updated, now_ms))
+    let st_json = dbrow_encode_tab_state(updated)
+    let w = std.json.Writer.with_capacity(st_json.len() + 32)
+    w.begin_object()
+    w.key("state")
+    w.raw(st_json) ?? ()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move events }
+}
+
+priv fn dbrow_handle_input(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let tab = match dbrow_require_owned_tab(db, where, doc) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let .Some(ef) = acp_json_opt_field(doc, "event") else {
+        return .Err { message: "input event must be an object", problem_code: .Some("bad_request") }
+    }
+    let ekind = acp_json_opt_str(ef, "kind") ?? ""
+    let eaction = acp_json_opt_str(ef, "action") ?? ""
+    let ekey = acp_json_opt_str(ef, "key") ?? ""
+    // Validate input event kind & required field types strictly
+    if ekind == "mouse" {
+        if eaction != "move" && eaction != "down" && eaction != "up" {
+            return .Err { message: "mouse action must be 'move', 'down', or 'up'", problem_code: .Some("bad_request") }
+        }
+        if !dbrow_has_finite_number_field(ef, "x") || !dbrow_has_finite_number_field(ef, "y") {
+            return .Err { message: "mouse x and y must be finite numbers", problem_code: .Some("bad_request") }
+        }
+    } else if ekind == "wheel" {
+        if !dbrow_has_finite_number_field(ef, "x")
+            || !dbrow_has_finite_number_field(ef, "y")
+            || !dbrow_has_finite_number_field(ef, "deltaX")
+            || !dbrow_has_finite_number_field(ef, "deltaY")
+        {
+            return .Err { message: "wheel x, y, deltaX, deltaY must be finite numbers", problem_code: .Some("bad_request") }
+        }
+    } else if ekind == "key" {
+        if (eaction != "down" && eaction != "up") || ekey.is_empty() {
+            return .Err { message: "key event requires action ('down'|'up') and non-empty key", problem_code: .Some("bad_request") }
+        }
+    } else if ekind == "insertText" {
+        if acp_json_opt_str(ef, "text").is_none() {
+            return .Err { message: "insertText requires text string", problem_code: .Some("bad_request") }
+        }
+    } else if ekind == "clipboard" {
+        if eaction != "copy" && eaction != "cut" && eaction != "paste" && eaction != "selectAll" {
+            return .Err { message: "clipboard action must be 'copy', 'cut', 'paste', or 'selectAll'", problem_code: .Some("bad_request") }
+        }
+    } else if ekind == "dialogResponse" {
+        if (acp_json_opt_str(ef, "dialogId") ?? "").is_empty() || acp_json_opt_bool(ef, "accept").is_none() {
+            return .Err { message: "dialogResponse requires dialogId and boolean accept", problem_code: .Some("bad_request") }
+        }
+    } else if ekind == "selectPopupResponse" {
+        if (acp_json_opt_str(ef, "popupId") ?? "").is_empty() {
+            return .Err { message: "selectPopupResponse requires popupId", problem_code: .Some("bad_request") }
+        }
+        let .Some(sif) = dbrow_raw_field(ef, "selectedIndices") else {
+            return .Err { message: "selectPopupResponse requires selectedIndices", problem_code: .Some("bad_request") }
+        }
+        let sik = acp_json_kind_or_null(sif)
+        if sik != .Null {
+            if sik != .Array {
+                return .Err { message: "selectedIndices must be an array of integers or null", problem_code: .Some("bad_request") }
+            }
+            let si_iter = sif
+            loop {
+                let .Some(si_item) = acp_json_next_elem(mut si_iter) else { break }
+                let raw_tok = match dbrow_raw_str(si_item) {
+                    .Ok(r) => r.trim(),
+                    .Err(_) => return .Err { message: "selectedIndices entries must be non-negative integers", problem_code: .Some("bad_request") },
+                }
+                if dbrow_parse_u64_digits(raw_tok).is_none() {
+                    return .Err { message: "selectedIndices entries must be non-negative integers", problem_code: .Some("bad_request") }
+                }
+            }
+        }
+    } else {
+        return .Err { message: "invalid browser input event kind '$ekind'", problem_code: .Some("bad_request") }
+    }
+
+    let ev_raw = match dbrow_raw_str(ef) {
+        .Ok(r) => r,
+        .Err(_) => return .Err { message: "invalid input event", problem_code: .Some("bad_request") },
+    }
+
+    // HITL human auto-takeover on active mouseDown / non-modifier keyDown / insertText / clipboard
+    let events: Vec<HostWireOutboundEvent> = []
+    let should_takeover = (tab.control == "idle" || tab.control == "agent")
+        && !tab.secret_taint
+        && dbrow_is_active_human_takeover_input(ekind, eaction, ekey)
+    if should_takeover {
+        if (try {
+            let u = db.prepare(
+                "UPDATE _domain_browser_tabs
+                 SET control = 'human', secret_taint = 0, active_agent_label = NULL,
+                     state_rev = state_rev + 1, updated_at = ?1, last_activity_at = ?1
+                 WHERE browser_id = ?2;",
+            )?
+            defer u.finalize_quiet()
+            u.bind_i64(1, now_ms)?
+            u.bind_text(2, tab.browser_id)?
+            let _ = u.step()?
+        }) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        if dbrow_get_tab(db, tab.browser_id) is .Some(updated) {
+            events.push(dbrow_make_state_event(updated, now_ms))
+        }
+    } else {
+        if (try {
+            let u = db.prepare("UPDATE _domain_browser_tabs SET last_activity_at = ?1 WHERE browser_id = ?2;")?
+            defer u.finalize_quiet()
+            u.bind_i64(1, now_ms)?
+            u.bind_text(2, tab.browser_id)?
+            let _ = u.step()?
+        }) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+    }
+
+    if tab.node_kind == "client" && dbrow_get_node(db, tab.node_id).is_some() {
+        let rw = std.json.Writer.with_capacity(ev_raw.len() + 128)
+        rw.begin_object()
+        rw.field_str("kind", "command")
+        rw.field_str("browserId", tab.browser_id)
+        rw.key("command")
+        rw.begin_object()
+        rw.field_str("kind", "input")
+        rw.key("event")
+        rw.raw(ev_raw) ?? ()
+        rw.end_object()
+        rw.field_str("actor", "human")
+        rw.end_object()
+        events.push(dbrow_record_reverse_cmd(db, tab.node_id, .Some(tab.browser_id.clone()), "command", rw.finish(), now_ms))
+    }
+
+    .Ok { result_json: "{\"ok\":true}", events: move events }
+}
+
+priv fn dbrow_handle_control(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let tab = match dbrow_require_owned_tab(db, where, doc) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let .Some(af) = acp_json_opt_field(doc, "action") else {
+        return .Err { message: "control action must be an object", problem_code: .Some("bad_request") }
+    }
+    let akind = acp_json_opt_str(af, "kind") ?? ""
+    let (next_ctrl, next_taint) = if akind == "takeover" {
+        if tab.secret_taint || tab.control == "secretTaint" {
+            ("secretTaint", true)
+        } else {
+            ("human", false)
+        }
+    } else if akind == "release" {
+        ("idle", false)
+    } else if akind == "secretTaint" {
+        let .Some(enabled) = acp_json_opt_bool(af, "enabled") else {
+            return .Err { message: "secretTaint action requires boolean enabled", problem_code: .Some("bad_request") }
+        }
+        if enabled {
+            ("secretTaint", true)
+        } else if tab.secret_taint || tab.control == "secretTaint" {
+            ("human", false)
+        } else {
+            (tab.control.clone(), false)
+        }
+    } else {
+        return .Err { message: "control action kind must be takeover, release, or secretTaint", problem_code: .Some("bad_request") }
+    }
+
+    let action_raw = match dbrow_raw_str(af) {
+        .Ok(r) => r,
+        .Err(_) => return .Err { message: "invalid control action", problem_code: .Some("bad_request") },
+    }
+
+    let next_agent_label: Option<str> = if next_ctrl == "agent" {
+        dbrow_clone_opt_str(tab.active_agent_label)
+    } else {
+        .None
+    }
+
+    if (try {
+        let u = db.prepare(
+            "UPDATE _domain_browser_tabs
+             SET control = ?1, secret_taint = ?2, active_agent_label = ?3,
+                 state_rev = state_rev + 1, updated_at = ?4, last_activity_at = ?4
+             WHERE browser_id = ?5;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_text(1, next_ctrl)?
+        u.bind_i64(2, if next_taint { 1 } else { 0 })?
+        u.bind_opt_text(3, next_agent_label)?
+        u.bind_i64(4, now_ms)?
+        u.bind_text(5, tab.browser_id)?
+        let _ = u.step()?
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let events: Vec<HostWireOutboundEvent> = []
+    if tab.node_kind == "client" && dbrow_get_node(db, tab.node_id).is_some() {
+        let rw = std.json.Writer.with_capacity(action_raw.len() + 128)
+        rw.begin_object()
+        rw.field_str("kind", "command")
+        rw.field_str("browserId", tab.browser_id)
+        rw.key("command")
+        rw.begin_object()
+        rw.field_str("kind", "control")
+        rw.key("action")
+        rw.raw(action_raw) ?? ()
+        rw.end_object()
+        rw.field_str("actor", "human")
+        rw.end_object()
+        events.push(dbrow_record_reverse_cmd(db, tab.node_id, .Some(tab.browser_id.clone()), "command", rw.finish(), now_ms))
+    }
+
+    let updated = dbrow_get_tab(db, tab.browser_id) ?? tab
+    events.push(dbrow_make_state_event(updated, now_ms))
+    let st_json = dbrow_encode_tab_state(updated)
+    let w = std.json.Writer.with_capacity(st_json.len() + 32)
+    w.begin_object()
+    w.key("state")
+    w.raw(st_json) ?? ()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move events }
+}
+
+priv fn dbrow_handle_console(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let tab = match dbrow_require_owned_tab(db, where, doc) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.key("entries")
+    w.begin_array()
+    if (try {
+        let s = db.prepare(
+            "SELECT level, text, ts, url, line_number
+             FROM _domain_browser_console
+             WHERE browser_id = ?1 AND level = 'error'
+             ORDER BY id DESC LIMIT 20;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, tab.browser_id)?
+        while s.step()? is .Row {
+            w.begin_object()
+            w.field_str("level", s.column_text(0)?)
+            w.field_str("text", s.column_text(1)?)
+            w.field_i64("timestamp", s.column_i64(2))
+            if s.column_text_opt(3)? is .Some(u) && !u.is_empty() {
+                w.field_str("url", u)
+            }
+            if s.column_i64_opt(4)? is .Some(ln) {
+                w.field_i64("lineNumber", ln)
+            }
+            w.end_object()
+        }
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
