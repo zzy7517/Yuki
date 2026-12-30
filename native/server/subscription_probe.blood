@@ -9,8 +9,25 @@ priv struct DsubProbe {
     reading: DsubReading
     deadline: u64
     initialized: bool
+    daemon_rpc: bool
+    bridge_ready: bool
     child: std.sys.IoChild
     output: std.bytes.Bytes
+}
+
+priv struct DsubRemoteMeta {
+    socket_path: str
+    binary_path: str
+    has_magpie_rpc: bool
+    has_usage_rpc: bool
+    has_profile_prepare: bool
+}
+
+priv enum DsubBridgeStep {
+    Pending
+    Result { raw: str }
+    Error { code: Option<i64>, data: Option<str> }
+    Offline
 }
 
 priv fn dsub_pending(subs: HostSubsystemsState, mid: str) -> bool {
@@ -167,6 +184,14 @@ priv fn dsub_snapshot(mut r: DsubReading, doc: std.json.Cursor) -> str {
 
 priv fn dsub_step(mut job: DsubProbe) -> Option<str> needs { std.sys.Clock } {
     if std.sys.Clock.now() >= job.deadline { return .Some("timeout") }
+    if job.daemon_rpc {
+        return match dsub_bridge_step(mut job.child, mut job.output, mut job.bridge_ready) {
+            .Pending => .None,
+            .Offline => .Some("machine_offline"),
+            .Error { code, data } => .Some(dsub_rpc_reason(code, data)),
+            .Result { raw } => .Some(dsub_apply_account_read(mut job.reading, raw)),
+        }
+    }
     for _ in 0..32 {
         let frame = match try decode_line_frame(job.output, 262_144) {
             .Err(_) => return .Some("unreadable"),
@@ -219,6 +244,284 @@ priv fn dsub_remote(db: SqliteDb, mid: str) -> Option<(DsshHostRow, i64)> needs 
         }
     }
     .None
+}
+
+priv fn dsub_remote_meta(db: SqliteDb, host_id: str) -> Option<DsubRemoteMeta> needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = host_db_get_setting(db, dssh_remote_meta_key(host_id))? else { return .None }
+    let bytes = dsub_str_bytes(row.value)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let socket_path = acp_json_opt_str(doc, "socketPath") ?? ""
+    let binary_path = acp_json_opt_str(doc, "binaryPath") ?? ""
+    let caps = remote_parse_str_array(doc, "capabilities")
+    let has_magpie_rpc = remote_has_capability(caps, "runtime.magpieCards")
+    let has_usage_rpc = remote_has_capability(caps, "runtime.accountUsage")
+    let has_profile_prepare = remote_has_capability(caps, "runtime.profilePrepare")
+    .Some(DsubRemoteMeta {
+        socket_path,
+        binary_path,
+        has_magpie_rpc,
+        has_usage_rpc,
+        has_profile_prepare,
+    })
+}
+
+priv fn dsub_ssh_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["SSH_ASKPASS_REQUIRE=never"]
+    for key in ["PATH", "HOME", "USER", "SSH_AUTH_SOCK", "LANG"] {
+        if std.sys.Env.var(key) is .Some(v) { env.push("$key=$v") }
+    }
+    env
+}
+
+priv fn dsub_ssh_batch_cmd(
+    rt: HostRuntimeState,
+    h: DsshHostRow,
+) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(ssh) = places_find_in_path("ssh") else { return .None }
+    let dir = dssh_config_dir(rt)
+    let config = std.path.join(dir, "config")
+    let cfg: Option<str> = if dssh_is_confined_file_no_symlink(dir, config) { .Some(config) } else { .None }
+    .Some((ssh, dssh_batch_args(h, cfg, true)))
+}
+
+priv struct DsubBridgeRpcRequest {
+    ssh_bin: str
+    batch_args: Vec<str>
+    binary_path: str
+    socket_path: str
+    method: str
+    params_json: str
+}
+
+priv fn dsub_spawn_bridge_rpc(
+    req: DsubBridgeRpcRequest,
+) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
+    let wire_in = std.bytes.Bytes.with_capacity(req.params_json.len() + 256)
+    let hello_req = dssh_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")
+    let rpc_w = std.json.Writer.with_capacity(req.params_json.len() + 96)
+    rpc_w.begin_object()
+    rpc_w.field_str("jsonrpc", "2.0")
+    rpc_w.field_i64("id", 2i64)
+    rpc_w.field_str("method", req.method)
+    rpc_w.field_raw("params", req.params_json) ?? {
+        rpc_w.key("params")
+        rpc_w.begin_object()
+        rpc_w.end_object()
+    }
+    rpc_w.end_object()
+    let rpc_req = dssh_str_bytes(rpc_w.finish())
+    let enc_res: Result<(), ServerError> = try {
+        encode_wire_frame(mut wire_in, FRAME_TYPE_REGULAR, 1u32, 0u32, hello_req.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+        encode_wire_frame(mut wire_in, FRAME_TYPE_REGULAR, 2u32, 0u32, rpc_req.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+    }
+    if enc_res is .Err(_) { return .None }
+
+    let q_bin = ssh_shell_quote(req.binary_path)
+    let q_sock = ssh_shell_quote(req.socket_path)
+    let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then BIN=$$(dirname \"$$SOCK\")/../versions/current/yuki-server; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
+    let cmd = std.sys.command(req.ssh_bin)
+    for arg in req.batch_args { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(bridge_script)}")
+    cmd.env = .Some(dsub_ssh_env())
+
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        child.write_all(wire_in.view_of())?
+    }
+    if write_res is .Err(_) {
+        child.abort()
+        return .None
+    }
+    .Some(move child)
+}
+
+priv fn dsub_bridge_step(
+    mut child: std.sys.IoChild,
+    mut output: std.bytes.Bytes,
+    mut bridge_ready: bool,
+) -> DsubBridgeStep {
+    for _ in 0..32 {
+        if !bridge_ready {
+            let view = output.view_of()
+            let nl_opt: Option<u64> = .None
+            for i in 0..view.len {
+                if view[i] == '\n' {
+                    nl_opt = .Some(i)
+                    break
+                }
+            }
+            if nl_opt is .Some(nl) {
+                if nl > 4096 { return .Offline }
+                let line_b = std.bytes.Bytes.with_capacity(nl)
+                for i in 0..nl { line_b.push_byte(view[i]) }
+                let sentinel = line_b.into_str_lossy()
+                if !dssh_starts_with(sentinel, "YUKI-REMOTE v1 READY") { return .Offline }
+                output.consume(nl + 1u64)
+                bridge_ready = true
+                continue
+            }
+            if output.len() > 4096 { return .Offline }
+            let got = try {
+                child.read_stdout_within(mut output, 0)?
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => return .Pending,
+                std.sys.IoError { .. } => 0u64,
+            }
+            if got == 0 { return .Offline }
+            continue
+        }
+
+        let dec = match try decode_wire_frame(output, WIRE_MAX_PAYLOAD_BYTES) {
+            .Err(_) => return .Offline,
+            .Ok(d) => move d,
+        }
+        match move dec {
+            .Incomplete => {
+                let got = try {
+                    child.read_stdout_within(mut output, 0)?
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => return .Pending,
+                    std.sys.IoError { .. } => 0u64,
+                }
+                if got == 0 { return .Offline }
+                continue
+            },
+            .Ready { frame, consumed } => {
+                output.consume(consumed)
+                if frame.kind != FRAME_TYPE_REGULAR { continue }
+                let payload = frame.payload.into_str_lossy()
+                let cur = std.json.Cursor.new(payload)
+                let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+                let .Some(doc) = doc_opt else { return .Offline }
+                let id_opt = acp_json_opt_i64(doc, "id")
+                if id_opt == .Some(1i64) { continue }
+                if id_opt != .Some(2i64) { continue }
+                if acp_json_opt_field(doc, "error") is .Some(err_c) {
+                    let code = acp_json_opt_i64(err_c, "code")
+                    let data: Option<str> = match acp_json_opt_field(err_c, "data") {
+                        .Some(dc) => .Some(ext_raw(dc)),
+                        .None => .None,
+                    }
+                    return .Error { code, data }
+                }
+                let .Some(res_c) = acp_json_opt_field(doc, "result") else { return .Offline }
+                return .Result { raw: ext_raw(res_c) }
+            },
+        }
+    }
+    .Pending
+}
+
+/// Encodes a completed quota probe `(reading, reason)` into the canonical `@yuki/runtimes` `AccountRead` JSON.
+priv fn dsub_encode_account_read(r: DsubReading, reason: str) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    if reason.is_empty() {
+        w.field_str("kind", "snapshot")
+        w.key("snapshot")
+        w.begin_object()
+        w.field_str("kind", "available")
+        w.key("windows")
+        magpie_write_account_windows(mut w, r.pools_json)
+        w.field_bool("rateLimited", r.rate_limited)
+        if r.plan is .Some(p) && !p.is_empty() { w.field_str("plan", p) }
+        if r.sampled_at is .Some(ts) && ts > 0 { w.field_i64("sampledAt", ts) }
+        w.end_object()
+    } else if reason == "not_installed" {
+        w.field_str("kind", "not_installed")
+    } else if reason == "usage_unsupported" {
+        w.field_str("kind", "no_reader")
+    } else if reason == "no_subscription" {
+        w.field_str("kind", "snapshot")
+        w.key("snapshot")
+        w.begin_object()
+        w.field_str("kind", "unsupported")
+        w.field_str("reason", "unsupported_auth_mode")
+        w.end_object()
+    } else if reason == "credentials_expired" {
+        w.field_str("kind", "snapshot")
+        w.key("snapshot")
+        w.begin_object()
+        w.field_str("kind", "unavailable")
+        w.field_str("reason", "access_token_expired")
+        w.end_object()
+    } else if reason == "not_signed_in" || reason == "credentials_missing"
+        || reason == "scope_missing" || reason == "credentials_rejected"
+    {
+        w.field_str("kind", "snapshot")
+        w.key("snapshot")
+        w.begin_object()
+        w.field_str("kind", "reauth_required")
+        w.field_str("reason", if reason == "not_signed_in" { "not_authenticated" } else { reason })
+        w.end_object()
+    } else {
+        let fail_reason = match reason {
+            "rate_limited" | "provider_error" | "unreadable" | "timeout" => reason.clone(),
+            _ => "provider_error",
+        }
+        w.field_str("kind", "failed")
+        w.field_str("reason", fail_reason)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Applies a remote `runtime.accountUsage` (`AccountRead`) JSON response onto `r`.
+/// Returns `""` on success (`status == "ok"`), or the canonical `SubscriptionReason` otherwise.
+priv fn dsub_apply_account_read(mut r: DsubReading, raw: str) -> str {
+    let cur = std.json.Cursor.new(raw)
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return "unreadable" }
+    if acp_json_kind_or_null(doc) != .Object { return "unreadable" }
+    let kind = ext_str(doc, "kind")
+    if kind == "not_installed" { return "not_installed" }
+    if kind == "no_reader" { return "usage_unsupported" }
+    if kind == "failed" {
+        let reason = ext_str(doc, "reason")
+        for key in ["rate_limited", "provider_error", "unreadable", "timeout", "machine_offline", "unknown"] {
+            if reason == key { return key.clone() }
+        }
+        return "provider_error"
+    }
+    if kind != "snapshot" { return "unreadable" }
+    let .Some(snap) = acp_json_opt_field(doc, "snapshot") else { return "unreadable" }
+    if acp_json_kind_or_null(snap) != .Object { return "unreadable" }
+    let skind = ext_str(snap, "kind")
+    if skind == "unavailable" { return "credentials_expired" }
+    if skind == "reauth_required" {
+        return match ext_str(snap, "reason") {
+            "credentials_missing" => "credentials_missing",
+            "scope_missing" => "scope_missing",
+            "credentials_rejected" => "credentials_rejected",
+            _ => "not_signed_in",
+        }
+    }
+    if skind == "unsupported" {
+        return if ext_str(snap, "reason") == "unsupported_auth_mode" { "no_subscription" } else { "usage_unsupported" }
+    }
+    if skind != "available" { return "unreadable" }
+    let .Some(wins) = acp_json_opt_field(snap, "windows") else { return "unreadable" }
+    let .Some(pools) = magpie_pools_from_account_windows(wins) else { return "unreadable" }
+    let plan: Option<str> = .None
+    let p = dssh_ascii_lower(ext_str(snap, "plan"))
+    for key in ["free", "pro", "plus", "business", "enterprise", "team", "max", "ultra", "go", "edu"] {
+        if p == key { plan = .Some(p.clone()) }
+    }
+    r.status = "ok"
+    r.reason = .None
+    r.pools_json = pools
+    r.rate_limited = acp_json_bool_or(snap, "rateLimited", false)
+    r.plan = plan
+    r.sampled_at = acp_json_opt_i64(snap, "sampledAt")
+    ""
 }
 
 priv fn dsub_verify_profile_dir_step(path: str) -> Result<(), str> needs { std.sys.Fs } {
@@ -327,22 +630,61 @@ priv fn dsub_probe_source(
     } else {
         let .Some((h, at)) = dsub_remote(db, mid)? else { return "machine_offline" }
         generation = .Some(at)
-        let .Some(ssh) = places_find_in_path("ssh") else { return "machine_offline" }
+        let .Some((ssh, batch_args)) = dsub_ssh_batch_cmd(rt, h) else { return "machine_offline" }
+        if r.profile_id is .Some(pid) {
+            if !(src == "codex" || src == "claude") || !domain_attachments_valid_id(pid) {
+                return "usage_unsupported"
+            }
+        }
+        let meta_opt = dsub_remote_meta(db, h.id)?
+        if meta_opt is .Some(meta) && !meta.socket_path.is_empty() && meta.has_usage_rpc {
+            if r.profile_id.is_some() && !meta.has_profile_prepare {
+                return "usage_unsupported"
+            }
+            let pw = std.json.Writer.with_capacity(160)
+            pw.begin_object()
+            pw.field_str("runtimeId", src)
+            pw.field_i64("timeoutMs", 30_000i64)
+            if r.profile_id is .Some(pid) {
+                pw.key("profile")
+                pw.begin_object()
+                pw.field_str("id", pid)
+                pw.end_object()
+            }
+            pw.end_object()
+            let .Some(child) = dsub_spawn_bridge_rpc(DsubBridgeRpcRequest {
+                ssh_bin: ssh,
+                batch_args,
+                binary_path: meta.binary_path.clone(),
+                socket_path: meta.socket_path.clone(),
+                method: "runtime.accountUsage",
+                params_json: pw.finish(),
+            }) else { return "machine_offline" }
+            rt.subs.quota_probes.push(DsubProbe {
+                machine_id: mid.clone(),
+                is_primary: false,
+                connection_at: generation,
+                reading: dsub_clone_reading(r),
+                deadline: std.sys.Clock.now() + 35_000_000_000u64,
+                initialized: false,
+                daemon_rpc: true,
+                bridge_ready: false,
+                child: move child,
+                output: std.bytes.Bytes.with_capacity(4096),
+            })
+            return ""
+        }
+        // Without a remote-daemon advertising `runtime.profilePrepare`, isolated remote
+        // profiles fail closed as `usage_unsupported` (matching Node Host `route.ts`).
         if adapter.is_empty() || r.profile_id.is_some() { return "usage_unsupported" }
         bin = ssh
-        let dir = dssh_config_dir(rt)
-        let config = std.path.join(dir, "config")
-        let cfg: Option<str> = if dssh_is_confined_file_no_symlink(dir, config) { .Some(config) } else { .None }
-        args = dssh_batch_args(h, cfg, true)
+        args = move batch_args
         // Only allowlisted constants go to the remote shell. No local account,
         // profile directory, adapter path or caller-supplied argument is sent.
         let command = if src == "antigravity" { "agy acp" } else { adapter.clone() }
         let absent = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"data":{"reason":"not_installed"}}}"#
         args.push("if command -v $adapter >/dev/null; then exec $command; else printf '%s\\n' '$absent'; fi")
-        env = ["SSH_ASKPASS_REQUIRE=never"]
-        for key in ["PATH","HOME","USER","SSH_AUTH_SOCK","LANG"] {
-            if std.sys.Env.var(key) is .Some(v) { env.push("$key=$v") }
-        }
+        env = dsub_ssh_env()
     }
     let cmd = std.sys.command(bin)
     for arg in args { std.sys.arg(mut cmd, arg) }
@@ -367,6 +709,7 @@ priv fn dsub_spawn(
     subs.quota_probes.push(DsubProbe {
         machine_id: mid.clone(), is_primary: generation.is_none(), connection_at: generation, reading: dsub_clone_reading(r),
         deadline: std.sys.Clock.now() + 30_000_000_000u64, initialized: false,
+        daemon_rpc: false, bridge_ready: false,
         child: move child, output: std.bytes.Bytes.with_capacity(4096),
     })
     ""
