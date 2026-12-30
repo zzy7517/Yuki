@@ -22,6 +22,7 @@ pub struct HostBootConfig {
     pub worktrees_dir: Option<str> = .None
     pub http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
     pub ws_idle_timeout_ms: u64 = HOST_WS_DEFAULT_IDLE_TIMEOUT_MS
+    pub ws_handshake_timeout_ms: u64 = HOST_WS_HANDSHAKE_TIMEOUT_MS
     pub ws_max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
     pub ws_max_outbox_bytes: u64 = WIRE_OUTBOX_HARD_CAP_BYTES
     pub auth_token: Option<str> = .None
@@ -34,6 +35,36 @@ pub struct HostBootConfig {
     pub devbox: bool = false
     pub checkout_dir: Option<str> = .None
     pub dev_mode: bool = false
+}
+
+/// Resolves the effective auth token and token file path (`M-014`):
+/// defaults `token_file = <dataDir>/access-token` (`0600` auto-created) whenever
+/// `--devbox` or non-loopback `--host` is set without `--auth-token` / `--token-file`.
+priv fn host_boot_resolve_auth_token(
+    data_dir: str,
+    is_loopback: bool,
+    devbox: bool,
+    auth_token: Option<str>,
+    token_file: Option<str>,
+) -> (Option<str>, Option<str>) needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+    if auth_token is .Some(tok) {
+        return (.Some(tok.clone()), .None)
+    }
+    let effective_file: Option<str> = match token_file {
+        .Some(tf) => .Some(tf.clone()),
+        .None => if devbox || !is_loopback {
+            .Some(std.path.join(data_dir, "access-token"))
+        } else {
+            .None
+        },
+    }
+    match effective_file {
+        .Some(tf) => {
+            let tok = host_load_or_create_token_file(tf)?
+            (.Some(tok), .Some(tf))
+        },
+        .None => (.None, .None),
+    }
 }
 
 priv fn host_write_ready_file(
@@ -100,11 +131,6 @@ pub fn host_boot_server(
         host_relay_require_tls_if_needed(parsed_relay)?
     }
     let (bind_addr, is_loopback, bind_host, display_host) = host_parse_bind_addr(config.host, config.port)?
-    if !is_loopback && config.auth_token.is_none() && config.token_file.is_none() {
-        fail ServerError.InvalidArg {
-            detail: "non-loopback --host '${config.host}' requires --auth-token or --token-file",
-        }
-    }
     for i in 0..config.allow_origins.len() {
         let ao = config.allow_origins[i]
         if ao.is_empty() || host_has_header_crlf_or_nul(ao) {
@@ -214,25 +240,19 @@ pub fn host_boot_server(
     }
     let lock = host_acquire_exclusive_lock(lock_path)?
 
-    // Resolve effective auth token after acquiring host.lock (fail-closed on symlink/unreadable/short file).
-    let effective_auth_token: Option<str> = match config.auth_token {
-        .Some(tok) => .Some(tok.clone()),
-        .None => match config.token_file {
-            .Some(tf) => match try host_load_or_create_token_file(tf) {
-                .Ok(tok) => .Some(tok),
-                .Err(err) => {
-                    lock.release()
-                    fail err
-                },
-            },
-            .None => .None,
+    // Resolve effective auth token after acquiring host.lock (`M-014`).
+    let (effective_auth_token, effective_token_file) = match try host_boot_resolve_auth_token(
+        config.data_dir,
+        is_loopback,
+        config.devbox,
+        config.auth_token,
+        config.token_file,
+    ) {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            lock.release()
+            fail err
         },
-    }
-    if !is_loopback && effective_auth_token.is_none() {
-        lock.release()
-        fail ServerError.InvalidArg {
-            detail: "non-loopback --host '${config.host}' requires a non-empty auth token",
-        }
     }
 
     // Pre-validate an existing DB strictly READ-ONLY before opening RW (zero disk mutation on refusal!).
@@ -410,6 +430,7 @@ pub fn host_boot_server(
         pid,
         port: bound_port,
         is_loopback,
+        is_devbox: config.devbox,
         bind_host,
         display_host,
         web_dir: resolved_web_dir,
@@ -422,6 +443,7 @@ pub fn host_boot_server(
         latest_migration_sha256: mig_report.latest_checksum,
         probe_token: std.sys.Env.var("YUKI_N7_TEST_TOKEN") ?? "",
         auth_token: effective_auth_token,
+        token_file: effective_token_file,
         checkout_dir: resolved_checkout_dir.clone(),
         running_commit: match running_commit {
             .Some(c) => .Some(c.clone()),
@@ -559,11 +581,14 @@ pub fn host_boot_server(
     let next_schedule_poll = 0u64
     let schedules_starting = true
     let conns: Map<i32, HostHttpConn> = Map.new()
+    let devbox_tunnels: Vec<HostDevboxTunnel> = []
     let next_conn_id: u64 = 1
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let stopping = false
     let http_timeout_ns = config.http_timeout_ms * 1_000_000u64
     let ws_timeout_ns = config.ws_idle_timeout_ms * 1_000_000u64
+    let ws_handshake_timeout_ns = config.ws_handshake_timeout_ms * 1_000_000u64
+    let has_pending_ordered = false
     domain_plugins_restore(db, mut runtime, boot_now_ms)
     let rf_boot_err: Option<ServerError> = .None
 
@@ -638,6 +663,12 @@ pub fn host_boot_server(
             host_stdio_write_line(
                 "yuki-server host listening on http://${meta.display_host}:${meta.port} (bind=${meta.bind_host} ws=/ws web=${meta.web_dir.is_some()} auth=${meta.auth_token.is_some()} relay=${config.relay_url.is_some()} devbox=${config.devbox} pid=${meta.pid} migrations=${meta.schema_migrations} sqlite=${meta.sqlite_version})",
             )
+            if !config.devbox {
+                let banner_lines = host_format_startup_banner(meta, config.data_dir, host_collect_lan_ipv4s())
+                for bi in 0..banner_lines.len() {
+                    host_stdio_write_line(banner_lines[bi])
+                }
+            }
         }
 
         let last_relay_connected = false
@@ -648,10 +679,17 @@ pub fn host_boot_server(
             if stopping {
                 break
             }
-            let poll_wait_ns: u64 = if runtime.has_active_sessions() || !runtime.subs.ssh_connects.is_empty() {
+            let poll_wait_ns: u64 = if has_pending_ordered
+                || !devbox_tunnels.is_empty()
+                || runtime.has_active_sessions()
+                || !runtime.subs.ssh_connects.is_empty()
+            {
                 10_000_000u64
             } else {
                 100_000_000u64
+            }
+            if runtime.wire.next_paced_wait_ns(std.sys.Clock.now()) is .Some(pw) {
+                if pw < poll_wait_ns { poll_wait_ns = pw }
             }
             let waited = try {
                 let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(poll_wait_ns))?
@@ -756,8 +794,11 @@ pub fn host_boot_server(
                     }
                 } else {
                     let cfd = (ev.token.raw - 1).to_i32()
-                    if conns.remove(cfd) is .Some(conn) {
+                    if host_devbox_tunnels_has_fd(devbox_tunnels, cfd) {
+                        host_devbox_tunnel_on_event(mut poll, mut devbox_tunnels, cfd, ev, now_ns)
+                    } else if conns.remove(cfd) is .Some(conn) {
                         let keep = !ev.error || ev.readable
+                        let adopted_devbox = false
                         let can_read = if conn.mode == .Http { !conn.handled } else { !conn.ws_closing }
                         if keep && can_read && (ev.readable || (ev.hangup && !conn.peer_eof)) {
                             loop {
@@ -766,9 +807,16 @@ pub fn host_boot_server(
                                         if n > 0 {
                                             conn.last_activity_ns = now_ns
                                         }
-                                        if !host_try_handle_http(db, mut runtime, meta, mut conn, mut pending_events, mut pending_dirty) {
-                                            keep = false
-                                            break
+                                        match host_try_handle_http(db, mut runtime, meta, cfd, now_ns, mut poll, mut devbox_tunnels, mut conn, mut pending_events, mut pending_dirty) {
+                                            .Keep => (),
+                                            .Close => {
+                                                keep = false
+                                                break
+                                            },
+                                            .AdoptedDevbox => {
+                                                adopted_devbox = true
+                                                break
+                                            },
                                         }
                                         if conn.mode == .Http && conn.handled {
                                             break
@@ -789,6 +837,9 @@ pub fn host_boot_server(
                                     },
                                 }
                             }
+                        }
+                        if adopted_devbox {
+                            continue
                         }
                         if keep && conn.outbox.len() > 0 {
                             let before_out = conn.outbox.len()
@@ -863,36 +914,37 @@ pub fn host_boot_server(
             let ops_changed = !stopping && domain_plugins_poll(db, mut runtime, tick_wall_ms, mut pending_events)
             if ops_changed { pending_dirty.push("plugins") }
 
+            // Pump active `/devbox/*` SSH tunnels and queued ordered WS frames.
+            if !stopping && !devbox_tunnels.is_empty() {
+                host_devbox_tunnels_pump(mut poll, mut devbox_tunnels, now_ns)
+            }
+            if !stopping && conns.len() > 0 {
+                has_pending_ordered = host_pump_ordered_ws(db, mut poll, mut runtime, meta, mut conns, now_ns, tick_wall_ms, mut pending_events, mut pending_dirty)
+            } else {
+                has_pending_ordered = false
+            }
+
             // Fan out all outbound Wire events and reactive state updates to subscribed WebSocket connections.
             if !stopping && (models_ready || pending_events.len() > 0 || pending_dirty.len() > 0) {
                 let fanout_wall_ms = host_now_ms()
                 host_fanout_events(db, mut poll, mut runtime, mut conns, pending_events, pending_dirty, ops_changed, meta.ws_max_outbox_bytes, now_ns, fanout_wall_ms)
             }
 
-            // Evict idle / slowloris connections that exceed their mode timeout.
+            // Flush any `FramePacer`-deferred targets whose quiet window expired (`M-011`).
+            if !stopping && conns.len() > 0 {
+                host_flush_due_paced_targets(db, mut poll, mut runtime, mut conns, meta.ws_max_outbox_bytes, std.sys.Clock.now(), tick_wall_ms)
+            }
+
+            // Evict unnegotiated WS connections past 15s (`1002 protocol_mismatch`) and idle/slowloris connections.
             if !stopping && conns.len() > 0 {
                 let sweep_now = std.sys.Clock.now()
-                let cur_fds = conns.keys()
-                for k in 0..cur_fds.len() {
-                    let fd = cur_fds[k]
-                    if conns.remove(fd) is .Some(c) {
-                        let limit_ns = if c.mode == .WebSocket { ws_timeout_ns } else { http_timeout_ns }
-                        if limit_ns > 0 && sweep_now >= c.last_activity_ns && (sweep_now - c.last_activity_ns) >= limit_ns {
-                            let drop_evs: Vec<HostWireOutboundEvent> = []
-                            host_close_conn(db, mut poll, mut runtime, fd, c.conn_id, tick_wall_ms, mut drop_evs)
-                            if !drop_evs.is_empty() {
-                                host_fanout_events(db, mut poll, mut runtime, mut conns, drop_evs, [], false, meta.ws_max_outbox_bytes, sweep_now, tick_wall_ms)
-                            }
-                        } else {
-                            conns.insert(fd, move c)
-                        }
-                    }
-                }
+                host_sweep_conns(db, mut poll, mut runtime, mut conns, http_timeout_ns, ws_timeout_ns, ws_handshake_timeout_ns, meta.ws_max_outbox_bytes, sweep_now, tick_wall_ms)
             }
             continue
         }
 
         // Signal and join in-process Relay & Devbox worker tasks cleanly before closing DB/lock!
+        host_devbox_tunnels_shutdown(mut poll, move devbox_tunnels)
         relay_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
         host_signal_wake_fd(relay_wake_w)
         devbox_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })

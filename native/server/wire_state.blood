@@ -1224,6 +1224,43 @@ pub fn HostStateEngine.unsubscribe(mut eng: HostStateEngine, conn_id: u64, targe
     eng.conns.insert(conn_id, move conn)
 }
 
+/// Returns `true` when `(conn_id, target)` is currently inside its `FramePacer` quiet window
+/// so a non-immediate dirty mark can arm the pacer timer without projecting a snapshot yet.
+pub fn HostStateEngine.conn_should_pace(eng: HostStateEngine, conn_id: u64, target: str, now_ns: u64) -> bool {
+    let .Some(conn) = eng.conns.lookup(conn_id) else { return false }
+    match conn.subs.lookup(target) {
+        .Some(sub) => sub.has_baseline && now_ns < sub.next_allowed_ns,
+        .None => false,
+    }
+}
+
+/// Marks a single `(conn_id, target)` subscription dirty, either pacing via `FramePacer`
+/// (`!immediate` inside quiet window) or flushing immediately via `flush_paced_target`.
+pub fn HostStateEngine.on_conn_target_dirty(
+    mut eng: HostStateEngine,
+    conn_id: u64,
+    target: str,
+    snap_opt: Option<WireTargetSnapshot>,
+    immediate: bool,
+    now_ns: u64,
+) -> WireEnqueueOutcome {
+    let .Some(conn) = eng.conns.remove(conn_id) else { return .HardCapOverflow }
+    let pace = false
+    if conn.subs.remove(target) is .Some(sub) {
+        if !immediate && sub.has_baseline && now_ns < sub.next_allowed_ns {
+            pace = true
+            sub.pending_flush = true
+            eng.timers.set(sub.timer_slot, .Some(sub.next_allowed_ns))
+        }
+        conn.subs.insert(target.clone(), move sub)
+    }
+    eng.conns.insert(conn_id, move conn)
+    if pace {
+        return .Enqueued { bytes: 0u64 }
+    }
+    eng.flush_paced_target(conn_id, target, snap_opt, now_ns)
+}
+
 /// Notifies all subscribers of `target` that its state moved (or disappeared when `snap_opt == .None`):
 /// - When `snap_opt == .None`: resets baseline (`has_baseline = false, version = 0, revisions = {}`)
 ///   while KEEPING `conn.subs[target]`, clears `EventRing`, and sends `target:missing` (NO `at`).
@@ -1245,24 +1282,34 @@ pub fn HostStateEngine.on_target_dirty(
     ws_sort_u64(mut ids)
     for i in 0..ids.len() {
         let cid = ids[i]
-        let .Some(conn) = eng.conns.remove(cid) else { continue }
-        let pace = false
-        if conn.subs.remove(target) is .Some(sub) {
-            if snap_opt.is_some() && !immediate && sub.has_baseline && now_ns < sub.next_allowed_ns {
-                pace = true
-                sub.pending_flush = true
-                eng.timers.set(sub.timer_slot, .Some(sub.next_allowed_ns))
-            }
-            conn.subs.insert(target.clone(), move sub)
-        }
-        eng.conns.insert(cid, move conn)
-        if !pace {
-            if eng.flush_paced_target(cid, target, snap_opt, now_ns) is .Enqueued { bytes } {
-                if bytes > 0u64 { enqueued_frames += 1u64 }
-            }
+        let eff_imm = immediate || snap_opt.is_none()
+        if eng.on_conn_target_dirty(cid, target, snap_opt, eff_imm, now_ns) is .Enqueued { bytes } {
+            if bytes > 0u64 { enqueued_frames += 1u64 }
         }
     }
     enqueued_frames
+}
+
+/// Returns the shortest remaining wait (ns) until any armed `FramePacer` deadline becomes due.
+pub fn HostStateEngine.next_paced_wait_ns(eng: HostStateEngine, now_ns: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let ids = eng.conns.keys()
+    for i in 0..ids.len() {
+        let .Some(conn) = eng.conns.lookup(ids[i]) else { continue }
+        let targets = conn.subs.keys()
+        for j in 0..targets.len() {
+            if conn.subs.lookup(targets[j]) is .Some(sub) {
+                if sub.pending_flush {
+                    let wait = if now_ns >= sub.next_allowed_ns { 0u64 } else { sub.next_allowed_ns - now_ns }
+                    best = match best {
+                        .Some(cur) if cur <= wait => .Some(cur),
+                        _ => .Some(wait),
+                    }
+                }
+            }
+        }
+    }
+    best
 }
 
 /// Returns all `(conn_id, target)` pairs whose `FramePacer` timer deadline is due at `now_ns`.
@@ -1367,6 +1414,27 @@ pub fn HostStateEngine.on_outbox_drained(
         }
     }
     .Some(flushed)
+}
+
+/// Emits an ephemeral event either unicast to `target_conn_id` (skipping shared `EventRing`)
+/// or broadcast to all matching subscribers when `target_conn_id` is `.None`.
+pub fn HostStateEngine.emit_event_to(
+    mut eng: HostStateEngine,
+    target_conn_id: Option<u64>,
+    target: str,
+    name: str,
+    data_json: str,
+    now_ms: i64,
+    retain: bool,
+) -> u64 {
+    if target_conn_id is .Some(cid) {
+        let .Some(conn) = eng.conns.remove(cid) else { return 0u64 }
+        let frame = host_wire_encode_event(target, name, data_json, now_ms)
+        let ok = host_ws_queue_text(mut conn.outbox, frame, WIRE_OUTBOX_HARD_CAP_BYTES)
+        eng.conns.insert(cid, move conn)
+        return if ok { 1u64 } else { 0u64 }
+    }
+    eng.emit_event(target, name, data_json, now_ms, retain)
 }
 
 /// Emits an ephemeral target event: records in `EventRing` (when `retain == true`) and delivers
@@ -1637,6 +1705,7 @@ pub fn host_kernel_run_probe(work_dir: str) -> str needs { SqliteFfi } fails { S
     }
     let _ = eng.on_target_dirty("tasks.t9", .Some(snap_tasks.clone_snap()), true, 2_000_000_000u64)
     let _ = eng.emit_event("tasks.t9", "run:start", "{\"id\":\"r1\"}", 2000i64, true)
+    let _ = eng.emit_event_to(.Some(1u64), "browserHost.commands.n1", "command", "{\"id\":\"c1\"}", 2001i64, false)
     let _ = eng.broadcast_ops()
     let _ = eng.enqueue_text(1u64, host_wire_encode_pong())
     let _ = eng.conn_outbox_len(1u64)

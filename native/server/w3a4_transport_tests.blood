@@ -1,0 +1,1117 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3A Track 4 Revert-Fails Transport Test Suite (`M-011` .. `M-016`)
+// Isolated TempDirs ONLY — ZERO `~/.yuki` touches, headless, deterministic.
+// ============================================================================
+
+priv fn w3a4_test_meta(web_dir: Option<str>, commit: Option<str>, is_devbox: bool) -> HostHttpMeta {
+    HostHttpMeta {
+        pid: 4242u32,
+        port: 8788u16,
+        is_loopback: true,
+        is_devbox,
+        bind_host: "127.0.0.1",
+        display_host: "127.0.0.1",
+        web_dir: match web_dir {
+            .Some(w) => .Some(w.clone()),
+            .None => .None,
+        },
+        worktrees_dir: "/tmp/wt",
+        allow_origins: ["http://localhost:5173"],
+        lock_path: "/tmp/host.lock",
+        sqlite_version: "3.50.2",
+        schema_migrations: 85u64,
+        latest_migration_id: "0085-blood-native-tables",
+        latest_migration_sha256: "abc",
+        probe_token: "",
+        auth_token: .None,
+        token_file: .None,
+        checkout_dir: "",
+        running_commit: match commit {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        },
+        ws_max_frame_bytes: HOST_WS_DEFAULT_MAX_FRAME_BYTES,
+        ws_max_outbox_bytes: WIRE_OUTBOX_HARD_CAP_BYTES,
+    }
+}
+
+priv fn w3a4_encode_client_masked_frame(opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    let n = payload.len
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    if n <= 125u64 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if n <= 65_535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_byte(((n >> 56) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 48) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 40) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 32) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 24) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 16) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    }
+    let m0: u8 = 0x37u8
+    let m1: u8 = 0xFAu8
+    let m2: u8 = 0x21u8
+    let m3: u8 = 0x3Du8
+    out.push_byte(m0)
+    out.push_byte(m1)
+    out.push_byte(m2)
+    out.push_byte(m3)
+    for i in 0..n {
+        let mb = match i & 3u64 {
+            0 => m0,
+            1 => m1,
+            2 => m2,
+            _ => m3,
+        }
+        out.push_byte(payload[i] ^ mb)
+    }
+    out
+}
+
+priv fn w3a4_push_client_text(mut inbox: std.bytes.Bytes, text: str) {
+    let tb = host_str_bytes(text)
+    let frame = w3a4_encode_client_masked_frame(HOST_WS_OP_TEXT, tb.view_of())
+    inbox.push_bytes(frame.view_of())
+}
+
+/// Decodes unmasked server-to-client RFC 6455 frames from `buf` into `(opcode, payload_bytes)` list.
+priv fn w3a4_decode_server_frames(buf: [u8]) -> Vec<(u8, std.bytes.Bytes)> {
+    let out: Vec<(u8, std.bytes.Bytes)> = []
+    let pos: u64 = 0
+    while pos + 2u64 <= buf.len {
+        let b0 = buf[pos]
+        let b1 = buf[pos + 1]
+        let opcode = b0 & 0x0Fu8
+        let len7 = (b1 & 0x7Fu8).to_u64()
+        let hdr_len: u64 = 2
+        let plen: u64 = len7
+        if len7 == 126u64 {
+            if pos + 4u64 > buf.len { break }
+            plen = (buf[pos + 2].to_u64() << 8) | buf[pos + 3].to_u64()
+            hdr_len = 4
+        } else if len7 == 127u64 {
+            if pos + 10u64 > buf.len { break }
+            plen = (buf[pos + 2].to_u64() << 56)
+                | (buf[pos + 3].to_u64() << 48)
+                | (buf[pos + 4].to_u64() << 40)
+                | (buf[pos + 5].to_u64() << 32)
+                | (buf[pos + 6].to_u64() << 24)
+                | (buf[pos + 7].to_u64() << 16)
+                | (buf[pos + 8].to_u64() << 8)
+                | buf[pos + 9].to_u64()
+            hdr_len = 10
+        }
+        if pos + hdr_len + plen > buf.len { break }
+        let body = std.bytes.Bytes.with_capacity(plen)
+        for i in 0..plen {
+            body.push_byte(buf[pos + hdr_len + i])
+        }
+        out.push((opcode, move body))
+        pos += hdr_len + plen
+    }
+    out
+}
+
+priv fn w3a4_decode_server_texts(buf: [u8]) -> Vec<str> {
+    let frames = w3a4_decode_server_frames(buf)
+    let texts: Vec<str> = []
+    for (op, body) in move frames {
+        if op == HOST_WS_OP_TEXT {
+            texts.push(body.into_str_lossy())
+        }
+    }
+    texts
+}
+
+priv fn w3a4_find_close_frame(buf: [u8]) -> Option<(u16, str)> {
+    let frames = w3a4_decode_server_frames(buf)
+    for (op, body) in move frames {
+        if op == HOST_WS_OP_CLOSE && body.len() >= 2u64 {
+            let code: u16 = (body.byte(0).to_u16() << 8) | body.byte(1).to_u16()
+            let reason_b = std.bytes.Bytes.with_capacity(body.len() - 2u64)
+            if body.len() > 2u64 {
+                reason_b.push_bytes(body.view_range(2u64, body.len()))
+            }
+            return .Some((code, reason_b.into_str_lossy()))
+        }
+    }
+    .None
+}
+
+priv fn w3a4_split_http_response(raw: std.bytes.Bytes) -> (str, std.bytes.Bytes) {
+    let hdr_end = host_find_header_end(raw) ?? raw.len()
+    let hb = std.bytes.Bytes.with_capacity(hdr_end)
+    hb.push_bytes(raw.view_range(0u64, hdr_end))
+    let body_start = if hdr_end + 4u64 <= raw.len() { hdr_end + 4u64 } else { raw.len() }
+    let bb = std.bytes.Bytes.with_capacity(raw.len() - body_start)
+    if body_start < raw.len() {
+        bb.push_bytes(raw.view_range(body_start, raw.len()))
+    }
+    (hb.into_str_lossy(), move bb)
+}
+
+priv fn w3a4_drain_fd(fd: i32) -> std.bytes.Bytes needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        match host_fd_read(fd, mut out) {
+            .Done { n } if n > 0u64 => continue,
+            _ => break,
+        }
+    }
+    out
+}
+
+priv fn w3a4_str_index_of(haystack: str, needle: str) -> Option<u64> {
+    if needle.is_empty() { return .Some(0u64) }
+    if needle.len() > haystack.len() { return .None }
+    let lim = haystack.len() - needle.len() + 1u64
+    for i in 0..lim {
+        let ok = for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn w3a4_pump_devbox_until_done(
+    mut poll: std.sys.Poller,
+    mut tunnels: Vec<HostDevboxTunnel>,
+    cli_fd: i32,
+) -> std.bytes.Bytes needs { std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let wait_poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return out,
+    }
+    defer std.sys.Poll.close(mut wait_poll) ?? ()
+    let _ = host_watch_token(mut wait_poll, cli_fd, 1u64, std.sys.Interest.of(.Readable))
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let deadline = std.sys.Clock.now() + 3_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        host_devbox_tunnels_pump(mut poll, mut tunnels, std.sys.Clock.now())
+        let chunk = w3a4_drain_fd(cli_fd)
+        if chunk.len() > 0u64 {
+            out.push_bytes(chunk.view_of())
+        }
+        if tunnels.is_empty() {
+            let final_chunk = w3a4_drain_fd(cli_fd)
+            if final_chunk.len() > 0u64 {
+                out.push_bytes(final_chunk.view_of())
+            }
+            break
+        }
+        let _ = try std.sys.Poll.wait(mut wait_poll, mut evs, .Some(10_000_000u64))
+    }
+    out
+}
+
+// ============================================================================
+// M-011: WireEventRing Offline Recording + Reconnect Replay & FramePacer Tick
+// ============================================================================
+
+test "W3A4 M-011: event_ring records offline events for reconnect replay and FramePacer paces deltas until due_paced_targets" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        if sqlite_version_number()? < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a4-m011")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let conns: Map<i32, HostHttpConn> = Map.new()
+
+        // 1. Emit 2 broadcast events on `"tasks"` while ZERO clients are connected.
+        let offline_evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "tasks", name: "task:created", data_json: "{\"id\":\"t1\"}", at_ms: 5000i64 },
+            HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: "{\"id\":\"t1\"}", at_ms: 5000i64 },
+        ]
+        host_fanout_events(db, mut poll, mut rt, mut conns, offline_evs, [], false, WIRE_OUTBOX_HARD_CAP_BYTES, 1_000_000_000u64, 5000i64)
+        let ring_tail = rt.wire.event_ring.tail("tasks", .None)
+        assert ring_tail.len() == 2u64
+        assert ring_tail[0].at_ms == 5000i64
+        assert ring_tail[1].at_ms == 5001i64 // strictly increasing per target!
+
+        // 2. Client reconnects on a real socket pair, negotiates hello, and subscribes to `"tasks"`.
+        let (srv_fd_h, cli_fd_h) = std.sys.Unix.pair_nonblocking()?
+        let srv_fd = std.os.into_raw(move srv_fd_h)
+        let cli_fd = std.os.into_raw(move cli_fd_h)
+        defer host_fd_close(srv_fd)
+        defer host_fd_close(cli_fd)
+
+        let meta = w3a4_test_meta(.None, .None, false)
+        let conn = host_http_conn_new(1u64, 1_000_000_000u64)
+        conn.mode = .WebSocket
+        conn.ws_negotiated = false
+        w3a4_push_client_text(mut conn.inbox, "{\"op\":\"hello\",\"protocolVersion\":1}")
+        w3a4_push_client_text(mut conn.inbox, "{\"op\":\"subscribe\",\"target\":\"tasks\"}")
+        let evs1: Vec<HostWireOutboundEvent> = []
+        let dirty1: Vec<str> = []
+        assert host_process_ws_frames(db, mut rt, meta, mut conn, mut evs1, mut dirty1)
+        let sub_texts = w3a4_decode_server_texts(conn.outbox.view_of())
+        conn.outbox.clear()
+        // Must contain hello + tasks snapshot + BOTH missed ring events replayed!
+        let saw_hello = false
+        let saw_snap = false
+        let saw_ev1 = false
+        let saw_ev2 = false
+        for t in sub_texts {
+            if t.contains("\"type\":\"hello\"") { saw_hello = true }
+            if t.contains("\"type\":\"state\"") && t.contains("\"target\":\"tasks\"") && t.contains("\"snapshot\"") { saw_snap = true }
+            if t.contains("\"name\":\"task:created\"") && t.contains("\"at\":5000") { saw_ev1 = true }
+            if t.contains("\"name\":\"task:updated\"") && t.contains("\"at\":5001") { saw_ev2 = true }
+        }
+        assert saw_hello && saw_snap && saw_ev1 && saw_ev2
+
+        // 3. Mutate tasks table so the next snapshot genuinely differs, then fire high-frequency
+        //    paced delta events (`chat:delta`) inside the 600ms FramePacer quiet window.
+        let sub_base = rt.wire.conn_baseline(1u64, "tasks").get()?
+        let quiet_ns = sub_base.next_allowed_ns
+        assert quiet_ns > 0u64
+        let mid_ns = if quiet_ns > 100_000_000u64 { quiet_ns - 100_000_000u64 } else { 0u64 }
+
+        let caller = CallerContext.local(1u64, 6000i64)
+        let pr_res = host_registry_dispatch(db, mut rt, "projects", "createEmpty", "{\"name\":\"PacerProj\"}", caller, 6000i64)
+        let .Ok { result_json: pr_json, .. } = pr_res else { assert false; return }
+        let pr_id = ext_str(std.json.Cursor.new(pr_json).field("project")?, "id")
+        let ag_res = host_registry_dispatch(db, mut rt, "agents", "create", "{\"name\":\"PacerBot\",\"runtime\":\"claude\"}", caller, 6001i64)
+        let .Ok { result_json: ag_json, .. } = ag_res else { assert false; return }
+        let ag_id = ext_str(std.json.Cursor.new(ag_json).field("agent")?, "id")
+        assert host_registry_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":${std.json.encode<str>(pr_id)},\"tasks\":[{\"title\":\"Paced Task\",\"description\":\"desc\",\"assignee\":${std.json.encode<str>(ag_id)}}]}",
+            caller, 6002i64,
+        ) is .Ok { .. }
+
+        conns.insert(srv_fd, move conn)
+        let delta_evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "tasks", name: "chat:delta", data_json: "{\"chunk\":1}", at_ms: 6010i64 },
+            HostWireOutboundEvent { target: "tasks", name: "chat:delta", data_json: "{\"chunk\":2}", at_ms: 6011i64 },
+        ]
+        host_fanout_events(db, mut poll, mut rt, mut conns, delta_evs, [], false, WIRE_OUTBOX_HARD_CAP_BYTES, mid_ns, 6011i64)
+        let early_bytes = w3a4_drain_fd(cli_fd)
+        let early_texts = w3a4_decode_server_texts(early_bytes.view_of())
+        // Events delivered immediately, but NO state patch frame yet because FramePacer armed the quiet timer!
+        let saw_early_patch = false
+        for t in early_texts {
+            if t.contains("\"type\":\"state\"") && t.contains("\"patch\"") { saw_early_patch = true }
+        }
+        assert !saw_early_patch
+        assert rt.wire.due_paced_targets(mid_ns).is_empty()
+        assert rt.wire.next_paced_wait_ns(mid_ns).is_some()
+
+        // 4. Advance clock past `next_allowed_ns`: `due_paced_targets` fires and `host_flush_due_paced_targets`
+        //    emits ONE coalesced state `patch` containing `"Paced Task"`!
+        let due_ns = quiet_ns + 1_000_000u64
+        let due = rt.wire.due_paced_targets(due_ns)
+        assert due.len() == 1u64
+        assert due[0].0 == 1u64 && due[0].1 == "tasks"
+        host_flush_due_paced_targets(db, mut poll, mut rt, mut conns, WIRE_OUTBOX_HARD_CAP_BYTES, due_ns, 6700i64)
+        let paced_bytes = w3a4_drain_fd(cli_fd)
+        let paced_texts = w3a4_decode_server_texts(paced_bytes.view_of())
+        let saw_coalesced_patch = false
+        for t in paced_texts {
+            if t.contains("\"type\":\"state\"") && t.contains("\"target\":\"tasks\"") && t.contains("\"patch\"") && t.contains("Paced Task") {
+                saw_coalesced_patch = true
+            }
+        }
+        assert saw_coalesced_patch
+        assert rt.wire.due_paced_targets(due_ns).is_empty()
+    }
+}
+
+// ============================================================================
+// M-012: `/artifacts/*` HTTP Delivery Routes & `HEAD /attachments/<id>` Length
+// ============================================================================
+
+test "W3A4 M-012: /artifacts/{_libs,_blob,<id>/vN/<name>} headers/ETag/304/SVG-sandbox and HEAD /attachments Content-Length" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        if sqlite_version_number()? < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a4-m012")?
+        defer tmp.close_quiet()
+
+        // 1. `/artifacts` is reserved so it never falls through to SPA `index.html`.
+        assert host_is_reserved_http_path("/artifacts")
+        assert host_is_reserved_http_path("/artifacts/_libs/marked.js")
+        assert host_is_reserved_http_path("/artifacts/a1/v1/index.html")
+        assert host_is_reserved_http_path("/devbox/abc123")
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let meta = w3a4_test_meta(.None, .None, false)
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 2. Seed an attachment and verify `HEAD /attachments/<id>` preserves real non-zero `Content-Length` + empty body.
+        let att_payload = "hello-attachment-27-bytes!!"
+        let att_bytes = host_str_bytes(att_payload)
+        let att_sha = host_sha256_str(att_payload)
+        let att_dir = std.path.join(std.path.join(tmp.path(), "attachments"), "conv-w3a4")
+        std.sys.Fs.make_dir_all(att_dir)?
+        let att_file = std.path.join(att_dir, "att-w3a4-1-report.txt")
+        host_publish_new(att_file, att_bytes.view_of())?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, created_at) VALUES ('m-att', 'primary', 'Local', 1000);
+             INSERT INTO project (id, machine_id, name, created_at, updated_at) VALUES ('p-att', 'm-att', 'AttProj', 1000, 1000);
+             INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('conv-w3a4', 'p-att', 'group', 'Chat', 1000, 1000);
+             INSERT INTO attachment (id, conversation_id, task_id, name, content_type, size, sha256, sent, created_at)
+             VALUES ('att-w3a4-1', 'conv-w3a4', NULL, 'report.txt', 'text/plain', ${att_payload.len()}, '$att_sha', 1, 1000);",
+        )?
+        let out_head = std.bytes.Bytes.new()
+        let evs_h: Vec<HostWireOutboundEvent> = []
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "HEAD", path: "/attachments/att-w3a4-1", query: "", headers_text: "HEAD /attachments/att-w3a4-1 HTTP/1.1\r\nHost: 127.0.0.1:8788" },
+            "", caller, .None, mut out_head, mut evs_h,
+        )
+        let (h_hdrs, h_body) = w3a4_split_http_response(out_head)
+        assert h_hdrs.starts_with("HTTP/1.1 200 OK")
+        assert h_hdrs.contains("Content-Length: ${att_payload.len()}\r\n")
+        assert h_hdrs.contains("X-Content-Type-Options: nosniff\r\n")
+        assert h_hdrs.contains("Content-Disposition: attachment;")
+        assert h_body.len() == 0u64
+
+        // 3. `/artifacts/_libs/marked.js`, `fonts.css`, unknown lib -> 404, `HEAD`, `ETag`/`304`.
+        let out_lib = std.bytes.Bytes.new()
+        let evs_l: Vec<HostWireOutboundEvent> = []
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/artifacts/_libs/marked.js", query: "", headers_text: "GET /artifacts/_libs/marked.js HTTP/1.1\r\nHost: 127.0.0.1:8788" },
+            "", caller, .None, mut out_lib, mut evs_l,
+        )
+        let (lib_hdrs, lib_body) = w3a4_split_http_response(out_lib)
+        assert lib_hdrs.starts_with("HTTP/1.1 200 OK")
+        assert lib_hdrs.contains("Content-Type: text/javascript; charset=utf-8\r\n")
+        assert lib_hdrs.contains("Content-Security-Policy: default-src 'none'; sandbox\r\n")
+        assert lib_hdrs.contains("X-Content-Type-Options: nosniff\r\n")
+        assert lib_hdrs.contains("Cross-Origin-Resource-Policy: same-origin\r\n")
+        assert lib_hdrs.contains("Referrer-Policy: no-referrer\r\n")
+        assert lib_body.len() > 100u64
+        let lib_etag = host_header_get(lib_hdrs, "etag").get()?
+
+        // Conditional `If-None-Match` -> `304 Not Modified` with empty body!
+        let out_lib_304 = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/artifacts/_libs/marked.js", query: "", headers_text: "GET /artifacts/_libs/marked.js HTTP/1.1\r\nHost: 127.0.0.1:8788\r\nIf-None-Match: $lib_etag" },
+            "", caller, .None, mut out_lib_304, mut evs_l,
+        )
+        let (l304_hdrs, l304_body) = w3a4_split_http_response(out_lib_304)
+        assert l304_hdrs.starts_with("HTTP/1.1 304 Not Modified")
+        assert l304_body.len() == 0u64
+
+        // `fonts.css` inlines base64 font data URIs; unknown library returns 404.
+        let out_fonts = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/artifacts/_libs/fonts.css", query: "", headers_text: "GET /artifacts/_libs/fonts.css HTTP/1.1\r\nHost: 127.0.0.1:8788" },
+            "", caller, .None, mut out_fonts, mut evs_l,
+        )
+        let (f_hdrs, f_body) = w3a4_split_http_response(out_fonts)
+        assert f_hdrs.starts_with("HTTP/1.1 200 OK")
+        assert f_hdrs.contains("Content-Type: text/css; charset=utf-8\r\n")
+        assert f_body.into_str_lossy().contains("data:font/woff2;base64,")
+
+        let out_bad_lib = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/artifacts/_libs/not-a-lib.js", query: "", headers_text: "GET /artifacts/_libs/not-a-lib.js HTTP/1.1\r\nHost: 127.0.0.1:8788" },
+            "", caller, .None, mut out_bad_lib, mut evs_l,
+        )
+        let (bl_hdrs, _) = w3a4_split_http_response(out_bad_lib)
+        assert bl_hdrs.starts_with("HTTP/1.1 404 Not Found")
+
+        // 4. Create HTML artifact, raster PNG artifact, SVG artifact, and an `artifact_asset` blob.
+        let html_res = host_registry_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Demo\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<h1>hi</h1>\"}",
+            caller, 2000i64,
+        )
+        let .Ok { result_json: html_json, .. } = html_res else { assert false; return }
+        let html_id = ext_str(std.json.Cursor.new(html_json).field("artifact")?, "id")
+
+        // Serve `/artifacts/<id>/v1/index.html`: must be forced octet-stream + CSP sandbox + attachment disposition!
+        let out_art = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/artifacts/$html_id/v1/index.html", query: "", headers_text: "GET /artifacts/$html_id/v1/index.html HTTP/1.1\r\nHost: 127.0.0.1:8788" },
+            "", caller, .Some("http://localhost:5173"), mut out_art, mut evs_l,
+        )
+        let (a_hdrs, a_body) = w3a4_split_http_response(out_art)
+        assert a_hdrs.starts_with("HTTP/1.1 200 OK")
+        assert a_hdrs.contains("Content-Type: application/octet-stream\r\n")
+        assert a_hdrs.contains("Content-Security-Policy: default-src 'none'; sandbox\r\n")
+        assert a_hdrs.contains("Content-Disposition: attachment; filename=\"index.html\"")
+        assert a_hdrs.contains("X-Content-Type-Options: nosniff\r\n")
+        assert a_hdrs.contains("Referrer-Policy: no-referrer\r\n")
+        assert a_hdrs.contains("Cross-Origin-Resource-Policy: cross-origin\r\n")
+        assert a_hdrs.contains("Cache-Control: private, max-age=31536000, immutable\r\n")
+        assert a_body.into_str_lossy() == "<h1>hi</h1>"
+        let a_etag = host_header_get(a_hdrs, "etag").get()?
+
+        // `If-None-Match` on versioned artifact -> `304 Not Modified`!
+        let out_art_304 = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/artifacts/$html_id/v1/index.html", query: "", headers_text: "GET /artifacts/$html_id/v1/index.html HTTP/1.1\r\nIf-None-Match: $a_etag" },
+            "", caller, .None, mut out_art_304, mut evs_l,
+        )
+        let (a304_hdrs, a304_body) = w3a4_split_http_response(out_art_304)
+        assert a304_hdrs.starts_with("HTTP/1.1 304 Not Modified")
+        assert a304_body.len() == 0u64
+
+        // Raster PNG image artifact serves inline with `image/png` (no Content-Disposition);
+        // SVG artifact NEVER serves inline!
+        let png_b64 = host_base64_encode(host_str_bytes("PNGDATA").view_of())
+        let png_res = host_registry_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Pic\",\"kind\":\"image\",\"filename\":\"pic.png\",\"contentType\":\"image/png\",\"contentBase64\":\"$png_b64\"}",
+            caller, 2001i64,
+        )
+        let .Ok { result_json: png_json, .. } = png_res else { assert false; return }
+        let png_id = ext_str(std.json.Cursor.new(png_json).field("artifact")?, "id")
+        let out_png = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/artifacts/$png_id/v1/pic.png", query: "", headers_text: "GET /artifacts/$png_id/v1/pic.png HTTP/1.1" },
+            "", caller, .None, mut out_png, mut evs_l,
+        )
+        let (p_hdrs, p_body) = w3a4_split_http_response(out_png)
+        assert p_hdrs.starts_with("HTTP/1.1 200 OK")
+        assert p_hdrs.contains("Content-Type: image/png\r\n")
+        assert p_hdrs.contains("Cross-Origin-Resource-Policy: same-origin\r\n")
+        assert !p_hdrs.contains("Content-Disposition:")
+        assert p_body.into_str_lossy() == "PNGDATA"
+
+        let svg_res = host_registry_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Vec\",\"kind\":\"svg\",\"filename\":\"icon.svg\",\"contentType\":\"image/svg+xml\",\"content\":\"<svg></svg>\"}",
+            caller, 2002i64,
+        )
+        let .Ok { result_json: svg_json, .. } = svg_res else { assert false; return }
+        let svg_id = ext_str(std.json.Cursor.new(svg_json).field("artifact")?, "id")
+        let out_svg = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/artifacts/$svg_id/v1/icon.svg", query: "", headers_text: "GET /artifacts/$svg_id/v1/icon.svg HTTP/1.1" },
+            "", caller, .None, mut out_svg, mut evs_l,
+        )
+        let (s_hdrs, _) = w3a4_split_http_response(out_svg)
+        assert s_hdrs.starts_with("HTTP/1.1 200 OK")
+        assert s_hdrs.contains("Content-Type: application/octet-stream\r\n")
+        assert s_hdrs.contains("Content-Security-Policy: default-src 'none'; sandbox\r\n")
+        assert s_hdrs.contains("Content-Disposition: attachment;")
+
+        // 5. `/artifacts/_blob/<32hex>` serves asset with CSP sandbox, CORP same-origin, Referrer-Policy, ETag/304.
+        let blob_id = "0123456789abcdef0123456789abcdef"
+        let blob_dir = std.path.join(std.path.join(std.path.join(tmp.path(), "artifacts"), html_id), "assets")
+        std.sys.Fs.create_dir_mode(blob_dir, 448u32)?
+        let blob_payload = "blob-secret-bytes"
+        host_publish_new(std.path.join(blob_dir, blob_id), host_str_bytes(blob_payload).view_of())?
+        db.exec(
+            "INSERT INTO artifact_asset (id, artifact_id, filename, content_type, size, sha256, created_at)
+             VALUES ('$blob_id', '$html_id', 'data.csv', 'text/csv', ${blob_payload.len()}, '${host_sha256_str(blob_payload)}', 2003);",
+        )?
+        let out_blob = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/artifacts/_blob/$blob_id", query: "", headers_text: "GET /artifacts/_blob/$blob_id HTTP/1.1" },
+            "", caller, .None, mut out_blob, mut evs_l,
+        )
+        let (b_hdrs, b_body) = w3a4_split_http_response(out_blob)
+        assert b_hdrs.starts_with("HTTP/1.1 200 OK")
+        assert b_hdrs.contains("Content-Type: application/octet-stream\r\n")
+        assert b_hdrs.contains("Content-Disposition: attachment; filename=\"data.csv\"")
+        assert b_hdrs.contains("Content-Security-Policy: default-src 'none'; sandbox\r\n")
+        assert b_hdrs.contains("Cross-Origin-Resource-Policy: same-origin\r\n")
+        assert b_hdrs.contains("Referrer-Policy: no-referrer\r\n")
+        assert b_hdrs.contains("Cache-Control: private, no-store\r\n")
+        assert b_body.into_str_lossy() == blob_payload
+
+        // Invalid blob hex -> 404.
+        let out_bad_blob = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/artifacts/_blob/not32hex", query: "", headers_text: "GET /artifacts/_blob/not32hex HTTP/1.1" },
+            "", caller, .None, mut out_bad_blob, mut evs_l,
+        )
+        let (bb_hdrs, _) = w3a4_split_http_response(out_bad_blob)
+        assert bb_hdrs.starts_with("HTTP/1.1 404 Not Found")
+    }
+}
+
+// ============================================================================
+// M-013: `/devbox/<pairedHostId>` Loopback WS Tunnel Route
+// ============================================================================
+
+test "W3A4 M-013: /devbox WS tunnel validates ticket/regexes, splices mock yuki-devbox SSH, and emits yuki_route 4410/4401" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        if sqlite_version_number()? < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        // 1. Unit checks for header regexes, yuki_route truth table, and close code classification.
+        assert host_devbox_valid_ws_key("dGhlIHNhbXBsZSBub25jZQ==")
+        assert !host_devbox_valid_ws_key("short==")
+        assert !host_devbox_valid_ws_key("dGhlIHNhbXBsZSBub25jZQ!=")
+        assert host_devbox_valid_e2ee_hello("abc_DEF-0123")
+        assert !host_devbox_valid_e2ee_hello("")
+        assert !host_devbox_valid_e2ee_hello("bad/slash")
+        assert !host_devbox_valid_e2ee_hello("bad\r\ninject")
+
+        assert host_devbox_yuki_route(true, false, true)
+        assert !host_devbox_yuki_route(false, false, true)
+        assert !host_devbox_yuki_route(true, true, true)
+        assert !host_devbox_yuki_route(true, false, false)
+
+        let (c_ref, r_ref) = host_devbox_classify_close(true, false, 255i32, false, "ssh: connect to host box port 22: Connection refused")
+        assert c_ref == 4410u16 && r_ref == "ssh_unreachable"
+        let (c_nofb, r_nofb) = host_devbox_classify_close(false, false, 255i32, false, "ssh: connect to host box port 22: Connection refused")
+        assert c_nofb == 4401u16 && r_nofb == "ssh_refused"
+        let (c_auth, r_auth) = host_devbox_classify_close(true, false, 255i32, false, "Permission denied (publickey).")
+        assert c_auth == 4401u16 && r_auth == "ssh_auth"
+        let (c_hk, r_hk) = host_devbox_classify_close(true, false, 255i32, false, "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")
+        assert c_hk == 4401u16 && r_hk == "ssh_host-key"
+
+        let rebuilt = host_devbox_build_upgrade_request("paired123456", "dGhlIHNhbXBsZSBub25jZQ==", "hello_tok-1").into_str_lossy()
+        assert rebuilt.starts_with("GET /connect/paired123456 HTTP/1.1\r\n")
+        assert rebuilt.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+        assert rebuilt.contains("X-Yuki-E2ee-Hello: hello_tok-1\r\n")
+        assert !rebuilt.contains("Authorization:")
+
+        // 2. End-to-end tunnel splice + 4410/4401 close tests with isolated mock `ssh` script.
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a4-m013")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, created_at) VALUES ('m-dbx', 'ssh', 'Devbox', 100);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at)
+               VALUES ('sh-dbx', 'm-dbx', 'Devbox', '10.0.0.9', 22, 'dev', 'manual', 100, 100);",
+        )?
+        let raw_ticket = "devbox_grant_secret_token_32bytes_ok"
+        let tk_hash = host_relay_sha256_b64url(host_str_bytes(raw_ticket).view_of())
+        db.exec(
+            "INSERT INTO devbox_ticket (token_hash, host_id, paired_host_id, fallback, created_at, updated_at)
+             VALUES ('$tk_hash', 'sh-dbx', 'abcdef123456', 1, 100, 100);",
+        )?
+
+        let mode_file = std.path.join(tmp.path(), "mock_ssh_mode")
+        let mock_ssh = std.path.join(tmp.path(), "mock-ssh.sh")
+        let script = "#!/bin/sh\nset -eu\nMODE=$$(cat ${ssh_shell_quote(mode_file)})\nif [ \"$$MODE\" = \"refused\" ]; then\n  printf 'ssh: connect to host 10.0.0.9 port 22: Connection refused\\n' >&2\n  exit 255\nfi\nif [ \"$$MODE\" = \"auth\" ]; then\n  printf 'Permission denied (publickey).\\n' >&2\n  exit 255\nfi\nCMD=''\nfor a in \"$$@\"; do CMD=\"$$a\"; done\ncase \"$$CMD\" in\n  *yuki-devbox*connect*) ;;\n  *) printf 'wrong remote cmd: %s\\n' \"$$CMD\" >&2; exit 2 ;;\nesac\nIFS= read -r first_line\nprintf 'HTTP/1.1 101 Switching Protocols\\r\\n\\r\\nSPLICED:%s' \"$$first_line\"\n"
+        host_publish_new(mock_ssh, host_str_bytes(script).view_of())?
+        let chmod_cmd = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod_cmd, "700")
+        std.sys.arg(mut chmod_cmd, mock_ssh)
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let tunnels: Vec<HostDevboxTunnel> = []
+        let meta = w3a4_test_meta(.None, .None, false)
+        meta.devbox_ssh_bin = .Some(mock_ssh.clone())
+        let good_hdrs = "GET /devbox/abcdef123456 HTTP/1.1\r\nHost: 127.0.0.1:8788\r\nAuthorization: Bearer $raw_ticket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Yuki-E2ee-Hello: hello_e2ee_1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13"
+
+        // Reject invalid ticket, bad path, head_len > 0, and `--devbox` host!
+        assert !host_devbox_try_upgrade(
+            db, rt, meta, -1i32,
+            HostHttpRequestInfo { method: "GET", path: "/devbox/wronghost", query: "", headers_text: good_hdrs.clone() },
+            0u64, 1_000_000_000u64, mut poll, mut tunnels,
+        )
+        assert !host_devbox_try_upgrade(
+            db, rt, meta, -1i32,
+            HostHttpRequestInfo { method: "GET", path: "/devbox/abcdef123456", query: "", headers_text: good_hdrs.clone() },
+            4u64, 1_000_000_000u64, mut poll, mut tunnels,
+        )
+        let devbox_meta = w3a4_test_meta(.None, .None, true)
+        assert !host_devbox_try_upgrade(
+            db, rt, devbox_meta, -1i32,
+            HostHttpRequestInfo { method: "GET", path: "/devbox/abcdef123456", query: "", headers_text: good_hdrs.clone() },
+            0u64, 1_000_000_000u64, mut poll, mut tunnels,
+        )
+
+        // 2a. Successful splice to mock `yuki-devbox connect`!
+        let _ = try std.sys.Fs.remove(mode_file)
+        let _ = try host_publish_new(mode_file, host_str_bytes("ok").view_of())
+        let pair1_res = try std.sys.Unix.pair_nonblocking()
+        let (s1_fd, c1_fd) = match move pair1_res {
+            .Ok((s1, c1)) => (std.os.into_raw(move s1), std.os.into_raw(move c1)),
+            .Err(_) => {
+                host_devbox_tunnels_shutdown(mut poll, move tunnels)
+                assert false
+                return
+            },
+        }
+        defer host_fd_close(c1_fd)
+        let now_ns = std.sys.Clock.now()
+        assert host_devbox_try_upgrade(
+            db, rt, meta, s1_fd,
+            HostHttpRequestInfo { method: "GET", path: "/devbox/abcdef123456", query: "", headers_text: good_hdrs.clone() },
+            0u64, now_ns, mut poll, mut tunnels,
+        )
+        let spliced = w3a4_pump_devbox_until_done(mut poll, mut tunnels, c1_fd)
+        let s_text = spliced.into_str_lossy()
+        assert s_text.contains("HTTP/1.1 101 Switching Protocols")
+        assert s_text.contains("SPLICED:GET /connect/abcdef123456 HTTP/1.1")
+
+        // 2b. Pre-attach network failure with `fallback=1` -> WS Close `4410` (`ssh_unreachable`)!
+        let _ = try std.sys.Fs.remove(mode_file)
+        let _ = try host_publish_new(mode_file, host_str_bytes("refused").view_of())
+        let pair2_res = try std.sys.Unix.pair_nonblocking()
+        let (s2_fd, c2_fd) = match move pair2_res {
+            .Ok((s2, c2)) => (std.os.into_raw(move s2), std.os.into_raw(move c2)),
+            .Err(_) => {
+                host_devbox_tunnels_shutdown(mut poll, move tunnels)
+                assert false
+                return
+            },
+        }
+        defer host_fd_close(c2_fd)
+        assert host_devbox_try_upgrade(
+            db, rt, meta, s2_fd,
+            HostHttpRequestInfo { method: "GET", path: "/devbox/abcdef123456", query: "", headers_text: good_hdrs.clone() },
+            0u64, std.sys.Clock.now(), mut poll, mut tunnels,
+        )
+        let ref_buf = w3a4_pump_devbox_until_done(mut poll, mut tunnels, c2_fd)
+        let (ref_hdrs, ref_ws) = w3a4_split_http_response(ref_buf)
+        assert ref_hdrs.starts_with("HTTP/1.1 101 Switching Protocols")
+        let ref_close_opt = w3a4_find_close_frame(ref_ws.view_of())
+        assert ref_close_opt is .Some((4410u16, "ssh_unreachable"))
+
+        // 2c. Pre-attach auth failure with `fallback=1` -> WS Close `4401` (`ssh_auth`), NEVER 4410!
+        let _ = try std.sys.Fs.remove(mode_file)
+        let _ = try host_publish_new(mode_file, host_str_bytes("auth").view_of())
+        let pair3_res = try std.sys.Unix.pair_nonblocking()
+        let (s3_fd, c3_fd) = match move pair3_res {
+            .Ok((s3, c3)) => (std.os.into_raw(move s3), std.os.into_raw(move c3)),
+            .Err(_) => {
+                host_devbox_tunnels_shutdown(mut poll, move tunnels)
+                assert false
+                return
+            },
+        }
+        defer host_fd_close(c3_fd)
+        assert host_devbox_try_upgrade(
+            db, rt, meta, s3_fd,
+            HostHttpRequestInfo { method: "GET", path: "/devbox/abcdef123456", query: "", headers_text: good_hdrs.clone() },
+            0u64, std.sys.Clock.now(), mut poll, mut tunnels,
+        )
+        let auth_buf = w3a4_pump_devbox_until_done(mut poll, mut tunnels, c3_fd)
+        let (auth_hdrs, auth_ws) = w3a4_split_http_response(auth_buf)
+        assert auth_hdrs.starts_with("HTTP/1.1 101 Switching Protocols")
+        let auth_close_opt = w3a4_find_close_frame(auth_ws.view_of())
+        assert auth_close_opt is .Some((4401u16, "ssh_auth"))
+        host_devbox_tunnels_shutdown(mut poll, move tunnels)
+    }
+}
+
+// ============================================================================
+// M-014: Auto-Token File (`<dataDir>/access-token`, `0600`) for `--devbox` & Non-Loopback
+// ============================================================================
+
+test "W3A4 M-014: auto-token defaults to 0600 <dataDir>/access-token for --devbox and non-loopback --host" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a4-m014")?
+        defer tmp.close_quiet()
+
+        // 1. Loopback + non-devbox without flags -> no auth gate, no file created.
+        let d_lo = std.path.join(tmp.path(), "lo")
+        std.sys.Fs.create_dir_mode(d_lo, 448u32)?
+        let (t0, f0) = host_boot_resolve_auth_token(d_lo, true, false, .None, .None)?
+        assert t0.is_none() && f0.is_none()
+        assert !std.sys.Fs.exists(std.path.join(d_lo, "access-token"))?
+
+        // 2. `--devbox` on loopback without flags -> auto-creates `0600` `<dataDir>/access-token`.
+        let d_dbx = std.path.join(tmp.path(), "dbx")
+        std.sys.Fs.create_dir_mode(d_dbx, 448u32)?
+        let (t1_opt, f1_opt) = host_boot_resolve_auth_token(d_dbx, true, true, .None, .None)?
+        let t1 = t1_opt.get()?
+        let f1 = f1_opt.get()?
+        assert t1.len() >= 32u64
+        assert f1 == std.path.join(d_dbx, "access-token")
+        let st1 = std.sys.Fs.lstat(f1)?
+        assert st1.kind == .File && (st1.mode & 511u16) == 384u16 // exact 0600!
+        // Re-running reloads the exact persisted token.
+        let (t1_again, _) = host_boot_resolve_auth_token(d_dbx, true, true, .None, .None)?
+        assert t1_again.get()? == t1
+
+        // 3. Non-loopback `--host` (`0.0.0.0`) without flags -> auto-creates `0600` `<dataDir>/access-token`.
+        let d_lan = std.path.join(tmp.path(), "lan")
+        std.sys.Fs.create_dir_mode(d_lan, 448u32)?
+        let (t2_opt, f2_opt) = host_boot_resolve_auth_token(d_lan, false, false, .None, .None)?
+        let t2 = t2_opt.get()?
+        let f2 = f2_opt.get()?
+        assert t2.len() >= 32u64
+        assert f2 == std.path.join(d_lan, "access-token")
+        let st2 = std.sys.Fs.lstat(f2)?
+        assert st2.kind == .File && (st2.mode & 511u16) == 384u16
+    }
+}
+
+// ============================================================================
+// M-015: 8 MiB WS, `op:"native"`, `problem.params`, 15s Handshake, Unicast, Unordered Fast-Lane
+// ============================================================================
+
+test "W3A4 M-015: 8 MiB WS cap, op:native broadcast, problem.params, 15s handshake 1002, unicast conn_id, unordered fast-lane" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        if sqlite_version_number()? < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        // 1. 8 MiB WS frame cap: 4 MiB frame decodes cleanly!
+        assert HOST_WS_DEFAULT_MAX_FRAME_BYTES == 8_388_608u64
+        let big_payload = std.bytes.Bytes.with_capacity(4_194_304u64)
+        for _ in 0u64..4_194_304u64 { big_payload.push_byte('a') }
+        let big_frame = w3a4_encode_client_masked_frame(HOST_WS_OP_TEXT, big_payload.view_of())
+        match host_ws_decode_frame(big_frame, HOST_WS_DEFAULT_MAX_FRAME_BYTES) {
+            .Frame { fin: true, opcode, payload, .. } => {
+                assert opcode == HOST_WS_OP_TEXT && payload.len() == 4_194_304u64
+            },
+            _ => assert false,
+        }
+
+        // 2. `op: "native"` decode + invalid kind rejection.
+        let nat_frame = host_wire_decode_client_frame("{\"op\":\"native\",\"kind\":\"menu\",\"action\":\"settings\",\"data\":{\"tab\":\"general\"}}")?
+        match nat_frame {
+            .Native { kind: "menu", action: "settings", data_raw: .Some(d) } => assert d == "{\"tab\":\"general\"}",
+            _ => assert false,
+        }
+        assert (try host_wire_decode_client_frame("{\"op\":\"native\",\"kind\":\"bogus\",\"action\":\"x\"}")) is .Err(_)
+
+        // 3. `problem.params` encoding + split helper.
+        let err_with_params = host_wire_encode_reply_err_with_params(
+            "req-p1", "rate limited", .Some("rate_limited"), .Some("{\"retryAfterSec\":30}"),
+        )
+        assert err_with_params.contains("\"problem\":{\"code\":\"rate_limited\",\"params\":{\"retryAfterSec\":30}}")
+        let err_via_split = host_wire_encode_reply_err("req-p2", "too large", .Some("too_large|{\"maxBytes\":1024}"))
+        assert err_via_split.contains("\"problem\":{\"code\":\"too_large\",\"params\":{\"maxBytes\":1024}}")
+
+        // 4. Live WS tests on isolated temp DB + socket pairs.
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a4-m015")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let meta = w3a4_test_meta(.None, .None, false)
+
+        let (s1, c1) = std.sys.Unix.pair_nonblocking()?
+        let s1_fd = std.os.into_raw(move s1)
+        let c1_fd = std.os.into_raw(move c1)
+        defer host_fd_close(s1_fd)
+        defer host_fd_close(c1_fd)
+        let (s2, c2) = std.sys.Unix.pair_nonblocking()?
+        let s2_fd = std.os.into_raw(move s2)
+        let c2_fd = std.os.into_raw(move c2)
+        defer host_fd_close(s2_fd)
+        defer host_fd_close(c2_fd)
+        let (s3, c3) = std.sys.Unix.pair_nonblocking()?
+        let s3_fd = std.os.into_raw(move s3)
+        let c3_fd = std.os.into_raw(move c3)
+        defer host_fd_close(c3_fd)
+
+        let conns: Map<i32, HostHttpConn> = Map.new()
+        let conn1 = host_http_conn_new(1u64, 1_000_000_000u64)
+        conn1.mode = .WebSocket
+        conn1.ws_negotiated = true
+        rt.wire.register_conn(1u64, CallerContext.local(1u64, 1000i64), [])
+
+        let conn2 = host_http_conn_new(2u64, 1_000_000_000u64)
+        conn2.mode = .WebSocket
+        conn2.ws_negotiated = true
+        rt.wire.register_conn(2u64, CallerContext.local(2u64, 1000i64), [])
+        // conn2 subscribes to BOTH `browserHost.commands.node-1` AND wildcard `*`!
+        let _ = rt.wire.subscribe(2u64, "browserHost.commands.node-1", .None, false, .None, 1_000_000_000u64)
+        let _ = rt.wire.subscribe(2u64, "*", .None, false, .None, 1_000_000_000u64)
+        let _ = rt.wire.conn_take_outbox(2u64)
+
+        // 4a. `op: "native"` sent by conn1 broadcasts to BOTH conn1 and conn2 even without subscribing to `"native"`.
+        w3a4_push_client_text(mut conn1.inbox, "{\"op\":\"native\",\"kind\":\"menu\",\"action\":\"openSettings\",\"data\":{\"pane\":\"relay\"}}")
+        let evs_nat: Vec<HostWireOutboundEvent> = []
+        let dirty_nat: Vec<str> = []
+        assert host_process_ws_frames(db, mut rt, meta, mut conn1, mut evs_nat, mut dirty_nat)
+        conns.insert(s1_fd, move conn1)
+        conns.insert(s2_fd, move conn2)
+        host_fanout_events(db, mut poll, mut rt, mut conns, evs_nat, dirty_nat, false, WIRE_OUTBOX_HARD_CAP_BYTES, 2_000_000_000u64, 2000i64)
+        let nat_c1 = w3a4_decode_server_texts(w3a4_drain_fd(c1_fd).view_of())
+        let nat_c2 = w3a4_decode_server_texts(w3a4_drain_fd(c2_fd).view_of())
+        assert nat_c1.len() == 1u64 && nat_c1[0].contains("\"target\":\"native\"") && nat_c1[0].contains("\"name\":\"openSettings\"") && nat_c1[0].contains("\"kind\":\"menu\"") && !nat_c1[0].contains("\"at\":")
+        assert nat_c2.len() == 1u64 && nat_c2[0].contains("\"target\":\"native\"") && nat_c2[0].contains("\"name\":\"openSettings\"")
+
+        // 4b. Unicast delivery: reverse browser command for `node-1` owned by conn1 delivers STRICTLY to conn1,
+        //     NEVER to conn2 (even though conn2 subscribed to `browserHost.commands.node-1` & `*`), and NEVER enters event_ring!
+        assert host_registry_dispatch(
+            db, mut rt, "browserHost", "register",
+            "{\"nodeId\":\"node-1\",\"label\":\"Desktop\",\"platform\":\"linux\",\"arch\":\"x64\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\"],\"capabilities\":{\"managed\":true,\"attach\":false,\"headless\":true,\"persistentProfiles\":false,\"maxTabs\":4,\"maxFrameBytes\":262144}}",
+            CallerContext.local(1u64, 2010i64),
+            2010i64,
+        ) is .Ok { .. }
+        let rev_evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent {
+                target: "browserHost.commands.node-1",
+                name: "command",
+                data_json: "{\"commandId\":\"cmd-1\"}",
+                at_ms: 2020i64,
+            },
+            HostWireOutboundEvent {
+                conn_id: .Some(1u64),
+                target: "custom.direct",
+                name: "ping",
+                data_json: "{\"secret\":true}",
+                at_ms: 2021i64,
+            },
+        ]
+        host_fanout_events(db, mut poll, mut rt, mut conns, rev_evs, [], false, WIRE_OUTBOX_HARD_CAP_BYTES, 2_020_000_000u64, 2021i64)
+        let uni_c1 = w3a4_decode_server_texts(w3a4_drain_fd(c1_fd).view_of())
+        let uni_c2 = w3a4_decode_server_texts(w3a4_drain_fd(c2_fd).view_of())
+        assert uni_c1.len() == 2u64
+        assert uni_c1[0].contains("\"commandId\":\"cmd-1\"")
+        assert uni_c1[1].contains("\"secret\":true")
+        assert uni_c2.is_empty()
+        assert rt.wire.event_ring.tail("browserHost.commands.node-1", .None).is_empty()
+        assert rt.wire.event_ring.tail("custom.direct", .None).is_empty()
+
+        // 4c. 15s handshake deadline (`1002 protocol_mismatch`) enforced by `host_sweep_conns`.
+        let conn3 = host_http_conn_new(3u64, 1_000_000_000u64)
+        conn3.mode = .WebSocket
+        conn3.ws_negotiated = false
+        conn3.ws_upgraded_at_ns = 1_000_000_000u64
+        conns.insert(s3_fd, move conn3)
+        // At +14s, still alive!
+        host_sweep_conns(db, mut poll, mut rt, mut conns, 5_000_000_000u64, 60_000_000_000u64, 15_000_000_000u64, WIRE_OUTBOX_HARD_CAP_BYTES, 15_000_000_000u64, 15000i64)
+        assert conns.lookup(s3_fd).is_some()
+        // At +15s, sends `protocol_mismatch` error JSON + WS Close `1002`!
+        host_sweep_conns(db, mut poll, mut rt, mut conns, 5_000_000_000u64, 60_000_000_000u64, 15_000_000_000u64, WIRE_OUTBOX_HARD_CAP_BYTES, 16_000_000_000u64, 16000i64)
+        let hs_bytes = w3a4_drain_fd(c3_fd)
+        let hs_texts = w3a4_decode_server_texts(hs_bytes.view_of())
+        assert hs_texts.len() == 1u64 && hs_texts[0].contains("\"code\":\"protocol_mismatch\"")
+        let (hs_code, hs_reason) = w3a4_find_close_frame(hs_bytes.view_of()).get()?
+        assert hs_code == 1002u16 && hs_reason == "protocol_mismatch"
+
+        // 4d. Unordered fast-lane dispatch + `problem.params` on unknown op & scoped refusal.
+        assert host_ws_is_unordered_op("taskWorkspace", "browserFrameAck")
+        assert host_ws_is_unordered_op("browserHost", "reply")
+        assert host_ws_is_unordered_op("taskWorkspace", "terminalInput")
+        assert host_ws_is_unordered_op("taskWorkspace", "terminalResize")
+        assert host_ws_is_unordered_op("conversations", "oneshot")
+        assert !host_ws_is_unordered_op("taskWorkspace", "browserAttach")
+        assert !host_ws_is_unordered_op("taskWorkspace", "browserInput")
+        assert !host_ws_is_unordered_op("tasks", "create")
+
+        let pipe_conn = conns.remove(s1_fd).get()?
+        pipe_conn.outbox.clear()
+        // Pipeline: [ordered unknown op "ord1", Ping, unordered read op "fast1", ordered unknown op "ord2"]
+        w3a4_push_client_text(mut pipe_conn.inbox, "{\"op\":\"call\",\"requestId\":\"ord1\",\"target\":\"tasks\",\"action\":\"noSuchOrdered\",\"args\":{}}")
+        w3a4_push_client_text(mut pipe_conn.inbox, "{\"op\":\"ping\"}")
+        w3a4_push_client_text(mut pipe_conn.inbox, "{\"op\":\"call\",\"requestId\":\"fast1\",\"target\":\"artifacts\",\"action\":\"list\",\"args\":{}}")
+        w3a4_push_client_text(mut pipe_conn.inbox, "{\"op\":\"call\",\"requestId\":\"ord2\",\"target\":\"tasks\",\"action\":\"noSuchOrdered2\",\"args\":{}}")
+        let evs_fl: Vec<HostWireOutboundEvent> = []
+        let dirty_fl: Vec<str> = []
+        assert host_process_ws_frames(db, mut rt, meta, mut pipe_conn, mut evs_fl, mut dirty_fl)
+        let fl_texts = w3a4_decode_server_texts(pipe_conn.outbox.view_of())
+        assert fl_texts.len() == 4u64
+        // Fast-lane `pong` and unordered `fast1` execute BEFORE queued ordered `ord1` & `ord2`!
+        assert fl_texts[0] == "{\"type\":\"pong\"}"
+        assert fl_texts[1].contains("\"requestId\":\"fast1\"") && fl_texts[1].contains("\"ok\":true")
+        // Ordered ops preserve strict FIFO arrival order AND include `problem.params`!
+        assert fl_texts[2].contains("\"requestId\":\"ord1\"") && fl_texts[2].contains("\"params\":{\"target\":\"tasks\",\"action\":\"noSuchOrdered\"}")
+        assert fl_texts[3].contains("\"requestId\":\"ord2\"") && fl_texts[3].contains("\"params\":{\"target\":\"tasks\",\"action\":\"noSuchOrdered2\"}")
+    }
+}
+
+// ============================================================================
+// M-016: Static `.br`/`.gz` + `Vary` + `immutable` + `ETag`/`304`, `/version` `commit`, Origin Gate, Banner
+// ============================================================================
+
+test "W3A4 M-016: static .br/.gz + Vary + immutable + ETag/304, /version commit, Origin /ws-only gate, and announce.ts banner" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        if sqlite_version_number()? < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a4-m016")?
+        defer tmp.close_quiet()
+
+        let web_dir = std.path.join(tmp.path(), "web")
+        std.sys.Fs.create_dir_mode(web_dir, 448u32)?
+        host_publish_new(std.path.join(web_dir, "index.html"), host_str_bytes("<!doctype html><h1>app</h1>").view_of())?
+        host_publish_new(std.path.join(web_dir, "app.a1b2c3d4e5.js"), host_str_bytes("console.log('plain');").view_of())?
+        host_publish_new(std.path.join(web_dir, "app.a1b2c3d4e5.js.gz"), host_str_bytes("FAKE_GZ_BYTES").view_of())?
+        host_publish_new(std.path.join(web_dir, "app.a1b2c3d4e5.js.br"), host_str_bytes("FAKE_BR_BYTES").view_of())?
+
+        assert host_is_content_hashed_path("app.a1b2c3d4e5.js")
+        assert host_is_content_hashed_path("assets/0123456789/chunk.wasm")
+        assert !host_is_content_hashed_path("index.html")
+        assert !host_is_content_hashed_path("app.a1b2c3d4e5f.js")
+        assert host_accept_encoding_weight(.Some("gzip, deflate, br"), "br") == 1000i64
+        assert host_accept_encoding_weight(.Some("gzip;q=1, br;q=0"), "br") == 0i64
+        assert host_accept_encoding_weight(.Some("gzip;q=0.8"), "gzip") == 800i64
+        assert host_accept_encoding_weight(.None, "br") == 0i64
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let meta = w3a4_test_meta(.Some(std.sys.Fs.resolve(web_dir)?), .Some("deadbeef1234"), false)
+        let caller = CallerContext.local(1u64, 1000i64)
+        let evs: Vec<HostWireOutboundEvent> = []
+
+        // 1. Content-hashed asset with `Accept-Encoding: gzip, br` -> prefers `.br`, `Vary`, `immutable`!
+        let out_br = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/app.a1b2c3d4e5.js", query: "", headers_text: "GET /app.a1b2c3d4e5.js HTTP/1.1\r\nAccept-Encoding: gzip, br" },
+            "", caller, .None, mut out_br, mut evs,
+        )
+        let (br_hdrs, br_body) = w3a4_split_http_response(out_br)
+        assert br_hdrs.starts_with("HTTP/1.1 200 OK")
+        assert br_hdrs.contains("Content-Encoding: br\r\n")
+        assert br_hdrs.contains("Vary: Accept-Encoding\r\n")
+        assert br_hdrs.contains("Cache-Control: public, max-age=31536000, immutable\r\n")
+        assert br_hdrs.contains("Content-Type: application/javascript; charset=utf-8\r\n")
+        assert br_body.into_str_lossy() == "FAKE_BR_BYTES"
+
+        // `br;q=0, gzip` -> selects `.gz`!
+        let out_gz = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/app.a1b2c3d4e5.js", query: "", headers_text: "GET /app.a1b2c3d4e5.js HTTP/1.1\r\nAccept-Encoding: br;q=0, gzip" },
+            "", caller, .None, mut out_gz, mut evs,
+        )
+        let (gz_hdrs, gz_body) = w3a4_split_http_response(out_gz)
+        assert gz_hdrs.contains("Content-Encoding: gzip\r\n")
+        assert gz_body.into_str_lossy() == "FAKE_GZ_BYTES"
+
+        // 2. Non-hashed `index.html` -> `no-cache`, `ETag`, and `If-None-Match` -> `304 Not Modified`!
+        let out_idx = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/", query: "", headers_text: "GET / HTTP/1.1" },
+            "", caller, .None, mut out_idx, mut evs,
+        )
+        let (idx_hdrs, idx_body) = w3a4_split_http_response(out_idx)
+        assert idx_hdrs.starts_with("HTTP/1.1 200 OK")
+        assert idx_hdrs.contains("Cache-Control: no-cache\r\n")
+        assert idx_body.into_str_lossy().contains("<h1>app</h1>")
+        let idx_etag = host_header_get(idx_hdrs, "etag").get()?
+
+        let out_304 = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/", query: "", headers_text: "GET / HTTP/1.1\r\nIf-None-Match: $idx_etag" },
+            "", caller, .None, mut out_304, mut evs,
+        )
+        let (h304, b304) = w3a4_split_http_response(out_304)
+        assert h304.starts_with("HTTP/1.1 304 Not Modified")
+        assert b304.len() == 0u64
+
+        // 3. `GET /version` includes `"commit"`, `HEAD /version` returns real `Content-Length` + empty body.
+        let out_ver = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/version", query: "", headers_text: "GET /version HTTP/1.1" },
+            "", caller, .None, mut out_ver, mut evs,
+        )
+        let (v_hdrs, v_body) = w3a4_split_http_response(out_ver)
+        assert v_hdrs.starts_with("HTTP/1.1 200 OK")
+        let v_json = v_body.into_str_lossy()
+        assert v_json.contains("\"commit\":\"deadbeef1234\"")
+        let out_ver_h = std.bytes.Bytes.new()
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "HEAD", path: "/version", query: "", headers_text: "HEAD /version HTTP/1.1" },
+            "", caller, .None, mut out_ver_h, mut evs,
+        )
+        let (vh_hdrs, vh_body) = w3a4_split_http_response(out_ver_h)
+        assert vh_hdrs.starts_with("HTTP/1.1 200 OK")
+        assert vh_hdrs.contains("Content-Length: ${v_json.len()}\r\n")
+        assert vh_body.len() == 0u64
+
+        // 4. Origin gate: foreign `Origin` on plain HTTP `GET /` succeeds WITHOUT CORS headers;
+        //    foreign `Origin` on `/ws` or `/wire` fails with `403 origin_forbidden`!
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let tunnels: Vec<HostDevboxTunnel> = []
+        let dirty: Vec<str> = []
+
+        let c_http = host_http_conn_new(10u64, 1_000_000_000u64)
+        c_http.inbox.push_str("GET / HTTP/1.1\r\nHost: 127.0.0.1:8788\r\nOrigin: https://evil.example\r\n\r\n")
+        assert host_try_handle_http(db, mut rt, meta, -1i32, 1_000_000_000u64, mut poll, mut tunnels, mut c_http, mut evs, mut dirty) == .Keep
+        let (fh_hdrs, fh_body) = w3a4_split_http_response(c_http.outbox)
+        assert fh_hdrs.starts_with("HTTP/1.1 200 OK")
+        assert !fh_hdrs.contains("Access-Control-Allow-Origin:")
+        assert fh_body.into_str_lossy().contains("<h1>app</h1>")
+
+        let c_ws = host_http_conn_new(11u64, 1_000_000_000u64)
+        c_ws.inbox.push_str("GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8788\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+        assert host_try_handle_http(db, mut rt, meta, -1i32, 1_000_000_000u64, mut poll, mut tunnels, mut c_ws, mut evs, mut dirty) == .Keep
+        let (fws_hdrs, fws_body) = w3a4_split_http_response(c_ws.outbox)
+        assert fws_hdrs.starts_with("HTTP/1.1 403 Forbidden")
+        assert fws_body.into_str_lossy().contains("origin_forbidden")
+
+        let c_wire = host_http_conn_new(12u64, 1_000_000_000u64)
+        c_wire.inbox.push_str("GET /wire HTTP/1.1\r\nHost: 127.0.0.1:8788\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+        assert host_try_handle_http(db, mut rt, meta, -1i32, 1_000_000_000u64, mut poll, mut tunnels, mut c_wire, mut evs, mut dirty) == .Keep
+        let (fwire_hdrs, fwire_body) = w3a4_split_http_response(c_wire.outbox)
+        assert fwire_hdrs.starts_with("HTTP/1.1 403 Forbidden")
+        assert fwire_body.into_str_lossy().contains("origin_forbidden")
+        host_devbox_tunnels_shutdown(mut poll, move tunnels)
+
+        // 5. `announce.ts` startup banner prints `/?token=...` links & LAN IPs, and is suppressed in `--devbox`!
+        let lan_meta = HostHttpMeta {
+            pid: 1u32,
+            port: 8788u16,
+            is_loopback: false,
+            is_devbox: false,
+            bind_host: "0.0.0.0",
+            display_host: "127.0.0.1",
+            web_dir: .None,
+            worktrees_dir: "/tmp/wt",
+            allow_origins: [],
+            lock_path: "/tmp/host.lock",
+            sqlite_version: "3.50.2",
+            schema_migrations: 85u64,
+            latest_migration_id: "0085",
+            latest_migration_sha256: "abc",
+            probe_token: "",
+            auth_token: .Some("tok-secret-12345678"),
+            token_file: .Some("/tmp/data/access-token"),
+            checkout_dir: "",
+            running_commit: .Some("deadbeef"),
+            ws_max_frame_bytes: HOST_WS_DEFAULT_MAX_FRAME_BYTES,
+            ws_max_outbox_bytes: WIRE_OUTBOX_HARD_CAP_BYTES,
+        }
+        let banner = host_format_startup_banner(lan_meta, "/tmp/data", ["192.168.1.42"])
+        let joined = std.bytes.Bytes.new()
+        for b in banner {
+            joined.push_str(b)
+            joined.push_byte('\n')
+        }
+        let btxt = joined.into_str_lossy()
+        assert btxt.contains("Yuki $SERVER_VERSION (deadbeef) is on http://127.0.0.1:8788 and on every interface   (data: /tmp/data)")
+        assert btxt.contains("  http://127.0.0.1:8788/?token=tok-secret-12345678")
+        assert btxt.contains("  http://192.168.1.42:8788/?token=tok-secret-12345678")
+        assert btxt.contains("/tmp/data/access-token")
+
+        let dbx_banner = host_format_startup_banner(w3a4_test_meta(.None, .Some("deadbeef"), true), "/tmp/data", ["192.168.1.42"])
+        assert dbx_banner.is_empty()
+        let _idx_check = w3a4_str_index_of(btxt, "token")
+        assert _idx_check.is_some()
+    }
+}
