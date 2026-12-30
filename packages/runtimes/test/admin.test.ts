@@ -72,6 +72,28 @@ async function pollUntil(
   return admin.run(runtime, { action: "poll", ticket });
 }
 
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitPidDead(pid: number): Promise<boolean> {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) {
+      return true;
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 25);
+    });
+  }
+  return !isPidAlive(pid);
+}
+
 describe("local Yuki provider auth facades", () => {
   it("lists only interactive OpenCode methods, runs OAuth login & logout, and updates status", async () => {
     const { dir, command } = createTempScript(
@@ -420,6 +442,406 @@ process.exit(1);
     if (claudeAccount.kind === "account") {
       expect(claudeAccount.account.actions).not.toContain("providers");
     }
+    admin.dispose();
+  });
+
+  it("handles plain-text auth URLs, non-JSON banners, and non-JSON status fallbacks without throwing", async () => {
+    const { command: opencodeCmd } = createTempScript(
+      "plain-opencode.mjs",
+      `
+const args = process.argv.slice(2);
+if (args[0] === "auth" && args[1] === "list") {
+  console.log(JSON.stringify([{
+    providerId: "sample",
+    name: "Sample",
+    configured: true,
+    methods: [{ method: "oauth" }],
+  }]));
+  process.exit(0);
+}
+if (args[0] === "auth" && args[1] === "status") {
+  console.log("Not JSON status output");
+  process.exit(0);
+}
+if (args[0] === "auth" && args[1] === "login") {
+  console.log("Please open https://auth.example.invalid/device in your browser");
+  setTimeout(() => process.exit(0), 250);
+} else {
+  process.exit(1);
+}
+`,
+    );
+    const { command: qwenCmd } = createTempScript(
+      "banner-qwen.mjs",
+      `
+import { createInterface } from "node:readline";
+console.log("Qwen CLI startup banner (not json)");
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    console.log("non-json warning line");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    return;
+  }
+  if (msg.method === "qwen/providers/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: [{ id: "example", label: "Example" }],
+    }) + "\\n");
+  }
+});
+`,
+    );
+    const admin = new RuntimeAdmin();
+    const opencode = adminRuntime("opencode", opencodeCmd);
+    const loginStart = await admin.run(opencode, {
+      action: "login",
+      provider: "sample",
+      method: "oauth",
+      confirmed: true,
+    });
+    if (loginStart.kind !== "pending") {
+      throw new Error("expected pending login");
+    }
+    const sawUrl = await pollUntil(
+      admin,
+      opencode,
+      loginStart.ticket,
+      (r) =>
+        (r.kind === "pending" &&
+          r.url === "https://auth.example.invalid/device") ||
+        r.kind !== "pending",
+    );
+    expect(sawUrl).toMatchObject({
+      kind: "pending",
+      url: "https://auth.example.invalid/device",
+    });
+    expect(
+      await pollUntil(
+        admin,
+        opencode,
+        loginStart.ticket,
+        (r) => r.kind !== "pending",
+      ),
+    ).toEqual({ kind: "done", status: "logged_in" });
+
+    const qwen = adminRuntime("qwen", qwenCmd);
+    expect(await admin.run(qwen, { action: "providers" })).toEqual({
+      kind: "providers",
+      providers: [
+        {
+          id: "example",
+          name: "Example",
+          methods: ["api_key"],
+          configured: false,
+          canLogout: false,
+        },
+      ],
+    });
+    admin.dispose();
+  });
+
+  it("handles early-closed stdin (EPIPE) in both OpenCode api_key login and Qwen ACP without crashing", async () => {
+    const { command: opencodeCmd } = createTempScript(
+      "epipe-opencode.sh",
+      `
+`,
+    );
+    writeFileSync(
+      opencodeCmd,
+      `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "list" ]; then
+  printf '[{"providerId":"sample","name":"Sample","configured":false,"methods":[{"method":"api_key"}]}]\\n'
+  exit 0
+fi
+exec 0<&-
+exit 1
+`,
+      "utf8",
+    );
+    chmodSync(opencodeCmd, 0o755);
+
+    const { command: qwenCmd } = createTempScript(
+      "epipe-qwen.sh",
+      `
+`,
+    );
+    writeFileSync(
+      qwenCmd,
+      `#!/bin/sh
+IFS= read -r _line
+exec 0<&-
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\\n'
+sleep 1
+`,
+      "utf8",
+    );
+    chmodSync(qwenCmd, 0o755);
+
+    const admin = new RuntimeAdmin();
+    const opencode = adminRuntime("opencode", opencodeCmd);
+    const req = await admin.run(opencode, {
+      action: "login",
+      provider: "sample",
+      method: "api_key",
+      confirmed: true,
+    });
+    if (req.kind !== "pending") {
+      throw new Error("expected login ticket");
+    }
+    const promptView = await pollUntil(
+      admin,
+      opencode,
+      req.ticket,
+      (r) => r.kind === "pending" && r.prompt?.kind === "secret",
+    );
+    if (promptView.kind !== "pending" || promptView.prompt?.kind !== "secret") {
+      throw new Error("expected secret prompt");
+    }
+    await admin.run(opencode, {
+      action: "answer",
+      ticket: req.ticket,
+      promptId: promptView.prompt.id,
+      answer: "s".repeat(16 * 1024),
+    });
+    expect(
+      await pollUntil(admin, opencode, req.ticket, (r) => r.kind !== "pending"),
+    ).toEqual({ kind: "failed", reason: "login_failed" });
+
+    const qwen = adminRuntime("qwen", qwenCmd);
+    expect(await admin.run(qwen, { action: "providers" })).toEqual({
+      kind: "failed",
+      reason: "runtime_error",
+    });
+    admin.dispose();
+  });
+
+  it("does not deadlock when Qwen ACP writes >256 KiB to stderr before responding", async () => {
+    const { command: qwenCmd } = createTempScript(
+      "loud-stderr-qwen.mjs",
+      `
+import { createInterface } from "node:readline";
+process.stderr.write("e".repeat(256 * 1024));
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    return;
+  }
+  if (msg.method === "qwen/providers/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: [{ id: "example", label: "Example" }],
+    }) + "\\n");
+  }
+});
+`,
+    );
+    const admin = new RuntimeAdmin();
+    const qwen = adminRuntime("qwen", qwenCmd);
+    expect(await admin.run(qwen, { action: "providers" })).toEqual({
+      kind: "providers",
+      providers: [
+        {
+          id: "example",
+          name: "Example",
+          methods: ["api_key"],
+          configured: false,
+          canLogout: false,
+        },
+      ],
+    });
+    admin.dispose();
+  });
+
+  it("reaps child and grandchild processes on Qwen cancel and on OpenCode normal exit", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+
+    // 1. Qwen cancel during hanging connect (SIGTERM-trapping child + sleep grandchild)
+    const { dir: qwenDir, command: qwenCmd } = createTempScript(
+      "hang-qwen.sh",
+      ``,
+    );
+    const qwenPidsFile = join(qwenDir, "qwen-pids.txt");
+    writeFileSync(
+      qwenCmd,
+      `#!/bin/sh
+trap '' TERM
+IFS= read -r _init
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\\n'
+IFS= read -r req
+case "$req" in
+  *"qwen/providers/list"*)
+    printf '{"jsonrpc":"2.0","id":2,"result":[{"id":"example","label":"Example"}]}\\n'
+    exit 0
+    ;;
+  *"qwen/providers/connect"*)
+    sleep 60 </dev/null >/dev/null 2>&1 &
+    gc=$!
+    printf '%s %s\\n' "$$" "$gc" > ${JSON.stringify(qwenPidsFile)}
+    wait "$gc"
+    ;;
+esac
+`,
+      "utf8",
+    );
+    chmodSync(qwenCmd, 0o755);
+
+    const admin = new RuntimeAdmin();
+    const qwen = adminRuntime("qwen", qwenCmd);
+    const qwenReq = await admin.run(qwen, {
+      action: "login",
+      provider: "example",
+      method: "api_key",
+      confirmed: true,
+    });
+    if (qwenReq.kind !== "pending") {
+      throw new Error("expected qwen login ticket");
+    }
+    const qwenPrompt = await pollUntil(
+      admin,
+      qwen,
+      qwenReq.ticket,
+      (r) => r.kind === "pending" && r.prompt?.kind === "secret",
+    );
+    if (qwenPrompt.kind !== "pending" || qwenPrompt.prompt?.kind !== "secret") {
+      throw new Error("expected qwen secret prompt");
+    }
+    await admin.run(qwen, {
+      action: "answer",
+      ticket: qwenReq.ticket,
+      promptId: qwenPrompt.prompt.id,
+      answer: "secret-key",
+    });
+
+    // Wait for hanging connect subprocess + grandchild PIDs to be recorded.
+    const pidDeadline = Date.now() + 3000;
+    let qwenPids: number[] = [];
+    while (Date.now() < pidDeadline) {
+      try {
+        const text = readFileSync(qwenPidsFile, "utf8").trim();
+        const parts = text.split(/\s+/u).map(Number);
+        if (
+          parts.length === 2 &&
+          parts.every((n) => Number.isInteger(n) && n > 0)
+        ) {
+          qwenPids = parts;
+          break;
+        }
+      } catch {
+        // Not written yet.
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    }
+    expect(qwenPids).toHaveLength(2);
+    expect(
+      await admin.run(qwen, { action: "cancel", ticket: qwenReq.ticket }),
+    ).toEqual({ kind: "done", status: "cancelled" });
+    for (const pid of qwenPids) {
+      expect(await waitPidDead(pid)).toBe(true);
+    }
+
+    // 2. OpenCode normal exit still reaps background grandchild spawned in same process group.
+    const { dir: ocDir, command: ocCmd } = createTempScript(
+      "orphan-opencode.sh",
+      ``,
+    );
+    const ocGcFile = join(ocDir, "oc-gc.txt");
+    writeFileSync(
+      ocCmd,
+      `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "list" ]; then
+  printf '[{"providerId":"sample","name":"Sample","configured":true,"methods":[{"method":"oauth"}]}]\\n'
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  printf '{"configured":true}\\n'
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  sleep 60 </dev/null >/dev/null 2>&1 &
+  printf '%s\\n' "$!" > ${JSON.stringify(ocGcFile)}
+  exit 0
+fi
+exit 1
+`,
+      "utf8",
+    );
+    chmodSync(ocCmd, 0o755);
+
+    const oc = adminRuntime("opencode", ocCmd);
+    const ocReq = await admin.run(oc, {
+      action: "login",
+      provider: "sample",
+      method: "oauth",
+      confirmed: true,
+    });
+    if (ocReq.kind !== "pending") {
+      throw new Error("expected opencode ticket");
+    }
+    expect(
+      await pollUntil(admin, oc, ocReq.ticket, (r) => r.kind !== "pending"),
+    ).toEqual({ kind: "done", status: "logged_in" });
+    const ocGcPid = Number(readFileSync(ocGcFile, "utf8").trim());
+    expect(Number.isInteger(ocGcPid) && ocGcPid > 0).toBe(true);
+    expect(await waitPidDead(ocGcPid)).toBe(true);
+    admin.dispose();
+  });
+
+  it("fails closed on oversized single-line stdout without newline in both Qwen and OpenCode", async () => {
+    const { command: qwenCmd } = createTempScript(
+      "flood-qwen.mjs",
+      `
+process.stdout.write("x".repeat(2 * 1024 * 1024));
+setTimeout(() => {}, 30000);
+`,
+    );
+    const { command: ocCmd } = createTempScript(
+      "flood-opencode.mjs",
+      `
+const args = process.argv.slice(2);
+if (args[0] === "auth" && args[1] === "list") {
+  console.log(JSON.stringify([{
+    providerId: "sample",
+    name: "Sample",
+    configured: false,
+    methods: [{ method: "oauth" }],
+  }]));
+  process.exit(0);
+}
+if (args[0] === "auth" && args[1] === "login") {
+  process.stdout.write("y".repeat(2 * 1024 * 1024));
+  setTimeout(() => {}, 30000);
+} else {
+  process.exit(1);
+}
+`,
+    );
+
+    const admin = new RuntimeAdmin();
+    expect(
+      await admin.run(adminRuntime("qwen", qwenCmd), { action: "providers" }),
+    ).toEqual({ kind: "failed", reason: "runtime_error" });
+
+    const oc = adminRuntime("opencode", ocCmd);
+    const ocReq = await admin.run(oc, {
+      action: "login",
+      provider: "sample",
+      method: "oauth",
+      confirmed: true,
+    });
+    if (ocReq.kind !== "pending") {
+      throw new Error("expected opencode ticket");
+    }
+    expect(
+      await pollUntil(admin, oc, ocReq.ticket, (r) => r.kind !== "pending"),
+    ).toEqual({ kind: "failed", reason: "login_failed" });
     admin.dispose();
   });
 });

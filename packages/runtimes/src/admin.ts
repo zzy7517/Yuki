@@ -2,7 +2,7 @@
  * No executable, environment, command, or installer flags come from the client.
  * Only the matching login ticket can read or answer a pending challenge. */
 import { spawn, type ChildProcess } from "node:child_process";
-import { createInterface } from "node:readline";
+import type { Readable } from "node:stream";
 import { isRecord, isOneOf, parseJson } from "@yuki/json";
 import { SignIn } from "./sign-in";
 import type {
@@ -12,6 +12,8 @@ import type {
   SessionEnvOverlay,
 } from "./contracts";
 import {
+  DEFAULT_MAX_STDERR,
+  DEFAULT_MAX_STDOUT,
   guardProcessGroup,
   runBoundedProcess,
   stopProcessGroup,
@@ -30,7 +32,7 @@ const PROVIDER_LOGIN_TIMEOUT_MS = 10 * 60_000;
 const PI_DEFAULT_PROVIDER_ID = "google-antigravity";
 
 interface QwenProviderAuthFacade {
-  listProviders(): Promise<
+  listProviders(signal?: AbortSignal): Promise<
     readonly {
       readonly id: string;
       readonly label: string;
@@ -41,6 +43,7 @@ interface QwenProviderAuthFacade {
     readonly providerId: string;
     readonly apiKey: string;
     readonly scope: "user";
+    readonly signal?: AbortSignal;
   }): Promise<unknown>;
 }
 
@@ -144,8 +147,84 @@ function extractProviderArray(parsed: unknown): readonly unknown[] | null {
   return null;
 }
 
+function tryParseJson(text: string): unknown {
+  if (text === "") {
+    return null;
+  }
+  try {
+    return parseJson(text);
+  } catch {
+    return null;
+  }
+}
+
+function attachBoundedLineReader(
+  stream: Readable,
+  maxBytes: number,
+  onLine: (line: string) => void,
+  onOverflow: () => void,
+): () => void {
+  let totalBytes = 0;
+  let carry = "";
+  let closed = false;
+  const isClosed = (): boolean => closed;
+
+  const close = (): void => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    carry = "";
+    stream.off("data", onData);
+    stream.off("end", onEnd);
+    stream.destroy();
+  };
+
+  const onData = (chunk: Buffer | string): void => {
+    if (isClosed()) {
+      return;
+    }
+    const bytes =
+      typeof chunk === "string"
+        ? Buffer.byteLength(chunk, "utf8")
+        : chunk.length;
+    totalBytes += bytes;
+    if (totalBytes > maxBytes) {
+      close();
+      onOverflow();
+      return;
+    }
+    const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    const combined = carry + text;
+    const lines = combined.split(/\r?\n/u);
+    carry = lines.pop() ?? "";
+    for (const line of lines) {
+      if (isClosed()) {
+        return;
+      }
+      onLine(line);
+    }
+  };
+
+  const onEnd = (): void => {
+    if (isClosed()) {
+      return;
+    }
+    const remainder = carry;
+    carry = "";
+    if (remainder !== "") {
+      onLine(remainder);
+    }
+  };
+
+  stream.on("error", () => {});
+  stream.on("data", onData);
+  stream.on("end", onEnd);
+  return close;
+}
+
 function parseCliProviderList(stdout: string): readonly ParsedCliProvider[] {
-  const rawList = extractProviderArray(parseJson(stdout.trim()));
+  const rawList = extractProviderArray(tryParseJson(stdout.trim()));
   if (rawList === null) {
     return [];
   }
@@ -180,7 +259,7 @@ function emitLoginLine(
   if (trimmed === "") {
     return;
   }
-  const parsed = parseJson(trimmed);
+  const parsed = tryParseJson(trimmed);
   if (isRecord(parsed)) {
     if (parsed.kind === "auth_url" && typeof parsed.url === "string") {
       interaction.onEvent({
@@ -239,6 +318,33 @@ async function runInteractiveLoginProcess(
     let settled = false;
     let aborted = false;
 
+    child.stdin.on("error", () => {});
+
+    const closeStdout = attachBoundedLineReader(
+      child.stdout,
+      DEFAULT_MAX_STDOUT,
+      (line) => {
+        if (!settled) {
+          emitLoginLine(line, interaction);
+        }
+      },
+      () => {
+        finish(false, new Error("Provider login output exceeded limit"));
+      },
+    );
+    const closeStderr = attachBoundedLineReader(
+      child.stderr,
+      DEFAULT_MAX_STDERR,
+      (line) => {
+        if (!settled) {
+          emitLoginLine(line, interaction);
+        }
+      },
+      () => {
+        finish(false, new Error("Provider login output exceeded limit"));
+      },
+    );
+
     const finish = (ok: boolean, error?: Error): void => {
       if (settled) {
         return;
@@ -246,7 +352,10 @@ async function runInteractiveLoginProcess(
       settled = true;
       clearTimeout(timer);
       interaction.signal?.removeEventListener("abort", onAbort);
+      closeStdout();
+      closeStderr();
       activeChildren.delete(child);
+      stopProcessGroup(child);
       guard.release();
       if (error !== undefined) {
         reject(error);
@@ -255,34 +364,17 @@ async function runInteractiveLoginProcess(
       }
     };
 
-    const stopChild = (): void => {
-      stopProcessGroup(child);
-    };
-
     const onAbort = (): void => {
       aborted = true;
-      stopChild();
       finish(false, new Error("Login cancelled"));
     };
 
     const timer = setTimeout(() => {
-      stopChild();
       finish(false, new Error("Login timed out"));
     }, PROVIDER_LOGIN_TIMEOUT_MS);
     timer.unref();
 
     interaction.signal?.addEventListener("abort", onAbort, { once: true });
-
-    createInterface({ input: child.stdout }).on("line", (line) => {
-      if (!settled) {
-        emitLoginLine(line, interaction);
-      }
-    });
-    createInterface({ input: child.stderr }).on("line", (line) => {
-      if (!settled) {
-        emitLoginLine(line, interaction);
-      }
-    });
 
     child.once("error", () => {
       finish(false, new Error("Provider login process failed to start"));
@@ -307,21 +399,58 @@ async function runQwenAcpRpc(
   command: string,
   method: string,
   params: Readonly<Record<string, unknown>>,
+  signal?: AbortSignal,
 ): Promise<unknown> {
+  signal?.throwIfAborted();
   const response = await new Promise<unknown>((resolve, reject) => {
     const child = spawn(command, ["--acp"], {
       env: providerCliEnv(),
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "ignore"],
       detached: process.platform !== "win32",
     });
     const guard = guardProcessGroup(child);
     let settled = false;
     let initialized = false;
 
+    const closeStdout = attachBoundedLineReader(
+      child.stdout,
+      DEFAULT_MAX_STDOUT,
+      (line) => {
+        if (settled) {
+          return;
+        }
+        const message = tryParseJson(line.trim());
+        if (!isRecord(message) || message.jsonrpc !== "2.0") {
+          return;
+        }
+        if (message.id === 1 && !initialized) {
+          if ("error" in message && message.error !== undefined) {
+            done(undefined, new Error("Qwen initialize failed"));
+            return;
+          }
+          initialized = true;
+          send(2, method, params);
+          return;
+        }
+        if (message.id === 2) {
+          if ("error" in message && message.error !== undefined) {
+            done(undefined, new Error(`Qwen ${method} failed`));
+            return;
+          }
+          done(message.result);
+        }
+      },
+      () => {
+        done(undefined, new Error(`Qwen ${method} failed: output_too_large`));
+      },
+    );
+
     const cleanup = (): void => {
       clearTimeout(timer);
-      guard.release();
+      signal?.removeEventListener("abort", onAbort);
+      closeStdout();
       stopProcessGroup(child);
+      guard.release();
     };
 
     const done = (value?: unknown, error?: Error): void => {
@@ -337,8 +466,16 @@ async function runQwenAcpRpc(
       }
     };
 
+    const onAbort = (): void => {
+      done(undefined, new Error("Login cancelled"));
+    };
+
+    child.stdin.on("error", () => {
+      done(undefined, new Error(`Qwen ${method} failed: stdin_error`));
+    });
+
     const send = (id: number, rpcMethod: string, rpcParams: unknown): void => {
-      if (child.stdin.destroyed) {
+      if (settled || child.stdin.destroyed) {
         done(undefined, new Error(`Qwen ${method} failed: stdin closed`));
         return;
       }
@@ -357,38 +494,14 @@ async function runQwenAcpRpc(
     }, PROVIDER_AUTH_TIMEOUT_MS);
     timer.unref();
 
+    signal?.addEventListener("abort", onAbort, { once: true });
+
     child.once("error", () => {
       done(undefined, new Error(`Qwen ${method} failed: launch_failed`));
     });
     child.once("close", () => {
       if (!settled) {
         done(undefined, new Error(`Qwen ${method} failed: process_exited`));
-      }
-    });
-
-    createInterface({ input: child.stdout }).on("line", (line) => {
-      if (settled) {
-        return;
-      }
-      const message = parseJson(line.trim());
-      if (!isRecord(message) || message.jsonrpc !== "2.0") {
-        return;
-      }
-      if (message.id === 1 && !initialized) {
-        if ("error" in message && message.error !== undefined) {
-          done(undefined, new Error("Qwen initialize failed"));
-          return;
-        }
-        initialized = true;
-        send(2, method, params);
-        return;
-      }
-      if (message.id === 2) {
-        if ("error" in message && message.error !== undefined) {
-          done(undefined, new Error(`Qwen ${method} failed`));
-          return;
-        }
-        done(message.result);
       }
     });
 
@@ -408,8 +521,13 @@ function openQwenProviderAuth(
 ): QwenProviderAuthFacade {
   const { command } = found;
   return {
-    async listProviders() {
-      const result = await runQwenAcpRpc(command, "qwen/providers/list", {});
+    async listProviders(signal) {
+      const result = await runQwenAcpRpc(
+        command,
+        "qwen/providers/list",
+        {},
+        signal,
+      );
       const rawEntries = extractProviderArray(result);
       if (rawEntries === null) {
         throw new Error("Qwen qwen/providers/list failed: invalid_response");
@@ -440,11 +558,16 @@ function openQwenProviderAuth(
       return parsed;
     },
     async connect(options) {
-      const result = await runQwenAcpRpc(command, "qwen/providers/connect", {
-        providerId: options.providerId,
-        apiKey: options.apiKey,
-        scope: options.scope,
-      });
+      const result = await runQwenAcpRpc(
+        command,
+        "qwen/providers/connect",
+        {
+          providerId: options.providerId,
+          apiKey: options.apiKey,
+          scope: options.scope,
+        },
+        options.signal,
+      );
       if (!isRecord(result) || result.success !== true) {
         throw new Error("Qwen qwen/providers/connect failed: invalid_response");
       }
@@ -497,7 +620,7 @@ async function openOpencodeProviderAuth(
       },
     );
     if (!result.timedOut && !result.tooMuch && result.code === 0) {
-      const parsed = parseJson(result.stdout.trim());
+      const parsed = tryParseJson(result.stdout.trim());
       if (isRecord(parsed) && typeof parsed.configured === "boolean") {
         return { configured: parsed.configured };
       }
@@ -648,7 +771,7 @@ async function openPiProviderAuth(
     if (result.timedOut || result.tooMuch) {
       throw new Error("Pi could not check local sign-in");
     }
-    const data = parseJson(result.stdout.trim());
+    const data = tryParseJson(result.stdout.trim());
     if (isRecord(data) && data.provider === providerId) {
       if (result.code === 0 && data.status === "ready") {
         return { configured: true };
@@ -999,7 +1122,7 @@ async function providers(
   const authKind = providerAuthKind(runtime.id);
   if (authKind === "qwen" && found.via === "executable") {
     const qwen = openQwenProviderAuth(found);
-    const entries = await qwen.listProviders();
+    const entries = await qwen.listProviders(login?.controller.signal);
     if (action === "providers") {
       return {
         kind: "providers",
@@ -1026,7 +1149,12 @@ async function providers(
       message: "API key",
     });
     login.controller.signal.throwIfAborted();
-    await qwen.connect({ providerId: provider, apiKey, scope: "user" });
+    await qwen.connect({
+      providerId: provider,
+      apiKey,
+      scope: "user",
+      signal: login.controller.signal,
+    });
     return done("logged_in");
   }
   const opencode =
