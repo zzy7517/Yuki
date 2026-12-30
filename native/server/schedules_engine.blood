@@ -961,7 +961,7 @@ priv fn task_make_probe_swarm(swarm_id: str, task_id: str, task_cwd: str) -> Swa
 /// isolated temp directory against real SQLite and real filesystem `dev:ino` metadata.
 pub fn task_run_n4_probe(
     work_dir: str,
-) -> TaskSchedulesProbeReport needs { SqliteFfi, std.sys.Clock, std.sys.Fs } fails { ServerError } {
+) -> TaskSchedulesProbeReport needs { SqliteFfi, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ServerError } {
     // 1. High-fan-in 3,000-dep task_graph_gate timing + graph algorithms
     let fanin_total: u64 = 3000
     let fanin_in: Vec<u32> = []
@@ -1598,6 +1598,7 @@ pub fn task_run_n4_probe(
         empty_inflight.slice(0, 0),
     )
     let dropped = daemon_guard.release_for_client(11)
+    dsched_n4_probe_verify(work_dir)?
     let adr13_two_phase_ok = no_gen_refused && prep_switched == "busy" && prep == "ready" && is_g &&
         app == "applied" && rel == "released" && paused_in_mem && paused_after_restart &&
         prep2 == "ready" && dropped == 1 && !daemon_guard.is_guarded("sch-1")
