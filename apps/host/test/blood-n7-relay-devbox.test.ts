@@ -39,6 +39,7 @@ import {
   randomTokenB64Url,
   RELAY_PROTOCOL_VERSION,
   sha256B64Url,
+  sha256Hex,
   signEd25519,
   verifyEd25519,
   type E2eeAuth,
@@ -47,7 +48,6 @@ import {
 } from "@yuki/relay-contract";
 import { startRelayServer, type RelayServer } from "@yuki/relay/server";
 import { type ChildProcess, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -1546,6 +1546,161 @@ describe.skipIf(process.platform === "win32")(
       expect(await host.proc.exited).toEqual({ code: 0, signal: null });
     });
 
+    test("pairing preserves invites, uses and device scopes across a host restart", async () => {
+      const dataDir = makeTempDir("yuki-w11a-invite-");
+      const opts = { dataDir, authToken: "w11a-invite" };
+      const first = await bootBloodHost(opts);
+      const client = await PlainWireWsClient.connect(
+        `ws://127.0.0.1:${String(first.port)}/ws`,
+        opts.authToken,
+      );
+      sockets.push(client.ws);
+      await client.hello();
+      const invite = recordField(
+        await client.call("pairing", "createInvite", {
+          scopes: ["projects.list"],
+          maxUses: 3,
+          ttlMs: 120_000,
+        }),
+        "result",
+      );
+      const inviteId = stringField(invite, "inviteId");
+      const redeem = {
+        inviteToken: stringField(invite, "inviteToken"),
+        deviceId: "phone-a",
+        deviceName: "Phone",
+        pubKey: "ed25519:phone-a",
+      };
+      expect(await client.call("pairing", "redeem", redeem)).toMatchObject({
+        ok: true,
+        result: { pubKey: redeem.pubKey },
+      });
+      await client.close();
+      first.proc.child.kill("SIGTERM");
+      expect(await first.proc.exited).toEqual({ code: 0, signal: null });
+      rmSync(`${dataDir}/host-ready.json`, { force: true });
+
+      const second = await bootBloodHost(opts);
+      const resumed = await PlainWireWsClient.connect(
+        `ws://127.0.0.1:${String(second.port)}/ws`,
+        opts.authToken,
+      );
+      sockets.push(resumed.ws);
+      await resumed.hello();
+      expect(await resumed.call("pairing", "status")).toMatchObject({
+        result: {
+          activeInviteCount: 1,
+          invites: [{ inviteId, usesLeft: 2 }],
+          devices: [
+            { id: "phone-a", scopes: ["projects.list"], pubKey: redeem.pubKey },
+          ],
+        },
+      });
+      expect(await resumed.call("pairing", "redeem", redeem)).toMatchObject({
+        ok: false,
+        problem: { code: "device_register_failed" },
+      });
+      expect(
+        await resumed.call("pairing", "redeem", {
+          ...redeem,
+          deviceId: "phone-b",
+          pubKey: "ed25519:phone-b",
+        }),
+      ).toMatchObject({ ok: true, result: { inviteId } });
+      expect(await resumed.call("pairing", "status")).toMatchObject({
+        result: { invites: [{ inviteId, usesLeft: 1 }] },
+      });
+      expect(
+        await resumed.call("pairing", "revoke", {
+          inviteId,
+          deviceId: "phone-b",
+        }),
+      ).toMatchObject({
+        result: { inviteRevoked: true, deviceRevoked: true },
+      });
+      expect(await resumed.call("pairing", "status")).toMatchObject({
+        result: {
+          activeInviteCount: 0,
+          invites: [],
+          devices: [{ id: "phone-a" }],
+        },
+      });
+      expect(existsSync(`${dataDir}/pairing.sqlite`)).toBe(false);
+      await resumed.close();
+      second.proc.child.kill("SIGTERM");
+      expect(await second.proc.exited).toEqual({ code: 0, signal: null });
+    });
+
+    test("standalone Devbox can initialize a fresh directory before the Host", async () => {
+      const dataDir = makeTempDir("yuki-w11a-init-");
+      const ready = `${dataDir}/devbox-ready.json`;
+      const devbox = spawnServer([
+        "devbox-serve",
+        "--data-dir",
+        dataDir,
+        "--host-ws",
+        "ws://127.0.0.1:9999/ws",
+        "--ready-file",
+        ready,
+      ]);
+      await vi.waitFor(
+        () => {
+          expect(existsSync(ready), devbox.output()).toBe(true);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+      devbox.child.kill("SIGTERM");
+      expect(await devbox.exited).toEqual({ code: 0, signal: null });
+
+      const host = await bootBloodHost({ dataDir, authToken: "w11a-init" });
+      host.proc.child.kill("SIGTERM");
+      expect(await host.proc.exited).toEqual({ code: 0, signal: null });
+    });
+
+    test("legacy archive includes committed WAL rows without its original sidecars", async () => {
+      const dataDir = makeTempDir("yuki-w11a-wal-");
+      const path = `${dataDir}/relay-devices.sqlite`;
+      const source = new DatabaseSync(path);
+      try {
+        source.exec(`
+          PRAGMA journal_mode = WAL;
+          PRAGMA wal_autocheckpoint = 0;
+          CREATE TABLE paired_device (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, pub_key TEXT NOT NULL,
+            created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked_at INTEGER
+          );
+          INSERT INTO paired_device VALUES ('phone', 'Phone', 'key', 0, 30, NULL);
+          PRAGMA wal_checkpoint(TRUNCATE);
+          UPDATE paired_device SET revoked_at = 50 WHERE id = 'phone';
+        `);
+        expect(statSync(`${path}-wal`).size).toBeGreaterThan(0);
+        const host = await bootBloodHost({ dataDir, authToken: "w11a-wal" });
+        host.proc.child.kill("SIGTERM");
+        expect(await host.proc.exited).toEqual({ code: 0, signal: null });
+      } finally {
+        source.close();
+      }
+
+      for (const dbPath of [
+        `${path}.migrated-v1.bak`,
+        `${dataDir}/yuki.sqlite`,
+      ]) {
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          expect(
+            db
+              .prepare(
+                "SELECT created_at, revoked_at FROM paired_device WHERE id = 'phone'",
+              )
+              .get(),
+            dbPath,
+          ).toEqual({ created_at: 0, revoked_at: 50 });
+        } finally {
+          db.close();
+        }
+      }
+    });
+
     test("6. Wave 11A F5: 4-DB legacy consolidation (revocation-wins, least-privilege scopes, pubkey quarantine, 0600 .migrated-v1.bak), live relay-bridge + devbox-serve, corrupt fail-closed, and db-check downgradeSafe: true", async () => {
       const dataDir = makeTempDir("yuki-w11a-f5-data-");
       const relayDir = makeTempDir("yuki-w11a-f5-relay-");
@@ -1596,17 +1751,11 @@ describe.skipIf(process.platform === "win32")(
       const conflictKeyBSer = await exportKeyPair(conflictKeyB);
 
       const bearerTokenPlain = "yuki-legacy-scoped-bearer-token-w11a";
-      const bearerTokenHash = createHash("sha256")
-        .update(bearerTokenPlain)
-        .digest("hex");
+      const bearerTokenHash = await sha256Hex(bearerTokenPlain);
       const disjointBearerPlain = "yuki-disjoint-scopes-bearer-token-w11a";
-      const disjointBearerHash = createHash("sha256")
-        .update(disjointBearerPlain)
-        .digest("hex");
+      const disjointBearerHash = await sha256Hex(disjointBearerPlain);
       const nometaBearerPlain = "yuki-nometa-bearer-token-w11a";
-      const nometaBearerHash = createHash("sha256")
-        .update(nometaBearerPlain)
-        .digest("hex");
+      const nometaBearerHash = await sha256Hex(nometaBearerPlain);
       const nowMs = Date.now();
 
       // Seed DB 1: `yuki.sqlite` (Node-paired row with NO meta + revoked device + placeholder for scoped bearer
@@ -1838,7 +1987,7 @@ describe.skipIf(process.platform === "win32")(
             )
             .run(
               "inv_legacy_active",
-              createHash("sha256").update("active-inv-secret").digest("hex"),
+              await sha256Hex("active-inv-secret"),
               "Active Legacy",
               JSON.stringify(["read"]),
               1,
@@ -1852,7 +2001,7 @@ describe.skipIf(process.platform === "win32")(
             )
             .run(
               "inv_legacy_expired",
-              createHash("sha256").update("expired-inv-secret").digest("hex"),
+              await sha256Hex("expired-inv-secret"),
               "Expired Legacy",
               JSON.stringify(["read"]),
               1,
@@ -1923,6 +2072,19 @@ describe.skipIf(process.platform === "win32")(
 
       // 6d. Boot Blood Host + Devbox + Relay Bridge ALL sharing the SAME `dataDir` (`yuki.sqlite`)!
       const host = await bootBloodHost({ dataDir, authToken: hostAuthToken });
+      const admin = await PlainWireWsClient.connect(
+        `ws://127.0.0.1:${String(host.port)}/ws`,
+        hostAuthToken,
+      );
+      sockets.push(admin.ws);
+      await admin.hello();
+      expect(await admin.call("pairing", "status")).toMatchObject({
+        result: {
+          activeInviteCount: 1,
+          invites: [{ inviteId: "inv_legacy_active", scopes: ["read"] }],
+        },
+      });
+      await admin.close();
       const relay = await startRelayServer({
         port: 0,
         hostname: "127.0.0.1",

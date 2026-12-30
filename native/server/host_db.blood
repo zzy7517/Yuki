@@ -1772,41 +1772,6 @@ pub fn host_db_list_devices(db: SqliteDb) -> Vec<HostDeviceRow> needs { SqliteFf
     out
 }
 
-/// Marks a paired device as revoked at `at`. Returns `true` if a row existed.
-pub fn host_db_revoke_device(db: SqliteDb, id: str, at: i64) -> bool needs { SqliteFfi } fails { ServerError } {
-    let existing = db.prepare("SELECT COUNT(*) FROM paired_device WHERE id = ?1;")?
-    let cnt = try {
-        existing.bind_text(1, id)?
-        match existing.step()? {
-            .Row => existing.column_i64(0),
-            .Done => 0,
-        }
-    } catch {
-        err => {
-            existing.finalize_quiet()
-            fail err
-        },
-    }
-    existing.finalize_quiet()
-    if cnt == 0 {
-        return false
-    }
-    let stmt = db.prepare("UPDATE paired_device SET revoked_at = ?1 WHERE id = ?2;")?
-    let err_opt: Option<ServerError> = try {
-        stmt.bind_i64(1, at)?
-        stmt.bind_text(2, id)?
-        let _ = stmt.step()?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    stmt.finalize_quiet()
-    if err_opt is .Some(err) {
-        fail err
-    }
-    true
-}
-
 /// Ensures at least one default Blood agent row exists and returns its `id`.
 pub fn host_db_ensure_default_agent(
     db: SqliteDb,
@@ -3789,14 +3754,6 @@ pub fn host_db_conversation_exists(db: SqliteDb, conversation_id: str) -> bool n
     let stmt = db.prepare("SELECT 1 FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, conversation_id)?
-    stmt.step()? is .Row
-}
-
-/// Returns `true` if `device_id` exists in `paired_device` and has NOT been revoked.
-pub fn host_db_is_device_active(db: SqliteDb, device_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("SELECT 1 FROM paired_device WHERE id = ?1 AND revoked_at IS NULL LIMIT 1;")?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, device_id)?
     stmt.step()? is .Row
 }
 

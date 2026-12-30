@@ -464,7 +464,7 @@ test "device_store CRUD, Node-created default metadata, bearer prefix guard, and
         let db_path = std.path.join(tmp.path(), "yuki.sqlite")
         let db = SqliteDb.open(db_path, 5000)?
         defer db.close_quiet()
-        device_store_ensure_tables(db)?
+        let _ = host_apply_migrations(db, host_load_migrations("")?)?
 
         // 1. Node-created paired_device row (NO setting('paired_device.meta.<id>')) defaults cleanly!
         db.exec(
@@ -604,7 +604,7 @@ test "consolidate_legacy_device_dbs enforces all 5 merge rules, 0600 backup arch
         let yuki_path = std.path.join(tmp.path(), "yuki.sqlite")
         let yuki_db = SqliteDb.open(yuki_path, 5000)?
         defer yuki_db.close_quiet()
-        device_store_ensure_tables(yuki_db)?
+        let _ = host_apply_migrations(yuki_db, host_load_migrations("")?)?
 
         // Seed yuki.sqlite:
         // - dev_scoped_placeholder: legacy host_subsystems placeholder (pub_key="", no meta -> wildcard default)
@@ -840,7 +840,7 @@ test "consolidate_legacy_device_dbs fails closed on corrupt legacy DB with full 
         let yuki_path = std.path.join(tmp.path(), "yuki.sqlite")
         let yuki_db = SqliteDb.open(yuki_path, 5000)?
         defer yuki_db.close_quiet()
-        device_store_ensure_tables(yuki_db)?
+        let _ = host_apply_migrations(yuki_db, host_load_migrations("")?)?
         let _ = device_store_register_e2ee(
             yuki_db,
             DeviceRegisterE2eeInput {
@@ -875,13 +875,30 @@ test "consolidate_legacy_device_dbs fails closed on corrupt legacy DB with full 
         // Consolidation MUST fail closed!
         assert (try consolidate_legacy_device_dbs(yuki_db, tmp.path(), 5000)) is .Err(_)
 
+        assert std.sys.Fs.exists(pairing_path)?
+        // quick_check also accepts a valid SQLite file with the wrong schema.
+        std.sys.Fs.remove(pairing_path)?
+        {
+            let wrong = SqliteDb.open(pairing_path, 5000)?
+            defer wrong.close_quiet()
+            wrong.exec("CREATE TABLE unrelated (id TEXT);")?
+        }
+        assert (try consolidate_legacy_device_dbs(yuki_db, tmp.path(), 5001)) is .Err(_)
+        std.sys.Fs.remove(pairing_path)?
+        {
+            let wrong = SqliteDb.open(std.path.join(tmp.path(), "devbox-devices.sqlite"), 5000)?
+            defer wrong.close_quiet()
+            wrong.exec("CREATE TABLE unrelated (id TEXT);")?
+        }
+        assert (try consolidate_legacy_device_dbs(yuki_db, tmp.path(), 5002)) is .Err(_)
+
         // Zero partial writes in yuki.sqlite!
         let devs = device_store_list_all(yuki_db)?
         assert devs.len() == 1 && devs[0].id == "dev_preexisting"
 
         // Zero legacy files renamed!
         assert std.sys.Fs.exists(relay_path)?
-        assert std.sys.Fs.exists(pairing_path)?
+        assert std.sys.Fs.exists(std.path.join(tmp.path(), "devbox-devices.sqlite"))?
         assert !std.sys.Fs.exists("$relay_path.migrated-v1.bak")?
         assert !std.sys.Fs.exists("$pairing_path.migrated-v1.bak")?
     }
@@ -919,7 +936,7 @@ test "in-process host_relay_run_bridge respects stop_flag without opening Signal
         {
             let db = SqliteDb.open(yuki_path, 5000)?
             defer db.close_quiet()
-            device_store_ensure_tables(db)?
+            let _ = host_apply_migrations(db, host_load_migrations("")?)?
             let _ = device_store_register_e2ee(
                 db,
                 DeviceRegisterE2eeInput {
@@ -990,7 +1007,7 @@ test "verifier-4 regressions: symlink refusal, disjoint empty scopes fail-closed
         let yuki_path = std.path.join(data_dir, "yuki.sqlite")
         let yuki_db = SqliteDb.open(yuki_path, 5000)?
         defer yuki_db.close_quiet()
-        device_store_ensure_tables(yuki_db)?
+        let _ = host_apply_migrations(yuki_db, host_load_migrations("")?)?
 
         let relay_link = std.path.join(data_dir, "relay-devices.sqlite")
         std.sys.Fs.symlink(ext_db_path, relay_link)?

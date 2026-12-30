@@ -251,5 +251,6 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 200  | 2026-12-30 | [独立 Blood 主机漏算供应商费用，免费请求也可能被计费](200-blood-usage-provider-cost.md)                                                | Wave 10 复审      |
 | 201  | 2026-12-30 | [独立主机首屏列表为空，任务多时重连失败](201-host-handshake-board-size.md)                                                             | Wave 10 复审      |
 | 202  | 2026-12-30 | [通用设置接口暴露主机交接和配对记录](202-host-internal-settings.md)                                                                    | Wave 11A 复审     |
+| 203  | 2026-12-30 | [独立桥接服务先建表会阻断主机启动，旧设备库备份遗漏 WAL](203-device-store-bootstrap-and-archive.md)                                    | Wave 11A 复审     |
 | 204  | 2026-12-30 | [订阅后列表停在首帧，发送队列满时还会漏掉更新](204-wire-subscription-baseline.md)                                                      | Wave 11A 复审     |
 | 205  | 2026-12-30 | [SQLite 只读检查释放其他连接的锁并改写主库](205-sqlite-reader-locks-and-wal.md)                                                        | Wave 11A 复审     |

@@ -1476,13 +1476,11 @@ pub fn host_api_dispatch_call(
         if id.is_empty() {
             return .Err { message: "devices.revoke requires id", problem_code: .Some("invalid_args") }
         }
-        let revoked = match try host_db_revoke_device(db, id, now_ms) {
+        let revoked = match try device_store_revoke(db, id, now_ms) {
             .Ok(v) => v,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         }
-        if (try host_subsystems_revoke_device_token(mut rt.subs, id, now_ms)) is .Err(err) {
-            return .Err { message: err.format(), problem_code: .Some("db_error") }
-        }
+        if revoked { host_subsystems_queue_revoked_device(mut rt.subs, id) }
         let w = std.json.Writer.with_capacity(96)
         w.begin_object()
         w.field_str("id", id)
@@ -2408,7 +2406,7 @@ pub fn host_api_try_http(
     }
     let .Some((target, action)) = route else { return .None }
     if auth_scopes is .Some(scopes) {
-        if !(target == "pairing" && action == "redeem") && !host_subsystems_check_scope(scopes, target, action) {
+        if !(target == "pairing" && action == "redeem") && !host_scopes_permit_op(scopes, target, action) {
             let w = std.json.Writer.with_capacity(128)
             w.begin_object()
             w.field_bool("ok", false)

@@ -91,13 +91,9 @@ priv fn host_conn_caller_context(conn: HostHttpConn, now_ms: i64) -> CallerConte
 
 priv fn host_boot_verify_device_token(
     db: SqliteDb,
-    mut subs: HostSubsystemsState,
     candidate_token: str,
     now_ms: i64,
-) -> Option<(str, Vec<str>)> needs { SqliteFfi, std.sys.Fs } {
-    if host_subsystems_verify_device_token(db, mut subs, candidate_token, now_ms) is .Some(found) {
-        return .Some(found)
-    }
+) -> Option<(str, Vec<str>)> needs { SqliteFfi } {
     let cand_hash = host_sha256_str(candidate_token)
     if device_store_lookup_by_bearer_hash(db, cand_hash, now_ms) is .Some(dev) {
         match try device_store_touch_last_seen(db, dev.id, now_ms) {
@@ -111,19 +107,15 @@ priv fn host_boot_verify_device_token(
 
 priv fn host_boot_is_device_still_active(
     db: SqliteDb,
-    mut subs: HostSubsystemsState,
     device_id: str,
     now_ms: i64,
-) -> bool needs { SqliteFfi, std.sys.Fs } {
-    if host_subsystems_is_device_still_active(db, mut subs, device_id, now_ms) {
-        return true
-    }
+) -> bool needs { SqliteFfi } {
     let dev_opt: Option<UnifiedPairedDevice> = match try device_store_get(db, device_id) {
         .Ok(d) => d,
         .Err(_) => return false,
     }
     if dev_opt is .Some(dev) && dev.token_hash.is_some() {
-        return device_store_is_active(db, device_id, now_ms)
+        return dev.is_active(now_ms)
     }
     false
 }
@@ -1540,7 +1532,7 @@ priv fn host_ws_handle_text(
     if !conn.ws_negotiated {
         let hello_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
         if conn.auth_device_id is .Some(dev_id) {
-            if !host_boot_is_device_still_active(db, mut rt.subs, dev_id, hello_now_ms) {
+            if !host_boot_is_device_still_active(db, dev_id, hello_now_ms) {
                 host_api_drop_conn_invokes(mut rt, conn.conn_id)
                 let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error("device_revoked"), max_out)
                 host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
@@ -1584,7 +1576,7 @@ priv fn host_ws_handle_text(
     // Enforce live device revocation on EVERY post-handshake frame (Ping, Subscribe, Unsubscribe, Call).
     if conn.auth_device_id is .Some(dev_id) {
         let check_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-        if !host_boot_is_device_still_active(db, mut rt.subs, dev_id, check_now_ms) {
+        if !host_boot_is_device_still_active(db, dev_id, check_now_ms) {
             host_api_drop_conn_invokes(mut rt, conn.conn_id)
             conn.outbox.clear()
             match parsed {
@@ -1923,7 +1915,7 @@ priv fn host_try_handle_http(
     // - `/manifest.webmanifest` is public so browsers can read PWA manifest without credentials.
     // - `POST /api/v1/pairing/redeem` is explicitly public (rate-limited, single-use invite check inside handler).
     // - Valid `yuki_session` / `__Secure-yuki_session` cookie matches master cookie hash in constant time.
-    // - Otherwise, fall back to constant-time verification of active scoped device tokens from `<data-dir>/pairing.sqlite`.
+    // - Otherwise, fall back to constant-time verification of active scoped device tokens in the unified device store.
     let is_public_redeem = method == "POST" && path == "/api/v1/pairing/redeem"
     let is_public_manifest = (method == "GET" || method == "HEAD") && path == "/manifest.webmanifest"
     let cookie_ok = match meta.auth_token {
@@ -1938,7 +1930,7 @@ priv fn host_try_handle_http(
         let auth_ok = match host_extract_request_token(headers_text) {
             .Some(cand) => {
                 let auth_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-                match host_boot_verify_device_token(db, mut rt.subs, cand, auth_now_ms) {
+                match host_boot_verify_device_token(db, cand, auth_now_ms) {
                     .Some((dev_id, scopes)) => {
                         conn.auth_device_id = .Some(dev_id)
                         conn.auth_scopes = .Some(scopes)
@@ -2182,7 +2174,7 @@ priv fn host_fanout_events(
     max_outbox: u64,
     now_ns: u64,
     wall_ms: i64,
-) needs { SqliteFfi, std.sys.Fs, std.sys.Poll, std.sys.Net } {
+) needs { SqliteFfi, std.sys.Poll, std.sys.Net } {
     if events.len() == 0 || conns.len() == 0 {
         return
     }
@@ -2198,7 +2190,7 @@ priv fn host_fanout_events(
             let keep = true
             if conn.mode == .WebSocket && conn.ws_negotiated && !conn.ws_closing {
                 let revoked_now = match conn.auth_device_id {
-                    .Some(dev_id) => !host_boot_is_device_still_active(db, mut rt.subs, dev_id, wall_ms),
+                    .Some(dev_id) => !host_boot_is_device_still_active(db, dev_id, wall_ms),
                     .None => false,
                 }
                 if revoked_now {
@@ -2772,7 +2764,7 @@ pub fn host_boot_server(
                     let keep_c = true
                     if c.conn_id == rep.conn_id && c.mode == .WebSocket && c.ws_negotiated && !c.ws_closing {
                         let revoked_c = match c.auth_device_id {
-                            .Some(dev_id) => !host_boot_is_device_still_active(db, mut runtime.subs, dev_id, rep_wall_ms),
+                            .Some(dev_id) => !host_boot_is_device_still_active(db, dev_id, rep_wall_ms),
                             .None => false,
                         }
                         if revoked_c {

@@ -2404,11 +2404,8 @@ pub fn host_relay_run_bridge(
 
     let identity = host_relay_load_or_create_identity(config.data_dir)?
     let start_ms = std.sys.Clock.wall().ns / 1_000_000i64
-    let yuki_db_path = std.path.join(config.data_dir, "yuki.sqlite")
-    let db = SqliteDb.open(yuki_db_path, 5000)?
+    let db = device_store_open_bridge(config.data_dir, stop_flag.is_none(), start_ms)?
     defer db.close_quiet()
-    device_store_ensure_tables(db)?
-    let _ = consolidate_legacy_device_dbs(db, config.data_dir, start_ms)?
 
     let poll = try {
         std.sys.Poll.open()?

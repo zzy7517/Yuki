@@ -153,6 +153,10 @@ pub fn caller_permits_op(caller: CallerContext, target: str, action: str) -> boo
         return false
     }
     let .Some(scopes) = caller.scopes else { return true }
+    host_scopes_permit_op(scopes, target, action)
+}
+
+pub fn host_scopes_permit_op(scopes: Vec<str>, target: str, action: str) -> bool {
     let full = "$target.$action"
     let colon = "$target:$action"
     let star = "$target.*"

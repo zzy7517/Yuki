@@ -913,23 +913,26 @@ test "wave 8 N7 wire ops: artifacts PM 153, attachments safety/symlink, channels
         let dev_tok = acp_json_opt_str(red_doc, "deviceToken").get()?
 
         let now = std.sys.Clock.wall().ns / 1_000_000i64
-        match host_subsystems_verify_device_token(db, mut rt.subs, dev_tok, now) {
-            .Some((did, sc)) => {
+        match device_store_lookup_by_bearer_hash(db, host_sha256_str(dev_tok), now) {
+            .Some(device) => {
+                let did = device.id
+                let sc = device.scopes
                 assert did == "dev-lap-1"
-                assert host_subsystems_check_scope(sc, "artifacts", "read")
-                assert !host_subsystems_check_scope(sc, "artifacts", "publish")
-                assert host_subsystems_check_event_scope(sc, "artifacts.art1")
-                let chat_only: Vec<str> = ["chat"]
-                assert !host_subsystems_check_event_scope(chat_only, "settings")
-                assert !host_subsystems_check_event_scope(chat_only, "pairing")
+                let caller = CallerContext.paired(1, did, .ScopedBearer, .Some(sc), .None, now)
+                assert caller_permits_op(caller, "artifacts", "read")
+                assert !caller_permits_op(caller, "artifacts", "publish")
+                assert caller_permits_target_read(caller, "artifacts.art1")
+                let chat = CallerContext.paired(2, did, .ScopedBearer, .Some(["chat"]), .None, now)
+                assert !caller_permits_target_read(chat, "settings")
+                assert !caller_permits_target_read(chat, "pairing")
             },
             .None => assert false,
         }
-        assert host_subsystems_verify_device_token(db, mut rt.subs, "ydt_wrong", now).is_none()
+        assert device_store_lookup_by_bearer_hash(db, host_sha256_str("ydt_wrong"), now).is_none()
 
         assert host_api_dispatch_call(db, mut rt, "pairing", "status", "{}") is .Ok { .. }
         assert host_api_dispatch_call(db, mut rt, "pairing", "revoke", "{\"deviceId\":\"dev-lap-1\"}") is .Ok { .. }
-        assert host_subsystems_verify_device_token(db, mut rt.subs, dev_tok, now).is_none()
+        assert device_store_lookup_by_bearer_hash(db, host_sha256_str(dev_tok), now).is_none()
 
         host_verify_integrity(db)?
     }

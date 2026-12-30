@@ -83,7 +83,6 @@ pub struct HostSubsystemsState {
     priv mem_db: Vec<SqliteDb>
     priv lib_db: Vec<SqliteDb>
     priv ext_db: Vec<SqliteDb>
-    priv pairing_db: Vec<SqliteDb>
     priv pairing_fail_times: Vec<i64>
     priv revoked_device_ids: Vec<str>
     priv ext_host: Vec<ExtServeHost>
@@ -112,7 +111,6 @@ pub fn HostSubsystemsState.new(
         mem_db: [],
         lib_db: [],
         ext_db: [],
-        pairing_db: [],
         pairing_fail_times: [],
         revoked_device_ids: [],
         ext_host: [],
@@ -4378,52 +4376,9 @@ priv fn subs_handle_collab_mention(
 
 // ============================================================================
 // Devbox & Pairing Tokens (`pairing.createInvite`, `pairing.redeem`, `pairing.revoke`, `pairing.status`)
-// Single-writer `<data-dir>/pairing.sqlite` (keeps `yuki.sqlite` 84-migration pure)
-// + registers paired devices in `yuki.sqlite` `paired_device` table + constant-time verification!
+// Device and invite storage belongs to device_store.blood. Only rate limits and
+// pending connection evictions live in the subsystem state.
 // ============================================================================
-
-priv fn subs_ensure_pairing_db(mut subs: HostSubsystemsState) needs { SqliteFfi } fails { ServerError } {
-    if subs.pairing_db.len() > 0 {
-        return
-    }
-    let path = std.path.join(subs.data_dir, "pairing.sqlite")
-    let db = SqliteDb.open(path, 5000)?
-    let init_err: Option<ServerError> = try {
-        db.exec(
-            "CREATE TABLE IF NOT EXISTS pairing_invites (
-               invite_id TEXT PRIMARY KEY,
-               invite_hash TEXT NOT NULL UNIQUE,
-               label TEXT NOT NULL,
-               scopes TEXT NOT NULL,
-               max_uses INTEGER NOT NULL DEFAULT 1,
-               uses_left INTEGER NOT NULL DEFAULT 1,
-               expires_at INTEGER NOT NULL,
-               revoked_at INTEGER,
-               redeemed_at INTEGER,
-               redeemed_device_id TEXT,
-               created_at INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS pairing_device_tokens (
-               device_id TEXT PRIMARY KEY,
-               token_hash TEXT NOT NULL UNIQUE,
-               scopes TEXT NOT NULL,
-               invite_id TEXT,
-               expires_at INTEGER,
-               revoked_at INTEGER,
-               last_used_at INTEGER,
-               created_at INTEGER NOT NULL
-             );",
-        )?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    if init_err is .Some(err) {
-        db.close_quiet()
-        fail err
-    }
-    subs.pairing_db.push(move db)
-}
 
 priv fn subs_random_hex_token(prefix: str) -> str needs { std.sys.Random } fails { ServerError } {
     let raw = try {
@@ -4442,27 +4397,6 @@ priv fn subs_random_hex_token(prefix: str) -> str needs { std.sys.Random } fails
     out.into_str_lossy()
 }
 
-priv fn subs_is_valid_scope_token(s: str) -> bool {
-    if s.is_empty() || s.len() > 64 {
-        return false
-    }
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        let ok = (c >= 'a' && c <= 'z')
-            || (c >= 'A' && c <= 'Z')
-            || (c >= '0' && c <= '9')
-            || c == '*'
-            || c == ':'
-            || c == '.'
-            || c == '-'
-            || c == '_'
-        if !ok {
-            return false
-        }
-    }
-    true
-}
-
 priv fn subs_pairing_is_rate_limited(mut subs: HostSubsystemsState, now_ms: i64) -> bool {
     let kept: Vec<i64> = []
     let cutoff = now_ms - HOST_PAIRING_RATE_WINDOW_MS
@@ -4479,165 +4413,8 @@ priv fn subs_pairing_record_failure(mut subs: HostSubsystemsState, now_ms: i64) 
     subs.pairing_fail_times.push(now_ms)
 }
 
-/// Verifies a Bearer device token against `<data-dir>/pairing.sqlite` using constant-time
-/// SHA-256 comparison across ALL rows (never short-circuiting) and confirms the device is active
-/// (non-revoked) in BOTH `pairing.sqlite` AND `yuki.sqlite` `paired_device`.
-pub fn host_subsystems_verify_device_token(
-    db: SqliteDb,
-    mut subs: HostSubsystemsState,
-    candidate_token: str,
-    now_ms: i64,
-) -> Option<(str, Vec<str>)> needs { SqliteFfi, std.sys.Fs } {
-    if candidate_token.is_empty() {
-        return .None
-    }
-    let ppath = std.path.join(subs.data_dir, "pairing.sqlite")
-    let has_db = subs.pairing_db.len() > 0
-        || (try { std.sys.Fs.exists(ppath)? } catch { std.sys.IoError { .. } => false })
-    if !has_db {
-        return .None
-    }
-    if (try subs_ensure_pairing_db(mut subs)) is .Err(_) {
-        return .None
-    }
-    let pdb = subs.pairing_db[0]
-    let cand_hash = host_sha256_str(candidate_token)
-    let stmt = match try pdb.prepare(
-        "SELECT device_id, token_hash, scopes, expires_at, revoked_at FROM pairing_device_tokens;",
-    ) {
-        .Ok(s) => s,
-        .Err(_) => return .None,
-    }
-    defer stmt.finalize_quiet()
-
-    let matched_id: Option<str> = .None
-    let matched_scopes_json = ""
-    let matched_ok = false
-    loop {
-        match try stmt.step() {
-            .Ok(.Row) => {
-                let row_id = match try stmt.column_text(0) { .Ok(v) => v, .Err(_) => continue }
-                let row_hash = match try stmt.column_text(1) { .Ok(v) => v, .Err(_) => continue }
-                let row_scopes = match try stmt.column_text(2) { .Ok(v) => v, .Err(_) => continue }
-                let exp_opt: Option<i64> = match try stmt.column_i64_opt(3) { .Ok(v) => v, .Err(_) => .None }
-                let rev_opt: Option<i64> = match try stmt.column_i64_opt(4) { .Ok(v) => v, .Err(_) => .None }
-                // Constant-time comparison without early break so timing reveals neither bytes nor row order.
-                if host_token_matches(cand_hash, row_hash) {
-                    let not_revoked = rev_opt.is_none()
-                    let not_expired = match exp_opt {
-                        .Some(exp) => now_ms < exp,
-                        .None => true,
-                    }
-                    if not_revoked && not_expired {
-                        matched_id = .Some(row_id)
-                        matched_scopes_json = row_scopes
-                        matched_ok = true
-                    }
-                }
-                continue
-            },
-            _ => break,
-        }
-    }
-    if !matched_ok {
-        return .None
-    }
-    let .Some(device_id) = matched_id else { return .None }
-    let active_in_yuki = match try host_db_is_device_active(db, device_id) {
-        .Ok(v) => v,
-        .Err(_) => false,
-    }
-    if !active_in_yuki {
-        return .None
-    }
-    let upd = match try pdb.prepare("UPDATE pairing_device_tokens SET last_used_at = ?1 WHERE device_id = ?2;") {
-        .Ok(s) => s,
-        .Err(_) => return .Some((device_id, subs_decode_json_str_array(matched_scopes_json))),
-    }
-    defer upd.finalize_quiet()
-    if (try {
-        upd.bind_i64(1, now_ms)?
-        upd.bind_text(2, device_id)?
-        let _ = upd.step()?
-    }) is .Err(_) {
-        ()
-    }
-    .Some((device_id, subs_decode_json_str_array(matched_scopes_json)))
-}
-
-/// Re-verifies that an already-authenticated paired device has NOT been revoked mid-session.
-pub fn host_subsystems_is_device_still_active(
-    db: SqliteDb,
-    mut subs: HostSubsystemsState,
-    device_id: str,
-    now_ms: i64,
-) -> bool needs { SqliteFfi, std.sys.Fs } {
-    let active_yuki = match try host_db_is_device_active(db, device_id) {
-        .Ok(v) => v,
-        .Err(_) => false,
-    }
-    if !active_yuki {
-        return false
-    }
-    let ppath = std.path.join(subs.data_dir, "pairing.sqlite")
-    let has_db = subs.pairing_db.len() > 0
-        || (try { std.sys.Fs.exists(ppath)? } catch { std.sys.IoError { .. } => false })
-    if !has_db {
-        return false
-    }
-    if (try subs_ensure_pairing_db(mut subs)) is .Err(_) {
-        return false
-    }
-    let pdb = subs.pairing_db[0]
-    let stmt = match try pdb.prepare(
-        "SELECT expires_at, revoked_at FROM pairing_device_tokens WHERE device_id = ?1 LIMIT 1;",
-    ) {
-        .Ok(s) => s,
-        .Err(_) => return false,
-    }
-    defer stmt.finalize_quiet()
-    if (try stmt.bind_text(1, device_id)) is .Err(_) {
-        return false
-    }
-    match try stmt.step() {
-        .Ok(.Row) => {
-            let exp_opt: Option<i64> = match try stmt.column_i64_opt(0) { .Ok(v) => v, .Err(_) => .None }
-            let rev_opt: Option<i64> = match try stmt.column_i64_opt(1) { .Ok(v) => v, .Err(_) => .None }
-            if rev_opt.is_some() {
-                return false
-            }
-            match exp_opt {
-                .Some(exp) => now_ms < exp,
-                .None => true,
-            }
-        },
-        _ => false,
-    }
-}
-
-/// Revokes a device token inside `<data-dir>/pairing.sqlite` (if present) and queues the
-/// device ID for immediate live WebSocket eviction. Called by BOTH `pairing.revoke` and `devices.revoke`.
-pub fn host_subsystems_revoke_device_token(
-    mut subs: HostSubsystemsState,
-    device_id: str,
-    now_ms: i64,
-) needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+pub fn host_subsystems_queue_revoked_device(mut subs: HostSubsystemsState, device_id: str) {
     subs.revoked_device_ids.push(device_id.clone())
-    let ppath = std.path.join(subs.data_dir, "pairing.sqlite")
-    let has_db = subs.pairing_db.len() > 0
-        || (try { std.sys.Fs.exists(ppath)? } catch { std.sys.IoError { .. } => false })
-    if !has_db {
-        return
-    }
-    subs_ensure_pairing_db(mut subs)?
-    let pdb = subs.pairing_db[0]
-    let stmt = pdb.prepare(
-        "UPDATE pairing_device_tokens SET revoked_at = COALESCE(revoked_at, ?1) WHERE device_id = ?2;",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_i64(1, now_ms)?
-    stmt.bind_text(2, device_id)?
-    let _ = stmt.step()?
 }
 
 /// Drains device IDs revoked since the last poll so `host_boot.blood` can actively close their
@@ -4646,64 +4423,8 @@ pub fn host_subsystems_take_revoked_devices(mut subs: HostSubsystemsState) -> Ve
     std.mem.replace(mut subs.revoked_device_ids, [])
 }
 
-priv fn subs_event_target_root(event_target: str) -> str {
-    let dot = event_target.len()
-    for i in 0..event_target.len() {
-        if event_target.byte(i) == '.' {
-            dot = i
-            break
-        }
-    }
-    let out = std.bytes.Bytes.with_capacity(dot)
-    for i in 0..dot {
-        out.push_byte(event_target.byte(i))
-    }
-    out.into_str_lossy()
-}
-
-/// Checks whether a scoped device token's `scopes` permit subscribing to or receiving events for `event_target`.
-pub fn host_subsystems_check_event_scope(scopes: Vec<str>, event_target: str) -> bool {
-    let root = subs_event_target_root(event_target)
-    if root.is_empty() {
-        return false
-    }
-    let op_target = if root == "terminals" { "terminal" } else { root }
-    host_subsystems_check_scope(scopes, op_target, "read")
-        || host_subsystems_check_scope(scopes, op_target, "list")
-        || host_subsystems_check_scope(scopes, op_target, "status")
-}
-
-/// Checks whether a scoped device token's `scopes` permit invoking `(target, action)`.
-pub fn host_subsystems_check_scope(scopes: Vec<str>, target: str, action: str) -> bool {
-    let full = "$target.$action"
-    let is_read_action = action == "status"
-        || action == "list"
-        || action == "get"
-        || action == "read"
-        || action == "history"
-        || action == "search"
-    let is_admin_only = target == "plugins"
-        || (target == "pairing" && (action == "createInvite" || action == "revoke"))
-        || (target == "devices" && (action == "register" || action == "revoke"))
-    for i in 0..scopes.len() {
-        let sc = scopes[i]
-        if sc == "*" || sc == "admin" {
-            return true
-        }
-        if sc == full || sc == target || sc == "$target.*" || sc == "$target:$action" {
-            return true
-        }
-        if sc == "read" && is_read_action && !is_admin_only {
-            return true
-        }
-        if sc == "client" && !is_admin_only {
-            return true
-        }
-    }
-    false
-}
-
 priv fn subs_handle_pairing_create_invite(
+    db: SqliteDb,
     mut subs: HostSubsystemsState,
     doc: std.json.Cursor,
     now_ms: i64,
@@ -4758,15 +4479,6 @@ priv fn subs_handle_pairing_create_invite(
     if scopes.is_empty() {
         return .Err { message: "scopes must be non-empty", problem_code: .Some("invalid_args") }
     }
-    for i in 0..scopes.len() {
-        if !subs_is_valid_scope_token(scopes[i]) {
-            return .Err { message: "invalid scope token '${scopes[i]}'", problem_code: .Some("invalid_args") }
-        }
-    }
-
-    if (try subs_ensure_pairing_db(mut subs)) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
-    }
     let invite_token = match try subs_random_hex_token("ypi_") {
         .Ok(t) => t,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("crypto_error") },
@@ -4776,28 +4488,23 @@ priv fn subs_handle_pairing_create_invite(
     let expires_at = now_ms + ttl_ms.to_i64()
     let scopes_json = subs_encode_str_array(scopes)
 
-    let pdb = subs.pairing_db[0]
-    let ins_err: Option<ServerError> = try {
-        let stmt = pdb.prepare(
-            "INSERT INTO pairing_invites (
-               invite_id, invite_hash, label, scopes, max_uses, uses_left, expires_at, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7);",
-        )?
-        defer stmt.finalize_quiet()
-        stmt.bind_text(1, invite_id)?
-        stmt.bind_text(2, invite_hash)?
-        stmt.bind_text(3, label)?
-        stmt.bind_text(4, scopes_json)?
-        stmt.bind_i64(5, max_uses.to_i64())?
-        stmt.bind_i64(6, expires_at)?
-        stmt.bind_i64(7, now_ms)?
-        let _ = stmt.step()?
-        .None
-    } catch {
-        err => .Some(err),
+    let inv = UnifiedPairingInvite {
+        invite_id: invite_id.clone(),
+        invite_hash,
+        label: label.clone(),
+        scopes,
+        max_uses: max_uses.to_i64(),
+        uses_left: max_uses.to_i64(),
+        expires_at,
+        revoked_at: .None,
+        redeemed_at: .None,
+        redeemed_device_id: .None,
+        created_at: now_ms,
     }
-    if ins_err is .Some(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    match try device_store_create_invite(db, inv, now_ms) {
+        .Ok(()) => (),
+        .Err(.InvalidArg { detail }) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
     let ev_w = std.json.Writer.with_capacity(192)
@@ -4869,118 +4576,37 @@ priv fn subs_handle_pairing_redeem(
         _ => subs_next_id(mut subs, "dev", now_ms),
     }
 
-    if (try subs_ensure_pairing_db(mut subs)) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
-    }
     let device_token = match try subs_random_hex_token("ydt_") {
         .Ok(t) => t,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("crypto_error") },
     }
     let token_hash = host_sha256_str(device_token)
     let cand_hash = host_sha256_str(invite_token)
-    let pdb = subs.pairing_db[0]
-
-    let found_invite_id: Option<str> = .None
-    let found_scopes_json = "[\"client\"]"
-    let found_uses_left: i64 = 0
-    let found_expires_at: i64 = 0
-    let found_revoked = false
-
-    let scan_err: Option<ServerError> = try {
-        let sel = pdb.prepare(
-            "SELECT invite_id, invite_hash, scopes, uses_left, expires_at, revoked_at FROM pairing_invites;",
-        )?
-        defer sel.finalize_quiet()
-        while sel.step()? is .Row {
-            let iid = sel.column_text(0)?
-            let ihash = sel.column_text(1)?
-            let iscopes = sel.column_text(2)?
-            let uses_left = sel.column_i64(3)
-            let exp = sel.column_i64(4)
-            let rev = sel.column_i64_opt(5)?
-            // Constant-time comparison across all invites without early break.
-            if host_token_matches(cand_hash, ihash) {
-                found_invite_id = .Some(iid)
-                found_scopes_json = iscopes
-                found_uses_left = uses_left
-                found_expires_at = exp
-                found_revoked = rev.is_some()
+    let input = DeviceRedeemInviteInput {
+        candidate_invite_hash: cand_hash,
+        device_id: device_id.clone(),
+        device_name: device_name.clone(),
+        token_hash,
+        token_expires_at: .None,
+        pub_key: .Some(pub_key.clone()),
+    }
+    let device = match try device_store_redeem_invite(db, input, now_ms) {
+        .Ok(dev) => dev,
+        .Err(.InvalidArg { detail }) => {
+            let message = match detail {
+                "invalid_invite" => "invalid pairing invite token",
+                "invite_revoked" => "pairing invite has been revoked",
+                "invite_expired" => "pairing invite has expired",
+                "invite_exhausted" => "pairing invite has already been redeemed",
+                _ => return .Err { message: detail, problem_code: .Some("device_register_failed") },
             }
-        }
-        .None
-    } catch {
-        err => .Some(err),
+            subs_pairing_record_failure(mut subs, now_ms)
+            return .Err { message, problem_code: .Some(detail) }
+        },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if scan_err is .Some(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
-    }
-
-    let .Some(invite_id) = found_invite_id else {
-        subs_pairing_record_failure(mut subs, now_ms)
-        return .Err { message: "invalid pairing invite token", problem_code: .Some("invalid_invite") }
-    }
-    if found_revoked {
-        subs_pairing_record_failure(mut subs, now_ms)
-        return .Err { message: "pairing invite has been revoked", problem_code: .Some("invite_revoked") }
-    }
-    if now_ms >= found_expires_at {
-        subs_pairing_record_failure(mut subs, now_ms)
-        return .Err { message: "pairing invite has expired", problem_code: .Some("invite_expired") }
-    }
-    if found_uses_left <= 0 {
-        subs_pairing_record_failure(mut subs, now_ms)
-        return .Err { message: "pairing invite has already been redeemed", problem_code: .Some("invite_exhausted") }
-    }
-
-    // Register paired device in `yuki.sqlite` FIRST so duplicate deviceId fails without burning the invite.
-    if (try host_db_register_device(db, device_id, device_name, pub_key, now_ms)) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("device_register_failed") }
-    }
-
-    let commit_err: Option<ServerError> = try {
-        pdb.with_transaction() {
-            let upd = pdb.prepare(
-                "UPDATE pairing_invites
-                 SET uses_left = uses_left - 1, redeemed_at = ?1, redeemed_device_id = ?2
-                 WHERE invite_id = ?3 AND revoked_at IS NULL AND expires_at > ?1 AND uses_left > 0;",
-            )?
-            defer upd.finalize_quiet()
-            upd.bind_i64(1, now_ms)?
-            upd.bind_text(2, device_id)?
-            upd.bind_text(3, invite_id)?
-            let _ = upd.step()?
-            if pdb.query_i64("SELECT changes();")? != 1 {
-                fail ServerError.InvalidArg { detail: "invite_exhausted" }
-            }
-
-            let ins = pdb.prepare(
-                "INSERT INTO pairing_device_tokens (
-                   device_id, token_hash, scopes, invite_id, expires_at, revoked_at, last_used_at, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?5);",
-            )?
-            defer ins.finalize_quiet()
-            ins.bind_text(1, device_id)?
-            ins.bind_text(2, token_hash)?
-            ins.bind_text(3, found_scopes_json)?
-            ins.bind_text(4, invite_id)?
-            ins.bind_i64(5, now_ms)?
-            let _ = ins.step()?
-        }?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    if commit_err is .Some(err) {
-        // Compensate `paired_device` row if invite claim raced or failed.
-        let comp_note = match try host_db_revoke_device(db, device_id, now_ms) {
-            .Ok(_) => "",
-            .Err(cerr) => " (device revoke compensation failed: ${cerr.format()})",
-        }
-        subs_pairing_record_failure(mut subs, now_ms)
-        let msg = "${err.format()}$comp_note"
-        let code = if msg.contains("invite_exhausted") { "invite_exhausted" } else { "db_error" }
-        return .Err { message: msg, problem_code: .Some(code) }
-    }
+    let invite_id = device.invite_id ?? ""
+    let found_scopes_json = subs_encode_str_array(device.scopes)
 
     let ev_out = std.bytes.Bytes.with_capacity(256)
     ev_out.push_str("{\"deviceId\":")
@@ -5038,50 +4664,12 @@ priv fn subs_handle_pairing_revoke(
             problem_code: .Some("invalid_args"),
         }
     }
-    if (try subs_ensure_pairing_db(mut subs)) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    let (invite_revoked, device_revoked) = match try device_store_revoke_pairing(db, invite_id_opt, device_id_opt, now_ms) {
+        .Ok(res) => res,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let pdb = subs.pairing_db[0]
-
-    let invite_revoked = false
-    if invite_id_opt is .Some(iid) {
-        let rev_res = try {
-            let upd = pdb.prepare(
-                "UPDATE pairing_invites SET revoked_at = COALESCE(revoked_at, ?1), uses_left = 0 WHERE invite_id = ?2;",
-            )?
-            defer upd.finalize_quiet()
-            upd.bind_i64(1, now_ms)?
-            upd.bind_text(2, iid)?
-            let _ = upd.step()?
-            pdb.query_i64("SELECT changes();")? > 0
-        }
-        match rev_res {
-            .Ok(changed) => { invite_revoked = changed },
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-    }
-
-    let device_revoked = false
-    if device_id_opt is .Some(did) {
-        subs.revoked_device_ids.push(did.clone())
-        let yuki_rev = match try host_db_revoke_device(db, did, now_ms) {
-            .Ok(v) => v,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let tok_rev = match try {
-            let upd = pdb.prepare(
-                "UPDATE pairing_device_tokens SET revoked_at = COALESCE(revoked_at, ?1) WHERE device_id = ?2;",
-            )?
-            defer upd.finalize_quiet()
-            upd.bind_i64(1, now_ms)?
-            upd.bind_text(2, did)?
-            let _ = upd.step()?
-            pdb.query_i64("SELECT changes();")? > 0
-        } {
-            .Ok(v) => v,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        device_revoked = yuki_rev || tok_rev
+    if device_revoked && device_id_opt is .Some(did) {
+        host_subsystems_queue_revoked_device(mut subs, did)
     }
 
     let w = std.json.Writer.with_capacity(192)
@@ -5107,108 +4695,81 @@ priv fn subs_handle_pairing_revoke(
 
 priv fn subs_handle_pairing_status(
     db: SqliteDb,
-    mut subs: HostSubsystemsState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi } {
     let include_revoked = subs_opt_bool(doc, "includeRevoked") ?? false
     let include_expired = subs_opt_bool(doc, "includeExpired") ?? false
 
-    let devices = match try host_db_list_devices(db) {
+    let devices = match try device_store_list_all(db) {
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
-    let ppath = std.path.join(subs.data_dir, "pairing.sqlite")
-    let has_pdb = subs.pairing_db.len() > 0
-        || (try { std.sys.Fs.exists(ppath)? } catch { std.sys.IoError { .. } => false })
-
-    let scopes_by_dev: Map<str, str> = Map.new()
+    let invites = match try device_store_list_invites(db) {
+        .Ok(rows) => rows,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
     let invites_buf = std.bytes.Bytes.with_capacity(256)
     invites_buf.push_byte('[')
     let inv_count: u64 = 0
     let active_invite_count: u64 = 0
 
-    if has_pdb {
-        if (try subs_ensure_pairing_db(mut subs)) is .Err(err) {
-            return .Err { message: err.format(), problem_code: .Some("db_error") }
+    for i in 0..invites.len() {
+        let inv = invites[i]
+        let iid = inv.invite_id
+        let label = inv.label
+        let scopes_json = subs_encode_str_array(inv.scopes)
+        let max_uses = inv.max_uses
+        let uses_left = inv.uses_left
+        let exp = inv.expires_at
+        let rev = inv.revoked_at
+        let red_at = inv.redeemed_at
+        let red_dev = inv.redeemed_device_id
+        let created = inv.created_at
+        let is_revoked = rev.is_some()
+        let is_expired = now_ms >= exp
+        let is_active = !is_revoked && !is_expired && uses_left > 0
+        if is_active {
+            active_invite_count += 1
         }
-        let pdb = subs.pairing_db[0]
-        let q_err: Option<ServerError> = try {
-            let tstmt = pdb.prepare("SELECT device_id, scopes FROM pairing_device_tokens;")?
-            defer tstmt.finalize_quiet()
-            while tstmt.step()? is .Row {
-                scopes_by_dev.insert(tstmt.column_text(0)?, tstmt.column_text(1)?)
-            }
-
-            let istmt = pdb.prepare(
-                "SELECT invite_id, label, scopes, max_uses, uses_left, expires_at, revoked_at, redeemed_at, redeemed_device_id, created_at
-                 FROM pairing_invites ORDER BY created_at DESC, invite_id ASC;",
-            )?
-            defer istmt.finalize_quiet()
-            while istmt.step()? is .Row {
-                let iid = istmt.column_text(0)?
-                let label = istmt.column_text(1)?
-                let scopes_json = istmt.column_text(2)?
-                let max_uses = istmt.column_i64(3)
-                let uses_left = istmt.column_i64(4)
-                let exp = istmt.column_i64(5)
-                let rev = istmt.column_i64_opt(6)?
-                let red_at = istmt.column_i64_opt(7)?
-                let red_dev = istmt.column_text_opt(8)?
-                let created = istmt.column_i64(9)
-
-                let is_revoked = rev.is_some()
-                let is_expired = now_ms >= exp
-                let is_active = !is_revoked && !is_expired && uses_left > 0
-                if is_active {
-                    active_invite_count += 1
-                }
-                if (is_revoked && !include_revoked) || (is_expired && !include_expired) {
-                    continue
-                }
-                if inv_count > 0 { invites_buf.push_byte(',') }
-                inv_count += 1
-                invites_buf.push_str("{\"inviteId\":")
-                invites_buf.push_str(std.json.encode<str>(iid))
-                invites_buf.push_str(",\"label\":")
-                invites_buf.push_str(std.json.encode<str>(label))
-                invites_buf.push_str(",\"scopes\":")
-                invites_buf.push_str(scopes_json)
-                invites_buf.push_str(",\"maxUses\":")
-                invites_buf.push_i64(max_uses)
-                invites_buf.push_str(",\"usesLeft\":")
-                invites_buf.push_i64(uses_left)
-                invites_buf.push_str(",\"active\":")
-                invites_buf.push_str(if is_active { "true" } else { "false" })
-                invites_buf.push_str(",\"expiresAt\":")
-                invites_buf.push_i64(exp)
-                invites_buf.push_str(",\"revokedAt\":")
-                match rev {
-                    .Some(v) => invites_buf.push_i64(v),
-                    .None => invites_buf.push_str("null"),
-                }
-                invites_buf.push_str(",\"redeemedAt\":")
-                match red_at {
-                    .Some(v) => invites_buf.push_i64(v),
-                    .None => invites_buf.push_str("null"),
-                }
-                invites_buf.push_str(",\"redeemedDeviceId\":")
-                match red_dev {
-                    .Some(v) => invites_buf.push_str(std.json.encode<str>(v)),
-                    .None => invites_buf.push_str("null"),
-                }
-                invites_buf.push_str(",\"createdAt\":")
-                invites_buf.push_i64(created)
-                invites_buf.push_byte('}')
-            }
-            .None
-        } catch {
-            err => .Some(err),
+        if (is_revoked && !include_revoked) || (is_expired && !include_expired) {
+            continue
         }
-        if q_err is .Some(err) {
-            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        if inv_count > 0 { invites_buf.push_byte(',') }
+        inv_count += 1
+        invites_buf.push_str("{\"inviteId\":")
+        invites_buf.push_str(std.json.encode<str>(iid))
+        invites_buf.push_str(",\"label\":")
+        invites_buf.push_str(std.json.encode<str>(label))
+        invites_buf.push_str(",\"scopes\":")
+        invites_buf.push_str(scopes_json)
+        invites_buf.push_str(",\"maxUses\":")
+        invites_buf.push_i64(max_uses)
+        invites_buf.push_str(",\"usesLeft\":")
+        invites_buf.push_i64(uses_left)
+        invites_buf.push_str(",\"active\":")
+        invites_buf.push_str(if is_active { "true" } else { "false" })
+        invites_buf.push_str(",\"expiresAt\":")
+        invites_buf.push_i64(exp)
+        invites_buf.push_str(",\"revokedAt\":")
+        match rev {
+            .Some(v) => invites_buf.push_i64(v),
+            .None => invites_buf.push_str("null"),
         }
+        invites_buf.push_str(",\"redeemedAt\":")
+        match red_at {
+            .Some(v) => invites_buf.push_i64(v),
+            .None => invites_buf.push_str("null"),
+        }
+        invites_buf.push_str(",\"redeemedDeviceId\":")
+        match red_dev {
+            .Some(v) => invites_buf.push_str(std.json.encode<str>(v)),
+            .None => invites_buf.push_str("null"),
+        }
+        invites_buf.push_str(",\"createdAt\":")
+        invites_buf.push_i64(created)
+        invites_buf.push_byte('}')
     }
     invites_buf.push_byte(']')
 
@@ -5218,25 +4779,26 @@ priv fn subs_handle_pairing_status(
     let listed_devs: u64 = 0
     for i in 0..devices.len() {
         let d = devices[i]
-        let is_active = d.revoked_at.is_none()
+        let expired = match d.expires_at {
+            .Some(ts) => now_ms >= ts,
+            .None => false,
+        }
+        let is_active = d.is_active(now_ms)
         if is_active {
             active_device_count += 1
         }
-        if !is_active && !include_revoked {
+        if (d.revoked_at.is_some() && !include_revoked) || (expired && !include_expired) {
             continue
         }
         if listed_devs > 0 { devs_buf.push_byte(',') }
         listed_devs += 1
-        let dev_scopes = match scopes_by_dev.lookup(d.id) {
-            .Some(s) => s.clone(),
-            .None => "[]",
-        }
+        let dev_scopes = subs_encode_str_array(d.scopes)
         devs_buf.push_str("{\"id\":")
         devs_buf.push_str(std.json.encode<str>(d.id))
         devs_buf.push_str(",\"name\":")
         devs_buf.push_str(std.json.encode<str>(d.name))
         devs_buf.push_str(",\"pubKey\":")
-        devs_buf.push_str(std.json.encode<str>(d.pub_key))
+        devs_buf.push_str(std.json.encode<str>(if device_store_is_bearer_only_pubkey(d.pub_key) { "" } else { d.pub_key }))
         devs_buf.push_str(",\"scopes\":")
         devs_buf.push_str(dev_scopes)
         devs_buf.push_str(",\"active\":")
@@ -5314,7 +4876,7 @@ pub fn host_subsystems_try_dispatch(
         return .Some(subs_handle_collab_mention(db, mut subs, doc, now_ms))
     }
     if target == "pairing" && action == "createInvite" {
-        return .Some(subs_handle_pairing_create_invite(mut subs, doc, now_ms))
+        return .Some(subs_handle_pairing_create_invite(db, mut subs, doc, now_ms))
     }
     if target == "pairing" && action == "redeem" {
         return .Some(subs_handle_pairing_redeem(db, mut subs, doc, now_ms))
@@ -5323,7 +4885,7 @@ pub fn host_subsystems_try_dispatch(
         return .Some(subs_handle_pairing_revoke(db, mut subs, doc, now_ms))
     }
     if target == "pairing" && action == "status" {
-        return .Some(subs_handle_pairing_status(db, mut subs, doc, now_ms))
+        return .Some(subs_handle_pairing_status(db, doc, now_ms))
     }
     if target == "tasks" && action == "gate" {
         return .Some(subs_handle_tasks_gate(db, doc, now_ms))
@@ -5412,7 +4974,6 @@ pub fn host_subsystems_shutdown_all(
         mem_db,
         lib_db,
         ext_db,
-        pairing_db,
         ext_host,
         ptys,
         ..
@@ -5440,13 +5001,6 @@ pub fn host_subsystems_shutdown_all(
         db.close_quiet()
     }
     for db in move ext_db {
-        let _ = match try host_checkpoint_wal(db) {
-            .Ok(_) => true,
-            .Err(_) => false,
-        }
-        db.close_quiet()
-    }
-    for db in move pairing_db {
         let _ = match try host_checkpoint_wal(db) {
             .Ok(_) => true,
             .Err(_) => false,
