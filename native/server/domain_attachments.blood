@@ -156,15 +156,6 @@ priv fn domain_att_str_bytes(raw: str) -> std.bytes.Bytes {
     b
 }
 
-priv fn domain_att_ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
-    }
-    out.into_str_lossy()
-}
-
 priv fn domain_att_slice(s: str, start: u64, end: u64) -> str {
     if end <= start || start >= s.len() {
         return ""
@@ -198,14 +189,8 @@ pub fn domain_attachments_valid_id(id: str) -> bool {
 
 /// Extracts lowercased MIME essence before `;` (e.g. `"Image/PNG; charset=utf-8"` -> `"image/png"`).
 pub fn domain_attachments_mime_essence(content_type: str) -> str {
-    let end = content_type.len()
-    for i in 0..content_type.len() {
-        if content_type.byte(i) == ';' {
-            end = i
-            break
-        }
-    }
-    domain_att_ascii_lower(domain_att_slice(content_type, 0, end).trim())
+    let end = host_str_find_byte(content_type, ';', 0u64) ?? content_type.len()
+    host_ascii_lower(host_str_slice(content_type, 0u64, end).trim())
 }
 
 /// True iff `content_type` is one of the 4 raster picture types safe to render inline (`isPictureType`).

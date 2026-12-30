@@ -109,11 +109,10 @@ priv fn prompt_validate_optional(
 }
 
 priv fn prompt_new_id(now_ms: i64) -> str needs { std.sys.Random } {
-    let tok = match try host_relay_random_token(6u64) {
-        .Ok(t) => t,
-        .Err(_) => "$now_ms",
+    match try host_random_id("prompt-$now_ms-", 6u64) {
+        .Ok(id) => id,
+        .Err(_) => "prompt-$now_ms",
     }
-    "prompt-$now_ms-$tok"
 }
 
 priv enum PromptFieldState {
@@ -124,24 +123,11 @@ priv enum PromptFieldState {
 }
 
 priv fn prompt_read_nullable_str(doc: std.json.Cursor, key: str) -> PromptFieldState {
-    let obj = doc
-    loop {
-        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Invalid }
-        let .Some(entry) = entry_opt else { return .Absent }
-        if (entry.key_str() ?? "") == key {
-            let kind = acp_json_kind_or_null(entry.value)
-            if kind == .Null {
-                return .Null
-            }
-            if kind == .Str {
-                return match try entry.value.as_str() {
-                    .Ok(s) => .Str { value: s },
-                    .Err(_) => .Invalid,
-                }
-            }
-            return .Invalid
-        }
-        continue
+    match host_json_opt_nullable_str(doc, key) {
+        .Ok(.None) => .Absent,
+        .Ok(.Some(.None)) => .Null,
+        .Ok(.Some(.Some(value))) => .Str { value },
+        .Err(_) => .Invalid,
     }
 }
 
@@ -194,17 +180,11 @@ priv fn prompt_db_slug_taken_by_other(
     slug: str,
     exclude_id: Option<str>,
 ) -> bool needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("SELECT id FROM prompt_shortcut WHERE slug = ?1 LIMIT 1;")?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, slug)?
-    match stmt.step()? {
-        .Done => false,
-        .Row => {
-            let existing_id = stmt.column_text(0)?
-            match exclude_id {
-                .Some(cur) => existing_id != cur,
-                .None => true,
-            }
+    match host_sql_query_opt_text_1(db, "SELECT id FROM prompt_shortcut WHERE slug = ?1 LIMIT 1;", slug)? {
+        .None => false,
+        .Some(existing_id) => match exclude_id {
+            .Some(cur) => existing_id != cur,
+            .None => true,
         },
     }
 }
@@ -215,23 +195,11 @@ priv fn prompt_encode_view(r: PromptShortcutRow) -> str {
     w.field_str("id", r.id)
     w.field_str("name", r.name)
     w.field_str("slug", r.slug)
-    match r.description {
-        .Some(d) => w.field_str("description", d),
-        .None => w.field_null("description"),
-    }
+    host_json_write_opt_str(mut w, "description", r.description)
     w.field_str("prompt", r.prompt)
-    match r.project_id {
-        .Some(p) => w.field_str("projectId", p),
-        .None => w.field_null("projectId"),
-    }
-    match r.machine_id {
-        .Some(m) => w.field_str("machineId", m),
-        .None => w.field_null("machineId"),
-    }
-    match r.runtime {
-        .Some(rt) => w.field_str("runtime", rt),
-        .None => w.field_null("runtime"),
-    }
+    host_json_write_opt_str(mut w, "projectId", r.project_id)
+    host_json_write_opt_str(mut w, "machineId", r.machine_id)
+    host_json_write_opt_str(mut w, "runtime", r.runtime)
     w.field_i64("createdAt", r.created_at)
     w.field_i64("updatedAt", r.updated_at)
     w.end_object()
@@ -251,12 +219,6 @@ priv fn prompt_encode_list(rows: Vec<PromptShortcutRow>) -> str {
     out.into_str_lossy()
 }
 
-priv fn prompt_bind_opt(stmt: SqliteStmt, idx: i32, val: Option<str>) needs { SqliteFfi } fails { ServerError } {
-    match val {
-        .Some(s) => stmt.bind_text(idx, s)?,
-        .None => stmt.bind_null(idx)?,
-    }
-}
 
 priv fn prompt_handle_create(
     db: SqliteDb,
@@ -336,11 +298,11 @@ priv fn prompt_handle_create(
         stmt.bind_text(1, id)?
         stmt.bind_text(2, name)?
         stmt.bind_text(3, slug)?
-        prompt_bind_opt(stmt, 4, description)?
+        stmt.bind_opt_text(4, description)?
         stmt.bind_text(5, prompt_body)?
-        prompt_bind_opt(stmt, 6, project_id)?
-        prompt_bind_opt(stmt, 7, machine_id)?
-        prompt_bind_opt(stmt, 8, runtime)?
+        stmt.bind_opt_text(6, project_id)?
+        stmt.bind_opt_text(7, machine_id)?
+        stmt.bind_opt_text(8, runtime)?
         stmt.bind_i64(9, now_ms)?
         stmt.bind_i64(10, now_ms)?
         let _ = stmt.step()?
@@ -490,11 +452,11 @@ priv fn prompt_handle_update(
         defer stmt.finalize_quiet()
         stmt.bind_text(1, name)?
         stmt.bind_text(2, slug)?
-        prompt_bind_opt(stmt, 3, description)?
+        stmt.bind_opt_text(3, description)?
         stmt.bind_text(4, prompt_body)?
-        prompt_bind_opt(stmt, 5, project_id)?
-        prompt_bind_opt(stmt, 6, machine_id)?
-        prompt_bind_opt(stmt, 7, runtime)?
+        stmt.bind_opt_text(5, project_id)?
+        stmt.bind_opt_text(6, machine_id)?
+        stmt.bind_opt_text(7, runtime)?
         stmt.bind_i64(8, now_ms)?
         stmt.bind_text(9, current.id)?
         let _ = stmt.step()?

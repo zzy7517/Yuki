@@ -1,0 +1,280 @@
+namespace yuki_server
+
+// ============================================================================
+// Shared Base Utilities (`native/server/host_util.blood` · Bottom Layer)
+//
+// Acyclic shared primitives for bytes/strings, ASCII case-folding, byte
+// scanning, hex encoding, Vec membership, wall clock, CSPRNG IDs, non-blocking
+// socket FD I/O, and NDJSON stdio lines.
+//
+// Dependency rule: depends ONLY on `std.*` and `error.blood`. Never references
+// any domain struct, `HostRuntimeState`, `HostApiCallResult`, or wire router.
+// ============================================================================
+
+priv const HOST_FD_READ_CHUNK: u64 = 16_384
+
+// ============================================================================
+// Bytes & Strings
+// ============================================================================
+
+/// Copies UTF-8 string `s` into an owned `std.bytes.Bytes` buffer.
+pub fn host_str_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+/// Slices `s` over byte range `[start, min(end, s.len()))`, returning `""` for
+/// empty or inverted ranges. Lossy-decodes non-UTF-8 boundaries safely.
+pub fn host_str_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let capped = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(capped - start)
+    for i in start..capped {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+/// Lowercases a single ASCII uppercase byte (`'A'..'Z'`); leaves all other bytes unchanged.
+pub fn host_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Returns a copy of `s` with ASCII uppercase letters `'A'..'Z'` folded to lowercase.
+/// Multi-byte UTF-8 sequences are preserved untouched.
+pub fn host_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(host_ascii_lower_byte(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+/// ASCII case-insensitive equality over two strings.
+pub fn host_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if host_ascii_lower_byte(a.byte(i)) != host_ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `s` begins with exact byte prefix `prefix`.
+pub fn host_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `s` ends with exact byte suffix `suffix`.
+pub fn host_ends_with(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `s` begins with ASCII case-insensitive prefix `prefix`.
+pub fn host_starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if host_ascii_lower_byte(s.byte(i)) != host_ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Finds the first index `>= from` where `s.byte(i) == target`, or `.None`.
+pub fn host_str_find_byte(s: str, target: u8, from: u64) -> Option<u64> {
+    if from >= s.len() {
+        return .None
+    }
+    for i in from..s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns `true` iff `s` contains byte `target`.
+pub fn host_str_contains_byte(s: str, target: u8) -> bool {
+    host_str_find_byte(s, target, 0u64).is_some()
+}
+
+/// Returns `true` iff `s` contains an embedded NUL (`0x00`) byte.
+pub fn host_str_has_nul(s: str) -> bool {
+    host_str_contains_byte(s, 0u8)
+}
+
+/// Strips trailing `/` bytes while preserving root `"/"` and empty `""`.
+pub fn host_trim_trailing_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    host_str_slice(path, 0u64, end)
+}
+
+/// Returns `true` iff `b` is an ASCII decimal digit (`'0'..'9'`).
+pub fn host_is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Encodes the low 4 bits of `v` as a lowercase ASCII hex byte (`'0'..'9'`, `'a'..'f'`).
+pub fn host_hex_nibble(v: u8) -> u8 {
+    let n = v & 15u8
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Encodes `data` as a lowercase hexadecimal string (2 ASCII chars per byte).
+pub fn host_hex_encode(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0..data.len() {
+        let byte = data[i]
+        out.push_byte(host_hex_nibble((byte >> 4) & 15u8))
+        out.push_byte(host_hex_nibble(byte & 15u8))
+    }
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// Collections, Clock & CSPRNG IDs
+// ============================================================================
+
+/// Returns `true` iff `items` contains an element equal to `needle`.
+pub fn host_vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns current wall-clock Unix epoch milliseconds.
+pub fn host_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+/// Generates `prefix + hex(rand_bytes)` using OS CSPRNG bytes.
+pub fn host_random_id(
+    prefix: str,
+    rand_bytes: u64,
+) -> str needs { std.sys.Random } fails { ServerError } {
+    if rand_bytes == 0u64 {
+        return prefix.clone()
+    }
+    let raw = try {
+        std.sys.Random.bytes(rand_bytes)?
+    } catch {
+        err => fail ServerError.Io { context: "host_random_id", detail: "getentropy failed: ${err.code}" },
+    }
+    let hex = host_hex_encode(raw.view_of())
+    "$prefix$hex"
+}
+
+// ============================================================================
+// Non-Blocking FD & NDJSON Stdio
+// ============================================================================
+
+/// Outcome of one non-blocking socket/FD read or write step.
+pub enum HostFdIoStep {
+    Done { n: u64 }
+    WouldBlock
+    Eof
+    Err { msg: str }
+}
+
+/// Classifies an `std.sys.IoError` from a non-blocking FD operation.
+/// Treats both `WouldBlock` and `EINTR` as retryable `.WouldBlock`.
+pub fn host_fd_step_of_io(err: std.sys.IoError) -> HostFdIoStep {
+    match err.kind {
+        .WouldBlock => .WouldBlock,
+        .Other { code } => {
+            if code == std.os.EINTR {
+                .WouldBlock
+            } else {
+                .Err { msg: err.kind.message() }
+            }
+        },
+        _ => .Err { msg: err.kind.message() },
+    }
+}
+
+/// Closes a raw socket FD quietly (no-op if `fd < 0`).
+pub fn host_fd_close(fd: i32) needs { std.sys.Net } {
+    if fd < 0 {
+        return
+    }
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// Reads up to 16 KiB non-blockingly from `fd` into `into` without taking ownership of `fd`.
+pub fn host_fd_read(
+    fd: i32,
+    mut into: std.bytes.Bytes,
+) -> HostFdIoStep needs { std.sys.Net } {
+    if fd < 0 {
+        return .Err { msg: "invalid file descriptor" }
+    }
+    let f = std.os.from_raw(fd)
+    let step: HostFdIoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, HOST_FD_READ_CHUNK)?
+        if n == 0u64 { .Eof } else { .Done { n } }
+    } catch {
+        err => host_fd_step_of_io(err),
+    }
+    let _ = std.os.into_raw(move f)
+    step
+}
+
+/// Writes bytes from `tx[from..]` non-blockingly to `fd` without taking ownership of `fd`.
+pub fn host_fd_write(
+    fd: i32,
+    tx: std.bytes.Bytes,
+    from: u64,
+) -> HostFdIoStep needs { std.sys.Net } {
+    if fd < 0 {
+        return .Err { msg: "invalid file descriptor" }
+    }
+    let f = std.os.from_raw(fd)
+    let step: HostFdIoStep = try {
+        .Done { n: std.sys.Net.send_from(f, tx, from)? }
+    } catch {
+        err => host_fd_step_of_io(err),
+    }
+    let _ = std.os.into_raw(move f)
+    step
+}
+
+/// Writes a single NDJSON / text line terminated by `\n` to stdout.
+pub fn host_stdio_write_line(line: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    b.push_str(line)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b.view_of()) ?? ()
+}

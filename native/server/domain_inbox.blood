@@ -31,87 +31,21 @@ priv fn di_str_bytes(raw: str) -> std.bytes.Bytes {
     bytes
 }
 
-priv fn di_opt_str_checked(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
-    let obj = doc
-    loop {
-        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
-        let .Some(entry) = entry_opt else { return .Ok(.None) }
-        if (entry.key_str() ?? "") == key {
-            return match try entry.value.as_str() {
-                .Ok(s) => .Ok(.Some(s)),
-                .Err(_) => .Err("'$key' must be a string"),
-            }
-        }
-        continue
-    }
-}
-
-priv fn di_opt_bool_checked(doc: std.json.Cursor, key: str) -> Result<Option<bool>, str> {
-    let obj = doc
-    loop {
-        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
-        let .Some(entry) = entry_opt else { return .Ok(.None) }
-        if (entry.key_str() ?? "") == key {
-            return match try entry.value.as_bool() {
-                .Ok(b) => .Ok(.Some(b)),
-                .Err(_) => .Err("'$key' must be a boolean"),
-            }
-        }
-        continue
-    }
-}
-
-priv fn di_opt_str_array(doc: std.json.Cursor, key: str) -> Result<Option<Vec<str>>, str> {
-    let out: Vec<str> = []
-    let obj = doc
-    loop {
-        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
-        let .Some(entry) = entry_opt else { return .Ok(.None) }
-        if (entry.key_str() ?? "") != key { continue }
-        let kind = match try entry.value.kind() {
-            .Ok(k) => k,
-            .Err(_) => return .Err("invalid JSON value for '$key'"),
-        }
-        if kind != .Array {
-            return .Err("'$key' must be an array of strings")
-        }
-        let arr = entry.value
+priv fn di_parse_json_str_array(raw: str) -> Vec<str> {
+    let parsed = host_json_with_doc(raw, { doc =>
+        let out: Vec<str> = []
+        if acp_json_kind_or_null(doc) != .Array { return out }
+        let arr = doc
         loop {
             let .Some(elem) = acp_json_next_elem(mut arr) else { break }
-            match try elem.as_str() {
-                .Ok(s) => out.push(s),
-                .Err(_) => return .Err("'$key' must contain only strings"),
+            if (try elem.as_str()) is .Ok(s) {
+                out.push(s)
             }
             continue
         }
-        return .Ok(.Some(out))
-    }
-}
-
-priv fn di_starts_with(s: str, prefix: str) -> bool {
-    if s.len() < prefix.len() { return false }
-    for i in 0..prefix.len() {
-        if s.byte(i) != prefix.byte(i) { return false }
-    }
-    true
-}
-
-priv fn di_parse_json_str_array(raw: str) -> Vec<str> {
-    let out: Vec<str> = []
-    if raw.is_empty() { return out }
-    let bytes = di_str_bytes(raw)
-    let cur = std.json.Cursor.new(bytes.view_of())
-    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return out }
-    if acp_json_kind_or_null(doc) != .Array { return out }
-    let arr = doc
-    loop {
-        let .Some(elem) = acp_json_next_elem(mut arr) else { break }
-        if (try elem.as_str()) is .Ok(s) {
-            out.push(s)
-        }
-        continue
-    }
-    out
+        out
+    })
+    parsed ?? []
 }
 
 // ============================================================================
@@ -433,8 +367,8 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
         let id = stmt.column_text(0)?
         let task_id = stmt.column_text_opt(1)?
         let kind = stmt.column_text(2)?
-        let unread_raw = stmt.column_i64(3) != 0
-        let archived = stmt.column_i64(4) != 0
+        let unread_raw = stmt.column_bool(3)
+        let archived = stmt.column_bool(4)
         let snooze_raw = stmt.column_i64_opt(5)?
         let held = stmt.column_i64(6)
         let woke_raw = stmt.column_text_opt(7)?
@@ -449,18 +383,18 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
         let surfaced_raw = stmt.column_i64(16)
         let live_title = stmt.column_text_opt(17)?
         let live_status = stmt.column_text_opt(18)?
-        let live_pinned_raw = stmt.column_i64_opt(19)?
+        let live_pinned_raw = stmt.column_bool_opt(19)?
         let live_archived_at = stmt.column_i64_opt(20)?
         let downstream_cnt = stmt.column_i64(21)
         let latest_run_status = stmt.column_text_opt(22)?
-        let has_q = stmt.column_i64(23) != 0
+        let has_q = stmt.column_bool(23)
 
         let due_woke = !archived && match snooze_raw { .Some(su) => su <= now_ms, .None => false }
         let eff_unread = if due_woke { true } else { unread_raw }
         let eff_snooze: Option<i64> = if due_woke { .None } else { snooze_raw }
         let eff_woke: Option<str> = if due_woke { .Some("due") } else { woke_raw }
         let eff_surfaced = if due_woke { now_ms } else { surfaced_raw }
-        let is_report = di_starts_with(id, "report:")
+        let is_report = host_starts_with(id, "report:")
 
         let eff_title = if is_report { live_title ?? item_title } else { item_title }
         let eff_status = if is_report { live_status } else { item_status }
@@ -537,7 +471,7 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
             }
         }
         if !is_report && task_id.is_some() && live_status is .Some(lst) {
-            let eff_pinned = ((live_pinned_raw ?? 0) != 0) && domain_tasks_is_pinnable(lst, live_archived_at)
+            let eff_pinned = (live_pinned_raw ?? false) && domain_tasks_is_pinnable(lst, live_archived_at)
             let next_action = if kind == "question" {
                 "answer_question"
             } else if kind == "failed" {
@@ -607,22 +541,22 @@ priv fn di_handle_review(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
-    let task_id = match di_opt_str_checked(doc, "taskId") {
+    let task_id = match host_json_opt_str_checked(doc, "taskId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "inbox.review requires taskId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let review_id = match di_opt_str_checked(doc, "id") {
+    let review_id = match host_json_opt_str_checked(doc, "id") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "inbox.review requires id", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let decision = match di_opt_str_checked(doc, "decision") {
+    let decision = match host_json_opt_str_checked(doc, "decision") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => return .Err { message: "inbox.review requires decision (accept or return)", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let feedback_opt = match di_opt_str_checked(doc, "feedback") {
+    let feedback_opt = match host_json_opt_str_checked(doc, "feedback") {
         .Ok(v) => v,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
@@ -750,7 +684,7 @@ priv fn di_parse_response(doc: std.json.Cursor) -> Result<DiParsedResponse, str>
     if acp_json_kind_or_null(rc) != .Object {
         return .Err("inbox.answer: response must be an object")
     }
-    let kind = match di_opt_str_checked(rc, "kind")? {
+    let kind = match host_json_opt_str_checked(rc, "kind")? {
         .Some(k) => k,
         .None => return .Err("inbox.answer: response.kind is selection, freeform or none"),
     }
@@ -758,16 +692,16 @@ priv fn di_parse_response(doc: std.json.Cursor) -> Result<DiParsedResponse, str>
         return .Ok(.NoneResp)
     }
     if kind == "freeform" {
-        let .Some(text) = di_opt_str_checked(rc, "text")? else {
+        let .Some(text) = host_json_opt_str_checked(rc, "text")? else {
             return .Err("inbox.answer: response.text must be a string")
         }
         return .Ok(.Freeform { text })
     }
     if kind == "selection" {
-        let .Some(sels) = di_opt_str_array(rc, "selections")? else {
+        let .Some(sels) = host_json_opt_str_array(rc, "selections")? else {
             return .Err("inbox.answer: response.selections must be a list of strings")
         }
-        let comment = di_opt_str_checked(rc, "comment")?
+        let comment = host_json_opt_str_checked(rc, "comment")?
         return .Ok(.Selection { selections: sels, comment })
     }
     .Err("inbox.answer: response.kind is selection, freeform or none")
@@ -825,7 +759,7 @@ priv fn di_handle_answer(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
-    let qid = match di_opt_str_checked(doc, "id") {
+    let qid = match host_json_opt_str_checked(doc, "id") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "inbox.answer requires id", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -896,22 +830,13 @@ priv fn di_handle_answer(
         }
 
         if row.run_id is .Some(rid) {
-            let ur = db.prepare("UPDATE task_run SET asked = 0 WHERE id = ?1;")?
-            defer ur.finalize_quiet()
-            ur.bind_text(1, rid)?
-            let _ = ur.step()?
+            host_sql_exec_1_text(db, "UPDATE task_run SET asked = 0 WHERE id = ?1;", rid)?
         }
 
         // Move blocked/later non-plan task back to in_progress
         if host_db_get_task(db, row.task_id)? is .Some(t) {
-            let cs = db.prepare("SELECT COUNT(*) FROM task WHERE parent_id = ?1;")?
-            defer cs.finalize_quiet()
-            cs.bind_text(1, t.id)?
-            let child_cnt = if cs.step()? is .Row { cs.column_i64(0) } else { 0i64 }
-            let rs = db.prepare("SELECT runs_with_children FROM task WHERE id = ?1 LIMIT 1;")?
-            defer rs.finalize_quiet()
-            rs.bind_text(1, t.id)?
-            let rwc = if rs.step()? is .Row { rs.column_i64(0) != 0 } else { false }
+            let child_cnt = host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task WHERE parent_id = ?1;", t.id)? ?? 0i64
+            let rwc = (host_sql_query_opt_i64_1(db, "SELECT runs_with_children FROM task WHERE id = ?1 LIMIT 1;", t.id)? ?? 0i64) != 0i64
             let is_plan = child_cnt > 0 && !rwc
             if !is_plan && (t.status == "blocked" || t.status == "later") {
                 let ut = db.prepare("UPDATE task SET status = 'in_progress', updated_at = ?1 WHERE id = ?2;")?
@@ -961,17 +886,16 @@ priv fn di_handle_mark_read(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
-    let ids = match di_opt_str_array(doc, "ids") {
+    let ids = match host_json_opt_str_array(doc, "ids") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => return .Err { message: "inbox.markRead requires ids array", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let unread = match di_opt_bool_checked(doc, "unread") {
+    let unread = match host_json_opt_bool_checked(doc, "unread") {
         .Ok(.Some(b)) => b,
         .Ok(.None) => false,
         .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
     }
-    let next_val: i64 = if unread { 1 } else { 0 }
 
     let changed_res: Result<Vec<str>, ServerError> = try db.with_transaction() {
         // Wake due snoozed rows first (exact match to `TaskInbox.markRead`)
@@ -993,7 +917,7 @@ priv fn di_handle_mark_read(
         for i in 0..ids.len() {
             let id = ids[i]
             upd.reset()?
-            upd.bind_i64(1, next_val)?
+            upd.bind_bool(1, unread)?
             upd.bind_text(2, id)?
             upd.bind_i64(3, now_ms)?
             let _ = upd.step()?
@@ -1008,14 +932,7 @@ priv fn di_handle_mark_read(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
-    let w = std.json.Writer.with_capacity(128)
-    w.begin_object()
-    w.key("ids")
-    w.begin_array()
-    for i in 0..changed.len() { w.str(changed[i]) }
-    w.end_array()
-    w.end_object()
-    let json = w.finish()
+    let json = "{\"ids\":${host_json_encode_str_array(changed)}}"
     let evs: Vec<HostWireOutboundEvent> = if changed.is_empty() {
         []
     } else {

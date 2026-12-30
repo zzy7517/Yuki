@@ -70,26 +70,10 @@ pub fn domain_machines_dispatch(
         })
     }
     let src = if args_raw.is_empty() { "{}" } else { args_raw }
-    let args_bytes = std.bytes.Bytes.with_capacity(src.len())
-    args_bytes.push_str(src)
-    let args_cur = std.json.Cursor.new(args_bytes.view_of())
-    let doc_opt = try {
-        args_cur.next_doc()?
-    } catch {
-        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    match host_json_with_object(src, { doc => dmach_handle_resources(db, rt, doc, now_ms) }) {
+        .Ok(res) => .Some(res),
+        .Err(message) => .Some(.Err { message, problem_code: .Some("bad_args") }),
     }
-    let .Some(doc) = doc_opt else {
-        return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") })
-    }
-    let kind = try {
-        doc.kind()?
-    } catch {
-        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
-    }
-    if kind != .Object {
-        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
-    }
-    .Some(dmach_handle_resources(db, rt, doc, now_ms))
 }
 
 /// Projects the `machines` state target (`sections: { list: MachineView[] }`).
@@ -114,21 +98,6 @@ pub fn domain_machines_project_state(
 // ============================================================================
 // JSON Args & Platform Helpers
 // ============================================================================
-
-priv fn dmach_opt_str_checked(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
-    let obj = doc
-    loop {
-        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
-        let .Some(entry) = entry_opt else { return .Ok(.None) }
-        if (entry.key_str() ?? "") == key {
-            return match try entry.value.as_str() {
-                .Ok(s) => .Ok(.Some(s)),
-                .Err(_) => .Err("'$key' must be a string"),
-            }
-        }
-        continue
-    }
-}
 
 priv fn dmach_pressure_str(level: u32) -> str {
     match level {
@@ -358,7 +327,7 @@ priv fn dmach_handle_resources(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs } {
-    let machine_id = match dmach_opt_str_checked(doc, "machineId") {
+    let machine_id = match host_json_opt_str_checked(doc, "machineId") {
         .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
         .Ok(_) => return .Err { message: "machines.resources requires machineId", problem_code: .Some("bad_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
@@ -444,17 +413,17 @@ priv fn dmach_handle_resources(
         w.begin_object()
         w.field_str("sessionId", s.session_id)
         w.field_str("runtimeId", s.runtime_id)
-        match s.agent_id { .Some(v) => w.field_str("agentId", v), .None => w.field_null("agentId") }
-        match s.agent_name { .Some(v) => w.field_str("agentName", v), .None => w.field_null("agentName") }
-        match s.task_id { .Some(v) => w.field_str("taskId", v), .None => w.field_null("taskId") }
-        match s.task_number { .Some(v) => w.field_i64("taskNumber", v), .None => w.field_null("taskNumber") }
-        match s.task_title { .Some(v) => w.field_str("taskTitle", v), .None => w.field_null("taskTitle") }
-        match s.conversation_id { .Some(v) => w.field_str("conversationId", v), .None => w.field_null("conversationId") }
-        match s.conversation_title { .Some(v) => w.field_str("conversationTitle", v), .None => w.field_null("conversationTitle") }
-        match s.cwd { .Some(v) => w.field_str("cwd", v), .None => w.field_null("cwd") }
+        host_json_write_opt_str(mut w, "agentId", s.agent_id)
+        host_json_write_opt_str(mut w, "agentName", s.agent_name)
+        host_json_write_opt_str(mut w, "taskId", s.task_id)
+        host_json_write_opt_i64(mut w, "taskNumber", s.task_number)
+        host_json_write_opt_str(mut w, "taskTitle", s.task_title)
+        host_json_write_opt_str(mut w, "conversationId", s.conversation_id)
+        host_json_write_opt_str(mut w, "conversationTitle", s.conversation_title)
+        host_json_write_opt_str(mut w, "cwd", s.cwd)
         w.field_bool("running", s.running)
         w.field_i64("startedAt", s.started_at)
-        match s.memory_bytes { .Some(v) => w.field_i64("memoryBytes", v), .None => w.field_null("memoryBytes") }
+        host_json_write_opt_i64(mut w, "memoryBytes", s.memory_bytes)
         w.field_null("cpuCores")
         w.field_null("cpuPercentOfMachine")
         match s.process_count { .Some(v) => w.field_u64("processCount", v), .None => w.field_null("processCount") }
@@ -465,12 +434,7 @@ priv fn dmach_handle_resources(
     w.end_array()
     w.field_bool("sessionsTruncated", truncated)
     w.field_u64("totalLiveSessions", total_live)
-    w.key("warnings")
-    w.begin_array()
-    for i in 0..warnings.len() {
-        w.str(warnings[i])
-    }
-    w.end_array()
+    host_json_write_str_array(mut w, "warnings", warnings)
     w.end_object()
     .Ok { result_json: w.finish(), events: [] }
 }

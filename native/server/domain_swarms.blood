@@ -128,53 +128,8 @@ priv fn ds_opt_str_checked(doc: std.json.Cursor, key: str) -> Result<Option<str>
     }
 }
 
-priv fn ds_opt_str_array(doc: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
-    let .Some(arr_cur) = acp_json_opt_field(doc, key) else { return .Ok([]) }
-    let k = try { arr_cur.kind()? } catch { std.json.Bad { .. } => return .Err("'$key' must be a string array") }
-    if k is .Null { return .Ok([]) }
-    if !(k is .Array) { return .Err("'$key' must be a string array") }
-    let out: Vec<str> = []
-    let arr = arr_cur
-    loop {
-        let .Some(item) = acp_json_next_elem(mut arr) else { break }
-        match try item.as_str() {
-            .Ok(s) => out.push(s),
-            .Err(_) => return .Err("'$key' elements must be strings"),
-        }
-    }
-    .Ok(out)
-}
-
-priv fn ds_slice(s: str, start: u64, end: u64) -> str {
-    if end <= start || start >= s.len() { return "" }
-    let cap = if end > s.len() { s.len() } else { end }
-    let b = std.bytes.Bytes.with_capacity(cap - start)
-    for i in start..cap { b.push_byte(s.byte(i)) }
-    b.into_str_lossy()
-}
-
-priv fn ds_to_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
-    }
-    b.into_str_lossy()
-}
-
 priv fn ds_is_ident_char(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
-}
-
-priv fn ds_is_digit(b: u8) -> bool {
-    b >= '0' && b <= '9'
-}
-
-priv fn ds_vec_contains_str(v: Vec<str>, needle: str) -> bool {
-    for i in 0..v.len() {
-        if v[i] == needle { return true }
-    }
-    false
 }
 
 priv fn ds_vec_contains_i64(v: Vec<i64>, needle: i64) -> bool {
@@ -184,17 +139,9 @@ priv fn ds_vec_contains_i64(v: Vec<i64>, needle: i64) -> bool {
     false
 }
 
+// Kept until Wave 2 migrates `swarms_engine.blood` to `host_sql_has_table` directly.
 priv fn ds_has_table(db: SqliteDb, name: str) -> bool needs { SqliteFfi } {
-    let stmt = match try db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1;") {
-        .Ok(s) => s,
-        .Err(_) => return false,
-    }
-    defer stmt.finalize_quiet()
-    if (try stmt.bind_text(1, name)) is .Err(_) { return false }
-    match try stmt.step() {
-        .Ok(.Row) => true,
-        _ => false,
-    }
+    host_sql_has_table(db, name)
 }
 
 /// Parses `#N` post references in appearance order (deduped; never wakes anyone).
@@ -205,12 +152,12 @@ priv fn ds_parse_refs(text: str) -> Vec<i64> {
     while i < n {
         if text.byte(i) == '#' {
             let prev_ok = i == 0 || !ds_is_ident_char(text.byte(i - 1))
-            if prev_ok && i + 1 < n && ds_is_digit(text.byte(i + 1)) {
+            if prev_ok && i + 1 < n && host_is_ascii_digit(text.byte(i + 1)) {
                 let start = i + 1
                 let end = start
                 let val: i64 = 0
                 let digits: u64 = 0
-                while end < n && ds_is_digit(text.byte(end)) && digits < 6 {
+                while end < n && host_is_ascii_digit(text.byte(end)) && digits < 6 {
                     val = val * 10i64 + (text.byte(end) - '0').to_i64()
                     end += 1
                     digits += 1
@@ -357,7 +304,7 @@ priv fn ds_open_asks(state: SwarmState) -> Vec<i64> {
     for i in 0..state.posts.len() {
         let p = state.posts[i]
         if p.seq <= last_you_seq || p.agent == "you" { continue }
-        if ds_vec_contains_str(p.to, "you") {
+        if host_vec_contains_str(p.to, "you") {
             out.push(p.seq)
         }
     }
@@ -605,7 +552,7 @@ priv fn ds_cancel_queued_replies_for_conv(
     let kept: Vec<str> = []
     for i in 0..rt.pending_replies.len() {
         let pr = rt.pending_replies[i]
-        if !ds_vec_contains_str(queued_ids, pr) {
+        if !host_vec_contains_str(queued_ids, pr) {
             kept.push(pr.clone())
         }
     }
@@ -649,7 +596,7 @@ priv fn ds_ensure_conv_directory_tx(
     cwd: str,
     now_ms: i64,
 ) needs { SqliteFfi } fails { ServerError } {
-    if cwd.is_empty() || !ds_has_table(db, "directory") || !ds_has_table(db, "conversation_directory") {
+    if cwd.is_empty() || !host_sql_has_table(db, "directory") || !host_sql_has_table(db, "conversation_directory") {
         return
     }
     let primary_mid = host_db_primary_machine_id(db)?
@@ -661,7 +608,7 @@ priv fn ds_ensure_conv_directory_tx(
     if find.step()? is .Row {
         dir_id = find.column_text(0)?
     } else {
-        dir_id = "dir-sw-${ds_slice(host_sha256_str("$primary_mid:$cwd"), 0, 12)}"
+        dir_id = "dir-sw-${host_str_slice(host_sha256_str("$primary_mid:$cwd"), 0, 12)}"
         let ins = db.prepare(
             "INSERT OR IGNORE INTO directory (id, machine_id, path, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?4);",
@@ -717,11 +664,8 @@ priv fn ds_bind_participant_session(
         .Ok(s) => { s.finalize_quiet(); true },
         .Err(_) => false,
     }
-    if !has_sess_col || !ds_has_table(db, "session") { return }
-    let chk = db.prepare("SELECT 1 FROM session WHERE id = ?1 LIMIT 1;")?
-    defer chk.finalize_quiet()
-    chk.bind_text(1, session_id)?
-    if chk.step()? is .Done {
+    if !has_sess_col || !host_sql_has_table(db, "session") { return }
+    if !host_sql_exists_1(db, "SELECT 1 FROM session WHERE id = ?1 LIMIT 1;", session_id)? {
         return
     }
     let ins = db.prepare(
@@ -877,7 +821,7 @@ pub fn domain_swarms_bind_task_coordinator(
     let state = match ds_find_active_index_by_task(rt.subs.swarms, tid) {
         .Some(idx) => rt.subs.swarms.swarms[idx].clone(),
         .None => {
-            let sw_id = "sw_${ds_slice(host_sha256_str("$tid:$now_ms"), 0, 10)}"
+            let sw_id = "sw_${host_str_slice(host_sha256_str("$tid:$now_ms"), 0, 10)}"
             let coord_conv_init = match existing_conv_opt {
                 .Some(c) => c.clone(),
                 .None => "conv-$sw_id-coordinator",
@@ -976,7 +920,7 @@ pub fn domain_swarms_bind_task_coordinator(
                 ins.bind_i64(5, now_ms)?
                 let _ = ins.step()?
             }
-            if ds_has_table(db, "session") {
+            if host_sql_has_table(db, "session") {
                 let _ = host_db_ensure_session(db, HostEnsureSessionInput {
                     session_id: coord_sid.clone(),
                     agent_id: if agent_id.is_empty() { .None } else { .Some(agent_id.clone()) },
@@ -1172,7 +1116,7 @@ pub fn domain_swarms_dispatch_pending_wakes(
             ds_bind_participant_session(db, conv_id, aid, sid, now_ms)?
             if ds_lookup_latest_queued_reply_id(db, conv_id) is .Some(reply_id) {
                 turn_id = reply_id.clone()
-                if !ds_vec_contains_str(rt.pending_replies, reply_id) {
+                if !host_vec_contains_str(rt.pending_replies, reply_id) {
                     rt.pending_replies.push(reply_id.clone())
                 }
                 woken_worker_reply_ids.push(reply_id)
@@ -1252,7 +1196,7 @@ pub fn domain_swarms_spawn_worker(
     let project_id = "proj-default"
     let runtime = "codex"
     let model = "acp-default"
-    if !state.task_id.is_empty() && ds_has_table(db, "task") {
+    if !state.task_id.is_empty() && host_sql_has_table(db, "task") {
         let tq = match try db.prepare("SELECT COALESCE(project_id, 'proj-default') FROM task WHERE id = ?1 LIMIT 1;") {
             .Ok(s) => s,
             .Err(err) => return .Err(("db_error", err.format())),
@@ -1264,7 +1208,7 @@ pub fn domain_swarms_spawn_worker(
             }
         }
     }
-    if ds_has_table(db, "agent") {
+    if host_sql_has_table(db, "agent") {
         let aq = match try db.prepare("SELECT COALESCE(runtime, 'codex'), COALESCE(model, 'acp-default') FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;") {
             .Ok(s) => s,
             .Err(err) => return .Err(("db_error", err.format())),
@@ -1325,7 +1269,7 @@ pub fn domain_swarms_spawn_worker(
                 return .Err(("member_exists", "member '$mname' already exists in swarm '${state.id}'"))
             }
         }
-        if ds_vec_contains_str(planned_names, mname) {
+        if host_vec_contains_str(planned_names, mname) {
             return .Err(("member_exists", "duplicate expanded member name '$mname'"))
         }
         let brief_text = if k < req.tasks.len() && !req.tasks[k].trim().is_empty() {
@@ -1369,7 +1313,7 @@ pub fn domain_swarms_spawn_worker(
 
                 ds_ensure_conv_directory_tx(db, conv_id, eff_cwd, now_ms)?
 
-                if ds_has_table(db, "session") {
+                if host_sql_has_table(db, "session") {
                     let _ = host_db_ensure_session(db, HostEnsureSessionInput {
                         session_id: sess_id.clone(),
                         agent_id: .Some(agent_id.clone()),
@@ -1506,7 +1450,7 @@ pub fn domain_swarms_member_post(
     let seq = swarm_append_post(mut state, sender_name, trimmed, resolved.to, req.kind)
     let coord_completed = !was_done && state.done_seq == .Some(seq)
 
-    if coord_completed && !state.task_id.is_empty() && ds_has_table(db, "task") {
+    if coord_completed && !state.task_id.is_empty() && host_sql_has_table(db, "task") {
         let upd_res = try {
             let up = db.prepare(
                 "UPDATE task SET status = 'in_review', updated_at = ?2 WHERE id = ?1 AND status IN ('todo', 'in_progress');",
@@ -1865,7 +1809,7 @@ priv fn ds_handle_post(
     }
     let channel_opt: Option<str> = match ds_opt_str_checked(doc, "channel") {
         .Ok(.Some(v)) if !v.trim().is_empty() => {
-            let ch = ds_to_lower(v.trim())
+            let ch = host_ascii_lower(v.trim())
             if ch != "main" {
                 return .Err { message: "no open channel '#$ch'", problem_code: .Some("no_channel") }
             }
@@ -1927,7 +1871,7 @@ priv fn ds_handle_kill(
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
     let name_raw = match ds_opt_str_checked(doc, "name") {
-        .Ok(.Some(v)) if !v.trim().is_empty() => ds_to_lower(v.trim()),
+        .Ok(.Some(v)) if !v.trim().is_empty() => host_ascii_lower(v.trim()),
         .Ok(_) => return .Err { message: "swarms.kill requires name", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
@@ -2066,7 +2010,7 @@ priv fn ds_handle_end(
     let summary = if raw_summary.is_empty() {
         "Ended from the swarm panel."
     } else if raw_summary.len() > DOMAIN_SWARMS_DONE_SUMMARY_MAX {
-        ds_slice(raw_summary, 0, DOMAIN_SWARMS_DONE_SUMMARY_MAX)
+        host_str_slice(raw_summary, 0, DOMAIN_SWARMS_DONE_SUMMARY_MAX)
     } else {
         raw_summary
     }
@@ -2118,7 +2062,7 @@ priv fn ds_handle_end(
     if (try ds_persist_board_tail_cursors(db, state, done_seq, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    if !state.task_id.is_empty() && ds_has_table(db, "task") {
+    if !state.task_id.is_empty() && host_sql_has_table(db, "task") {
         let upd_res = try {
             let up = db.prepare(
                 "UPDATE task SET status = 'in_review', updated_at = ?2 WHERE id = ?1 AND status IN ('todo', 'in_progress');",
@@ -2236,7 +2180,7 @@ priv fn ds_handle_add(
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
     let count = acp_json_opt_u64(doc, "n") ?? 1u64
-    let tasks = match ds_opt_str_array(doc, "tasks") {
+    let tasks = match host_json_str_array_or_empty(doc, "tasks") {
         .Ok(v) => v,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
@@ -2287,7 +2231,7 @@ priv fn ds_handle_add(
             w.end_array()
             w.end_object()
             let base = w.finish()
-            let body = "${ds_slice(base, 0, base.len() - 1)},\"wake\":$wake_json}"
+            let body = "${host_str_slice(base, 0, base.len() - 1)},\"wake\":$wake_json}"
             let evs: Vec<HostWireOutboundEvent> = match ds_find_active_index_by_id(rt.subs.swarms, res.swarm_id) {
                 .Some(si) => [HostWireOutboundEvent { target: "swarms", name: "swarm_changed", data_json: ds_encode_changed_event(rt.subs.swarms.swarms[si]), at_ms: now_ms }],
                 .None => [],
@@ -2345,7 +2289,7 @@ priv fn ds_handle_member_post(
             w.end_array()
             w.end_object()
             let base = w.finish()
-            let body = "${ds_slice(base, 0, base.len() - 1)},\"wake\":$wake_json}"
+            let body = "${host_str_slice(base, 0, base.len() - 1)},\"wake\":$wake_json}"
             let evs: Vec<HostWireOutboundEvent> = match ds_find_active_index_by_id(rt.subs.swarms, swarm_id) {
                 .Some(si) => [HostWireOutboundEvent { target: "swarms", name: "swarm_changed", data_json: ds_encode_changed_event(rt.subs.swarms.swarms[si]), at_ms: now_ms }],
                 .None => [],

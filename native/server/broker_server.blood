@@ -4,28 +4,6 @@ priv const BROKER_TOKEN_LISTENER: u64 = 9_223_372_036_854_775_810
 priv const BROKER_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_811
 priv const BROKER_TIMER_MAINT: u64 = 1
 priv const BROKER_TIMER_STREAM: u64 = 2
-priv const BROKER_READ_CHUNK: u64 = 16_384
-
-@derive(Copy)
-priv enum BrokerIoStep {
-    Moved { n: u64 }
-    Blocked
-    Ended
-    Failed
-}
-
-priv fn broker_step_of_io(err: std.sys.IoError) -> BrokerIoStep {
-    match err.kind {
-        .WouldBlock => .Blocked,
-        .Other { code } => if code == std.os.EINTR { .Blocked } else { .Failed },
-        _ => .Failed,
-    }
-}
-
-priv fn broker_close_fd(fd: i32) needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    std.sys.Net.close_quiet(move f)
-}
 
 priv fn broker_watch(
     mut poll: std.sys.Poller,
@@ -62,29 +40,6 @@ priv fn broker_watch_client(
     broker_watch(mut poll, fd, fd.to_u64() + 1, interest)
 }
 
-priv fn broker_read_fd(fd: i32, mut into: std.bytes.Bytes) -> BrokerIoStep needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    let step: BrokerIoStep = try {
-        let n = std.sys.Net.recv_upto(f, mut into, BROKER_READ_CHUNK)?
-        if n == 0 { .Ended } else { .Moved { n } }
-    } catch {
-        err => broker_step_of_io(err),
-    }
-    let _ = std.os.into_raw(move f)
-    step
-}
-
-priv fn broker_write_fd(fd: i32, tx: std.bytes.Bytes, from: u64) -> BrokerIoStep needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    let step: BrokerIoStep = try {
-        .Moved { n: std.sys.Net.send_from(f, tx, from)? }
-    } catch {
-        err => broker_step_of_io(err),
-    }
-    let _ = std.os.into_raw(move f)
-    step
-}
-
 /// Flushes queued bytes in `client.outbox` non-blockingly and updates Poll interest.
 /// If flushing frees room below `BROKER_CLIENT_WRITE_HIGH_WATER`, pumps more retained records.
 priv fn broker_flush_client(
@@ -93,35 +48,35 @@ priv fn broker_flush_client(
     mut client: BrokerClient,
 ) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
     let fd = client.fd
-    let sent: BrokerIoStep = loop (at: u64 = 0) {
+    let sent: HostFdIoStep = loop (at: u64 = 0) {
         if at == client.outbox.len() {
-            break .Moved { n: at }
+            break .Done { n: at }
         }
-        match broker_write_fd(fd, client.outbox, at) {
-            .Moved { n } => continue(at + n),
-            .Blocked => break .Moved { n: at },
-            _ => break .Failed,
+        match host_fd_write(fd, client.outbox, at) {
+            .Done { n } => continue(at + n),
+            .WouldBlock => break .Done { n: at },
+            _ => break .Err { msg: "write failed" },
         }
     }
     match sent {
-        .Moved { n } => {
+        .Done { n } => {
             if n > 0 {
                 client.outbox.consume(n)
                 if client.outbox.len() < BROKER_CLIENT_WRITE_HIGH_WATER {
                     broker_pump_client(mut state, mut client)
                     // Try one more non-blocking flush of newly pumped records.
-                    let sent2: BrokerIoStep = loop (at2: u64 = 0) {
+                    let sent2: HostFdIoStep = loop (at2: u64 = 0) {
                         if at2 == client.outbox.len() {
-                            break .Moved { n: at2 }
+                            break .Done { n: at2 }
                         }
-                        match broker_write_fd(fd, client.outbox, at2) {
-                            .Moved { n: m } => continue(at2 + m),
-                            .Blocked => break .Moved { n: at2 },
-                            _ => break .Failed,
+                        match host_fd_write(fd, client.outbox, at2) {
+                            .Done { n: m } => continue(at2 + m),
+                            .WouldBlock => break .Done { n: at2 },
+                            _ => break .Err { msg: "write failed" },
                         }
                     }
                     match sent2 {
-                        .Moved { n: n2 } => client.outbox.consume(n2),
+                        .Done { n: n2 } => client.outbox.consume(n2),
                         _ => return false,
                     }
                 }
@@ -215,7 +170,7 @@ priv fn broker_flush_all_clients(
                     let disconnected_id = cli.id
                     let disconnected_gen = cli.conn_gen
                     std.sys.Poll.deregister(mut poll, fd) ?? ()
-                    broker_close_fd(fd)
+                    host_fd_close(fd)
                     broker_on_client_disconnected(mut state, disconnected_id, disconnected_gen)
                     broker_reset_idle_timers(mut state)
                 }
@@ -323,20 +278,20 @@ pub fn broker_run_server(
     let st = match try std.sys.Fs.lstat(paths.socket_path) {
         .Ok(st) => st,
         .Err(err) => {
-            broker_close_fd(listener_raw)
+            host_fd_close(listener_raw)
             broker_remove_pid_if_matches(paths.pid_file, pid_text)
             lock.release()
             fail io_err("broker.lstat", err)
         },
     }
     let .Some(socket_id) = broker_socket_id(st) else {
-        broker_close_fd(listener_raw)
+        host_fd_close(listener_raw)
         broker_remove_pid_if_matches(paths.pid_file, pid_text)
         lock.release()
         fail ServerError.Assertion { detail: "broker socket identity unavailable" }
     }
     if (st.mode & 511u16) != BROKER_FILE_MODE.to_u16() {
-        broker_close_fd(listener_raw)
+        host_fd_close(listener_raw)
         broker_take_away(paths, pid_text, socket_id)
         lock.release()
         fail ServerError.Assertion { detail: "expected a private broker socket (0600)" }
@@ -354,7 +309,7 @@ pub fn broker_run_server(
         e
     }
     if nb_err is .Some(err) {
-        broker_close_fd(listener_raw)
+        host_fd_close(listener_raw)
         broker_take_away(paths, pid_text, socket_id)
         lock.release()
         fail err
@@ -370,14 +325,14 @@ pub fn broker_run_server(
     let poll = match try std.sys.Poll.open() {
         .Ok(p) => p,
         .Err(err) => {
-            broker_close_fd(listener_raw)
+            host_fd_close(listener_raw)
             broker_take_away(paths, pid_text, socket_id)
             fail io_err("broker.poll_open", err)
         },
     }
     if !broker_watch(mut poll, listener_raw, BROKER_TOKEN_LISTENER, std.sys.Interest.of(.Readable)) {
         std.sys.Poll.close(mut poll) ?? ()
-        broker_close_fd(listener_raw)
+        host_fd_close(listener_raw)
         broker_take_away(paths, pid_text, socket_id)
         fail ServerError.Io { context: "broker.poll_register", detail: "failed to watch listener" }
     }
@@ -508,7 +463,7 @@ pub fn broker_run_server(
                                 state.clients.insert(cfd, move cli)
                                 broker_reset_idle_timers(mut state)
                             } else {
-                                broker_close_fd(cfd)
+                                host_fd_close(cfd)
                             }
                             continue
                         },
@@ -521,14 +476,14 @@ pub fn broker_run_server(
                         broker_on_client_disconnected(mut state, dead_cli.id, dead_cli.conn_gen)
                     }
                     std.sys.Poll.deregister(mut poll, cfd) ?? ()
-                    broker_close_fd(cfd)
+                    host_fd_close(cfd)
                     broker_reset_idle_timers(mut state)
                 } else if state.clients.remove(cfd) is .Some(cli) {
                     let keep_open = true
                     if ev.readable || (ev.hangup && !cli.peer_eof) {
                         loop {
-                            match broker_read_fd(cfd, mut cli.inbox) {
-                                .Moved { n } => {
+                            match host_fd_read(cfd, mut cli.inbox) {
+                                .Done { n } => {
                                     responsive_until = std.sys.Clock.now() + 20_000_000u64
                                     cli.bytes_in += n
                                     if !broker_process_client_frames(mut state, mut drivers, mut cli) {
@@ -537,12 +492,12 @@ pub fn broker_run_server(
                                     }
                                     continue
                                 },
-                                .Blocked => break,
-                                .Ended => {
+                                .WouldBlock => break,
+                                .Eof => {
                                     cli.peer_eof = true
                                     break
                                 },
-                                .Failed => {
+                                .Err { .. } => {
                                     keep_open = false
                                     break
                                 },
@@ -565,7 +520,7 @@ pub fn broker_run_server(
                         let disconnected_id = cli.id
                         let disconnected_gen = cli.conn_gen
                         std.sys.Poll.deregister(mut poll, cfd) ?? ()
-                        broker_close_fd(cfd)
+                        host_fd_close(cfd)
                         broker_on_client_disconnected(mut state, disconnected_id, disconnected_gen)
                         broker_reset_idle_timers(mut state)
                     }
@@ -609,13 +564,13 @@ pub fn broker_run_server(
                 if at == cli.outbox.len() {
                     break at
                 }
-                match broker_write_fd(fd, cli.outbox, at) {
-                    .Moved { n } => continue(at + n),
+                match host_fd_write(fd, cli.outbox, at) {
+                    .Done { n } => continue(at + n),
                     _ => break at,
                 }
             }
             std.sys.Poll.deregister(mut poll, fd) ?? ()
-            broker_close_fd(fd)
+            host_fd_close(fd)
         }
     }
 
@@ -632,7 +587,7 @@ pub fn broker_run_server(
         .None => (),
     }
     std.sys.Poll.close(mut poll) ?? ()
-    broker_close_fd(listener_raw)
+    host_fd_close(listener_raw)
     broker_take_away(state.paths, pid_text, socket_id)
     0u8
 }
