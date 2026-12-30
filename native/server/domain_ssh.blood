@@ -20,8 +20,9 @@ priv const DSSH_MAX_LABEL_BYTES: u64 = 200u64
 priv const DSSH_MAX_LOG_LINES: u64 = 300u64
 priv const DSSH_MAX_LOG_BYTES: u64 = 65_536u64
 priv const DSSH_TEST_TIMEOUT_MS: u64 = 8_000u64
-priv const DSSH_DEPLOY_TIMEOUT_MS: u64 = 20_000u64
+priv const DSSH_DEPLOY_TIMEOUT_MS: u64 = 900_000u64
 priv const DSSH_CONFIG_G_TIMEOUT_MS: u64 = 5_000u64
+priv const DSSH_FAILED_CACHE_MS: i64 = 5_000i64
 priv const DSSH_MAX_INCLUDE_DEPTH: u64 = 8u64
 priv const DSSH_MAX_INCLUDE_GLOB_MATCHES: u64 = 256u64
 priv const DSSH_MAX_CONFIG_BYTES: u64 = 1_048_576u64
@@ -273,8 +274,44 @@ priv fn dssh_parse_port_str(raw: str) -> Option<u16> {
     }
 }
 
-priv fn dssh_parse_host_and_port(input: str) -> DsshParsedInput {
-    // Bracketed IPv6: `[::1]` or `[::1]:2222`
+priv fn dssh_hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// Percent-decodes valid `%XX` sequences in an `ssh://` URL username,
+/// preserving malformed `%` sequences literally (`target.ts:decodeSshUrlUsername`).
+priv fn dssh_decode_url_username(raw: str) -> str {
+    if !raw.contains("%") {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        if raw.byte(i) == '%' && i + 2u64 < n {
+            if dssh_hex_val(raw.byte(i + 1u64)) is .Some(hi) {
+                if dssh_hex_val(raw.byte(i + 2u64)) is .Some(lo) {
+                    out.push_byte((hi << 4) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+            // Malformed escape: preserve original username literally (matching decodeURIComponent catch).
+            return raw.clone()
+        } else if raw.byte(i) == '%' {
+            return raw.clone()
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn dssh_parse_host_and_port(input: str, allow_empty_port: bool) -> DsshParsedInput {
+    // Bracketed IPv6: `[::1]` or `[::1]:2222` (and `ssh://[::1]:/` when `allow_empty_port`)
     if !input.is_empty() && input.byte(0) == '[' {
         let close_opt: Option<u64> = .None
         for i in 1..input.len() {
@@ -288,6 +325,9 @@ priv fn dssh_parse_host_and_port(input: str) -> DsshParsedInput {
             let suffix = host_str_slice(input, ci + 1u64, input.len())
             if !suffix.is_empty() && suffix.byte(0) == ':' {
                 let p_raw = host_str_slice(suffix, 1u64, suffix.len())
+                if allow_empty_port && p_raw.is_empty() {
+                    return DsshParsedInput { host: h, username: .None, port: .None, invalid_port: false }
+                }
                 return match dssh_parse_port_str(p_raw) {
                     .Some(p) => DsshParsedInput { host: h, username: .None, port: .Some(p), invalid_port: false },
                     .None => DsshParsedInput { host: h, username: .None, port: .None, invalid_port: true },
@@ -310,6 +350,9 @@ priv fn dssh_parse_host_and_port(input: str) -> DsshParsedInput {
     if first_colon is .Some(fc) && last_colon is .Some(lc) && fc == lc && fc > 0u64 {
         let h = host_str_slice(input, 0u64, fc)
         let p_raw = host_str_slice(input, fc + 1u64, input.len())
+        if allow_empty_port && p_raw.is_empty() {
+            return DsshParsedInput { host: h, username: .None, port: .None, invalid_port: false }
+        }
         return match dssh_parse_port_str(p_raw) {
             .Some(p) => DsshParsedInput { host: h, username: .None, port: .Some(p), invalid_port: false },
             .None => DsshParsedInput { host: h, username: .None, port: .None, invalid_port: true },
@@ -324,7 +367,8 @@ priv fn dssh_parse_host_input(raw_input: str) -> Option<DsshParsedInput> {
     if input.is_empty() {
         return .None
     }
-    let body = if host_starts_with(host_ascii_lower(input), "ssh://") {
+    let is_url = host_starts_with(host_ascii_lower(input), "ssh://")
+    let body = if is_url {
         let rest = host_str_slice(input, 6u64, input.len())
         // Strip path/query/fragment after authority.
         let auth_end = rest.len()
@@ -350,13 +394,14 @@ priv fn dssh_parse_host_input(raw_input: str) -> Option<DsshParsedInput> {
     }
     let (username, host_port): (Option<str>, str) = match last_at {
         .Some(at) if at > 0u64 => {
-            let u = host_str_slice(body, 0u64, at).trim()
+            let u_raw = host_str_slice(body, 0u64, at)
+            let u = if is_url { dssh_decode_url_username(u_raw) } else { u_raw.trim() }
             let hp = host_str_slice(body, at + 1u64, body.len()).trim()
             (if u.is_empty() { .None } else { .Some(u) }, hp)
         },
         _ => (.None, body),
     }
-    let parsed = dssh_parse_host_and_port(host_port)
+    let parsed = dssh_parse_host_and_port(host_port, is_url)
     if parsed.host.trim().is_empty() {
         return .None
     }
@@ -613,6 +658,47 @@ priv fn dssh_declined_failure() -> DsshFailure {
     }
 }
 
+priv fn dssh_unreadable_failure() -> DsshFailure {
+    DsshFailure {
+        kind: "other",
+        text: "The host answered, but not with where its home directory is.",
+        next: "Check that a command run over ssh on the host prints its home directory, then try again.",
+    }
+}
+
+priv fn dssh_too_much_failure() -> DsshFailure {
+    DsshFailure {
+        kind: "other",
+        text: "The host said more than could be read, so it was stopped.",
+        next: "Open a folder with fewer entries in it, then try again.",
+    }
+}
+
+priv fn dssh_failure_kind_str(kind: SshFailureKind) -> str {
+    match kind {
+        .HostKey => "host-key",
+        .Auth => "auth",
+        .Refused => "refused",
+        .HostName => "host-name",
+        .Unreachable => "unreachable",
+        .Timeout => "timeout",
+        .Other => "other",
+    }
+}
+
+priv fn dssh_classify_failure_with_own(
+    stderr: str,
+    own_kh: Option<str>,
+) -> (SshFailureKind, DsshFailure, Vec<str>) {
+    let (kind, text, next, files) = ssh_classify_detailed(stderr, own_kh)
+    (kind, DsshFailure { kind: dssh_failure_kind_str(kind), text, next }, files)
+}
+
+priv fn dssh_failure_of_drop(stderr: str) -> DsshFailure {
+    let (kind, text, next) = ssh_failure_of_drop(stderr)
+    DsshFailure { kind: dssh_failure_kind_str(kind), text, next }
+}
+
 // A one-shot probe has no queued retry. Its failure must leave the row actionable.
 priv fn dssh_failed_status(failure: DsshFailure) -> str {
     if failure.kind == "auth" { "auth-failed" } else { "error" }
@@ -798,9 +884,21 @@ priv fn dssh_get_connection(
                 .None => .None,
             }
             if status == "reconnecting" && stage.is_none() {
-                if failure is .Some(f) {
-                    status = dssh_failed_status(f)
-                    kept = false
+                let has_armed_retry = if kept {
+                    match host_sql_query_opt_text_1(
+                        db,
+                        "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1 LIMIT 1;",
+                        host_id,
+                    )? {
+                        .Some(rm) => rm.contains("\"nextRetryAtMs\""),
+                        .None => false,
+                    }
+                } else { false }
+                if !has_armed_retry {
+                    if failure is .Some(f) {
+                        status = dssh_failed_status(f)
+                        kept = false
+                    }
                 }
             }
             let remote: Option<DsshRemoteInfo> = match stmt.column_text_opt(7)? {
@@ -865,11 +963,11 @@ priv fn dssh_upsert_connection_full_tx(
             attempts = excluded.attempts,
             at = excluded.at,
             kept = excluded.kept,
-            remote_version = COALESCE(excluded.remote_version, ssh_connection.remote_version),
-            remote_node_version = COALESCE(excluded.remote_node_version, ssh_connection.remote_node_version),
-            remote_platform = COALESCE(excluded.remote_platform, ssh_connection.remote_platform),
-            remote_arch = COALESCE(excluded.remote_arch, ssh_connection.remote_arch),
-            remote_libc = COALESCE(excluded.remote_libc, ssh_connection.remote_libc);",
+            remote_version = excluded.remote_version,
+            remote_node_version = excluded.remote_node_version,
+            remote_platform = excluded.remote_platform,
+            remote_arch = excluded.remote_arch,
+            remote_libc = excluded.remote_libc;",
     )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, host_id)?
@@ -979,6 +1077,26 @@ priv fn dssh_set_remote_meta_best_effort(db: SqliteDb, host_id: str, value: str,
 }
 
 priv fn dssh_set_deploy_meta_best_effort(db: SqliteDb, host_id: str, value: str, now_ms: i64) needs { SqliteFfi } {
+    let to_store = value.clone()
+    if !value.contains("\"knownHostsCache\"") && value.len() >= 2u64 && value.byte(0) == '{' && value.byte(value.len() - 1u64) == '}' {
+        if (try host_sql_query_opt_text_1(
+            db,
+            "SELECT deploy_meta_json FROM ssh_host_runtime WHERE host_id = ?1 LIMIT 1;",
+            host_id,
+        )) is .Ok(.Some(existing)) && existing.contains("\"knownHostsCache\"") {
+            let eb = host_str_bytes(existing)
+            let ecur = std.json.Cursor.new(eb.view_of())
+            if (try ecur.next_doc()) is .Ok(.Some(edoc)) {
+                if acp_json_opt_field(edoc, "knownHostsCache") is .Some(khc) {
+                    if (try acp_cursor_raw_str(khc)) is .Ok(kh_raw) && !kh_raw.is_empty() {
+                        let pfx = host_str_slice(value, 0u64, value.len() - 1u64)
+                        let sep = if pfx.len() > 1u64 { "," } else { "" }
+                        to_store = "$pfx$sep\"knownHostsCache\":$kh_raw}"
+                    }
+                }
+            }
+        }
+    }
     dssh_set_runtime_json_col_best_effort(
         db,
         "INSERT INTO ssh_host_runtime (host_id, deploy_meta_json, updated_at)
@@ -987,7 +1105,7 @@ priv fn dssh_set_deploy_meta_best_effort(db: SqliteDb, host_id: str, value: str,
             deploy_meta_json = excluded.deploy_meta_json,
             updated_at = excluded.updated_at;",
         host_id,
-        value,
+        to_store,
         now_ms,
     )
 }
@@ -1004,6 +1122,22 @@ priv fn dssh_set_dispatch_state_best_effort(db: SqliteDb, host_id: str, value: s
         value,
         now_ms,
     )
+}
+
+priv fn dssh_clear_runtime_state_tx(db: SqliteDb, host_id: str, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "UPDATE ssh_host_runtime
+         SET remote_meta_json = NULL,
+             deploy_meta_json = NULL,
+             pending_dispatch_json = NULL,
+             dispatch_state_json = NULL,
+             updated_at = ?1
+         WHERE host_id = ?2;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, now_ms)?
+    stmt.bind_text(2, host_id)?
+    let _ = stmt.step()?
 }
 
 priv fn dssh_get_pending_dispatch_json(
@@ -1141,6 +1275,23 @@ priv fn dssh_read_log(db: SqliteDb, host_id: str) -> str needs { SqliteFfi } fai
     )? ?? ""
 }
 
+priv fn dssh_format_hms(now_ms: i64) -> str {
+    let secs = if now_ms >= 0i64 { (now_ms / 1000i64) % 86_400i64 } else { 0i64 }
+    let hh = secs / 3600i64
+    let mm = (secs % 3600i64) / 60i64
+    let ss = secs % 60i64
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_byte((48i64 + hh / 10i64).to_u8())
+    out.push_byte((48i64 + hh % 10i64).to_u8())
+    out.push_byte(':')
+    out.push_byte((48i64 + mm / 10i64).to_u8())
+    out.push_byte((48i64 + mm % 10i64).to_u8())
+    out.push_byte(':')
+    out.push_byte((48i64 + ss / 10i64).to_u8())
+    out.push_byte((48i64 + ss % 10i64).to_u8())
+    out.into_str_lossy()
+}
+
 priv fn dssh_append_log(db: SqliteDb, host_id: str, line: str, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
     let existing = dssh_read_log(db, host_id)?
     let lines: Vec<str> = []
@@ -1159,7 +1310,7 @@ priv fn dssh_append_log(db: SqliteDb, host_id: str, line: str, now_ms: i64) need
             }
         }
     }
-    lines.push("$now_ms $line")
+    lines.push("${dssh_format_hms(now_ms)} $line")
     // Enforce line count and total byte bounds, dropping oldest lines first.
     let total_bytes: u64 = 0u64
     for i in 0..lines.len() {
@@ -1206,7 +1357,7 @@ priv fn dssh_load_prompt(db: SqliteDb, now_ms: i64) -> Option<DsshPrompt> needs 
         "SELECT id, host_id, kind, detail, expires_at
          FROM ssh_credential_prompt
          WHERE expires_at > ?1
-         ORDER BY updated_at DESC, id DESC
+         ORDER BY updated_at ASC, id ASC
          LIMIT 1;",
     )?
     defer stmt.finalize_quiet()
@@ -1255,11 +1406,77 @@ priv fn dssh_encode_prompt(p: DsshPrompt) -> str {
     w.finish()
 }
 
+priv fn dssh_read_runtime_view_extras(
+    db: SqliteDb,
+    host_id: str,
+) -> (Option<str>, Option<str>) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT deploy_meta_json, remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, host_id)?
+    let (dep_opt, rem_opt): (Option<str>, Option<str>) = match stmt.step()? {
+        .Row => (stmt.column_text_opt(0)?, stmt.column_text_opt(1)?),
+        .Done => (.None, .None),
+    }
+    let program_json: Option<str> = match dep_opt {
+        .Some(raw) if !raw.is_empty() => {
+            let b = host_str_bytes(raw)
+            let cur = std.json.Cursor.new(b.view_of())
+            match try cur.next_doc() {
+                .Ok(.Some(doc)) => match acp_json_opt_str(doc, "programStatus") {
+                    .Some(ps) if ps == "running" || ps == "update-pending" => {
+                        .Some("{\"status\":${std.json.encode<str>(ps)},\"failure\":null}")
+                    },
+                    .Some("failed") => {
+                        let f_kind = acp_json_opt_str(doc, "failureKind") ?? "other"
+                        let f_text = acp_json_opt_str(doc, "failureText")
+                            ?? "Yuki's remote program could not be put on that SSH host."
+                        let f_next = acp_json_opt_str(doc, "failureNext")
+                            ?? "Connect again; Settings \u{203a} Logs says what went wrong."
+                        let pw = std.json.Writer.with_capacity(256)
+                        pw.begin_object()
+                        pw.field_str("status", "failed")
+                        pw.key("failure")
+                        dssh_write_failure(mut pw, DsshFailure { kind: f_kind, text: f_text, next: f_next })
+                        pw.end_object()
+                        .Some(pw.finish())
+                    },
+                    _ => .None,
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+    let resources_json: Option<str> = match rem_opt {
+        .Some(raw) if !raw.is_empty() => {
+            let b = host_str_bytes(raw)
+            let cur = std.json.Cursor.new(b.view_of())
+            match try cur.next_doc() {
+                .Ok(.Some(doc)) => match acp_json_opt_field(doc, "resources") {
+                    .Some(rc) if acp_json_kind_or_null(rc) == .Object => {
+                        match try acp_cursor_raw_str(rc) {
+                            .Ok(rs) if !rs.is_empty() => .Some(rs),
+                            _ => .None,
+                        }
+                    },
+                    _ => .None,
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+    (program_json, resources_json)
+}
+
 priv fn dssh_encode_host_view(
     db: SqliteDb,
     h: DsshHostRow,
 ) -> str needs { SqliteFfi } fails { ServerError } {
     let conn = dssh_get_connection(db, h.id, h.created_at)?
+    let (program_json_opt, resources_json_opt) = dssh_read_runtime_view_extras(db, h.id)?
     let w = std.json.Writer.with_capacity(512)
     w.begin_object()
     w.field_str("id", h.id)
@@ -1331,9 +1548,17 @@ priv fn dssh_encode_host_view(
         },
         .None => w.field_null("remote"),
     }
+    if program_json_opt is .Some(pj) {
+        w.field_raw("program", pj) ?? ()
+    }
     w.field_i64("attempts", conn.attempts)
     w.field_i64("at", conn.at)
     w.end_object()
+    if conn.status == "connected" && resources_json_opt is .Some(rj) {
+        w.field_raw("resources", rj) ?? ()
+    } else {
+        w.field_null("resources")
+    }
     w.field_i64("createdAt", h.created_at)
     w.field_i64("updatedAt", h.updated_at)
     w.end_object()
@@ -1385,9 +1610,9 @@ priv fn dssh_dispatch_with_config_dir(
     }
 
     if action == "add" { return .Some(dssh_handle_add(db, rt, doc, config_dir, now_ms)) }
-    if action == "submit" { return .Some(dssh_handle_submit(db, doc, now_ms)) }
+    if action == "submit" { return .Some(dssh_handle_submit_db(db, doc, now_ms)) }
     if action == "details" { return .Some(dssh_handle_details(db, doc)) }
-    if action == "test" { return .Some(dssh_handle_test(db, doc, config_dir, now_ms)) }
+    if action == "test" { return .Some(dssh_handle_test(db, rt, doc, config_dir, now_ms)) }
     if action == "configHosts" { return .Some(dssh_handle_config_hosts(db, rt, config_dir)) }
     if action == "resolveConfigHost" { return .Some(dssh_handle_resolve_config_host(rt, doc, config_dir)) }
     if action == "importConfig" { return .Some(dssh_handle_import_config(db, rt, doc, config_dir, now_ms)) }
@@ -1413,7 +1638,7 @@ priv fn dssh_dispatch_mut_with_config_dir(
             problem_code: .Some("insufficient_scope"),
         })
     }
-    if action == "update" || action == "remove" || action == "connect" || action == "disconnect" {
+    if action == "update" || action == "remove" || action == "connect" || action == "disconnect" || action == "submit" {
         let bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
         let cur = std.json.Cursor.new(bytes.view_of())
         let doc_opt = try {
@@ -1437,6 +1662,7 @@ priv fn dssh_dispatch_mut_with_config_dir(
         if action == "remove" { return .Some(dssh_handle_remove(db, mut rt.subs, doc, now_ms)) }
         if action == "connect" { return .Some(dssh_handle_connect(db, mut rt.subs, doc, config_dir, now_ms)) }
         if action == "disconnect" { return .Some(dssh_handle_disconnect(db, mut rt.subs, doc, now_ms)) }
+        if action == "submit" { return .Some(dssh_handle_submit(db, mut rt.subs, doc, now_ms)) }
     }
     dssh_dispatch_with_config_dir(db, rt, target, action, args_raw, caller, config_dir, now_ms)
 }
@@ -1455,6 +1681,11 @@ pub fn domain_ssh_dispatch(
         return .None
     }
     let cfg_dir = dssh_config_dir(rt)
+    if action == "list" && dssh_has_dead_prior_host_pid(db) {
+        let boot_evs: Vec<HostWireOutboundEvent> = []
+        let boot_dirty: Vec<str> = []
+        let _ = domain_ssh_boot_resume(db, mut rt.subs, cfg_dir, now_ms, mut boot_evs, mut boot_dirty)
+    }
     dssh_dispatch_mut_with_config_dir(db, mut rt, target, action, args_raw, caller, cfg_dir, now_ms)
 }
 

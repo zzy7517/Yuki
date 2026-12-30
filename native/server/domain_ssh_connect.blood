@@ -1,8 +1,8 @@
 namespace yuki_server
 
 // ============================================================================
-// SSH Non-Blocking Connect, Deploy, Publish & QueryDispatch State Machine
-// (`native/server/domain_ssh_connect.blood`)
+// SSH Standing ControlMaster, Non-Blocking Connect, Deploy & Reconnect State
+// Machine (`native/server/domain_ssh_connect.blood`)
 // ============================================================================
 
 priv struct DsshHandshakeProbe {
@@ -11,6 +11,9 @@ priv struct DsshHandshakeProbe {
     arch: str
     fingerprint: str
     ldd_line: str
+    has_git: bool
+    current_target: str
+    current_sha: str
 }
 
 priv fn dssh_split_tabs(line: str) -> Vec<str> {
@@ -40,19 +43,21 @@ priv fn dssh_parse_handshake_stdout(stdout: str) -> Option<DsshHandshakeProbe> {
             let parts = dssh_split_tabs(line)
             if parts.len() >= 5u64 {
                 let home_raw = parts[1].trim()
-                if !home_raw.is_empty() && home_raw.byte(0) == '/' {
-                    let os_norm = match host_ascii_lower(parts[2].trim()) {
-                        "linux" => "linux",
-                        "darwin" => "darwin",
-                        other => other,
-                    }
+                if ssh_is_reported_path(home_raw) {
+                    let os_norm = ssh_reported_os(parts[2].trim())
                     let ldd_line = if parts.len() >= 6u64 { parts[5].trim() } else { "" }
+                    let has_git = if parts.len() >= 7u64 { parts[6].trim() == "git=yes" } else { false }
+                    let current_target = if parts.len() >= 8u64 { parts[7].trim() } else { "" }
+                    let current_sha = if parts.len() >= 9u64 { parts[8].trim() } else { "" }
                     return .Some(DsshHandshakeProbe {
                         home: places_normalize_posix_abs(home_raw),
                         os: os_norm,
                         arch: parts[3].trim(),
                         fingerprint: parts[4].trim(),
                         ldd_line,
+                        has_git,
+                        current_target,
+                        current_sha,
                     })
                 }
             }
@@ -69,9 +74,9 @@ priv struct DsshDeployOutcome {
     reason: str
 }
 
-/// Non-blocking SSH connect state machine phases.
 @derive(Copy, Eq)
 priv enum DsshConnectPhase {
+    StartMaster
     Handshake
     Deploy
     StartDaemon
@@ -90,59 +95,102 @@ priv struct DsshAsyncProc {
     err_eof: bool
     deadline_ns: u64
     max_stdout: u64
+    overflowed: bool
 }
 
 @derive(Copy, Eq)
 priv enum DsshProcStep {
     Pending
-    Done { code: i32, timed_out: bool }
+    Done { code: i32, timed_out: bool, overflowed: bool }
 }
 
-/// Active non-blocking SSH connect job owned by `HostSubsystemsState.ssh_connects`
-/// and driven tick-by-tick by `domain_ssh_poll`.
+priv struct DsshRemoteHello {
+    info: DsshRemoteInfo
+    pid: u64
+    conn_gen: u64
+    sha256: str
+    capabilities: Vec<str>
+    home: str
+    resources_json: Option<str>
+}
+
+priv struct DsshJobMeta {
+    host_id: str
+    conn_gen: u64
+    prior_attempts: i64
+    delay_index: u32
+    is_reconnect: bool
+    had_remote: bool
+    pinned_fp: Option<str>
+    ssh_bin: str
+    ssh_env: Vec<str>
+    config_dir: str
+    cfg_opt: Option<str>
+    keys: DsshHostKeys
+    isolated_global_null: bool
+    rec: DsshHostRow
+    base_args: Vec<str>
+    control_socket: Option<str>
+    master_pid: Option<u64>
+    ready_clock: SshReadyClock
+    askpass: Option<DsshAskpassChannel>
+    deploy_bin_opt: Option<str>
+    sha_override_opt: Option<str>
+    remote_root_override: Option<str>
+    hs_home: str
+    hs_os: str
+    hs_arch: str
+    hs_fingerprint: str
+    hs_has_git: bool
+    is_blood_native: bool
+    fallback_libc: Option<str>
+    fallback_reason: str
+    remote_root: str
+    socket_path: str
+    remote_bin_path: str
+    expected_deploy_sha: str
+    staged_with_previous: Option<str>
+    update_deferred: bool
+    stale_retried: bool
+    remote_hello: Option<DsshRemoteHello>
+    qd_dispatch_key: str
+    qd_run_token: str
+    qd_caps: Vec<str>
+}
+
+/// Active non-blocking SSH connect job owned by `HostSubsystemsState.ssh_connects`.
 pub struct DsshConnectJob {
-    priv host_id: str
-    priv conn_gen: u64
-    priv prior_attempts: i64
-    priv had_remote: bool
-    priv pinned_fp: Option<str>
-    priv ssh_bin: str
-    priv base_args: Vec<str>
-    priv deploy_bin_opt: Option<str>
-    priv sha_override_opt: Option<str>
-    priv remote_root_override: Option<str>
+    priv meta: DsshJobMeta
     priv phase: DsshConnectPhase
     priv proc: DsshAsyncProc
-    priv hs_home: str
-    priv hs_os: str
-    priv hs_arch: str
-    priv hs_fingerprint: str
-    priv is_blood_native: bool
-    priv fallback_libc: Option<str>
-    priv remote_root: str
-    priv socket_path: str
-    priv remote_bin_path: str
-    priv expected_deploy_sha: str
-    priv staged_with_previous: Option<str>
-    priv remote_hello: Option<DsshRemoteHello>
-    priv qd_dispatch_key: str
-    priv qd_run_token: str
-    priv qd_caps: Vec<str>
 }
 
-priv fn dssh_abort_connect_job(move job: DsshConnectJob) needs { std.sys.Process } {
-    let DsshConnectJob { proc, .. } = move job
+priv fn dssh_abort_connect_job(move job: DsshConnectJob) needs { std.sys.Fs, std.sys.Process } {
+    let DsshConnectJob { meta, phase, proc } = move job
+    let DsshJobMeta { askpass, control_socket, master_pid, .. } = move meta
+    match move askpass {
+        .Some(ch) => dssh_askpass_close(move ch),
+        .None => (),
+    }
     let DsshAsyncProc { child, .. } = move proc
     child.abort()
+    if phase != .StartMaster {
+        if master_pid is .Some(pid) && pid > 0u64 {
+            std.sys.Process.kill(pid, std.os.SIGTERM) ?? ()
+        }
+    }
+    if control_socket is .Some(sock) && !sock.is_empty() {
+        std.sys.Fs.remove(sock) ?? ()
+    }
 }
 
 priv fn dssh_cancel_host_connect(
     mut subs: HostSubsystemsState,
     host_id: str,
-) needs { std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Process } {
     let prev = std.mem.take(mut subs.ssh_connects)
     for job in move prev {
-        if job.host_id == host_id {
+        if job.meta.host_id == host_id {
             dssh_abort_connect_job(move job)
         } else {
             subs.ssh_connects.push(move job)
@@ -152,12 +200,51 @@ priv fn dssh_cancel_host_connect(
 
 priv fn dssh_has_active_connect(subs: HostSubsystemsState, host_id: str) -> bool {
     for i in 0..subs.ssh_connects.len() {
-        if subs.ssh_connects[i].host_id == host_id {
+        if subs.ssh_connects[i].meta.host_id == host_id {
             return true
         }
     }
     false
 }
+
+priv fn dssh_replace_askpass(
+    mut slot: Option<DsshAskpassChannel>,
+    move val: Option<DsshAskpassChannel>,
+) needs { std.sys.Fs, std.sys.Process } {
+    match std.mem.replace(mut slot, move val) {
+        .Some(old) => dssh_askpass_close(move old),
+        .None => (),
+    }
+}
+
+priv fn dssh_deliver_prompt_to_jobs(
+    mut subs: HostSubsystemsState,
+    prompt_id: str,
+    secret_opt: Option<str>,
+    now_ms: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    for i in 0..subs.ssh_connects.len() {
+        let ask_opt = std.mem.replace(mut subs.ssh_connects[i].meta.askpass, .None)
+        match move ask_opt {
+            .Some(ch) => {
+                let ch_mut = move ch
+                let clk = subs.ssh_connects[i].meta.ready_clock
+                let matched = dssh_askpass_deliver(mut ch_mut, prompt_id, secret_opt, mut clk, now_ms)
+                subs.ssh_connects[i].meta.ready_clock = clk
+                dssh_replace_askpass(mut subs.ssh_connects[i].meta.askpass, .Some(move ch_mut))
+                if matched {
+                    return .Some(subs.ssh_connects[i].meta.host_id.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Non-Blocking Subprocess Helpers & Hardened Deploy Spawners (`M-023`)
+// ============================================================================
 
 priv fn dssh_spawn_async_proc(
     cmd: std.sys.Command,
@@ -165,12 +252,8 @@ priv fn dssh_spawn_async_proc(
     max_stdout: u64,
 ) -> Result<DsshAsyncProc, str> needs { std.sys.Process, std.sys.Clock } {
     let opts = std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: .Capture,
-        stderr: .Capture,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: false,
+        stdin: .Null, stdout: .Capture, stderr: .Capture,
+        own_group: true, reset_sigpipe: true, detached: false,
     }
     let child = match try std.sys.spawn_io(cmd, opts) {
         .Ok(c) => c,
@@ -179,12 +262,33 @@ priv fn dssh_spawn_async_proc(
     .Ok(DsshAsyncProc {
         child: move child,
         stdout_buf: std.bytes.Bytes.with_capacity(1024),
-        stderr_buf: BoundedStderr.new(8192),
-        out_eof: false,
-        err_eof: false,
+        stderr_buf: BoundedStderr.new(65_536),
+        out_eof: false, err_eof: false,
         deadline_ns: std.sys.Clock.now() + timeout_ms * 1_000_000u64,
-        max_stdout,
+        max_stdout, overflowed: false,
     })
+}
+
+priv fn dssh_spawn_detached_master(
+    cmd: std.sys.Command,
+) -> Result<(DsshAsyncProc, u64), str> needs { std.sys.Process, std.sys.Clock } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture,
+        own_group: false, reset_sigpipe: true, detached: true,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(io_err("ssh.master_spawn", err).format()),
+    }
+    let pid = child.pid().to_u64()
+    .Ok((DsshAsyncProc {
+        child: move child,
+        stdout_buf: std.bytes.Bytes.with_capacity(256),
+        stderr_buf: BoundedStderr.new(65_536),
+        out_eof: false, err_eof: false,
+        deadline_ns: std.sys.Clock.now() + 86_400_000u64 * 1_000_000u64,
+        max_stdout: 65_536u64, overflowed: false,
+    }, pid))
 }
 
 priv fn dssh_spawn_async_proc_stdin(
@@ -194,12 +298,8 @@ priv fn dssh_spawn_async_proc_stdin(
     max_stdout: u64,
 ) -> Result<DsshAsyncProc, str> needs { std.sys.Process, std.sys.Clock } {
     let opts = std.sys.SpawnOptions {
-        stdin: .Pipe,
-        stdout: .Capture,
-        stderr: .Capture,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: false,
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture,
+        own_group: true, reset_sigpipe: true, detached: false,
     }
     let child = match try std.sys.spawn_io(cmd, opts) {
         .Ok(c) => c,
@@ -215,19 +315,16 @@ priv fn dssh_spawn_async_proc_stdin(
     .Ok(DsshAsyncProc {
         child: move child,
         stdout_buf: std.bytes.Bytes.with_capacity(1024),
-        stderr_buf: BoundedStderr.new(8192),
-        out_eof: false,
-        err_eof: false,
+        stderr_buf: BoundedStderr.new(65_536),
+        out_eof: false, err_eof: false,
         deadline_ns: std.sys.Clock.now() + timeout_ms * 1_000_000u64,
-        max_stdout,
+        max_stdout, overflowed: false,
     })
 }
 
-/// Advances one non-blocking subprocess by draining immediately available stdout/stderr
-/// chunks (`timeout_ns = 0`) and checking `try_wait()` once both pipes hit EOF.
 priv fn dssh_proc_step(mut p: DsshAsyncProc) -> DsshProcStep needs { std.sys.Clock } {
     if std.sys.Clock.now() >= p.deadline_ns {
-        return .Done { code: -1, timed_out: true }
+        return .Done { code: -1, timed_out: true, overflowed: false }
     }
     let scratch = std.bytes.Bytes.with_capacity(4096)
     for _ in 0..16 {
@@ -244,9 +341,11 @@ priv fn dssh_proc_step(mut p: DsshAsyncProc) -> DsshProcStep needs { std.sys.Clo
                 p.out_eof = true
                 progressed = true
             } else if got > 0i64 {
-                if p.stdout_buf.len() < p.max_stdout {
-                    p.stdout_buf.push_bytes(scratch.view_of())
+                if p.stdout_buf.len() + scratch.len() > p.max_stdout {
+                    p.overflowed = true
+                    return .Done { code: -1, timed_out: false, overflowed: true }
                 }
+                p.stdout_buf.push_bytes(scratch.view_of())
                 progressed = true
             }
         }
@@ -266,17 +365,15 @@ priv fn dssh_proc_step(mut p: DsshAsyncProc) -> DsshProcStep needs { std.sys.Clo
                 progressed = true
             }
         }
-        if !progressed || (p.out_eof && p.err_eof) {
-            break
-        }
+        if !progressed || (p.out_eof && p.err_eof) { break }
     }
     if p.out_eof && p.err_eof {
         match try p.child.try_wait() {
-            .Ok(.Some(.Code { code })) => return .Done { code: code.to_i32(), timed_out: false },
-            .Ok(.Some(.Signal { number })) => return .Done { code: -(number.to_i32()), timed_out: false },
-            .Ok(.Some(_)) => return .Done { code: -1, timed_out: false },
+            .Ok(.Some(.Code { code })) => return .Done { code: code.to_i32(), timed_out: false, overflowed: false },
+            .Ok(.Some(.Signal { number })) => return .Done { code: -(number.to_i32()), timed_out: false, overflowed: false },
+            .Ok(.Some(_)) => return .Done { code: -1, timed_out: false, overflowed: false },
             .Ok(.None) => return .Pending,
-            .Err(_) => return .Done { code: -1, timed_out: false },
+            .Err(_) => return .Done { code: -1, timed_out: false, overflowed: false },
         }
     }
     .Pending
@@ -284,53 +381,70 @@ priv fn dssh_proc_step(mut p: DsshAsyncProc) -> DsshProcStep needs { std.sys.Clo
 
 priv fn dssh_spawn_handshake(
     ssh_bin: str,
+    ssh_env: Vec<str>,
     base_args: Vec<str>,
+    remote_root_override: Option<str>,
 ) -> Result<DsshAsyncProc, str> needs { std.sys.Process, std.sys.Clock } {
-    let probe_script = "$DSSH_READ_IDENTITY ldd_line=$$(ldd --version 2>&1 | head -n 1 | tr -d '\\r\\n\\t'); printf 'YUKI_HANDSHAKE\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$$HOME\" \"$$(uname -s)\" \"$$(uname -m)\" \"$$fp\" \"$$ldd_line\""
-    let probe_cmd = std.sys.command(ssh_bin)
-    for i in 0..base_args.len() {
-        std.sys.arg(mut probe_cmd, base_args[i])
+    let root_expr = match remote_root_override {
+        .Some(rr) if !rr.is_empty() => ssh_shell_quote(rr),
+        _ => "\"$$rh/.yuki-remote\"",
     }
+    let probe_script = "$DSSH_READ_IDENTITY rh=\"$${HOME:-$$(getent passwd \"$$(id -u)\" 2>/dev/null | cut -d: -f6)}\"; ldd_line=$$(ldd --version 2>&1 | head -n 1 | tr -d '\\r\\n\\t'); if command -v git >/dev/null 2>&1; then g=git=yes; else g=git=no; fi; ROOT=$root_expr; CUR=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); CSHA=''; if [ -n \"$$CUR\" ]; then CB=\"$$CUR\"; [ -d \"$$CB\" ] && CB=\"$$CB/yuki-server\"; if [ -x \"$$CB\" ]; then if command -v sha256sum >/dev/null 2>&1; then CSHA=$$(sha256sum < \"$$CB\" | cut -d' ' -f1); elif command -v shasum >/dev/null 2>&1; then CSHA=$$(shasum -a 256 < \"$$CB\" | cut -d' ' -f1); fi; fi; fi; printf 'YUKI_HANDSHAKE\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$$rh\" \"$$(uname -s 2>/dev/null)\" \"$$(uname -m 2>/dev/null)\" \"$$fp\" \"$$ldd_line\" \"$$g\" \"$$CUR\" \"$$CSHA\""
+    let probe_cmd = std.sys.command(ssh_bin)
+    for i in 0..base_args.len() { std.sys.arg(mut probe_cmd, base_args[i]) }
     std.sys.arg(mut probe_cmd, "sh -c ${ssh_shell_quote(probe_script)}")
-    dssh_spawn_async_proc(probe_cmd, DSSH_TEST_TIMEOUT_MS, 262_144u64)
+    if !ssh_env.is_empty() { probe_cmd.env = .Some(ssh_env.clone()) }
+    dssh_spawn_async_proc(probe_cmd, DSSH_TEST_TIMEOUT_MS, 1_048_576u64)
 }
 
-/// Spawns non-blocking binary upload + SHA-256 verification + health-check staging over SSH.
-/// Feeds `candidate_bin` directly as `ssh`'s fd 0 via POSIX `exec "$@" < "$file"` (zero argv
-/// interpolation, zero host pipe-write blocking, full process-group abort on disconnect/timeout).
-priv fn dssh_spawn_deploy(
-    ssh_bin: str,
-    base_args: Vec<str>,
-    remote_root: str,
+/// Validates that a `readlink` target for `versions/current` is confined under `<root>/versions/blood-<64hex>`.
+pub fn dssh_is_confined_remote_version(remote_root: str, target: str) -> bool {
+    let clean_root = places_normalize_posix_abs(remote_root)
+    let pfx = "$clean_root/versions/blood-"
+    if !host_starts_with(target, pfx) { return false }
+    let rest = host_str_slice(target, pfx.len(), target.len())
+    let sha_part = if host_ends_with(rest, "/yuki-server") {
+        host_str_slice(rest, 0u64, rest.len() - 12u64)
+    } else { rest }
+    ssh_sha256_hex_eq(sha_part, sha_part)
+}
+
+priv fn dssh_compute_expected_sha(
     candidate_bin: str,
     expected_sha_override: Option<str>,
-) -> Result<(DsshAsyncProc, str), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<str, str> needs { std.sys.Fs } {
     let bin_buf = std.bytes.Bytes.new()
     if (try std.sys.Fs.read_into(candidate_bin, mut bin_buf)) is .Err(err) {
         return .Err("read_local_binary_failed: ${err.kind.message()}")
     }
     let computed_sha = host_sha256_hex(bin_buf.view_of())
-    let expected_sha = match expected_sha_override {
+    .Ok(match expected_sha_override {
         .Some(ov) if !ov.trim().is_empty() => ov.trim(),
         _ => computed_sha,
-    }
+    })
+}
+
+priv fn dssh_spawn_deploy(
+    ssh_bin: str,
+    ssh_env: Vec<str>,
+    base_args: Vec<str>,
+    remote_root: str,
+    candidate_bin: str,
+    expected_sha: str,
+) -> Result<DsshAsyncProc, str> needs { std.sys.Process, std.sys.Clock } {
     let q_root = ssh_shell_quote(remote_root)
     let q_sha = ssh_shell_quote(expected_sha)
-    let script = "ROOT=$q_root; EXP=$q_sha; mkdir -p \"$$ROOT/versions\" \"$$ROOT/blood\" || exit 1; PREV=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); STAGE=$$(mktemp -d \"$$ROOT/staging.XXXXXX\") || exit 1; trap 'rm -rf \"$$STAGE\"' EXIT; cat > \"$$STAGE/yuki-server\" || { printf 'YUKI_DEPLOY_ERR\\twrite_failed\\t\\t%s\\n' \"$$PREV\"; exit 1; }; ACTUAL=$$(sha256sum \"$$STAGE/yuki-server\" | awk '{print $$1}'); if [ \"$$ACTUAL\" != \"$$EXP\" ]; then printf 'YUKI_DEPLOY_ERR\\tsha256_mismatch\\t%s\\t%s\\n' \"$$ACTUAL\" \"$$PREV\"; exit 1; fi; chmod 0755 \"$$STAGE/yuki-server\" || { printf 'YUKI_DEPLOY_ERR\\tchmod_failed\\t\\t%s\\n' \"$$PREV\"; exit 1; }; VER_OUT=$$(\"$$STAGE/yuki-server\" --version 2>&1); RC=$$?; if [ \"$$RC\" -ne 0 ] || ! printf '%s' \"$$VER_OUT\" | grep -q 'yuki-server'; then printf 'YUKI_DEPLOY_ERR\\thealth_check_failed\\t%s\\t%s\\n' \"$$RC\" \"$$PREV\"; exit 1; fi; ( flock -x 9 || exit 1; PREV=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); VDIR=\"$$ROOT/versions/blood-$$EXP\"; mkdir -p \"$$VDIR\" && mv -f \"$$STAGE/yuki-server\" \"$$VDIR/yuki-server\" && printf 'YUKI_DEPLOY_OK\\t%s\\t%s\\t%s\\n' \"$$VDIR/yuki-server\" \"$$ACTUAL\" \"$$PREV\" ) 9>\"$$ROOT/deploy.lock\""
+    let script = "umask 077; ROOT=$q_root; EXP=$q_sha; mkdir -p \"$$ROOT/versions\" \"$$ROOT/blood\" && chmod 700 \"$$ROOT/versions\" \"$$ROOT/blood\" || exit 1; PREV=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); case \"$$PREV\" in ''|\"$$ROOT/versions/blood-\"*) ;; *) PREV='';; esac; STAGE=$$(mktemp -d \"$$ROOT/versions/.stage-XXXXXX\") || exit 1; chmod 700 \"$$STAGE\"; trap 'rm -rf \"$$STAGE\"' EXIT HUP TERM INT; cat > \"$$STAGE/yuki-server\" || { printf 'YUKI_DEPLOY_ERR\\twrite_failed\\t\\t%s\\n' \"$$PREV\"; exit 1; }; chmod 700 \"$$STAGE/yuki-server\" || { printf 'YUKI_DEPLOY_ERR\\tchmod_failed\\t\\t%s\\n' \"$$PREV\"; exit 1; }; if command -v sha256sum >/dev/null 2>&1; then ACTUAL=$$(sha256sum < \"$$STAGE/yuki-server\" | cut -d' ' -f1); elif command -v shasum >/dev/null 2>&1; then ACTUAL=$$(shasum -a 256 < \"$$STAGE/yuki-server\" | cut -d' ' -f1); else ACTUAL='no-sha256'; fi; if [ \"$$ACTUAL\" != \"$$EXP\" ]; then printf 'YUKI_DEPLOY_ERR\\tsha256_mismatch\\t%s\\t%s\\n' \"$$ACTUAL\" \"$$PREV\"; exit 1; fi; VER_OUT=$$(\"$$STAGE/yuki-server\" --version 2>&1); RC=$$?; if [ \"$$RC\" -ne 0 ] || ! printf '%s' \"$$VER_OUT\" | grep -q 'yuki-server'; then printf 'YUKI_DEPLOY_ERR\\thealth_check_failed\\t%s\\t%s\\n' \"$$RC\" \"$$PREV\"; exit 1; fi; ( flock -x 9 || exit 1; PREV=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); case \"$$PREV\" in ''|\"$$ROOT/versions/blood-\"*) ;; *) PREV='';; esac; VDIR=\"$$ROOT/versions/blood-$$EXP\"; mkdir -p \"$$VDIR\" && chmod 700 \"$$VDIR\" && mv -f \"$$STAGE/yuki-server\" \"$$VDIR/yuki-server\" && printf 'YUKI_DEPLOY_OK\\t%s\\t%s\\t%s\\n' \"$$VDIR/yuki-server\" \"$$ACTUAL\" \"$$PREV\" ) 9>\"$$ROOT/versions/.lock\""
     let cmd = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, r#"file="$1"; shift; exec "$@" < "$file""#)
     std.sys.arg(mut cmd, "_")
     std.sys.arg(mut cmd, candidate_bin)
     std.sys.arg(mut cmd, ssh_bin)
-    for i in 0..base_args.len() {
-        std.sys.arg(mut cmd, base_args[i])
-    }
+    for i in 0..base_args.len() { std.sys.arg(mut cmd, base_args[i]) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
-    match dssh_spawn_async_proc(cmd, DSSH_DEPLOY_TIMEOUT_MS, 262_144u64) {
-        .Ok(proc) => .Ok((move proc, expected_sha)),
-        .Err(msg) => .Err(msg),
-    }
+    if !ssh_env.is_empty() { cmd.env = .Some(ssh_env.clone()) }
+    dssh_spawn_async_proc(cmd, DSSH_DEPLOY_TIMEOUT_MS, 262_144u64)
 }
 
 priv fn dssh_parse_deploy_outcome(
@@ -344,9 +458,7 @@ priv fn dssh_parse_deploy_outcome(
     let n = stdout.len()
     while pos <= n {
         let end = pos
-        while end < n && stdout.byte(end) != '\n' {
-            end += 1u64
-        }
+        while end < n && stdout.byte(end) != '\n' { end += 1u64 }
         let line = host_str_slice(stdout, pos, end).trim()
         pos = end + 1u64
         if host_starts_with(line, "YUKI_DEPLOY_OK\t") {
@@ -355,72 +467,67 @@ priv fn dssh_parse_deploy_outcome(
             let actual = if parts.len() >= 3u64 { parts[2].clone() } else { "" }
             let prev = if parts.len() >= 4u64 { parts[3].clone() } else { "" }
             if code == 0 && !timed_out && !bpath.is_empty() && ssh_sha256_hex_eq(expected_sha, actual) {
-                return DsshDeployOutcome {
-                    ok: true,
-                    rolled_back: false,
-                    binary_path: bpath,
-                    previous_target: prev,
-                    reason: "",
-                }
+                return DsshDeployOutcome { ok: true, rolled_back: false, binary_path: bpath, previous_target: prev, reason: "" }
             }
         }
         if host_starts_with(line, "YUKI_DEPLOY_ERR\t") {
             let parts = dssh_split_tabs(line)
             let rsn = if parts.len() >= 2u64 { parts[1].clone() } else { "deploy_failed" }
             let prev = if parts.len() >= 4u64 { parts[3].clone() } else { "" }
-            return DsshDeployOutcome {
-                ok: false,
-                rolled_back: true,
-                binary_path: if prev.is_empty() { "" } else { "$prev/yuki-server" },
-                previous_target: prev,
-                reason: rsn,
-            }
+            let prev_bin = if prev.is_empty() { "" } else if host_ends_with(prev, "/yuki-server") { prev.clone() } else { "$prev/yuki-server" }
+            return DsshDeployOutcome { ok: false, rolled_back: true, binary_path: prev_bin, previous_target: prev, reason: rsn }
         }
     }
     DsshDeployOutcome {
-        ok: false,
-        rolled_back: true,
-        binary_path: "",
-        previous_target: "",
+        ok: false, rolled_back: true, binary_path: "", previous_target: "",
         reason: if timed_out { "deploy_timeout" } else if !stderr.is_empty() { stderr.clone() } else { "deploy_exit_$code" },
     }
 }
 
-/// Spawns atomic symlink publish (CAS against `prev_target` under `deploy.lock`).
 priv fn dssh_spawn_publish_candidate(
     ssh_bin: str,
+    ssh_env: Vec<str>,
     base_args: Vec<str>,
     remote_root: str,
     binary_path: str,
     prev_target: str,
 ) -> Result<DsshAsyncProc, str> needs { std.sys.Process, std.sys.Clock } {
-    let .Ok(candidate) = try std.path.parent(binary_path) else {
-        return .Err("invalid candidate binary path")
-    }
-    let script = "ROOT=${ssh_shell_quote(remote_root)}; NEW=${ssh_shell_quote(candidate)}; PREV=${ssh_shell_quote(prev_target)}; cd \"$$ROOT/versions\" || exit 1; ( flock -x 9 || exit 1; CUR=$$(readlink current 2>/dev/null || true); [ \"$$CUR\" = \"$$NEW\" ] && exit 0; [ \"$$CUR\" = \"$$PREV\" ] || exit 1; ln -s \"$$NEW\" .current.$$$$ && mv -Tf .current.$$$$ current ) 9>../deploy.lock"
+    let .Ok(candidate_dir) = try std.path.parent(binary_path) else { return .Err("invalid candidate binary path") }
+    let prev_dir = if host_ends_with(prev_target, "/yuki-server") {
+        host_str_slice(prev_target, 0u64, prev_target.len() - 12u64)
+    } else { prev_target.clone() }
+    let script = "umask 077; ROOT=${ssh_shell_quote(remote_root)}; NEWBIN=${ssh_shell_quote(binary_path)}; NEWDIR=${ssh_shell_quote(candidate_dir)}; PREV=${ssh_shell_quote(prev_target)}; PREVDIR=${ssh_shell_quote(prev_dir)}; cd \"$$ROOT/versions\" || exit 1; ( flock -x 9 || exit 1; CUR=$$(readlink current 2>/dev/null || true); if [ \"$$CUR\" != \"$$NEWBIN\" ] && [ \"$$CUR\" != \"$$NEWDIR\" ]; then [ \"$$CUR\" = \"$$PREV\" ] || [ \"$$CUR\" = \"$$PREVDIR\" ] || exit 1; ln -s \"$$NEWBIN\" .current.$$$$ && mv -Tf .current.$$$$ current || { rm -f .current.$$$$; exit 1; }; fi; for d in \"$$ROOT/versions\"/blood-*; do [ -d \"$$d\" ] || continue; [ \"$$d\" = \"$$NEWDIR\" ] && continue; [ -n \"$$PREVDIR\" ] && [ \"$$d\" = \"$$PREVDIR\" ] && continue; [ -f \"$$d/.draining\" ] && continue; rm -rf \"$$d\"; done ) 9>\"$$ROOT/versions/.lock\""
     let cmd = std.sys.command(ssh_bin)
     for arg in base_args { std.sys.arg(mut cmd, arg) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
+    if !ssh_env.is_empty() { cmd.env = .Some(ssh_env.clone()) }
     dssh_spawn_async_proc(cmd, DSSH_TEST_TIMEOUT_MS, 65_536u64)
 }
 
-/// Spawns detached Blood `remote-daemon` startup check without disturbing an active daemon.
+priv struct DsshStartDaemonSpec {
+    remote_root: str
+    socket_path: str
+    binary_path: str
+    fingerprint_sha: str
+    force_restart: bool
+}
+
 priv fn dssh_spawn_start_daemon(
     ssh_bin: str,
+    ssh_env: Vec<str>,
     base_args: Vec<str>,
-    remote_root: str,
-    socket_path: str,
-    binary_path: str,
+    spec: DsshStartDaemonSpec,
 ) -> Result<DsshAsyncProc, str> needs { std.sys.Process, std.sys.Clock } {
-    let q_root = ssh_shell_quote(remote_root)
-    let q_sock = ssh_shell_quote(socket_path)
-    let q_bin = ssh_shell_quote(binary_path)
-    let script = "ROOT=$q_root; SOCK=$q_sock; BIN=$q_bin; if [ ! -x \"$$BIN\" ]; then BIN=\"$$ROOT/versions/current/yuki-server\"; fi; if [ ! -x \"$$BIN\" ]; then printf 'YUKI_START_ERR\\tmissing_binary\\n'; exit 1; fi; mkdir -p \"$$ROOT/blood\" \"$$ROOT/run\" || exit 1; if [ ! -S \"$$SOCK\" ]; then setsid \"$$BIN\" remote-daemon --root \"$$ROOT\" --socket \"$$SOCK\" </dev/null >/dev/null 2>&1 & i=0; while [ \"$$i\" -lt 60 ] && [ ! -S \"$$SOCK\" ]; do sleep 0.05; i=$$((i + 1)); done; fi; if [ -S \"$$SOCK\" ]; then printf 'YUKI_START_OK\\t%s\\n' \"$$BIN\"; else printf 'YUKI_START_ERR\\tsocket_timeout\\n'; exit 1; fi"
+    let q_root = ssh_shell_quote(spec.remote_root)
+    let q_sock = ssh_shell_quote(spec.socket_path)
+    let q_bin = ssh_shell_quote(spec.binary_path)
+    let q_sha = ssh_shell_quote(if !spec.fingerprint_sha.is_empty() { spec.fingerprint_sha } else { "blood-remote" })
+    let force_flag = if spec.force_restart { "1" } else { "0" }
+    let script = "umask 077; ROOT=$q_root; SOCK=$q_sock; BIN=$q_bin; SHA=$q_sha; FORCE=$force_flag; if [ ! -x \"$$BIN\" ]; then CUR=\"$$ROOT/versions/current\"; if [ -f \"$$CUR\" ] && [ -x \"$$CUR\" ]; then BIN=\"$$CUR\"; elif [ -x \"$$CUR/yuki-server\" ]; then BIN=\"$$CUR/yuki-server\"; fi; fi; if [ ! -x \"$$BIN\" ]; then printf 'YUKI_START_ERR\\tmissing_binary\\n'; exit 1; fi; mkdir -p \"$$ROOT/blood\" \"$$ROOT/run\" && chmod 700 \"$$ROOT/blood\" \"$$ROOT/run\" || exit 1; if [ \"$$FORCE\" = 1 ] || [ ! -S \"$$SOCK\" ]; then OLD=$$(stat -c %d:%i:%z \"$$SOCK\" 2>/dev/null || true); [ \"$$FORCE\" = 1 ] && rm -f \"$$SOCK\" 2>/dev/null || true; (trap '' HUP; exec setsid env -i HOME=\"$$HOME\" USER=\"$$(id -un)\" SHELL=\"$$SHELL\" PATH=\"$$PATH\" \"$$BIN\" remote-daemon --root \"$$ROOT\" --socket \"$$SOCK\" --fingerprint \"$$SHA\" </dev/null >>\"$$ROOT/daemon.log\" 2>&1) & i=0; while [ \"$$i\" -lt 100 ]; do if [ -S \"$$SOCK\" ] && [ \"$$(stat -c %d:%i:%z \"$$SOCK\" 2>/dev/null || true)\" != \"$$OLD\" ]; then break; fi; sleep 0.05; i=$$((i + 1)); done; fi; if [ -S \"$$SOCK\" ]; then printf 'YUKI_START_OK\\t%s\\n' \"$$BIN\"; else printf 'YUKI_START_ERR\\tsocket_timeout\\n'; exit 1; fi"
     let cmd = std.sys.command(ssh_bin)
-    for i in 0..base_args.len() {
-        std.sys.arg(mut cmd, base_args[i])
-    }
+    for i in 0..base_args.len() { std.sys.arg(mut cmd, base_args[i]) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
+    if !ssh_env.is_empty() { cmd.env = .Some(ssh_env.clone()) }
     dssh_spawn_async_proc(cmd, DSSH_TEST_TIMEOUT_MS, 65_536u64)
 }
 
@@ -446,69 +553,16 @@ priv fn dssh_build_bridge_cmd(
 ) -> std.sys.Command {
     let q_bin = ssh_shell_quote(binary_path)
     let q_sock = ssh_shell_quote(socket_path)
-    let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then BIN=$$(dirname \"$$SOCK\")/../versions/current/yuki-server; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
+    let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then CUR=$$(dirname \"$$SOCK\")/../versions/current; if [ -f \"$$CUR\" ] && [ -x \"$$CUR\" ]; then BIN=\"$$CUR\"; else BIN=\"$$CUR/yuki-server\"; fi; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
     let cmd = std.sys.command(ssh_bin)
-    for i in 0..base_args.len() {
-        std.sys.arg(mut cmd, base_args[i])
-    }
+    for i in 0..base_args.len() { std.sys.arg(mut cmd, base_args[i]) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(bridge_script)}")
     cmd
 }
 
-priv fn dssh_parse_bridge_replies(
-    mut stdout_b: std.bytes.Bytes,
-    stderr: str,
-    timed_out: bool,
-) -> Result<Vec<str>, str> {
-    if timed_out {
-        return .Err("remote stdio-bridge RPC timed out")
-    }
-    let raw_view = stdout_b.view_of()
-    let nl_opt: Option<u64> = .None
-    for i in 0..raw_view.len {
-        if raw_view[i] == '\n' {
-            nl_opt = .Some(i)
-            break
-        }
-    }
-    let .Some(nl) = nl_opt else {
-        return .Err(if !stderr.is_empty() { stderr.clone() } else { "missing remote sentinel line" })
-    }
-    let sentinel_b = std.bytes.Bytes.with_capacity(nl)
-    for i in 0..nl {
-        sentinel_b.push_byte(raw_view[i])
-    }
-    let sentinel_line = sentinel_b.into_str_lossy()
-    if !host_starts_with(sentinel_line, "YUKI-REMOTE v1 READY") {
-        return .Err("remote bridge refused: $sentinel_line")
-    }
-    stdout_b.consume(nl + 1u64)
-
-    let replies: Vec<str> = []
-    loop {
-        let dec_res: Result<WireDecode, ServerError> = try {
-            decode_wire_frame(stdout_b, WIRE_MAX_PAYLOAD_BYTES)?
-        }
-        let dec = match move dec_res {
-            .Ok(d) => move d,
-            .Err(err) => return .Err("remote frame decode failed: ${err.format()}"),
-        }
-        match move dec {
-            .Incomplete => break,
-            .Ready { frame, consumed } => {
-                stdout_b.consume(consumed)
-                if frame.kind == FRAME_TYPE_REGULAR {
-                    replies.push(frame.payload.into_str_lossy())
-                }
-                continue
-            },
-        }
-    }
-    .Ok(replies)
-}
-
 priv fn dssh_spawn_bridge_rpc(
     ssh_bin: str,
+    ssh_env: Vec<str>,
     base_args: Vec<str>,
     binary_path: str,
     socket_path: str,
@@ -520,59 +574,13 @@ priv fn dssh_spawn_bridge_rpc(
         .Err(e) => return .Err(e),
     }
     let cmd = dssh_build_bridge_cmd(ssh_bin, base_args, binary_path, socket_path)
+    if !ssh_env.is_empty() { cmd.env = .Some(ssh_env.clone()) }
     dssh_spawn_async_proc_stdin(cmd, wire_in.view_of(), timeout_ms, 1_048_576u64)
 }
 
-priv struct DsshRemoteHello {
-    info: DsshRemoteInfo
-    pid: u64
-    conn_gen: u64
-    capabilities: Vec<str>
-    home: str
-}
-
-priv fn dssh_parse_remote_hello_reply(reply_json: str) -> Option<DsshRemoteHello> {
-    let b = host_str_bytes(reply_json)
-    let cur = std.json.Cursor.new(b.view_of())
-    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
-    let .Some(doc) = doc_opt else { return .None }
-    let .Some(res) = acp_json_opt_field(doc, "result") else { return .None }
-    let ver = acp_json_opt_str(res, "version") ?? ""
-    if ver.is_empty() {
-        return .None
-    }
-    let node_ver = acp_json_opt_str(res, "node") ?? ""
-    let plat = acp_json_opt_str(res, "platform") ?? ""
-    let arch = acp_json_opt_str(res, "arch") ?? ""
-    let libc = acp_json_opt_str(res, "libc")
-    let pid = acp_json_opt_u64(res, "pid") ?? 0u64
-    let conn_gen = acp_json_opt_u64(res, "connGen") ?? 0u64
-    let home = acp_json_opt_str(res, "home") ?? ""
-    let caps: Vec<str> = []
-    if acp_json_opt_field(res, "capabilities") is .Some(arr) {
-        let iter = arr
-        loop {
-            let .Some(el) = acp_json_next_elem(mut iter) else { break }
-            if acp_json_as_str_opt(el) is .Some(s) {
-                caps.push(s)
-            }
-            continue
-        }
-    }
-    .Some(DsshRemoteHello {
-        info: DsshRemoteInfo {
-            version: ver,
-            node_version: node_ver,
-            platform: plat,
-            arch,
-            libc,
-        },
-        pid,
-        conn_gen,
-        capabilities: caps,
-        home,
-    })
-}
+// ============================================================================
+// Progress Events, Deploy Meta, Failure Ladder & Finalization (`M-022`)
+// ============================================================================
 
 priv fn dssh_emit_progress(
     db: SqliteDb,
@@ -583,26 +591,12 @@ priv fn dssh_emit_progress(
 ) needs { SqliteFfi } {
     if (try dssh_get_host(db, host_id)) is .Ok(.Some(rec)) {
         if (try dssh_encode_host_view(db, rec)) is .Ok(view) {
-            out_events.push(HostWireOutboundEvent {
-                target: "sshHosts",
-                name: "sshHost:updated",
-                data_json: view,
-                at_ms: now_ms,
-            })
+            out_events.push(HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view, at_ms: now_ms })
         }
     }
-    out_events.push(HostWireOutboundEvent {
-        target: "machines",
-        name: "machine:updated",
-        data_json: "{}",
-        at_ms: now_ms,
-    })
-    if !host_tx_vec_contains(out_dirty, "sshHosts") {
-        out_dirty.push("sshHosts")
-    }
-    if !host_tx_vec_contains(out_dirty, "machines") {
-        out_dirty.push("machines")
-    }
+    out_events.push(HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms })
+    if !host_tx_vec_contains(out_dirty, "sshHosts") { out_dirty.push("sshHosts") }
+    if !host_tx_vec_contains(out_dirty, "machines") { out_dirty.push("machines") }
 }
 
 priv fn dssh_apply_and_emit(
@@ -618,282 +612,260 @@ priv fn dssh_apply_and_emit(
         .Ok(v) => v,
         .Err(_) => false,
     }
-    if applied {
-        dssh_emit_progress(db, host_id, now_ms, mut out_events, mut out_dirty)
-    }
+    if applied { dssh_emit_progress(db, host_id, now_ms, mut out_events, mut out_dirty) }
     applied
 }
 
 priv fn dssh_append_log_best_effort(db: SqliteDb, host_id: str, line: str, now_ms: i64) needs { SqliteFfi } {
-    match try dssh_append_log(db, host_id, line, now_ms) {
-        .Ok(()) => (),
-        .Err(_) => (),
-    }
+    match try dssh_append_log(db, host_id, line, now_ms) { .Ok(()) | .Err(_) => () }
 }
 
-priv fn dssh_persist_dispatch_state(
+priv fn dssh_persist_program_meta(
     db: SqliteDb,
     host_id: str,
-    qres: RemoteDispatchQueryResult,
+    program_status: str,
+    failure_opt: Option<DsshFailure>,
+    said: str,
+    binary_path: str,
     now_ms: i64,
 ) needs { SqliteFfi } {
-    let st_name = match qres.status {
-        .NotAccepted => "not_accepted",
-        .Running => "running",
-        .Finished => "finished",
-        .Unknown => "unknown",
+    let w = std.json.Writer.with_capacity(320)
+    w.begin_object()
+    w.field_str("programStatus", program_status)
+    w.field_bool("ok", program_status == "running" || program_status == "update-pending")
+    w.field_str("binaryPath", binary_path)
+    if program_status == "failed" { w.field_str("code", "remote_deploy_failed") }
+    if !said.is_empty() { w.field_str("said", said) }
+    if failure_opt is .Some(f) {
+        w.field_str("failureKind", f.kind)
+        w.field_str("failureText", f.text)
+        w.field_str("failureNext", f.next)
     }
-    let sw = std.json.Writer.with_capacity(192)
-    sw.begin_object()
-    sw.field_str("status", st_name)
-    sw.field_str("reason", qres.reason)
-    sw.field_bool("sealed", qres.sealed)
-    sw.field_bool("verified", qres.verified)
-    if qres.session_id is .Some(qsid) {
-        sw.field_str("sessionId", qsid)
-    }
-    sw.end_object()
-    dssh_set_dispatch_state_best_effort(db, host_id, sw.finish(), now_ms)
+    w.end_object()
+    dssh_set_deploy_meta_best_effort(db, host_id, w.finish(), now_ms)
 }
 
-priv fn dssh_parse_query_dispatch_replies(
-    replies: Vec<str>,
-    remote_caps: Vec<str>,
-    dispatch_key: str,
-    run_token: str,
-) -> RemoteDispatchQueryResult {
-    for i in 0..replies.len() {
-        let rb = host_str_bytes(replies[i])
-        let cur = std.json.Cursor.new(rb.view_of())
-        let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
-        let .Some(doc) = doc_opt else { continue }
-        if acp_json_opt_i64(doc, "id") != .Some(2i64) {
-            continue
-        }
-        if acp_json_opt_field(doc, "error") is .Some(err_obj) {
-            let err_code = acp_json_opt_i64(err_obj, "code")
-            return remote_parse_query_dispatch_response(remote_caps, false, "", err_code, dispatch_key, run_token)
-        }
-        if acp_json_opt_field(doc, "result") is .Some(res_obj) {
-            let raw_res = match try acp_cursor_raw_str(res_obj) {
-                .Ok(s) => s,
-                .Err(_) => "",
-            }
-            return remote_parse_query_dispatch_response(remote_caps, true, raw_res, .None, dispatch_key, run_token)
+priv fn dssh_dispose_meta(
+    move m: DsshJobMeta,
+    stop_master: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let DsshJobMeta { askpass, control_socket, master_pid, ssh_bin, cfg_opt, .. } = move m
+    match move askpass {
+        .Some(ch) => dssh_askpass_close(move ch),
+        .None => (),
+    }
+    if stop_master {
+        if control_socket is .Some(sock) && !sock.is_empty() {
+            dssh_stop_master(.Some(ssh_bin), cfg_opt, sock, master_pid)
         }
     }
-    remote_parse_query_dispatch_response(remote_caps, false, "", .None, dispatch_key, run_token)
 }
 
-priv struct DsshJobMeta {
-    host_id: str
-    conn_gen: u64
-    prior_attempts: i64
-    had_remote: bool
-    pinned_fp: Option<str>
-    ssh_bin: str
-    base_args: Vec<str>
-    deploy_bin_opt: Option<str>
-    sha_override_opt: Option<str>
-    remote_root_override: Option<str>
-    hs_home: str
-    hs_os: str
-    hs_arch: str
-    hs_fingerprint: str
-    is_blood_native: bool
-    fallback_libc: Option<str>
-    remote_root: str
-    socket_path: str
-    remote_bin_path: str
-    expected_deploy_sha: str
-    staged_with_previous: Option<str>
-    remote_hello: Option<DsshRemoteHello>
-    qd_dispatch_key: str
-    qd_run_token: str
-    qd_caps: Vec<str>
+priv fn dssh_handle_attempt_failure(
+    db: SqliteDb,
+    move m_in: DsshJobMeta,
+    kind: SshFailureKind,
+    fail_info: DsshFailure,
+    off_files: Vec<str>,
+    log_line: str,
+    now_ms: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let m = move m_in
+    if kind == .HostKey && !off_files.is_empty() {
+        let tgt_host = if !m.keys.hostname.is_empty() { m.keys.hostname.clone() } else { m.rec.host.clone() }
+        let tgt = ssh_known_hosts_target(tgt_host, m.keys.port)
+        dssh_append_log_best_effort(db, m.host_id, "the host's key changed; to forget the old key, run", now_ms)
+        for fi in 0..off_files.len() {
+            dssh_append_log_best_effort(db, m.host_id, "  ${ssh_forget_key_command(tgt, off_files[fi])}", now_ms)
+        }
+    }
+    let fail_copy = DsshFailure { kind: fail_info.kind.clone(), text: fail_info.text.clone(), next: fail_info.next.clone() }
+    if m.is_reconnect {
+        let ladder = ssh_default_ladder_ms()
+        let att_u32 = if m.prior_attempts > 0i64 { m.prior_attempts.to_u32() } else { 0u32 }
+        match ssh_attempt_failure(att_u32, m.delay_index, ssh_is_retryable_kind(kind), kind, ladder.slice(0, ladder.len())) {
+            .Retry { next_status, attempts, next_delay_index, wait_ms } => {
+                let next_at = now_ms + wait_ms.to_i64()
+                let cfg_dir = if !m.config_dir.is_empty() { m.config_dir.clone() } else { match m.cfg_opt { .Some(cf) => places_parent_path(cf) ?? "", .None => "" } }
+                dssh_persist_reconnect_wait_meta(db, m.host_id, DsshReconnectMeta {
+                    next_retry_at_ms: next_at,
+                    delay_index: next_delay_index,
+                    attempts: attempts.to_i64(),
+                    config_dir: cfg_dir,
+                    ssh_bin: m.ssh_bin.clone(),
+                    env_path: dssh_extract_env_var(m.ssh_env, "PATH"),
+                    env_home: dssh_extract_env_var(m.ssh_env, "HOME"),
+                    env_auth_sock: dssh_extract_env_var(m.ssh_env, "SSH_AUTH_SOCK"),
+                    isolated: m.isolated_global_null,
+                }, now_ms)
+                let _ = dssh_apply_and_emit(
+                    db, m.host_id, m.conn_gen,
+                    DsshConnectionEvent {
+                        status: dssh_status_str(next_status), stage: .None, failure: .Some(fail_copy),
+                        remote: .None, attempts: attempts.to_i64(), kept: true,
+                        machine_status: .Some("offline"), machine_home: .None, machine_os: .None, pin_fingerprint: .None,
+                        log_line: "$log_line; retrying in ${wait_ms / 1000u64} s (attempt $attempts of ${ladder.len()})",
+                    },
+                    now_ms, mut out_events, mut out_dirty,
+                )
+                dssh_dispose_meta(move m, true)
+                return
+            },
+            .Exhausted { next_status, attempts } => {
+                let _ = dssh_apply_and_emit(
+                    db, m.host_id, m.conn_gen,
+                    DsshConnectionEvent {
+                        status: dssh_status_str(next_status), stage: .None, failure: .Some(fail_copy),
+                        remote: .None, attempts: attempts.to_i64(), kept: true,
+                        machine_status: .Some("offline"), machine_home: .None, machine_os: .None, pin_fingerprint: .None,
+                        log_line: "$log_line; reconnect ladder exhausted after $attempts attempts",
+                    },
+                    now_ms, mut out_events, mut out_dirty,
+                )
+                dssh_dispose_meta(move m, true)
+                return
+            },
+            .Stop { next_status, attempts } => {
+                let _ = dssh_apply_and_emit(
+                    db, m.host_id, m.conn_gen,
+                    DsshConnectionEvent {
+                        status: dssh_status_str(next_status), stage: .None, failure: .Some(fail_copy),
+                        remote: .None, attempts: attempts.to_i64(), kept: false,
+                        machine_status: .Some("offline"), machine_home: .None, machine_os: .None, pin_fingerprint: .None,
+                        log_line: log_line.clone(),
+                    },
+                    now_ms, mut out_events, mut out_dirty,
+                )
+                dssh_dispose_meta(move m, true)
+                return
+            },
+        }
+    }
+    let _ = dssh_apply_and_emit(
+        db, m.host_id, m.conn_gen,
+        DsshConnectionEvent {
+            status: dssh_failed_status(fail_info), stage: .None,
+            failure: .Some(fail_copy),
+            remote: .None, attempts: m.prior_attempts + 1i64, kept: false,
+            machine_status: .Some("offline"), machine_home: .None, machine_os: .None, pin_fingerprint: .None,
+            log_line: log_line.clone(),
+        },
+        now_ms, mut out_events, mut out_dirty,
+    )
+    dssh_dispose_meta(move m, true)
 }
 
+/// Fail-closed connect finalization (`M-022`): NEVER fabricates `connected`/`online` with `daemonPid=0`.
 priv fn dssh_finalize_connect(
     db: SqliteDb,
-    m: DsshJobMeta,
+    move m_in: DsshJobMeta,
     remote_hello_opt: Option<DsshRemoteHello>,
     now_ms: i64,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) needs { SqliteFfi } {
-    // Fail closed when Blood native binary deployment was configured and remote-daemon
-    // start / framed `hello` failed even after any rollback attempt: NEVER fabricate
-    // `connected`/`online` with `daemonPid=0`.
-    if m.deploy_bin_opt.is_some() && m.is_blood_native && remote_hello_opt.is_none() {
+) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let m = move m_in
+    let verified_hello: Option<DsshRemoteHello> = match remote_hello_opt {
+        .Some(rh) if rh.pid > 0u64 => .Some(dssh_clone_remote_hello(rh)),
+        _ => .None,
+    }
+    let .Some(rh) = verified_hello else {
+        let said = if !m.is_blood_native {
+            "two-file JS remote channel unsupported on ${m.hs_os}/${m.hs_arch} (${m.fallback_reason})"
+        } else {
+            "remote Blood daemon did not start or answer framed hello with live pid"
+        }
+        let dep_fail = if !m.is_blood_native {
+            DsshFailure {
+                kind: "other",
+                text: "Yuki's native remote program does not support this host's platform yet, so no remote daemon could be started.",
+                next: "Use a Linux x86_64 glibc 2.34+ host or check Settings \u{203a} Logs for details.",
+            }
+        } else {
+            DsshFailure {
+                kind: "other",
+                text: "Remote Blood daemon failed to start or answer framed hello after deployment.",
+                next: "Check the deployed remote binary and retry connecting.",
+            }
+        }
+        dssh_persist_program_meta(db, m.host_id, "failed", .Some(DsshFailure {
+            kind: dep_fail.kind.clone(), text: dep_fail.text.clone(), next: dep_fail.next.clone(),
+        }), said, "", now_ms)
         let _ = dssh_apply_and_emit(
-            db,
-            m.host_id,
-            m.conn_gen,
+            db, m.host_id, m.conn_gen,
             DsshConnectionEvent {
-                status: "error",
-                stage: .None,
-                failure: .Some(DsshFailure {
-                    kind: "other",
-                    text: "Remote Blood daemon failed to start or answer framed hello after deployment.",
-                    next: "Check the deployed remote binary and retry connecting.",
-                }),
-                remote: .None,
-                attempts: m.prior_attempts + 1i64,
-                kept: false,
-                machine_status: .Some("offline"),
-                machine_home: .None,
-                machine_os: .None,
-                pin_fingerprint: .None,
-                log_line: "post-deploy remote-daemon start/hello failed; connection refused (fail-closed)",
+                status: "error", stage: .None, failure: .Some(dep_fail), remote: .None,
+                attempts: m.prior_attempts + 1i64, kept: false, machine_status: .Some("offline"),
+                machine_home: if !m.hs_home.is_empty() { .Some(m.hs_home.clone()) } else { .None },
+                machine_os: if !m.hs_os.is_empty() { .Some(m.hs_os.clone()) } else { .None },
+                pin_fingerprint: if !m.hs_fingerprint.is_empty() { .Some(m.hs_fingerprint.clone()) } else { .None },
+                log_line: "remote_deploy_failed ($said); fail-closed offline",
             },
-            now_ms,
-            mut out_events,
-            mut out_dirty,
+            now_ms, mut out_events, mut out_dirty,
         )
+        dssh_dispose_meta(move m, true)
         return
     }
 
-    let (final_remote_info, remote_pid, remote_conn_gen, remote_caps): (Option<DsshRemoteInfo>, u64, u64, Vec<str>) =
-        match remote_hello_opt {
-            .Some(rh) => (
-                .Some(DsshRemoteInfo {
-                    version: rh.info.version.clone(),
-                    node_version: rh.info.node_version.clone(),
-                    platform: rh.info.platform.clone(),
-                    arch: rh.info.arch.clone(),
-                    libc: rh.info.libc.clone(),
-                }),
-                rh.pid,
-                rh.conn_gen,
-                rh.capabilities.clone(),
-            ),
-            .None => (
-                .Some(DsshRemoteInfo {
-                    version: SERVER_VERSION,
-                    node_version: "ssh-direct",
-                    platform: m.hs_os.clone(),
-                    arch: m.hs_arch.clone(),
-                    libc: m.fallback_libc.clone(),
-                }),
-                0u64,
-                0u64,
-                [],
-            ),
-        }
+    let program_status = if m.update_deferred { "update-pending" } else { "running" }
+    dssh_persist_program_meta(db, m.host_id, program_status, .None, "", m.remote_bin_path, now_ms)
 
-    // Fenced Final Commit (PM 083): stale `conn_gen` is silently ignored without touching live state.
     let applied = dssh_apply_and_emit(
-        db,
-        m.host_id,
-        m.conn_gen,
+        db, m.host_id, m.conn_gen,
         DsshConnectionEvent {
-            status: "connected",
-            stage: .None,
-            failure: .None,
-            remote: final_remote_info,
-            attempts: 0i64,
-            kept: true,
-            machine_status: .Some("online"),
-            machine_home: .Some(m.hs_home.clone()),
-            machine_os: .Some(m.hs_os.clone()),
+            status: "connected", stage: .None, failure: .None,
+            remote: .Some(DsshRemoteInfo {
+                version: rh.info.version.clone(), node_version: rh.info.node_version.clone(),
+                platform: rh.info.platform.clone(), arch: rh.info.arch.clone(), libc: rh.info.libc.clone(),
+            }),
+            attempts: if m.is_reconnect { m.prior_attempts } else { 0i64 },
+            kept: true, machine_status: .Some("online"),
+            machine_home: .Some(m.hs_home.clone()), machine_os: .Some(m.hs_os.clone()),
             pin_fingerprint: .Some(m.hs_fingerprint.clone()),
-            log_line: "connected (gen=${m.conn_gen}, remotePid=$remote_pid, remoteConnGen=$remote_conn_gen, direct SSH)",
+            log_line: "connected (gen=${m.conn_gen}, remotePid=${rh.pid}, remoteConnGen=${rh.conn_gen}, program=$program_status)",
         },
-        now_ms,
-        mut out_events,
-        mut out_dirty,
+        now_ms, mut out_events, mut out_dirty,
     )
     if applied {
-        let mw = std.json.Writer.with_capacity(384)
+        let mw = std.json.Writer.with_capacity(512)
         mw.begin_object()
         mw.field_str("socketPath", m.socket_path)
         mw.field_str("remoteRoot", m.remote_root)
         mw.field_str("binaryPath", m.remote_bin_path)
-        mw.field_u64("daemonPid", remote_pid)
-        mw.field_u64("remoteConnGen", remote_conn_gen)
+        mw.field_str("sshBin", m.ssh_bin)
+        let ep = dssh_extract_env_var(m.ssh_env, "PATH")
+        let eh = dssh_extract_env_var(m.ssh_env, "HOME")
+        let ea = dssh_extract_env_var(m.ssh_env, "SSH_AUTH_SOCK")
+        if !ep.is_empty() { mw.field_str("envPath", ep) }
+        if !eh.is_empty() { mw.field_str("envHome", eh) }
+        if !ea.is_empty() { mw.field_str("envAuthSock", ea) }
+        mw.field_bool("isolated", m.isolated_global_null)
+        mw.field_u64("daemonPid", rh.pid)
+        mw.field_u64("hostPid", std.sys.Process.pid().to_u64())
+        mw.field_u64("remoteConnGen", rh.conn_gen)
         mw.field_u64("sshConnGen", m.conn_gen)
-        mw.field_raw("capabilities", host_json_encode_str_array(remote_caps)) ?? mw.field_raw("capabilities", "[]") ?? ()
+        mw.field_bool("hasGit", m.hs_has_git)
+        mw.field_bool("want", true)
+        mw.field_i64("connectedAtMs", now_ms)
+        mw.field_i64("lastCheckAtMs", now_ms)
+        mw.field_bool("stableResetDone", !m.is_reconnect && m.prior_attempts == 0i64 && m.delay_index == 0u32)
+        mw.field_u64("delayIndex", m.delay_index.to_u64())
+        if m.control_socket is .Some(cs) && !cs.is_empty() { mw.field_str("controlSocket", cs) }
+        if m.master_pid is .Some(mp) && mp > 0u64 { mw.field_u64("masterPid", mp) }
+        if !m.config_dir.is_empty() {
+            mw.field_str("configDir", m.config_dir)
+        } else if m.cfg_opt is .Some(cf) {
+            if places_parent_path(cf) is .Some(cd) { mw.field_str("configDir", cd) }
+        }
+        if rh.resources_json is .Some(rj) { mw.field_raw("resources", rj) ?? () }
+        mw.field_raw("capabilities", host_json_encode_str_array(rh.capabilities)) ?? mw.field_raw("capabilities", "[]") ?? ()
         mw.end_object()
         dssh_set_remote_meta_best_effort(db, m.host_id, mw.finish(), now_ms)
-    }
-}
-
-priv fn dssh_job_from_meta(
-    move m: DsshJobMeta,
-    phase: DsshConnectPhase,
-    move proc: DsshAsyncProc,
-) -> DsshConnectJob {
-    let DsshJobMeta {
-        host_id,
-        conn_gen,
-        prior_attempts,
-        had_remote,
-        pinned_fp,
-        ssh_bin,
-        base_args,
-        deploy_bin_opt,
-        sha_override_opt,
-        remote_root_override,
-        hs_home,
-        hs_os,
-        hs_arch,
-        hs_fingerprint,
-        is_blood_native,
-        fallback_libc,
-        remote_root,
-        socket_path,
-        remote_bin_path,
-        expected_deploy_sha,
-        staged_with_previous,
-        remote_hello,
-        qd_dispatch_key,
-        qd_run_token,
-        qd_caps,
-    } = move m
-    DsshConnectJob {
-        host_id,
-        conn_gen,
-        prior_attempts,
-        had_remote,
-        pinned_fp,
-        ssh_bin,
-        base_args,
-        deploy_bin_opt,
-        sha_override_opt,
-        remote_root_override,
-        phase,
-        proc: move proc,
-        hs_home,
-        hs_os,
-        hs_arch,
-        hs_fingerprint,
-        is_blood_native,
-        fallback_libc,
-        remote_root,
-        socket_path,
-        remote_bin_path,
-        expected_deploy_sha,
-        staged_with_previous,
-        remote_hello,
-        qd_dispatch_key,
-        qd_run_token,
-        qd_caps,
-    }
-}
-
-priv fn dssh_clone_remote_hello(rh: DsshRemoteHello) -> DsshRemoteHello {
-    DsshRemoteHello {
-        info: DsshRemoteInfo {
-            version: rh.info.version.clone(),
-            node_version: rh.info.node_version.clone(),
-            platform: rh.info.platform.clone(),
-            arch: rh.info.arch.clone(),
-            libc: rh.info.libc.clone(),
-        },
-        pid: rh.pid,
-        conn_gen: rh.conn_gen,
-        capabilities: rh.capabilities.clone(),
-        home: rh.home.clone(),
+        dssh_dispose_meta(move m, false)
+    } else {
+        dssh_dispose_meta(move m, true)
     }
 }
 
@@ -904,10 +876,9 @@ priv fn dssh_proceed_after_publish(
     now_ms: i64,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> Option<DsshConnectJob> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> Option<DsshConnectJob> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let m = move m_in
     if remote_hello_opt is .Some(rh) {
-        // If a pending remote dispatch exists for this host, recover via `session.queryDispatch` passthrough.
         if (try dssh_get_pending_dispatch_json(db, m.host_id)) is .Ok(.Some(pend_json)) {
             let pb = host_str_bytes(if pend_json.is_empty() { "{}" } else { pend_json })
             let pcur = std.json.Cursor.new(pb.view_of())
@@ -933,27 +904,19 @@ priv fn dssh_proceed_after_publish(
                         qw.field_str("dispatchKey", dk)
                         qw.field_str("runToken", rtok)
                         qw.field_str("hostOwner", ho)
-                        if sid_opt is .Some(sid) && !sid.is_empty() {
-                            qw.field_str("sessionId", sid)
-                        }
-                        if hid_opt is .Some(hid) && !hid.is_empty() {
-                            qw.field_str("hostId", hid)
-                        }
+                        if sid_opt is .Some(sid) && !sid.is_empty() { qw.field_str("sessionId", sid) }
+                        if hid_opt is .Some(hid) && !hid.is_empty() { qw.field_str("hostId", hid) }
                         qw.end_object()
                         qw.end_object()
                         if dssh_spawn_bridge_rpc(
-                            m.ssh_bin,
-                            m.base_args,
-                            m.remote_bin_path,
-                            m.socket_path,
-                            [hello_req, qw.finish()],
-                            DSSH_TEST_TIMEOUT_MS,
+                            m.ssh_bin, m.ssh_env, m.base_args, m.remote_bin_path, m.socket_path,
+                            [hello_req, qw.finish()], DSSH_TEST_TIMEOUT_MS,
                         ) is .Ok(proc) {
                             m.qd_dispatch_key = dk
                             m.qd_run_token = rtok
                             m.qd_caps = rh.capabilities.clone()
                             m.remote_hello = .Some(dssh_clone_remote_hello(rh))
-                            return .Some(dssh_job_from_meta(move m, .QueryDispatch, move proc))
+                            return .Some(DsshConnectJob { meta: move m, phase: .QueryDispatch, proc: move proc })
                         }
                         let qres = remote_parse_query_dispatch_response(rh.capabilities, false, "", .None, dk, rtok)
                         dssh_persist_dispatch_state(db, m.host_id, qres, now_ms)
@@ -961,25 +924,10 @@ priv fn dssh_proceed_after_publish(
                 }
             }
         }
-        dssh_finalize_connect(
-            db,
-            m,
-            .Some(dssh_clone_remote_hello(rh)),
-            now_ms,
-            mut out_events,
-            mut out_dirty,
-        )
+        dssh_finalize_connect(db, move m, .Some(dssh_clone_remote_hello(rh)), now_ms, mut out_events, mut out_dirty)
         return .None
     }
-
-    dssh_finalize_connect(
-        db,
-        m,
-        .None,
-        now_ms,
-        mut out_events,
-        mut out_dirty,
-    )
+    dssh_finalize_connect(db, move m, .None, now_ms, mut out_events, mut out_dirty)
     .None
 }
 
@@ -990,72 +938,56 @@ priv fn dssh_after_hello_attempt(
     now_ms: i64,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> Option<DsshConnectJob> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> Option<DsshConnectJob> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let m = move m_in
     if m.staged_with_previous is .Some(prev_target) {
         if parsed_hello is .Some(rh) {
+            if ssh_sha256_hex_eq(rh.sha256, rh.sha256)
+                && !m.expected_deploy_sha.is_empty()
+                && !ssh_sha256_hex_eq(rh.sha256, m.expected_deploy_sha)
+            {
+                m.update_deferred = true
+                dssh_append_log_best_effort(db, m.host_id, "live daemon hash differs; deferring upgrade (update-pending)", now_ms)
+                return dssh_proceed_after_publish(db, move m, .Some(dssh_clone_remote_hello(rh)), now_ms, mut out_events, mut out_dirty)
+            }
             if !dssh_apply_and_emit(
-                db,
-                m.host_id,
-                m.conn_gen,
+                db, m.host_id, m.conn_gen,
                 DsshConnectionEvent {
-                    status: "deploying",
-                    stage: .Some("updating"),
-                    failure: .None,
-                    remote: .None,
-                    attempts: 0i64,
-                    kept: true,
-                    machine_status: .None,
-                    machine_home: .None,
-                    machine_os: .None,
-                    pin_fingerprint: .None,
-                    log_line: "publishing verified Blood remote binary",
+                    status: "deploying", stage: .Some("updating"), failure: .None, remote: .None,
+                    attempts: 0i64, kept: true, machine_status: .None, machine_home: .None,
+                    machine_os: .None, pin_fingerprint: .None, log_line: "publishing verified Blood remote binary",
                 },
-                now_ms,
-                mut out_events,
-                mut out_dirty,
+                now_ms, mut out_events, mut out_dirty,
             ) {
+                dssh_dispose_meta(move m, true)
                 return .None
             }
-            if dssh_spawn_publish_candidate(m.ssh_bin, m.base_args, m.remote_root, m.remote_bin_path, prev_target) is .Ok(proc) {
+            if dssh_spawn_publish_candidate(m.ssh_bin, m.ssh_env, m.base_args, m.remote_root, m.remote_bin_path, prev_target) is .Ok(proc) {
                 m.remote_hello = .Some(dssh_clone_remote_hello(rh))
-                return .Some(dssh_job_from_meta(move m, .PublishCandidate, move proc))
+                return .Some(DsshConnectJob { meta: move m, phase: .PublishCandidate, proc: move proc })
             }
             return dssh_proceed_after_publish(db, move m, .None, now_ms, mut out_events, mut out_dirty)
         }
         if !prev_target.is_empty() {
-            m.remote_bin_path = std.path.join(prev_target, "yuki-server")
-            dssh_append_log_best_effort(
-                db,
-                m.host_id,
-                "candidate hello failed; retained previous binary ($prev_target)",
-                now_ms,
-            )
+            m.remote_bin_path = if host_ends_with(prev_target, "/yuki-server") { prev_target.clone() } else { std.path.join(prev_target, "yuki-server") }
+            dssh_append_log_best_effort(db, m.host_id, "candidate hello failed; retained previous binary ($prev_target)", now_ms)
             if !dssh_apply_and_emit(
-                db,
-                m.host_id,
-                m.conn_gen,
+                db, m.host_id, m.conn_gen,
                 DsshConnectionEvent {
-                    status: "deploying",
-                    stage: .Some("starting"),
-                    failure: .None,
-                    remote: .None,
-                    attempts: 0i64,
-                    kept: true,
-                    machine_status: .None,
-                    machine_home: .None,
-                    machine_os: .None,
-                    pin_fingerprint: .None,
-                    log_line: "starting preserved Blood remote daemon ($prev_target)",
+                    status: "deploying", stage: .Some("starting"), failure: .None, remote: .None,
+                    attempts: 0i64, kept: true, machine_status: .None, machine_home: .None,
+                    machine_os: .None, pin_fingerprint: .None, log_line: "starting preserved Blood remote daemon ($prev_target)",
                 },
-                now_ms,
-                mut out_events,
-                mut out_dirty,
+                now_ms, mut out_events, mut out_dirty,
             ) {
+                dssh_dispose_meta(move m, true)
                 return .None
             }
-            if dssh_spawn_start_daemon(m.ssh_bin, m.base_args, m.remote_root, m.socket_path, m.remote_bin_path) is .Ok(proc) {
-                return .Some(dssh_job_from_meta(move m, .RollbackStart, move proc))
+            if dssh_spawn_start_daemon(m.ssh_bin, m.ssh_env, m.base_args, DsshStartDaemonSpec {
+                remote_root: m.remote_root.clone(), socket_path: m.socket_path.clone(),
+                binary_path: m.remote_bin_path.clone(), fingerprint_sha: "", force_restart: true,
+            }) is .Ok(proc) {
+                return .Some(DsshConnectJob { meta: move m, phase: .RollbackStart, proc: move proc })
             }
             return dssh_proceed_after_publish(db, move m, .None, now_ms, mut out_events, mut out_dirty)
         }
@@ -1063,6 +995,269 @@ priv fn dssh_after_hello_attempt(
     }
     dssh_proceed_after_publish(db, move m, parsed_hello, now_ms, mut out_events, mut out_dirty)
 }
+
+// ============================================================================
+// Job Starters (Interactive Connect, Boot Resume & Ladder Reconnect)
+// ============================================================================
+
+priv fn dssh_start_connect_job_inner(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    host_id: str,
+    config_dir: str,
+    ssh_bin: str,
+    ssh_env: Vec<str>,
+    move keys: DsshHostKeys,
+    cfg_opt: Option<str>,
+    isolated: bool,
+    move askpass_opt_in: Option<DsshAskpassChannel>,
+    deploy_bin_opt: Option<str>,
+    sha_override_opt: Option<str>,
+    remote_root_override: Option<str>,
+    now_ms: i64,
+    is_reconnect: bool,
+    delay_index: u32,
+    prior_attempts_in: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
+) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let askpass_opt = move askpass_opt_in
+    let init_status = if is_reconnect { "reconnecting" } else { "connecting" }
+    let init_res: Result<Option<(DsshHostRow, DsshConnectionRow, Option<str>, u64)>, ServerError> =
+        try db.with_transaction() {
+            let .Some(rec) = dssh_get_host(db, host_id)? else { return Option.None }
+            let cur = dssh_get_connection(db, host_id, rec.created_at)?
+            let pinned_fp = dssh_get_machine_fingerprint(db, rec.machine_id)?
+            let my_gen = dssh_bump_conn_gen_tx(db, host_id, now_ms)?
+            let start_attempts = if is_reconnect { prior_attempts_in } else { 0i64 }
+            dssh_upsert_connection_tx(db, host_id, init_status, .Some("connecting"), .None, start_attempts, now_ms, true)?
+            dssh_append_log(db, host_id, "$init_status to ${rec.host}:${rec.port.to_u64()} (gen=$my_gen)", now_ms)?
+            Option.Some((rec, cur, pinned_fp, my_gen))
+        }
+    let (rec, cur, pinned_fp, my_gen) = match init_res {
+        .Ok(.Some(t)) => t,
+        _ => {
+            match move askpass_opt {
+                .Some(ch) => dssh_askpass_close(move ch),
+                .None => (),
+            }
+            return false
+        },
+    }
+    let direct_args = dssh_direct_base_args(rec, cfg_opt, keys, isolated)
+    let ssh_dir_opt = dssh_socket_dir(subs.data_dir)
+    let ctrl_sock_opt: Option<str> = match ssh_dir_opt {
+        .Some(sdir) => dssh_control_socket_path(rec, sdir, "m-"),
+        .None => .None,
+    }
+    let master_env: Vec<str> = ssh_env.clone()
+    let has_askpass = false
+    if askpass_opt is .Some(ch) {
+        has_askpass = true
+        master_env.push("SSH_ASKPASS=${ch.helper_path}")
+        master_env.push("SSH_ASKPASS_REQUIRE=force")
+        if dssh_extract_env_var(ssh_env, "DISPLAY").is_empty() {
+            master_env.push("DISPLAY=:0")
+        }
+        master_env.push("YUKI_SSH_ASKPASS=${ch.socket_path}")
+    }
+    let ready_clock = SshReadyClock.new(DSSH_READY_BUDGET_MS)
+    ready_clock.start(now_ms.to_f64())
+
+    let (phase, proc, master_pid_opt): (DsshConnectPhase, DsshAsyncProc, Option<u64>) = match ctrl_sock_opt {
+        .Some(sock) => {
+            std.sys.Fs.remove(sock) ?? ()
+            let margs = dssh_master_args(rec, cfg_opt, keys, sock, has_askpass, isolated)
+            let mcmd = std.sys.command(ssh_bin)
+            for i in 0..margs.len() { std.sys.arg(mut mcmd, margs[i]) }
+            if !master_env.is_empty() { mcmd.env = .Some(master_env) }
+            match dssh_spawn_detached_master(mcmd) {
+                .Ok((p, mpid)) => (.StartMaster, move p, .Some(mpid)),
+                .Err(_) => {
+                    match std.mem.replace(mut askpass_opt, .None) {
+                        .Some(ch) => dssh_askpass_close(move ch),
+                        .None => (),
+                    }
+                    ctrl_sock_opt = .None
+                    match dssh_spawn_handshake(ssh_bin, ssh_env, direct_args, remote_root_override) {
+                        .Ok(p) => (.Handshake, move p, .None),
+                        .Err(_) => {
+                            match move askpass_opt {
+                                .Some(ch) => dssh_askpass_close(move ch),
+                                .None => (),
+                            }
+                            let _ = dssh_apply_and_emit(
+                                db, host_id, my_gen,
+                                DsshConnectionEvent {
+                                    status: "error", stage: .None, failure: .Some(dssh_no_ssh_failure()), remote: .None,
+                                    attempts: 1i64, kept: false, machine_status: .Some("offline"),
+                                    machine_home: .None, machine_os: .None, pin_fingerprint: .None,
+                                    log_line: "failed to spawn ssh process",
+                                },
+                                now_ms, mut out_events, mut out_dirty,
+                            )
+                            return false
+                        },
+                    }
+                },
+            }
+        },
+        .None => {
+            match std.mem.replace(mut askpass_opt, .None) {
+                .Some(ch) => dssh_askpass_close(move ch),
+                .None => (),
+            }
+            match dssh_spawn_handshake(ssh_bin, ssh_env, direct_args, remote_root_override) {
+                .Ok(p) => (.Handshake, move p, .None),
+                .Err(_) => {
+                    match move askpass_opt {
+                        .Some(ch) => dssh_askpass_close(move ch),
+                        .None => (),
+                    }
+                    let _ = dssh_apply_and_emit(
+                        db, host_id, my_gen,
+                        DsshConnectionEvent {
+                            status: "error", stage: .None, failure: .Some(dssh_no_ssh_failure()), remote: .None,
+                            attempts: 1i64, kept: false, machine_status: .Some("offline"),
+                            machine_home: .None, machine_os: .None, pin_fingerprint: .None,
+                            log_line: "failed to spawn ssh handshake process",
+                        },
+                        now_ms, mut out_events, mut out_dirty,
+                    )
+                    return false
+                },
+            }
+        },
+    }
+    subs.ssh_connects.push(DsshConnectJob {
+        meta: DsshJobMeta {
+            host_id: host_id.clone(), conn_gen: my_gen,
+            prior_attempts: if is_reconnect { prior_attempts_in } else { 0i64 },
+            delay_index, is_reconnect, had_remote: cur.remote.is_some(), pinned_fp,
+            ssh_bin: ssh_bin.clone(), ssh_env: ssh_env.clone(), config_dir: config_dir.clone(), cfg_opt: cfg_opt.clone(),
+            keys: move keys, isolated_global_null: isolated, rec,
+            base_args: direct_args, control_socket: ctrl_sock_opt, master_pid: master_pid_opt,
+            ready_clock, askpass: move askpass_opt, deploy_bin_opt: deploy_bin_opt.clone(),
+            sha_override_opt: sha_override_opt.clone(), remote_root_override: remote_root_override.clone(),
+            hs_home: "", hs_os: "", hs_arch: "", hs_fingerprint: "",
+            hs_has_git: false, is_blood_native: false, fallback_libc: .None, fallback_reason: "",
+            remote_root: "", socket_path: "", remote_bin_path: "", expected_deploy_sha: "",
+            staged_with_previous: .None, update_deferred: false, stale_retried: false,
+            remote_hello: .None, qd_dispatch_key: "", qd_run_token: "", qd_caps: [],
+        },
+        phase,
+        proc: move proc,
+    })
+    true
+}
+
+priv fn dssh_start_connect_job(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    host_id: str,
+    config_dir: str,
+    now_ms: i64,
+    is_reconnect: bool,
+    delay_index: u32,
+    prior_attempts_in: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
+) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if dssh_has_active_connect(subs, host_id) { return true }
+    let .Ok(.Some(rec)) = try dssh_get_host(db, host_id) else { return false }
+    let pinned_fp: Option<str> = match try dssh_get_machine_fingerprint(db, rec.machine_id) { .Ok(fp) => fp, .Err(_) => .None }
+    let ssh_bin_opt = places_find_in_path("ssh")
+    let .Some(ssh_bin) = ssh_bin_opt else {
+        let my_gen = match (try db.with_transaction() {
+            let g = dssh_bump_conn_gen_tx(db, host_id, now_ms)?
+            dssh_append_log(db, host_id, "connecting to ${rec.host}:${rec.port.to_u64()} (gen=$g)", now_ms)?
+            g
+        }) { .Ok(g) => g, .Err(_) => 1u64 }
+        let _ = dssh_apply_and_emit(
+            db, host_id, my_gen,
+            DsshConnectionEvent {
+                status: "error", stage: .None, failure: .Some(dssh_no_ssh_failure()), remote: .None,
+                attempts: if is_reconnect { prior_attempts_in + 1i64 } else { 1i64 }, kept: false,
+                machine_status: .Some("offline"), machine_home: .None, machine_os: .None, pin_fingerprint: .None,
+                log_line: "ssh binary not found on PATH",
+            },
+            now_ms, mut out_events, mut out_dirty,
+        )
+        return false
+    }
+    let cfg_file = std.path.join(config_dir, "config")
+    let cfg_opt: Option<str> = if dssh_is_confined_regular_or_internal_symlink(config_dir, cfg_file) { .Some(cfg_file) } else { .None }
+    let isolated = match std.sys.Env.var("YUKI_SSH_CONFIG_DIR") { .Some(v) => !v.trim().is_empty(), .None => false }
+    let keys = dssh_resolve_host_keys(db, .Some(ssh_bin.clone()), rec, config_dir, cfg_opt, subs.data_dir, pinned_fp, now_ms)
+    let ssh_env = dssh_build_ssh_env(.None)
+    let remote_root_override: Option<str> = match std.sys.Env.var("YUKI_SSH_REMOTE_ROOT") {
+        .Some(rr) if !rr.trim().is_empty() && rr.trim().byte(0) == '/' => .Some(places_normalize_posix_abs(rr.trim())),
+        _ => .None,
+    }
+    let deploy_bin_opt: Option<str> = match std.sys.Env.var("YUKI_SSH_BLOOD_BIN") {
+        .Some(p) if !p.trim().is_empty() => .Some(p.trim()),
+        .Some(_) => .None,
+        .None => if std.os.target() is .Linux && std.os.host_cpu() is .X86_64 { dssh_self_is_yuki_server() } else { .None },
+    }
+    let sha_override_opt: Option<str> = match std.sys.Env.var("YUKI_SSH_EXPECT_SHA256") {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+        _ => .None,
+    }
+    let askpass_opt = dssh_askpass_open(subs.data_dir, now_ms)
+    dssh_start_connect_job_inner(
+        db, mut subs, host_id, config_dir, ssh_bin, ssh_env, move keys, cfg_opt, isolated,
+        move askpass_opt, deploy_bin_opt, sha_override_opt, remote_root_override,
+        now_ms, is_reconnect, delay_index, prior_attempts_in, mut out_events, mut out_dirty,
+    )
+}
+
+/// Env-free reconnect launcher called from `dssh_poll_standing_masters` (which runs inside `domain_ssh_poll`).
+priv fn dssh_start_reconnect_job_no_env(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    host_id: str,
+    rm: DsshReconnectMeta,
+    now_ms: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
+) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if dssh_has_active_connect(subs, host_id) { return true }
+    let .Ok(.Some(rec)) = try dssh_get_host(db, host_id) else { return false }
+    let pinned_fp: Option<str> = match try dssh_get_machine_fingerprint(db, rec.machine_id) { .Ok(fp) => fp, .Err(_) => .None }
+    let cfg_file = std.path.join(rm.config_dir, "config")
+    let cfg_opt: Option<str> = if dssh_is_confined_regular_or_internal_symlink(rm.config_dir, cfg_file) { .Some(cfg_file) } else { .None }
+    let own_file = dssh_ensure_own_known_hosts(subs.data_dir) ?? ""
+    let route_sig = "${rec.host}|${rec.port.to_u64()}|${rec.username}|${rm.config_dir}|${cfg_opt ?? ""}"
+    let keys = match dssh_read_cached_kh_route(db, rec.id, route_sig) {
+        .Some((chost, cport, cfiles, cstrict)) => DsshHostKeys {
+            own_file: own_file.clone(),
+            files: dssh_build_known_hosts_files(own_file, cfiles),
+            strict: dssh_effective_strict_mode(pinned_fp, cstrict),
+            hostname: chost,
+            port: cport,
+        },
+        .None => DsshHostKeys {
+            own_file: own_file.clone(),
+            files: dssh_build_known_hosts_files(own_file, ["~/.ssh/known_hosts", "~/.ssh/known_hosts2"]),
+            strict: dssh_effective_strict_mode(pinned_fp, .Ask),
+            hostname: rec.host.clone(),
+            port: rec.port,
+        },
+    }
+    let deploy_bin_opt: Option<str> = if std.os.target() is .Linux && std.os.host_cpu() is .X86_64 {
+        dssh_self_is_yuki_server()
+    } else { .None }
+    let ssh_env = dssh_build_reconnect_env(rm.env_path, rm.env_home, rm.env_auth_sock)
+    dssh_start_connect_job_inner(
+        db, mut subs, host_id, rm.config_dir, rm.ssh_bin, ssh_env, move keys, cfg_opt, rm.isolated,
+        .None, deploy_bin_opt, .None, .None,
+        now_ms, true, rm.delay_index, rm.attempts, mut out_events, mut out_dirty,
+    )
+}
+
+// ============================================================================
+// Phase Transition Engine & Main Poll Driver (`domain_ssh_poll`)
+// ============================================================================
 
 priv fn dssh_advance_job(
     db: SqliteDb,
@@ -1072,121 +1267,82 @@ priv fn dssh_advance_job(
     move stdout_in: std.bytes.Bytes,
     stderr: str,
     timed_out: bool,
+    overflowed: bool,
     now_ms: i64,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
 ) -> Option<DsshConnectJob> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let m = move m_in
     let stdout_b = move stdout_in
-    // Fence every phase transition by `ssh_conn_gen` (Postmortem 083).
-    let cur_gen = match try domain_ssh_read_conn_gen(db, m.host_id) {
-        .Ok(g) => g,
-        .Err(_) => 0u64,
-    }
+    let cur_gen = match try domain_ssh_read_conn_gen(db, m.host_id) { .Ok(g) => g, .Err(_) => 0u64 }
     if m.conn_gen == 0u64 || cur_gen != m.conn_gen {
+        dssh_dispose_meta(move m, true)
         return .None
     }
 
     match phase {
+        .StartMaster => {
+            dssh_replace_askpass(mut m.askpass, .None)
+            if timed_out {
+                dssh_handle_attempt_failure(db, move m, .Timeout, dssh_failure_for_kind(.Timeout), [], "ControlMaster startup timed out", now_ms, mut out_events, mut out_dirty)
+                return .None
+            }
+            if code != 0 {
+                let own_opt: Option<str> = if m.keys.own_file.is_empty() { .None } else { .Some(m.keys.own_file.clone()) }
+                let (kind, fail_info, off_files) = dssh_classify_failure_with_own(stderr, own_opt)
+                dssh_handle_attempt_failure(db, move m, kind, fail_info, off_files, "ControlMaster exited ($code)", now_ms, mut out_events, mut out_dirty)
+                return .None
+            }
+            m.control_socket = .None
+            m.master_pid = .None
+            match dssh_spawn_handshake(m.ssh_bin, m.ssh_env, m.base_args, m.remote_root_override) {
+                .Ok(proc) => .Some(DsshConnectJob { meta: move m, phase: .Handshake, proc: move proc }),
+                .Err(_) => {
+                    dssh_handle_attempt_failure(db, move m, .Other, dssh_no_ssh_failure(), [], "failed to spawn ssh handshake", now_ms, mut out_events, mut out_dirty)
+                    .None
+                },
+            }
+        },
+
         .Handshake => {
+            if overflowed {
+                dssh_handle_attempt_failure(db, move m, .Other, dssh_too_much_failure(), [], "SSH handshake output exceeded 1 MiB", now_ms, mut out_events, mut out_dirty)
+                return .None
+            }
             if timed_out || code != 0 {
-                let kind = if timed_out { SshFailureKind.Timeout } else { ssh_classify_failure(stderr) }
-                let fail_info = dssh_failure_for_kind(kind)
+                let own_opt: Option<str> = if m.keys.own_file.is_empty() { .None } else { .Some(m.keys.own_file.clone()) }
+                let (kind, fail_info, off_files): (SshFailureKind, DsshFailure, Vec<str>) = if timed_out {
+                    let empty_off: Vec<str> = []
+                    (SshFailureKind.Timeout, dssh_failure_for_kind(.Timeout), empty_off)
+                } else {
+                    dssh_classify_failure_with_own(stderr, own_opt)
+                }
                 let route = ssh_devbox_route_decision(SshDevboxRouteInput {
-                    relay_fallback_enabled: true,
-                    attached: false,
-                    failure_kind: .Some(kind),
+                    relay_fallback_enabled: true, attached: false, failure_kind: .Some(kind),
                 })
                 let route_note = match route {
-                    .RefuseNoFallback { close_code, .. } =>
-                        "direct SSH refused (${fail_info.kind}, close=$close_code); public relay fallback forbidden",
-                    .FallbackPublicRelay { close_code } =>
-                        "direct SSH unreachable (${fail_info.kind}, close=$close_code); pre-attach relay fallback eligible",
+                    .RefuseNoFallback { close_code, .. } => "direct SSH refused (${fail_info.kind}, close=$close_code); public relay fallback forbidden",
+                    .FallbackPublicRelay { close_code } => "direct SSH unreachable (${fail_info.kind}, close=$close_code); pre-attach relay fallback eligible",
                     .PreferDirectSsh => "direct SSH handshake failed (${fail_info.kind})",
                 }
-                let _ = dssh_apply_and_emit(
-                    db,
-                    m.host_id,
-                    m.conn_gen,
-                    DsshConnectionEvent {
-                        status: dssh_failed_status(fail_info),
-                        stage: .None,
-                        failure: .Some(fail_info),
-                        remote: .None,
-                        attempts: m.prior_attempts + 1i64,
-                        kept: false,
-                        machine_status: .Some("offline"),
-                        machine_home: .None,
-                        machine_os: .None,
-                        pin_fingerprint: .None,
-                        log_line: route_note,
-                    },
-                    now_ms,
-                    mut out_events,
-                    mut out_dirty,
-                )
+                dssh_handle_attempt_failure(db, move m, kind, fail_info, off_files, route_note, now_ms, mut out_events, mut out_dirty)
                 return .None
             }
             let stdout = stdout_b.into_str_lossy()
             let .Some(hs) = dssh_parse_handshake_stdout(stdout) else {
-                let fail_info = dssh_failure_for_kind(.Other)
-                let _ = dssh_apply_and_emit(
-                    db,
-                    m.host_id,
-                    m.conn_gen,
-                    DsshConnectionEvent {
-                        status: dssh_failed_status(fail_info),
-                        stage: .None,
-                        failure: .Some(fail_info),
-                        remote: .None,
-                        attempts: m.prior_attempts + 1i64,
-                        kept: false,
-                        machine_status: .Some("offline"),
-                        machine_home: .None,
-                        machine_os: .None,
-                        pin_fingerprint: .None,
-                        log_line: "SSH handshake produced no valid identity banner",
-                    },
-                    now_ms,
-                    mut out_events,
-                    mut out_dirty,
-                )
+                dssh_handle_attempt_failure(db, move m, .Other, dssh_unreadable_failure(), [], "SSH handshake produced no valid identity banner", now_ms, mut out_events, mut out_dirty)
                 return .None
             }
-            // Strict machine identity verification — mismatch NEVER falls back to public Relay!
             let id_verdict = ssh_verify_machine_identity(m.pinned_fp, hs.fingerprint)
             if id_verdict == .Mismatch || id_verdict == .Missing {
                 let route = ssh_devbox_route_decision(SshDevboxRouteInput {
-                    relay_fallback_enabled: true,
-                    attached: false,
-                    failure_kind: .Some(.HostKey),
+                    relay_fallback_enabled: true, attached: false, failure_kind: .Some(.HostKey),
                 })
                 let close_code = match route {
-                    .RefuseNoFallback { close_code, .. } => close_code,
-                    .FallbackPublicRelay { close_code } => close_code,
+                    .RefuseNoFallback { close_code, .. } | .FallbackPublicRelay { close_code } => close_code,
                     .PreferDirectSsh => 4401u16,
                 }
-                let _ = dssh_apply_and_emit(
-                    db,
-                    m.host_id,
-                    m.conn_gen,
-                    DsshConnectionEvent {
-                        status: "error",
-                        stage: .None,
-                        failure: .Some(dssh_failure_for_kind(.HostKey)),
-                        remote: .None,
-                        attempts: m.prior_attempts + 1i64,
-                        kept: false,
-                        machine_status: .Some("offline"),
-                        machine_home: .None,
-                        machine_os: .None,
-                        pin_fingerprint: .None,
-                        log_line: "host identity mismatch (close=$close_code); direct SSH refused, public relay fallback forbidden",
-                    },
-                    now_ms,
-                    mut out_events,
-                    mut out_dirty,
-                )
+                dssh_handle_attempt_failure(db, move m, .HostKey, dssh_failure_for_kind(.HostKey), [], "host identity mismatch (close=$close_code); public relay fallback forbidden", now_ms, mut out_events, mut out_dirty)
                 return .None
             }
 
@@ -1198,85 +1354,98 @@ priv fn dssh_advance_job(
             let socket_path = std.path.join(std.path.join(remote_root, "blood"), "agent.sock")
             let remote_bin_path = std.path.join(std.path.join(std.path.join(remote_root, "versions"), "current"), "yuki-server")
             let is_blood_native = channel is .BloodNative { .. }
-            let fallback_libc: Option<str> = match channel {
-                .BloodNative { .. } => .Some("glibc"),
-                .TwoFileJs { reason } => .Some(reason),
+            let (fallback_libc, fallback_reason): (Option<str>, str) = match channel {
+                .BloodNative { .. } => (.Some("glibc"), ""),
+                .TwoFileJs { reason } => (.Some(reason.clone()), reason),
             }
             m.hs_home = hs.home.clone()
             m.hs_os = hs.os.clone()
             m.hs_arch = hs.arch.clone()
             m.hs_fingerprint = hs.fingerprint.clone()
+            m.hs_has_git = hs.has_git
             m.is_blood_native = is_blood_native
             m.fallback_libc = fallback_libc
+            m.fallback_reason = fallback_reason
             m.remote_root = remote_root.clone()
             m.socket_path = socket_path.clone()
             m.remote_bin_path = remote_bin_path.clone()
 
             if is_blood_native && m.deploy_bin_opt is .Some(local_bin) {
+                let expected_sha = match dssh_compute_expected_sha(local_bin, m.sha_override_opt) {
+                    .Ok(s) => s,
+                    .Err(reason) => {
+                        let df = DsshFailure {
+                            kind: "other",
+                            text: "Remote Blood binary deployment failed ($reason) and rolled back.",
+                            next: "Verify the remote binary checksum and compatibility, then reconnect.",
+                        }
+                        dssh_persist_program_meta(db, m.host_id, "failed", .Some(DsshFailure {
+                            kind: df.kind.clone(), text: df.text.clone(), next: df.next.clone(),
+                        }), reason, "", now_ms)
+                        dssh_handle_attempt_failure(db, move m, .Other, df, [], "deploy failed ($reason)", now_ms, mut out_events, mut out_dirty)
+                        return .None
+                    },
+                }
+                m.expected_deploy_sha = expected_sha.clone()
+
+                if !hs.current_target.is_empty()
+                    && dssh_is_confined_remote_version(remote_root, hs.current_target)
+                    && ssh_sha256_hex_eq(expected_sha, hs.current_sha)
+                {
+                    let cur_bin = if host_ends_with(hs.current_target, "/yuki-server") {
+                        hs.current_target.clone()
+                    } else { std.path.join(hs.current_target, "yuki-server") }
+                    m.remote_bin_path = cur_bin.clone()
+                    if !dssh_apply_and_emit(
+                        db, m.host_id, m.conn_gen,
+                        DsshConnectionEvent {
+                            status: "deploying", stage: .Some("starting"), failure: .None, remote: .None,
+                            attempts: 0i64, kept: true, machine_status: .None,
+                            machine_home: .Some(hs.home.clone()), machine_os: .Some(hs.os.clone()),
+                            pin_fingerprint: .Some(hs.fingerprint.clone()),
+                            log_line: "remote binary already_current (${host_str_slice(expected_sha, 0u64, 12u64)}); skipping upload",
+                        },
+                        now_ms, mut out_events, mut out_dirty,
+                    ) {
+                        dssh_dispose_meta(move m, true)
+                        return .None
+                    }
+                    if dssh_spawn_start_daemon(m.ssh_bin, m.ssh_env, m.base_args, DsshStartDaemonSpec {
+                        remote_root: remote_root.clone(), socket_path: socket_path.clone(),
+                        binary_path: cur_bin.clone(), fingerprint_sha: expected_sha.clone(), force_restart: false,
+                    }) is .Ok(proc) {
+                        return .Some(DsshConnectJob { meta: move m, phase: .StartDaemon, proc: move proc })
+                    }
+                    return dssh_proceed_after_publish(db, move m, .None, now_ms, mut out_events, mut out_dirty)
+                }
+
                 let stage_name = if m.had_remote { "updating" } else { "uploading" }
                 if !dssh_apply_and_emit(
-                    db,
-                    m.host_id,
-                    m.conn_gen,
+                    db, m.host_id, m.conn_gen,
                     DsshConnectionEvent {
-                        status: "deploying",
-                        stage: .Some(stage_name),
-                        failure: .None,
-                        remote: .None,
-                        attempts: 0i64,
-                        kept: true,
-                        machine_status: .None,
-                        machine_home: .Some(hs.home.clone()),
-                        machine_os: .Some(hs.os.clone()),
+                        status: "deploying", stage: .Some(stage_name), failure: .None, remote: .None,
+                        attempts: 0i64, kept: true, machine_status: .None,
+                        machine_home: .Some(hs.home.clone()), machine_os: .Some(hs.os.clone()),
                         pin_fingerprint: .Some(hs.fingerprint.clone()),
                         log_line: "deploying Blood remote binary to $remote_root",
                     },
-                    now_ms,
-                    mut out_events,
-                    mut out_dirty,
+                    now_ms, mut out_events, mut out_dirty,
                 ) {
+                    dssh_dispose_meta(move m, true)
                     return .None
                 }
-                match dssh_spawn_deploy(m.ssh_bin, m.base_args, remote_root, local_bin, m.sha_override_opt) {
-                    .Ok((proc, expected_sha)) => {
-                        m.expected_deploy_sha = expected_sha
-                        return .Some(dssh_job_from_meta(move m, .Deploy, move proc))
-                    },
+                match dssh_spawn_deploy(m.ssh_bin, m.ssh_env, m.base_args, remote_root, local_bin, expected_sha) {
+                    .Ok(proc) => return .Some(DsshConnectJob { meta: move m, phase: .Deploy, proc: move proc }),
                     .Err(reason) => {
-                        let dw = std.json.Writer.with_capacity(256)
-                        dw.begin_object()
-                        dw.field_bool("ok", false)
-                        dw.field_bool("rolledBack", true)
-                        dw.field_str("binaryPath", "")
-                        dw.field_str("previousTarget", "")
-                        dw.field_str("reason", reason)
-                        dw.end_object()
-                        dssh_set_deploy_meta_best_effort(db, m.host_id, dw.finish(), now_ms)
-                        let _ = dssh_apply_and_emit(
-                            db,
-                            m.host_id,
-                            m.conn_gen,
-                            DsshConnectionEvent {
-                                status: "error",
-                                stage: .None,
-                                failure: .Some(DsshFailure {
-                                    kind: "other",
-                                    text: "Remote Blood binary deployment failed ($reason) and rolled back.",
-                                    next: "Verify the remote binary checksum and compatibility, then reconnect.",
-                                }),
-                                remote: .None,
-                                attempts: m.prior_attempts + 1i64,
-                                kept: false,
-                                machine_status: .Some("offline"),
-                                machine_home: .None,
-                                machine_os: .None,
-                                pin_fingerprint: .None,
-                                log_line: "deploy failed ($reason); atomic rollback preserved previous binary ()",
-                            },
-                            now_ms,
-                            mut out_events,
-                            mut out_dirty,
-                        )
+                        let df = DsshFailure {
+                            kind: "other",
+                            text: "Remote Blood binary deployment failed ($reason) and rolled back.",
+                            next: "Verify the remote binary checksum and compatibility, then reconnect.",
+                        }
+                        dssh_persist_program_meta(db, m.host_id, "failed", .Some(DsshFailure {
+                            kind: df.kind.clone(), text: df.text.clone(), next: df.next.clone(),
+                        }), reason, "", now_ms)
+                        dssh_handle_attempt_failure(db, move m, .Other, df, [], "deploy failed ($reason)", now_ms, mut out_events, mut out_dirty)
                         return .None
                     },
                 }
@@ -1284,30 +1453,24 @@ priv fn dssh_advance_job(
 
             if is_blood_native {
                 if !dssh_apply_and_emit(
-                    db,
-                    m.host_id,
-                    m.conn_gen,
+                    db, m.host_id, m.conn_gen,
                     DsshConnectionEvent {
-                        status: "deploying",
-                        stage: .Some("probing"),
-                        failure: .None,
-                        remote: .None,
-                        attempts: 0i64,
-                        kept: true,
-                        machine_status: .None,
-                        machine_home: .Some(hs.home.clone()),
-                        machine_os: .Some(hs.os.clone()),
+                        status: "deploying", stage: .Some("probing"), failure: .None, remote: .None,
+                        attempts: 0i64, kept: true, machine_status: .None,
+                        machine_home: .Some(hs.home.clone()), machine_os: .Some(hs.os.clone()),
                         pin_fingerprint: .Some(hs.fingerprint.clone()),
                         log_line: "probing Blood remote daemon on $remote_root",
                     },
-                    now_ms,
-                    mut out_events,
-                    mut out_dirty,
+                    now_ms, mut out_events, mut out_dirty,
                 ) {
+                    dssh_dispose_meta(move m, true)
                     return .None
                 }
-                if dssh_spawn_start_daemon(m.ssh_bin, m.base_args, remote_root, socket_path, remote_bin_path) is .Ok(proc) {
-                    return .Some(dssh_job_from_meta(move m, .StartDaemon, move proc))
+                if dssh_spawn_start_daemon(m.ssh_bin, m.ssh_env, m.base_args, DsshStartDaemonSpec {
+                    remote_root: remote_root.clone(), socket_path: socket_path.clone(),
+                    binary_path: remote_bin_path.clone(), fingerprint_sha: "", force_restart: false,
+                }) is .Ok(proc) {
+                    return .Some(DsshConnectJob { meta: move m, phase: .StartDaemon, proc: move proc })
                 }
             }
 
@@ -1330,31 +1493,15 @@ priv fn dssh_advance_job(
             if !dep.ok {
                 let rollback_msg = "deploy failed (${dep.reason}); atomic rollback preserved previous binary (${dep.previous_target})"
                 if dep.previous_target.is_empty() {
-                    let _ = dssh_apply_and_emit(
-                        db,
-                        m.host_id,
-                        m.conn_gen,
-                        DsshConnectionEvent {
-                            status: "error",
-                            stage: .None,
-                            failure: .Some(DsshFailure {
-                                kind: "other",
-                                text: "Remote Blood binary deployment failed (${dep.reason}) and rolled back.",
-                                next: "Verify the remote binary checksum and compatibility, then reconnect.",
-                            }),
-                            remote: .None,
-                            attempts: m.prior_attempts + 1i64,
-                            kept: false,
-                            machine_status: .Some("offline"),
-                            machine_home: .None,
-                            machine_os: .None,
-                            pin_fingerprint: .None,
-                            log_line: rollback_msg,
-                        },
-                        now_ms,
-                        mut out_events,
-                        mut out_dirty,
-                    )
+                    let df = DsshFailure {
+                        kind: "other",
+                        text: "Remote Blood binary deployment failed (${dep.reason}) and rolled back.",
+                        next: "Verify the remote binary checksum and compatibility, then reconnect.",
+                    }
+                    dssh_persist_program_meta(db, m.host_id, "failed", .Some(DsshFailure {
+                        kind: df.kind.clone(), text: df.text.clone(), next: df.next.clone(),
+                    }), dep.reason, "", now_ms)
+                    dssh_handle_attempt_failure(db, move m, .Other, df, [], rollback_msg, now_ms, mut out_events, mut out_dirty)
                     return .None
                 }
                 dssh_append_log_best_effort(db, m.host_id, rollback_msg, now_ms)
@@ -1364,30 +1511,22 @@ priv fn dssh_advance_job(
             }
 
             if !dssh_apply_and_emit(
-                db,
-                m.host_id,
-                m.conn_gen,
+                db, m.host_id, m.conn_gen,
                 DsshConnectionEvent {
-                    status: "deploying",
-                    stage: .Some("starting"),
-                    failure: .None,
-                    remote: .None,
-                    attempts: 0i64,
-                    kept: true,
-                    machine_status: .None,
-                    machine_home: .None,
-                    machine_os: .None,
-                    pin_fingerprint: .None,
-                    log_line: "starting Blood remote daemon",
+                    status: "deploying", stage: .Some("starting"), failure: .None, remote: .None,
+                    attempts: 0i64, kept: true, machine_status: .None, machine_home: .None,
+                    machine_os: .None, pin_fingerprint: .None, log_line: "starting Blood remote daemon",
                 },
-                now_ms,
-                mut out_events,
-                mut out_dirty,
+                now_ms, mut out_events, mut out_dirty,
             ) {
+                dssh_dispose_meta(move m, true)
                 return .None
             }
-            if dssh_spawn_start_daemon(m.ssh_bin, m.base_args, m.remote_root, m.socket_path, m.remote_bin_path) is .Ok(proc) {
-                return .Some(dssh_job_from_meta(move m, .StartDaemon, move proc))
+            if dssh_spawn_start_daemon(m.ssh_bin, m.ssh_env, m.base_args, DsshStartDaemonSpec {
+                remote_root: m.remote_root.clone(), socket_path: m.socket_path.clone(),
+                binary_path: m.remote_bin_path.clone(), fingerprint_sha: m.expected_deploy_sha.clone(), force_restart: false,
+            }) is .Ok(proc) {
+                return .Some(DsshConnectJob { meta: move m, phase: .StartDaemon, proc: move proc })
             }
             dssh_after_hello_attempt(db, move m, .None, now_ms, mut out_events, mut out_dirty)
         },
@@ -1396,49 +1535,46 @@ priv fn dssh_advance_job(
             let stdout = stdout_b.into_str_lossy()
             if !timed_out && code == 0 && stdout.contains("YUKI_START_OK\t") {
                 if !dssh_apply_and_emit(
-                    db,
-                    m.host_id,
-                    m.conn_gen,
+                    db, m.host_id, m.conn_gen,
                     DsshConnectionEvent {
-                        status: "deploying",
-                        stage: .Some("connecting"),
-                        failure: .None,
-                        remote: .None,
-                        attempts: 0i64,
-                        kept: true,
-                        machine_status: .None,
-                        machine_home: .None,
-                        machine_os: .None,
-                        pin_fingerprint: .None,
-                        log_line: "joining Blood remote daemon",
+                        status: "deploying", stage: .Some("connecting"), failure: .None, remote: .None,
+                        attempts: 0i64, kept: true, machine_status: .None, machine_home: .None,
+                        machine_os: .None, pin_fingerprint: .None, log_line: "joining Blood remote daemon",
                     },
-                    now_ms,
-                    mut out_events,
-                    mut out_dirty,
+                    now_ms, mut out_events, mut out_dirty,
                 ) {
+                    dssh_dispose_meta(move m, true)
                     return .None
                 }
                 let hello_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}"
                 if dssh_spawn_bridge_rpc(
-                    m.ssh_bin,
-                    m.base_args,
-                    m.remote_bin_path,
-                    m.socket_path,
-                    [hello_req],
-                    DSSH_TEST_TIMEOUT_MS,
+                    m.ssh_bin, m.ssh_env, m.base_args, m.remote_bin_path, m.socket_path, [hello_req], DSSH_TEST_TIMEOUT_MS,
                 ) is .Ok(proc) {
-                    return .Some(dssh_job_from_meta(move m, .HelloBridge, move proc))
+                    return .Some(DsshConnectJob { meta: move m, phase: .HelloBridge, proc: move proc })
                 }
             }
             dssh_after_hello_attempt(db, move m, .None, now_ms, mut out_events, mut out_dirty)
         },
 
         .HelloBridge => {
-            let parsed_hello: Option<DsshRemoteHello> = match dssh_parse_bridge_replies(mut stdout_b, stderr, timed_out) {
-                .Ok(replies) if !replies.is_empty() => dssh_parse_remote_hello_reply(replies[0]),
-                _ => .None,
+            match dssh_parse_bridge_replies(mut stdout_b, stderr, timed_out) {
+                .Ok(replies) if !replies.is_empty() => {
+                    let parsed_hello = dssh_parse_remote_hello_reply(replies[0])
+                    dssh_after_hello_attempt(db, move m, parsed_hello, now_ms, mut out_events, mut out_dirty)
+                },
+                .Err(msg) if !m.stale_retried && msg.contains("no-daemon") => {
+                    m.stale_retried = true
+                    dssh_append_log_best_effort(db, m.host_id, "stale daemon socket (no-daemon); restarting remote daemon", now_ms)
+                    if dssh_spawn_start_daemon(m.ssh_bin, m.ssh_env, m.base_args, DsshStartDaemonSpec {
+                        remote_root: m.remote_root.clone(), socket_path: m.socket_path.clone(),
+                        binary_path: m.remote_bin_path.clone(), fingerprint_sha: m.expected_deploy_sha.clone(), force_restart: true,
+                    }) is .Ok(proc) {
+                        return .Some(DsshConnectJob { meta: move m, phase: .StartDaemon, proc: move proc })
+                    }
+                    dssh_after_hello_attempt(db, move m, .None, now_ms, mut out_events, mut out_dirty)
+                },
+                _ => dssh_after_hello_attempt(db, move m, .None, now_ms, mut out_events, mut out_dirty),
             }
-            dssh_after_hello_attempt(db, move m, parsed_hello, now_ms, mut out_events, mut out_dirty)
         },
 
         .PublishCandidate => {
@@ -1455,38 +1591,22 @@ priv fn dssh_advance_job(
             let stdout = stdout_b.into_str_lossy()
             if !timed_out && code == 0 && stdout.contains("YUKI_START_OK\t") {
                 if !dssh_apply_and_emit(
-                    db,
-                    m.host_id,
-                    m.conn_gen,
+                    db, m.host_id, m.conn_gen,
                     DsshConnectionEvent {
-                        status: "deploying",
-                        stage: .Some("connecting"),
-                        failure: .None,
-                        remote: .None,
-                        attempts: 0i64,
-                        kept: true,
-                        machine_status: .None,
-                        machine_home: .None,
-                        machine_os: .None,
-                        pin_fingerprint: .None,
-                        log_line: "joining preserved Blood remote daemon",
+                        status: "deploying", stage: .Some("connecting"), failure: .None, remote: .None,
+                        attempts: 0i64, kept: true, machine_status: .None, machine_home: .None,
+                        machine_os: .None, pin_fingerprint: .None, log_line: "joining preserved Blood remote daemon",
                     },
-                    now_ms,
-                    mut out_events,
-                    mut out_dirty,
+                    now_ms, mut out_events, mut out_dirty,
                 ) {
+                    dssh_dispose_meta(move m, true)
                     return .None
                 }
                 let hello_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}"
                 if dssh_spawn_bridge_rpc(
-                    m.ssh_bin,
-                    m.base_args,
-                    m.remote_bin_path,
-                    m.socket_path,
-                    [hello_req],
-                    DSSH_TEST_TIMEOUT_MS,
+                    m.ssh_bin, m.ssh_env, m.base_args, m.remote_bin_path, m.socket_path, [hello_req], DSSH_TEST_TIMEOUT_MS,
                 ) is .Ok(proc) {
-                    return .Some(dssh_job_from_meta(move m, .RollbackHello, move proc))
+                    return .Some(DsshConnectJob { meta: move m, phase: .RollbackHello, proc: move proc })
                 }
             }
             dssh_proceed_after_publish(db, move m, .None, now_ms, mut out_events, mut out_dirty)
@@ -1507,23 +1627,13 @@ priv fn dssh_advance_job(
             }
             dssh_persist_dispatch_state(db, m.host_id, qres, now_ms)
             let hello_opt = std.mem.replace(mut m.remote_hello, .None)
-            dssh_finalize_connect(
-                db,
-                m,
-                hello_opt,
-                now_ms,
-                mut out_events,
-                mut out_dirty,
-            )
+            dssh_finalize_connect(db, move m, hello_opt, now_ms, mut out_events, mut out_dirty)
             .None
         },
     }
 }
 
-/// Non-blocking tick driver for all in-flight SSH connections (`host_boot.blood` main loop).
-/// Advances every active `DsshConnectJob` through `connecting` -> `deploying` (`probing` /
-/// `uploading` / `updating` / `starting` / `connecting`) -> `connected` / `auth-failed` / `error`,
-/// pushing reactive `sshHosts` and `machines` state updates on every stage transition.
+/// Non-blocking tick driver for all in-flight SSH connections and standing ControlMasters.
 pub fn domain_ssh_poll(
     db: SqliteDb,
     mut subs: HostSubsystemsState,
@@ -1531,99 +1641,138 @@ pub fn domain_ssh_poll(
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
 ) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if subs.ssh_connects.is_empty() {
-        return
-    }
     let active = std.mem.take(mut subs.ssh_connects)
     for job in move active {
-        let cur_gen = match try domain_ssh_read_conn_gen(db, job.host_id) {
-            .Ok(g) => g,
-            .Err(_) => 0u64,
-        }
-        if job.conn_gen == 0u64 || cur_gen != job.conn_gen {
+        let cur_gen = match try domain_ssh_read_conn_gen(db, job.meta.host_id) { .Ok(g) => g, .Err(_) => 0u64 }
+        if job.meta.conn_gen == 0u64 || cur_gen != job.meta.conn_gen {
             dssh_abort_connect_job(move job)
             continue
         }
+
+        if job.phase == .StartMaster {
+            let ask_declined = false
+            let ask_opt = std.mem.replace(mut job.meta.askpass, .None)
+            match move ask_opt {
+                .Some(ch) => {
+                    let ch_mut = move ch
+                    let clk = job.meta.ready_clock
+                    let astep = dssh_askpass_poll(db, job.meta.host_id, mut ch_mut, mut clk, now_ms)
+                    job.meta.ready_clock = clk
+                    ask_declined = ch_mut.declined
+                    dssh_replace_askpass(mut job.meta.askpass, .Some(move ch_mut))
+                    if astep == .PromptOpened {
+                        dssh_emit_progress(db, job.meta.host_id, now_ms, mut out_events, mut out_dirty)
+                    } else if astep == .PromptExpired {
+                        ask_declined = true
+                    }
+                },
+                .None => (),
+            }
+            let step = dssh_proc_step(mut job.proc)
+            let master_ended = step is .Done { .. }
+            let check_ok = if !master_ended && !ask_declined {
+                match job.meta.control_socket {
+                    .Some(sock) if !sock.is_empty() => {
+                        let exists = match try std.sys.Fs.lstat(sock) { .Ok(_) => true, .Err(_) => false }
+                        if exists {
+                            dssh_check_master_alive_env(job.meta.ssh_bin, job.meta.rec, job.meta.cfg_opt, sock, job.meta.ssh_env)
+                        } else { false }
+                    },
+                    _ => false,
+                }
+            } else { false }
+
+            let fence = SshConnectionFence {
+                conn_gen: cur_gen, status: .Connecting, want: true,
+                attempts: 0u32, delay_index: job.meta.delay_index, active_remote_tasks: 0u64,
+            }
+            match fence.poll_ready(
+                job.meta.conn_gen,
+                SshReadySignals { check_ok, declined: ask_declined, master_ended },
+                job.meta.ready_clock,
+                now_ms.to_f64(),
+                50.0,
+            ) {
+                .Sleep { .. } => { subs.ssh_connects.push(move job); continue },
+                .Stale => { dssh_abort_connect_job(move job); continue },
+                .Declined => {
+                    let hid = job.meta.host_id.clone()
+                    let cgen = job.meta.conn_gen
+                    dssh_abort_connect_job(move job)
+                    let _ = dssh_apply_and_emit(
+                        db, hid, cgen,
+                        DsshConnectionEvent {
+                            status: "auth-failed", stage: .None, failure: .Some(dssh_declined_failure()),
+                            remote: .None, attempts: 1i64, kept: false, machine_status: .Some("offline"),
+                            machine_home: .None, machine_os: .None, pin_fingerprint: .None,
+                            log_line: "SSH credential prompt declined or timed out",
+                        },
+                        now_ms, mut out_events, mut out_dirty,
+                    )
+                    continue
+                },
+                .Ready => {
+                    let DsshConnectJob { meta, proc, .. } = move job
+                    let m = move meta
+                    match std.mem.replace(mut m.askpass, .None) {
+                        .Some(ch) => dssh_askpass_close(move ch),
+                        .None => (),
+                    }
+                    let DsshAsyncProc { child, .. } = move proc
+                    match child.detach() {
+                        .Ok(_) => (),
+                        .Err(de) => {
+                            let std.sys.IoDetachError { child: ch, .. } = move de
+                            ch.abort()
+                        },
+                    }
+                    let sock_str = m.control_socket.clone() ?? ""
+                    m.base_args = dssh_slave_base_args(m.rec, m.cfg_opt, m.keys, sock_str, m.isolated_global_null)
+                    if dssh_spawn_handshake(m.ssh_bin, m.ssh_env, m.base_args, m.remote_root_override) is .Ok(hs_proc) {
+                        subs.ssh_connects.push(DsshConnectJob { meta: move m, phase: .Handshake, proc: move hs_proc })
+                    } else {
+                        dssh_handle_attempt_failure(db, move m, .Other, dssh_no_ssh_failure(), [], "failed to spawn slave handshake", now_ms, mut out_events, mut out_dirty)
+                    }
+                    continue
+                },
+                .Timeout => {
+                    let DsshConnectJob { meta, proc, .. } = move job
+                    let DsshAsyncProc { child, .. } = move proc
+                    child.abort()
+                    let m = move meta
+                    dssh_handle_attempt_failure(db, move m, .Timeout, dssh_failure_for_kind(.Timeout), [], "ControlMaster startup exceeded readyMs (60s)", now_ms, mut out_events, mut out_dirty)
+                    continue
+                },
+                .MasterEnded => {
+                    let (code, timed_out, overflowed): (i32, bool, bool) = match step {
+                        .Done { code, timed_out, overflowed } => (code, timed_out, overflowed),
+                        .Pending => (-1i32, false, false),
+                    }
+                    let DsshConnectJob { meta, phase, proc } = move job
+                    let DsshAsyncProc { child, stdout_buf, stderr_buf, .. } = move proc
+                    child.abort()
+                    let stderr = stderr_buf.retained.into_str_lossy()
+                    if dssh_advance_job(db, move meta, phase, code, move stdout_buf, stderr, timed_out, overflowed, now_ms, mut out_events, mut out_dirty) is .Some(next_job) {
+                        subs.ssh_connects.push(move next_job)
+                    }
+                    continue
+                },
+            }
+        }
+
         match dssh_proc_step(mut job.proc) {
-            .Pending => {
-                subs.ssh_connects.push(move job)
-            },
-            .Done { code, timed_out } => {
-                let DsshConnectJob {
-                    host_id,
-                    conn_gen,
-                    prior_attempts,
-                    had_remote,
-                    pinned_fp,
-                    ssh_bin,
-                    base_args,
-                    deploy_bin_opt,
-                    sha_override_opt,
-                    remote_root_override,
-                    phase,
-                    proc,
-                    hs_home,
-                    hs_os,
-                    hs_arch,
-                    hs_fingerprint,
-                    is_blood_native,
-                    fallback_libc,
-                    remote_root,
-                    socket_path,
-                    remote_bin_path,
-                    expected_deploy_sha,
-                    staged_with_previous,
-                    remote_hello,
-                    qd_dispatch_key,
-                    qd_run_token,
-                    qd_caps,
-                } = move job
+            .Pending => { subs.ssh_connects.push(move job) },
+            .Done { code, timed_out, overflowed } => {
+                let DsshConnectJob { meta, phase, proc } = move job
                 let DsshAsyncProc { child, stdout_buf, stderr_buf, .. } = move proc
                 child.abort()
-                let meta = DsshJobMeta {
-                    host_id,
-                    conn_gen,
-                    prior_attempts,
-                    had_remote,
-                    pinned_fp,
-                    ssh_bin,
-                    base_args,
-                    deploy_bin_opt,
-                    sha_override_opt,
-                    remote_root_override,
-                    hs_home,
-                    hs_os,
-                    hs_arch,
-                    hs_fingerprint,
-                    is_blood_native,
-                    fallback_libc,
-                    remote_root,
-                    socket_path,
-                    remote_bin_path,
-                    expected_deploy_sha,
-                    staged_with_previous,
-                    remote_hello,
-                    qd_dispatch_key,
-                    qd_run_token,
-                    qd_caps,
-                }
                 let stderr = stderr_buf.retained.into_str_lossy()
-                if dssh_advance_job(
-                    db,
-                    move meta,
-                    phase,
-                    code,
-                    move stdout_buf,
-                    stderr,
-                    timed_out,
-                    now_ms,
-                    mut out_events,
-                    mut out_dirty,
-                ) is .Some(next_job) {
+                if dssh_advance_job(db, move meta, phase, code, move stdout_buf, stderr, timed_out, overflowed, now_ms, mut out_events, mut out_dirty) is .Some(next_job) {
                     subs.ssh_connects.push(move next_job)
                 }
             },
         }
     }
-}
 
+    dssh_poll_standing_masters(db, mut subs, now_ms, mut out_events, mut out_dirty)
+}

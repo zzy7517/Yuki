@@ -111,6 +111,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         return host_mcp_shim_cli(args)
     } else if cmd == "remote-daemon" {
         return remote_daemon_run_cli(args)
+    } else if cmd == "ssh-askpass" {
+        return domain_ssh_askpass_cli(args)
     }
     if cmd == "session-probe" {
         let dir_override: Option<str> = .None

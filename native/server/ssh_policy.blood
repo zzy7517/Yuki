@@ -1030,16 +1030,246 @@ pub fn ssh_parse_g_output(stdout: str, home: str) -> SshResolvedConfig {
         .Some(files)
     }
 
+    let world = SshConfigWorld {
+        home: home.clone(),
+        username: "",
+        hostname: "",
+        uid: .None,
+    }
+    let empty_env: Map<str, str> = Map.new()
+    let expanded_ids: Vec<str> = Vec.with_capacity(identity_files.len())
+    for i in 0..identity_files.len() {
+        let raw_id = identity_files[i]
+        let exp = ssh_expand_identity_file_tokens(raw_id, host, hostname, port, user, world, empty_env)
+        expanded_ids.push(expand_tilde_home(exp, home))
+    }
+
     SshResolvedConfig {
         host,
         hostname,
         user,
         port,
-        identity_files,
+        identity_files: expanded_ids,
         proxy_command,
         proxy_jump,
         known_hosts_files,
         strict_host_key_checking: strict,
+    }
+}
+
+/// Machine/user environment context for expanding OpenSSH config tokens (`%d`, `%u`, `%i`, `%l`, `%L`).
+pub struct SshConfigWorld {
+    pub home: str
+    pub username: str
+    pub hostname: str
+    pub uid: Option<str>
+}
+
+/// Expands `${NAME}` environment references using `env_map`.
+/// Returns `.None` if any referenced variable is unset (OpenSSH refuses the pattern).
+pub fn ssh_expand_env_vars(input: str, env_map: Map<str, str>) -> Option<str> {
+    if !contains_ascii(input, "$${") {
+        return .Some(input.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0u64
+    let n = input.len()
+    while i < n {
+        if input.byte(i) == '$' && i + 1u64 < n && input.byte(i + 1u64) == '{' {
+            let end_opt: Option<u64> = .None
+            let j = i + 2u64
+            while j < n {
+                if input.byte(j) == '}' {
+                    end_opt = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if end_opt is .Some(end) && end > i + 2u64 {
+                let name = input[(i + 2u64)..end].clone()
+                let .Some(val) = env_map.lookup(name) else {
+                    return .None
+                }
+                out.push_str(val)
+                i = end + 1u64
+                continue
+            }
+        }
+        out.push_byte(input.byte(i))
+        i += 1u64
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Expands OpenSSH `Include` tokens (`%%`, `%d`, `%u`, `%i`, `%l`, `%L`).
+/// Returns `.None` on target-dependent tokens (`%h`, `%n`, `%p`, `%r`, `%j`, `%k`, `%C`) or missing `%i`.
+pub fn ssh_expand_include_tokens(input: str, world: SshConfigWorld) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0u64
+    let n = input.len()
+    while i < n {
+        let c = input.byte(i)
+        if c != '%' || i + 1u64 >= n {
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        let tok = input.byte(i + 1u64)
+        if tok == '%' {
+            out.push_byte('%')
+            i += 2u64
+        } else if tok == 'h' || tok == 'n' || tok == 'p' || tok == 'r' || tok == 'j' || tok == 'k' || tok == 'C' {
+            return .None
+        } else if tok == 'd' {
+            out.push_str(world.home)
+            i += 2u64
+        } else if tok == 'u' {
+            out.push_str(world.username)
+            i += 2u64
+        } else if tok == 'i' {
+            let .Some(uid) = world.uid else { return .None }
+            if uid.is_empty() { return .None }
+            out.push_str(uid)
+            i += 2u64
+        } else if tok == 'l' {
+            out.push_str(world.hostname)
+            i += 2u64
+        } else if tok == 'L' {
+            let dot: u64 = world.hostname.len()
+            for k in 0..world.hostname.len() {
+                if world.hostname.byte(k) == '.' {
+                    dot = k
+                    break
+                }
+            }
+            if dot > 0u64 {
+                out.push_str(world.hostname[0..dot])
+            } else {
+                out.push_str(world.hostname)
+            }
+            i += 2u64
+        } else {
+            out.push_byte('%')
+            out.push_byte(tok)
+            i += 2u64
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Expands OpenSSH `IdentityFile` `%x` and `${NAME}` tokens in one pass (matching `config.ts`).
+/// Keeps the raw path unchanged when any token or env var cannot be resolved.
+pub fn ssh_expand_identity_file_tokens(
+    value: str,
+    host: str,
+    hostname: str,
+    port: u16,
+    user: str,
+    world: SshConfigWorld,
+    env_map: Map<str, str>,
+) -> str {
+    if !contains_ascii(value, "%") && !contains_ascii(value, "$${") {
+        return value.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(value.len() + 16u64)
+    let i: u64 = 0u64
+    let n = value.len()
+    while i < n {
+        let c = value.byte(i)
+        if c == '$' && i + 1u64 < n && value.byte(i + 1u64) == '{' {
+            let end_opt: Option<u64> = .None
+            let j = i + 2u64
+            while j < n {
+                if value.byte(j) == '}' {
+                    end_opt = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            let .Some(end) = end_opt else { return value.clone() }
+            let name = value[(i + 2u64)..end].clone()
+            let .Some(ev) = env_map.lookup(name) else { return value.clone() }
+            out.push_str(ev)
+            i = end + 1u64
+            continue
+        }
+        if c != '%' {
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n {
+            return value.clone()
+        }
+        let tok = value.byte(i + 1u64)
+        let rep: Option<str> = if tok == '%' {
+            .Some("%")
+        } else if tok == 'd' {
+            if !world.home.is_empty() { .Some(world.home.clone()) } else { .None }
+        } else if tok == 'u' {
+            if !world.username.is_empty() { .Some(world.username.clone()) } else { .None }
+        } else if tok == 'i' {
+            match world.uid { .Some(u) if !u.is_empty() => .Some(u.clone()), _ => .None }
+        } else if tok == 'l' {
+            if !world.hostname.is_empty() { .Some(world.hostname.clone()) } else { .None }
+        } else if tok == 'L' {
+            if world.hostname.is_empty() {
+                .None
+            } else {
+                let dot = world.hostname.len()
+                for k in 0..world.hostname.len() {
+                    if world.hostname.byte(k) == '.' { dot = k; break }
+                }
+                .Some(if dot > 0u64 { world.hostname[0..dot].clone() } else { world.hostname.clone() })
+            }
+        } else if tok == 'h' {
+            if !hostname.is_empty() { .Some(hostname.clone()) } else { .None }
+        } else if tok == 'n' {
+            if !host.is_empty() { .Some(host.clone()) } else { .None }
+        } else if tok == 'p' {
+            .Some("${port.to_u64()}")
+        } else if tok == 'r' {
+            if !user.is_empty() { .Some(user.clone()) } else { .None }
+        } else {
+            .None
+        }
+        let .Some(r) = rep else { return value.clone() }
+        out.push_str(r)
+        i += 2u64
+    }
+    out.into_str_lossy()
+}
+
+/// Parses `ssh -G` output with full `SshConfigWorld` + environment lookup for `IdentityFile` tokens.
+pub fn ssh_parse_g_output_with_world(
+    stdout: str,
+    world: SshConfigWorld,
+    env_map: Map<str, str>,
+) -> SshResolvedConfig {
+    let base = ssh_parse_g_output(stdout, world.home)
+    let expanded: Vec<str> = Vec.with_capacity(base.identity_files.len())
+    for i in 0..base.identity_files.len() {
+        let exp = ssh_expand_identity_file_tokens(
+            base.identity_files[i],
+            base.host,
+            base.hostname,
+            base.port,
+            base.user,
+            world,
+            env_map,
+        )
+        expanded.push(expand_tilde_home(exp, world.home))
+    }
+    SshResolvedConfig {
+        host: base.host,
+        hostname: base.hostname,
+        user: base.user,
+        port: base.port,
+        identity_files: expanded,
+        proxy_command: base.proxy_command,
+        proxy_jump: base.proxy_jump,
+        known_hosts_files: base.known_hosts_files,
+        strict_host_key_checking: base.strict_host_key_checking,
     }
 }
 
@@ -1298,4 +1528,246 @@ pub fn ssh_shell_quote(value: str) -> str {
     }
     out.push_byte('\'')
     out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------- M-025/M-026: Host-Key Diagnostics, Drop Failures, Session Record & Shell Output
+
+/// Extracts deduplicated file paths from OpenSSH `Offending <type> key in <path>:<line>` warnings.
+pub fn ssh_offending_files(stderr: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let pos: u64 = 0u64
+    let n = stderr.len()
+    while pos <= n {
+        let end = pos
+        while end < n && stderr.byte(end) != '\n' && stderr.byte(end) != '\r' {
+            end += 1u64
+        }
+        let line = stderr[pos..end]
+        pos = end + 1u64
+        if find_ascii_from(line, "Offending ", 0u64) is .Some(at) {
+            let tok = at + 10u64
+            let tok_end = tok
+            while tok_end < line.len() && !is_ascii_ws(line.byte(tok_end)) {
+                tok_end += 1u64
+            }
+            let marker = " key in "
+            if tok_end > tok
+                && tok_end + marker.len() <= line.len()
+                && eq_exact(line, tok_end, tok_end + marker.len(), marker)
+            {
+                let path_start = tok_end + marker.len()
+                let colon_opt: Option<u64> = .None
+                let k = line.len()
+                while k > path_start {
+                    k -= 1u64
+                    if line.byte(k) == ':' {
+                        colon_opt = .Some(k)
+                        break
+                    }
+                }
+                if colon_opt is .Some(colon) && colon > path_start && colon + 1u64 < line.len() {
+                    let all_digits = for d in (colon + 1u64)..line.len() {
+                        if !ssh_is_digit(line.byte(d)) {
+                            break false
+                        }
+                    } else { true }
+                    if all_digits {
+                        let fpath = line[path_start..colon].clone()
+                        if !fpath.is_empty() && seen.lookup(fpath).is_none() {
+                            seen.insert(fpath.clone(), true)
+                            out.push(fpath)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Formats a host target as OpenSSH stores it in `known_hosts` and `ssh-keygen -R` expects it.
+pub fn ssh_known_hosts_target(hostname: str, port: u16) -> str {
+    if port == 22u16 { hostname.clone() } else { "[$hostname]:${port.to_u64()}" }
+}
+
+/// Formats the `ssh-keygen -R <target> -f <file>` remediation command for Details logs.
+pub fn ssh_forget_key_command(target: str, file: str) -> str {
+    let needs_quote = for i in 0..target.len() {
+        let b = target.byte(i)
+        if is_ascii_ws(b) || b == '\'' || b == '[' || b == ']' {
+            break true
+        }
+    } else { false }
+    let word = if needs_quote { ssh_shell_quote(target) } else { target.clone() }
+    "ssh-keygen -R $word -f $file"
+}
+
+/// Returns `(kind, text, next)` for a changed host key (matching `failure.ts:changedKeyFailure`).
+pub fn ssh_changed_key_failure(files: Vec<str>, ours: bool) -> (str, str, str) {
+    let next = if !ours {
+        "If the host was rebuilt, run ssh-keygen -R on the host to forget its old key, then connect again."
+    } else if files.len() == 1u64 {
+        "If the host was rebuilt, forget its old key with ssh-keygen -R as Settings \u{203a} Logs says, then connect again."
+    } else {
+        "If the host was rebuilt, run ssh-keygen -R on the host and forget the key Yuki kept as Settings \u{203a} Logs says, then connect again."
+    }
+    (
+        "host-key",
+        "The host's key has changed since it was trusted, so the connection was stopped before signing in.",
+        next,
+    )
+}
+
+/// Returns `(kind, text, next)` when `StrictHostKeyChecking yes` refused an unknown key.
+pub fn ssh_unknown_key_failure() -> (str, str, str) {
+    (
+        "host-key",
+        "The host's key is not in your known_hosts file, and your ssh configuration refuses one it does not know, so the connection was stopped before signing in.",
+        "Run ssh to this host once in a terminal, check the key it shows, and try again.",
+    )
+}
+
+/// Classifies OpenSSH stderr with host-key changed vs unknown distinction and offending files list.
+pub fn ssh_classify_detailed(
+    stderr: str,
+    own_known_hosts: Option<str>,
+) -> (SshFailureKind, str, str, Vec<str>) {
+    let kind = ssh_classify_failure(stderr)
+    if kind != .HostKey {
+        let f = match kind {
+            .Auth => ("The host did not accept the sign-in: the user name may be wrong, or the key or the password may not be allowed there.", "Check the user name, the key and the password, then try again."),
+            .Refused => ("Nothing answered at that address: the host name or the port may be wrong, or no SSH server is running there.", "Check the host name and the port, and that the SSH server is running on the host."),
+            .HostName => ("The host name could not be looked up.", "Check the name and this computer's network connection, then try again."),
+            .Unreachable => ("There is no network route to the host.", "Check the network or the VPN, then try again."),
+            .Timeout => ("The connection did not finish in time.", "Check that the host is reachable from this computer (network, VPN, firewall), then try again."),
+            _ => ("The SSH connection failed.", "Run ssh to this host in a terminal to see what it says, then try again."),
+        }
+        return (kind, f.0, f.1, [])
+    }
+    let files = ssh_offending_files(stderr)
+    if files.is_empty() {
+        let (_, text, next) = ssh_unknown_key_failure()
+        return (.HostKey, text, next, [])
+    }
+    let ours = match own_known_hosts {
+        .Some(own) if !own.is_empty() => for i in 0..files.len() {
+            if files[i] == own { break true }
+        } else { false },
+        _ => false,
+    }
+    let (_, text, next) = ssh_changed_key_failure(files, ours)
+    (.HostKey, text, next, files)
+}
+
+/// Classifies the failure of an established connection that dropped (`failure.ts:failureOfDrop`).
+pub fn ssh_failure_of_drop(stderr: str) -> (SshFailureKind, str, str) {
+    let kind = ssh_classify_failure(stderr)
+    match kind {
+        .Timeout => (.Timeout, "The host stopped answering the connection that was made, so it was closed.", "Check that the host is reachable from this computer (network, VPN, firewall), then try again."),
+        .Refused => (.Refused, "Nothing answered at that address: the host name or the port may be wrong, or no SSH server is running there.", "Check the host name and the port, and that the SSH server is running on the host."),
+        .HostName => (.HostName, "The host name could not be looked up.", "Check the name and this computer's network connection, then try again."),
+        .Unreachable => (.Unreachable, "There is no network route to the host.", "Check the network or the VPN, then try again."),
+        .HostKey => (.HostKey, "The host's key changed under the connection that was made, so it was closed.", "Connect again: the key is looked at anew, and the step for a changed one is given then."),
+        .Auth => (.Auth, "The host refused the connection that was made, so it was closed.", "Check the user name, the key and the password, then try again."),
+        .Other => (.Other, "The connection to the host was closed from the other side.", "Check the network or the VPN if it does not come back on its own, then connect again."),
+    }
+}
+
+/// Typed gap error matching `apps/host/src/ssh/session-record.ts:GapError`.
+pub struct SshGapError {
+    pub session_id: str
+    pub after_seq: u64
+    pub earliest_seq: Option<u64>
+}
+
+pub fn SshGapError.message(e: SshGapError) -> str {
+    match e.earliest_seq {
+        .Some(es) => "records after seq ${e.after_seq} of session ${e.session_id} are gone on the machine (earliest kept: $es)",
+        .None => "records after seq ${e.after_seq} of session ${e.session_id} are gone on the machine",
+    }
+}
+
+/// Validates a host-side incoming `session.record` JSON envelope (`session-record.ts:isSessionRecord`).
+pub fn ssh_is_session_record(json: str) -> bool {
+    let bytes = host_str_bytes(json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return false }
+    if acp_json_kind_or_null(doc) != .Object { return false }
+    let .Some(sid) = acp_json_opt_str(doc, "sessionId") else { return false }
+    if sid.is_empty() { return false }
+    let .Some(ap) = acp_json_opt_field(doc, "agentPath") else { return false }
+    if acp_json_kind_or_null(ap) != .Array { return false }
+    let ap_iter = ap
+    loop {
+        let item = match try ap_iter.next_elem() {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => break,
+            .Err(_) => return false,
+        }
+        if acp_json_as_str_opt(item).is_none() { return false }
+        continue
+    }
+    if acp_json_opt_field(doc, "spanId") is .Some(sp) {
+        if acp_json_as_str_opt(sp).is_none() { return false }
+    }
+    let .Some(rec_at) = acp_json_opt_field(doc, "receivedAt") else { return false }
+    if acp_json_kind_or_null(rec_at) != .Number { return false }
+    let .Some(seq_i) = acp_json_opt_i64(doc, "seq") else { return false }
+    if seq_i < 0i64 { return false }
+    let .Some(body) = acp_json_opt_field(doc, "body") else { return false }
+    if acp_json_kind_or_null(body) != .Object { return false }
+    let .Some(kind) = acp_json_opt_str(doc, "kind") else { return false }
+    if kind == "frame" {
+        if acp_json_opt_str(body, "type").is_none() { return false }
+        let .Some(evs) = acp_json_opt_field(body, "events") else { return false }
+        return acp_json_kind_or_null(evs) == .Array
+    }
+    if kind == "request" {
+        if acp_json_opt_str(doc, "id").is_none() { return false }
+        if acp_json_opt_str(body, "kind").is_none() { return false }
+        let .Some(dir) = acp_json_opt_str(doc, "direction") else { return false }
+        return dir == "toApp" || dir == "toRuntime"
+    }
+    if kind == "response" {
+        if acp_json_opt_str(doc, "requestId").is_none() { return false }
+        return acp_json_opt_str(body, "kind").is_some()
+    }
+    false
+}
+
+/// Validates a POSIX path reported by a remote shell (`shell-output.ts:isReportedPath`):
+/// absolute (`/`), `<= 4096` bytes, and free of ASCII control characters (`< 0x20` or `0x7F`).
+pub fn ssh_is_reported_path(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 4096u64 || raw.byte(0) != '/' {
+        return false
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalizes `uname -s` output (`shell-places.ts:reportedOs`): lowercase `[a-z0-9_.-]{1,32}`, else `""`.
+pub fn ssh_reported_os(raw: str) -> str {
+    let lower = to_ascii_lower(raw.trim())
+    if lower.is_empty() || lower.len() > 32u64 {
+        return ""
+    }
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '.'
+            || b == '-'
+        if !ok {
+            return ""
+        }
+    }
+    lower
 }

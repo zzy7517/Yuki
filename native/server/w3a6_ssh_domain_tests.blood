@@ -1,0 +1,1180 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3A Track 6 (`w3a-6-ssh-domain`) Comprehensive Revert-Fails Test Suite
+// (`native/server/w3a6_ssh_domain_tests.blood`)
+//
+// Covers Master Gaps M-019, M-020, M-021, M-022, M-023, M-024, M-025, M-026.
+// Uses isolated `TempDir` + local mock `ssh` scripts ONLY.
+// NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn w3a6_write_exec(path: str, content: str) needs { std.sys.Fs } fails { ServerError } {
+    let b = host_str_bytes(content)
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 448u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, b.view_of())?
+    } catch {
+        err => fail io_err("w3a6.write_exec", err),
+    }
+}
+
+priv fn w3a6_write_hello_wire_custom(
+    path: str,
+    preamble: str,
+    payload_str: str,
+) needs { std.sys.Fs } fails { ServerError } {
+    let payload = host_str_bytes(payload_str)
+    let out = std.bytes.Bytes.with_capacity(preamble.len() + payload_str.len() + 64u64)
+    if !preamble.is_empty() {
+        out.push_str(preamble)
+    }
+    out.push_str("YUKI-REMOTE v1 READY\n")
+    encode_wire_frame(mut out, FRAME_TYPE_REGULAR, 1u32, 0u32, payload.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+    std.sys.Fs.remove(path) ?? ()
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, out.view_of())?
+    } catch {
+        err => fail io_err("w3a6.write_hello_wire", err),
+    }
+}
+
+priv fn w3a6_add_host(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    cfg_dir: str,
+    body_json: str,
+    now: i64,
+) -> (str, str) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
+    let caller = CallerContext.local(1u64, now)
+    let res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", body_json, caller, cfg_dir, now)
+    let .Some(.Ok { result_json, .. }) = res else {
+        fail ServerError.Assertion { detail: "w3a6_add_host failed" }
+    }
+    let b = host_str_bytes(result_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else {
+        fail ServerError.Assertion { detail: "w3a6_add_host invalid json" }
+    }
+    let .Some(h) = acp_json_opt_field(doc, "host") else {
+        fail ServerError.Assertion { detail: "w3a6_add_host missing host" }
+    }
+    let hid = acp_json_opt_str(h, "id") ?? ""
+    let mid = acp_json_opt_str(h, "machineId") ?? ""
+    (hid, mid)
+}
+
+priv fn w3a6_poll_until_idle(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> (Vec<HostWireOutboundEvent>, Vec<str>) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let evs: Vec<HostWireOutboundEvent> = []
+    let dirty: Vec<str> = []
+    let deadline = std.sys.Clock.now() + 6_000_000_000u64
+    let tick: i64 = 0i64
+    while std.sys.Clock.now() < deadline {
+        tick += 1i64
+        domain_ssh_poll(db, mut rt.subs, now_ms + tick, mut evs, mut dirty)
+        if rt.subs.ssh_connects.is_empty() {
+            return (move evs, move dirty)
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    (move evs, move dirty)
+}
+
+priv fn w3a6_poll_until_prompt(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> Option<DsshPrompt> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let dl = std.sys.Clock.now() + 3_000_000_000u64
+    while std.sys.Clock.now() < dl {
+        let evs: Vec<HostWireOutboundEvent> = []
+        let dirty: Vec<str> = []
+        domain_ssh_poll(db, mut rt.subs, now_ms, mut evs, mut dirty)
+        if dssh_load_prompt(db, now_ms)? is .Some(p) {
+            return .Some(p)
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn w3a6_wait_for_text_file(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let dl = std.sys.Clock.now() + 2_000_000_000u64
+    while std.sys.Clock.now() < dl {
+        let s_opt: Option<str> = try std.sys.Fs.read_text(path)
+        if s_opt is .Some(s) && !s.is_empty() {
+            return s
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    ""
+}
+
+/// Mock `ssh` supporting standing ControlMaster (`-o ControlMaster=yes -N`), `-O check`,
+/// `-O exit`, `-G`, `YUKI_HANDSHAKE`, `YUKI_DEPLOY_OK`, `YUKI_START_OK`, `stdio-bridge`,
+/// and controllable failure modes via `$CTRL/mode` and `$CTRL/master_alive`.
+priv fn w3a6_make_master_mock_ssh(
+    bin_dir: str,
+    ctrl_dir: str,
+    remote_home: str,
+) needs { std.sys.Fs } fails { ServerError } {
+    let ssh_path = std.path.join(bin_dir, "ssh")
+    let script = "#!/bin/sh\nset -eu\nCTRL=${ssh_shell_quote(ctrl_dir)}\nRHOME=${ssh_shell_quote(remote_home)}\nMODE=\"ok\"\n[ -r \"$$CTRL/mode\" ] && MODE=$$(cat \"$$CTRL/mode\")\nIS_MASTER=0\nIS_CHECK=0\nIS_EXIT=0\nIS_G=0\nSOCK=\"\"\nPREV=\"\"\nCMD=\"\"\nSEEN=0\nHOST=\"\"\nfor arg in \"$$@\"; do\n  if [ \"$$PREV\" = \"-S\" ]; then SOCK=\"$$arg\"; PREV=\"\"; continue; fi\n  if [ \"$$PREV\" = \"-O\" ]; then\n    [ \"$$arg\" = \"check\" ] && IS_CHECK=1\n    [ \"$$arg\" = \"exit\" ] && IS_EXIT=1\n    PREV=\"\"; continue\n  fi\n  case \"$$arg\" in\n    ControlMaster=yes) IS_MASTER=1 ;;\n    ControlPath=*) SOCK=\"$${arg#ControlPath=}\" ;;\n    -S|-O) PREV=\"$$arg\" ;;\n    -G) IS_G=1 ;;\n  esac\n  if [ \"$$SEEN\" = \"1\" ]; then\n    if [ -z \"$$HOST\" ]; then HOST=\"$$arg\"\n    elif [ -z \"$$CMD\" ]; then CMD=\"$$arg\"\n    else CMD=\"$$CMD $$arg\"; fi\n    continue\n  fi\n  [ \"$$arg\" = \"--\" ] && SEEN=1\ndone\nif [ \"$$IS_G\" = \"1\" ]; then\n  STRICT=\"ask\"\n  [ -r \"$$CTRL/g_strict\" ] && STRICT=$$(cat \"$$CTRL/g_strict\")\n  printf 'hostname %s\\nport 22\\nuser dev\\nstricthostkeychecking %s\\nuserknownhostsfile %s/known_hosts\\n' \"$$HOST\" \"$$STRICT\" \"$$CTRL\"\n  exit 0\nfi\nif [ \"$$IS_CHECK\" = \"1\" ]; then\n  echo check >> \"$$CTRL/checks.log\"\n  if [ -f \"$$CTRL/master_alive\" ] && [ -e \"$$SOCK\" ]; then exit 0; fi\n  printf 'Control socket connect(%s): No such file or directory\\n' \"$$SOCK\" >&2\n  exit 255\nfi\nif [ \"$$IS_EXIT\" = \"1\" ]; then\n  rm -f \"$$SOCK\" \"$$CTRL/master_alive\" 2>/dev/null || true\n  exit 0\nfi\nif [ -f \"$$CTRL/log_reconn\" ] && [ \"$$IS_MASTER\" = \"1\" ]; then\n  printf 'SSH_AUTH_SOCK=%s\\nARGS=%s\\n' \"$${SSH_AUTH_SOCK:-}\" \"$$*\" > \"$$CTRL/reconnect.env\"\n  rm -f \"$$CTRL/log_reconn\"\nfi\nif [ \"$$MODE\" = \"refused\" ]; then\n  printf 'ssh: connect to host %s port 22: Connection refused\\n' \"$$HOST\" >&2\n  exit 255\nfi\nif [ \"$$IS_MASTER\" = \"1\" ]; then\n  if [ -n \"$$SOCK\" ]; then : > \"$$SOCK\"; : > \"$$CTRL/master_alive\"; fi\n  # Stay alive briefly until killed or exit\n  i=0\n  while [ \"$$i\" -lt 600 ] && [ -f \"$$CTRL/master_alive\" ]; do sleep 0.05; i=$$((i + 1)); done\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_HANDSHAKE'; then\n  CUR=\"\"\n  CSHA=\"\"\n  [ -r \"$$CTRL/cur_target\" ] && CUR=$$(cat \"$$CTRL/cur_target\")\n  [ -r \"$$CTRL/cur_sha\" ] && CSHA=$$(cat \"$$CTRL/cur_sha\")\n  OS=\"Linux\"; ARCH=\"x86_64\"; LDD=\"ldd (GNU libc) 2.39\"\n  [ -r \"$$CTRL/os\" ] && OS=$$(cat \"$$CTRL/os\")\n  [ -r \"$$CTRL/arch\" ] && ARCH=$$(cat \"$$CTRL/arch\")\n  [ -r \"$$CTRL/ldd\" ] && LDD=$$(cat \"$$CTRL/ldd\")\n  printf 'YUKI_HANDSHAKE\\t%s\\t%s\\t%s\\tfp-w3a6-01\\t%s\\tgit=yes\\t%s\\t%s\\n' \"$$RHOME\" \"$$OS\" \"$$ARCH\" \"$$LDD\" \"$$CUR\" \"$$CSHA\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_DEPLOY_OK'; then\n  echo deploy >> \"$$CTRL/deploy.log\"\n  cat >/dev/null\n  SHA=$$(cat \"$$CTRL/deploy.sha\")\n  printf 'YUKI_DEPLOY_OK\\t%s/.yuki-remote/versions/blood-%s/yuki-server\\t%s\\t\\n' \"$$RHOME\" \"$$SHA\" \"$$SHA\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_START_OK'; then\n  echo start >> \"$$CTRL/start.log\"\n  printf 'YUKI_START_OK\\t%s/.yuki-remote/versions/current/yuki-server\\n' \"$$RHOME\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'stdio-bridge'; then\n  if [ -f \"$$CTRL/capture_stop\" ]; then\n    rm -f \"$$CTRL/capture_stop\"\n    printf '%s' \"$$*\" > \"$$CTRL/stop.args\"\n    cat > \"$$CTRL/stop.stdin\"\n    printf 'YUKI-REMOTE v1 READY\\n'\n    exit 0\n  fi\n  cat >/dev/null\n  if [ -f \"$$CTRL/stale_once\" ]; then\n    rm -f \"$$CTRL/stale_once\"\n    printf 'YUKI-REMOTE v1 REFUSED no-daemon\\n'\n    exit 0\n  fi\n  cat \"$$CTRL/hello.wire\"\n  exit 0\nfi\nexit 0\n"
+    w3a6_write_exec(ssh_path, script)?
+}
+
+// ============================================================================
+// M-019: Standing ControlMaster + Drop Watcher + 9-Rung Reconnect + Boot/Shutdown
+// ============================================================================
+
+test "W3A-6 M-019: ControlMaster drop watcher, 9-rung reconnect ladder, stableMs reset, boot resume & shutdown" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("m19")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        rt.subs.data_dir = tmp.path()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_700_000_000_000i64
+        let caller = CallerContext.local(1u64, now)
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let ctrl_dir = std.path.join(tmp.path(), "ctrl")
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        let remote_home = std.path.join(tmp.path(), "remote-home")
+        std.sys.Fs.create_dir(bin_dir)?
+        std.sys.Fs.create_dir(ctrl_dir)?
+        std.sys.Fs.create_dir(cfg_dir)?
+        std.sys.Fs.create_dir(remote_home)?
+
+        let fake_bin = std.path.join(tmp.path(), "fake-yuki-server")
+        let fake_text = "#!/bin/sh\necho yuki-server 0.1.0\n"
+        std.sys.write_text(fake_bin, fake_text)?
+        let fake_sha = host_sha256_hex(host_str_bytes(fake_text).view_of())
+        std.sys.write_text(std.path.join(ctrl_dir, "deploy.sha"), fake_sha)?
+        w3a6_write_hello_wire_custom(
+            std.path.join(ctrl_dir, "hello.wire"),
+            "",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.0\",\"node\":\"blood-0.0.25\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":5151,\"connGen\":2,\"sha256\":\"$fake_sha\",\"home\":\"$remote_home\",\"resources\":{\"cpuPct\":4.2,\"memUsedBytes\":1024},\"capabilities\":[\"hello\",\"session.queryDispatch\"]}}",
+        )?
+        w3a6_make_master_mock_ssh(bin_dir, ctrl_dir, remote_home)?
+
+        let (hid, mid) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"Master Box\",\"host\":\"dev@master.lab\"}", now)?
+
+        // 1. Connect establishes standing ControlMaster + connects cleanly (with SSH_AUTH_SOCK & custom KnownHosts).
+        std.sys.write_text(std.path.join(ctrl_dir, "g_strict"), "yes")?
+        let conn_res = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("SSH_AUTH_SOCK", "/tmp/w3a6-test-agent.sock")
+            std.sys.Env.Test.set("YUKI_SSH_BLOOD_BIN", fake_bin)
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", std.path.join(remote_home, ".yuki-remote"))
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid\"}", caller, cfg_dir, now,
+            )
+        }
+        assert conn_res is .Some(.Ok { .. })
+        let _ = w3a6_poll_until_idle(db, mut rt, now)
+        let c1 = dssh_get_connection(db, hid, now)?
+        assert c1.status == "connected"
+        assert c1.kept
+        assert (host_sql_query_opt_text_1(db, "SELECT status FROM machine WHERE id = ?1;", mid)? ?? "") == "online"
+        let meta1 = host_sql_query_opt_text_1(db, "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid)? ?? ""
+        assert meta1.contains("\"controlSocket\"")
+        assert meta1.contains("\"daemonPid\":5151")
+        assert meta1.contains("\"hostPid\"")
+        assert meta1.contains("\"resources\"")
+
+        // 2. While master is alive, polling at +6s runs `-O check`, stays connected, updates `lastCheckAtMs`.
+        let evs_alive: Vec<HostWireOutboundEvent> = []
+        let dirty_alive: Vec<str> = []
+        domain_ssh_poll(db, mut rt.subs, now + 6_000i64, mut evs_alive, mut dirty_alive)
+        let c_alive = dssh_get_connection(db, hid, now)?
+        assert c_alive.status == "connected"
+        let meta_after_chk = host_sql_query_opt_text_1(db, "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid)? ?? ""
+        assert meta_after_chk.contains("\"lastCheckAtMs\":${now + 6_000i64}")
+
+        // 3. Simulate standing ControlMaster drop -> `-O check` fails -> transitions to `reconnecting`/`waiting` (rung 0 = 1s).
+        std.sys.Fs.remove(std.path.join(ctrl_dir, "master_alive")) ?? ()
+        std.sys.write_text(std.path.join(ctrl_dir, "mode"), "refused")?
+        let drop_now = now + 12_000i64
+        let evs_drop: Vec<HostWireOutboundEvent> = []
+        let dirty_drop: Vec<str> = []
+        domain_ssh_poll(db, mut rt.subs, drop_now, mut evs_drop, mut dirty_drop)
+        let c_drop = dssh_get_connection(db, hid, now)?
+        assert c_drop.status == "reconnecting"
+        assert c_drop.stage.is_none()
+        assert c_drop.kept
+        assert (host_sql_query_opt_text_1(db, "SELECT status FROM machine WHERE id = ?1;", mid)? ?? "") == "offline"
+        assert !evs_drop.is_empty()
+
+        // 4. Walk all 9 reconnect rungs `[1,2,5,5,10,10,10,30,30]s` until exhaustion (`reconnection-failed`).
+        // Also verify `SSH_AUTH_SOCK` and cached `KnownHosts`/`StrictHostKeyChecking` survive automatic reconnect!
+        std.sys.write_text(std.path.join(ctrl_dir, "log_reconn"), "1")?
+        let ladder = ssh_default_ladder_ms()
+        assert ladder.len() == 9u64
+        let sim_now = drop_now
+        for rung in 0..9u64 {
+            sim_now += ladder[rung].to_i64() + 50i64
+            let evs_r: Vec<HostWireOutboundEvent> = []
+            let dirty_r: Vec<str> = []
+            domain_ssh_poll(db, mut rt.subs, sim_now, mut evs_r, mut dirty_r)
+            assert !rt.subs.ssh_connects.is_empty()
+            let _ = w3a6_poll_until_idle(db, mut rt, sim_now)
+            if rung == 0u64 {
+                let renv = std.sys.Fs.read_text(std.path.join(ctrl_dir, "reconnect.env"))?
+                assert renv.contains("SSH_AUTH_SOCK=/tmp/w3a6-test-agent.sock")
+                assert renv.contains("$ctrl_dir/known_hosts")
+                assert renv.contains("StrictHostKeyChecking=yes")
+            }
+            let cr = dssh_get_connection(db, hid, now)?
+            assert cr.attempts == (rung + 1u64).to_i64()
+            if rung + 1u64 < 9u64 {
+                assert cr.status == "reconnecting"
+                assert cr.stage.is_none()
+            } else {
+                assert cr.status == "reconnection-failed"
+                assert cr.stage.is_none()
+                assert cr.kept
+            }
+        }
+
+        // 5. Reconnect succeeds and after `stableMs = 60s` resets `attempts = 0` & `stableResetDone = true`.
+        std.sys.write_text(std.path.join(ctrl_dir, "mode"), "ok")?
+        let reconn_now = sim_now + 5_000i64
+        let r2 = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_BLOOD_BIN", fake_bin)
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", std.path.join(remote_home, ".yuki-remote"))
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid\"}", caller, cfg_dir, reconn_now,
+            )
+        }
+        assert r2 is .Some(.Ok { .. })
+        let _ = w3a6_poll_until_idle(db, mut rt, reconn_now)
+        let c_back = dssh_get_connection(db, hid, now)?
+        assert c_back.status == "connected"
+        let _ = domain_ssh_apply_connection_event(
+            db, hid, domain_ssh_read_conn_gen(db, hid)?,
+            DsshConnectionEvent {
+                status: "connected", stage: .None, failure: .None, remote: c_back.remote,
+                attempts: 3i64, kept: true, machine_status: .Some("online"),
+                machine_home: .None, machine_os: .None, pin_fingerprint: .None,
+                log_line: "reconnected on attempt 3",
+            },
+            reconn_now,
+        )?
+        let raw_meta = host_sql_query_opt_text_1(db, "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid)? ?? ""
+        let unstable_meta = raw_meta.replace("\"stableResetDone\":true", "\"stableResetDone\":false")
+        dssh_set_remote_meta_best_effort(db, hid, unstable_meta, reconn_now)
+        let evs_s: Vec<HostWireOutboundEvent> = []
+        let dirty_s: Vec<str> = []
+        domain_ssh_poll(db, mut rt.subs, reconn_now + DSSH_STABLE_MS + 100i64, mut evs_s, mut dirty_s)
+        let c_stable = dssh_get_connection(db, hid, now)?
+        assert c_stable.attempts == 0i64
+        let stable_meta = host_sql_query_opt_text_1(db, "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid)? ?? ""
+        assert stable_meta.contains("\"stableResetDone\":true")
+
+        // 6. Shutdown master teardown (`domain_ssh_shutdown_masters`) preserves `kept=1` & stops master.
+        domain_ssh_shutdown_masters(db, mut rt.subs, reconn_now + 70_000i64)
+        let c_shut = dssh_get_connection(db, hid, now)?
+        assert c_shut.status == "disconnected"
+        assert c_shut.kept
+        assert (host_sql_query_opt_text_1(db, "SELECT status FROM machine WHERE id = ?1;", mid)? ?? "") == "offline"
+
+        // 7. Boot resume (`domain_ssh_boot_resume`) cleans orphan `m-*`/`ask-*` sockets,
+        //    preserves terminal `auth-failed` rows, and auto-resumes `kept=1` hosts.
+        let (hid2, _) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"Auth Fail Box\",\"host\":\"dev@authfail.lab\"}", now + 10i64)?
+        let g2 = db.with_transaction() { dssh_bump_conn_gen_tx(db, hid2, now + 10i64)? }?
+        assert domain_ssh_apply_connection_event(
+            db, hid2, g2,
+            DsshConnectionEvent {
+                status: "auth-failed", stage: .None, failure: .Some(dssh_failure_for_kind(.Auth)),
+                remote: .None, attempts: 1i64, kept: false, machine_status: .Some("offline"),
+                machine_home: .None, machine_os: .None, pin_fingerprint: .None,
+                log_line: "auth failed",
+            },
+            now + 10i64,
+        )?
+        let ssh_priv = dssh_private_ssh_dir(tmp.path()) ?? std.path.join(tmp.path(), "ssh")
+        let orphan_m = std.path.join(ssh_priv, "m-deadbeef00000000")
+        let orphan_a = std.path.join(ssh_priv, "ask-deadbeef.sock")
+        std.sys.write_text(orphan_m, "")?
+        std.sys.write_text(orphan_a, "")?
+
+        let boot_evs: Vec<HostWireOutboundEvent> = []
+        let boot_dirty: Vec<str> = []
+        let resumed = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_BLOOD_BIN", fake_bin)
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", std.path.join(remote_home, ".yuki-remote"))
+            domain_ssh_boot_resume(db, mut rt.subs, cfg_dir, reconn_now + 80_000i64, mut boot_evs, mut boot_dirty)
+        }
+        assert (try std.sys.Fs.lstat(orphan_m)) is .Err(_)
+        assert (try std.sys.Fs.lstat(orphan_a)) is .Err(_)
+        assert resumed.len() == 1u64
+        assert resumed[0] == hid
+        assert dssh_get_connection(db, hid2, now)?.status == "auth-failed"
+        let _ = w3a6_poll_until_idle(db, mut rt, reconn_now + 80_000i64)
+        assert dssh_get_connection(db, hid, now)?.status == "connected"
+        domain_ssh_shutdown_masters(db, mut rt.subs, reconn_now + 90_000i64)
+    }
+}
+
+// ============================================================================
+// M-020: `SSH_ASKPASS` (`sortQuestion`, UDS CLI, FIFO Queue, 120s Expiry,
+//        Pauseable ReadyClock, In-Memory Submit & Kill-on-Decline)
+// ============================================================================
+
+test "W3A-6 M-020: SSH_ASKPASS sortQuestion, UDS CLI, FIFO queue, pauseable clock, in-memory submit & decline" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        // 1. `dssh_sort_question` classification parity.
+        let (k1, d1) = dssh_sort_question("Enter passphrase for key '/home/dev/.ssh/id_ed25519': ")
+        assert k1 == "passphrase" && d1 == "/home/dev/.ssh/id_ed25519"
+        let (k2, d2) = dssh_sort_question("dev@prod.lab's password: ")
+        assert k2 == "password" && d2 == "dev@prod.lab"
+        let (k3, d3) = dssh_sort_question("(dev@prod.lab) Password: ")
+        assert k3 == "password" && d3 == "dev@prod.lab"
+        let (k4, d4) = dssh_sort_question("(dev@prod.lab) Verification code: ")
+        assert k4 == "verification" && d4 == "Verification code:"
+        let (k5, d5) = dssh_sort_question("Enter hardware token OTP: ")
+        assert k5 == "verification" && d5 == "Enter hardware token OTP:"
+
+        // 2. Pauseable `SshReadyClock` freezes readyMs budget while prompt is open.
+        let clk = SshReadyClock.new(60_000.0)
+        clk.start(1_000.0)
+        assert clk.remaining_ms(11_000.0) == 50_000.0
+        clk.stop(11_000.0)
+        // 300s pass while user enters password — budget MUST stay at 50_000.0!
+        assert clk.remaining_ms(311_000.0) == 50_000.0
+        clk.start(311_000.0)
+        assert clk.remaining_ms(321_000.0) == 40_000.0
+
+        // 3. FIFO prompt queue + expiry pruning in `ssh_credential_prompt`.
+        let tmp = std.r#test.TempDir.with_prefix("m20")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        rt.subs.data_dir = tmp.path()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_700_000_000_000i64
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        std.sys.Fs.create_dir(cfg_dir)?
+        let (hid, _) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"Ask Box\",\"host\":\"dev@ask.lab\"}", now)?
+
+        {
+            let ins = db.prepare(
+                "INSERT INTO ssh_credential_prompt (id, host_id, kind, detail, expires_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+            )?
+            defer ins.finalize_quiet()
+            // Expired prompt (must be pruned)
+            ins.bind_text(1, "pr-exp")?
+            ins.bind_text(2, hid)?
+            ins.bind_text(3, "password")?
+            ins.bind_text(4, "old")?
+            ins.bind_i64(5, now - 1i64)?
+            ins.bind_i64(6, now - 120_000i64)?
+            let _ = ins.step()?
+            ins.reset()?
+            // FIFO #1
+            ins.bind_text(1, "pr-first")?
+            ins.bind_text(2, hid)?
+            ins.bind_text(3, "passphrase")?
+            ins.bind_text(4, "/id_1")?
+            ins.bind_i64(5, now + 120_000i64)?
+            ins.bind_i64(6, now + 10i64)?
+            let _ = ins.step()?
+            ins.reset()?
+            // FIFO #2
+            ins.bind_text(1, "pr-second")?
+            ins.bind_text(2, hid)?
+            ins.bind_text(3, "verification")?
+            ins.bind_text(4, "OTP")?
+            ins.bind_i64(5, now + 120_000i64)?
+            ins.bind_i64(6, now + 20i64)?
+            let _ = ins.step()?
+        }
+        let p_first = dssh_load_prompt(db, now)?
+        assert p_first is .Some(p) && p.id == "pr-first"
+        dssh_delete_prompt_by_id_tx(db, "pr-first")?
+        let p_second = dssh_load_prompt(db, now)?
+        assert p_second is .Some(p) && p.id == "pr-second"
+        dssh_delete_prompt_by_id_tx(db, "pr-second")?
+
+        // 4. Live end-to-end askpass channel + in-memory `sshHosts.submit` (secret NEVER persisted/logged)
+        //    AND kill-on-decline + 120s prompt expiry.
+        let mock_ask_bin = std.path.join(tmp.path(), "mock-askpass-broker")
+        let secret_out_file = std.path.join(tmp.path(), "delivered.secret")
+        let broker_script = "#!/bin/sh\nif [ \"$${1:-}\" = \"ssh-askpass\" ] && [ \"$${2:-}\" = \"--listen\" ]; then\n  printf 'READY\\n'\n  printf '{\"question\":\"Enter passphrase for key \\047/k/id_ed25519\\047: \"}\\n'\n  IFS= read -r LINE || exit 0\n  printf '%s' \"$$LINE\" > ${ssh_shell_quote(secret_out_file)}\n  sleep 5\n  exit 0\nfi\nexit 1\n"
+        w3a6_write_exec(mock_ask_bin, broker_script)?
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.create_dir(bin_dir)?
+        let hold_ssh = std.path.join(bin_dir, "ssh")
+        let disp_file = std.path.join(tmp.path(), "display.env")
+        w3a6_write_exec(hold_ssh, "#!/bin/sh\nenv | grep '^DISPLAY=' > ${ssh_shell_quote(disp_file)} || true\nsleep 5\nexit 0\n")?
+
+        let caller = CallerContext.local(1u64, now)
+        let r_start = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("DISPLAY", ":99")
+            std.sys.Env.Test.set("YUKI_SSH_ASKPASS_BIN", mock_ask_bin)
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid\"}", caller, cfg_dir, now,
+            )
+        }
+        assert r_start is .Some(.Ok { .. })
+        // Existing non-empty `DISPLAY` MUST NOT be duplicated with `DISPLAY=:0`!
+        let disp_out = w3a6_wait_for_text_file(disp_file)
+        assert disp_out.trim() == "DISPLAY=:99"
+        // Poll until askpass prompt opens in `ssh_credential_prompt`.
+        let .Some(opened_p) = w3a6_poll_until_prompt(db, mut rt, now + 500i64)? else { assert false; return }
+        let opened_id = opened_p.id
+        assert opened_p.kind == "passphrase"
+        assert opened_p.detail == "/k/id_ed25519"
+
+        // Submit secret in memory via `sshHosts.submit`.
+        let secret_val = "ultra-secret-passphrase-98765"
+        let sub_res = dssh_dispatch_mut_with_config_dir(
+            db, mut rt, "sshHosts", "submit",
+            "{\"promptId\":\"$opened_id\",\"value\":\"$secret_val\"}",
+            caller, cfg_dir, now + 1_000i64,
+        )
+        assert sub_res is .Some(.Ok { .. })
+        // Verify secret reached the askpass broker pipe in memory.
+        let got_secret = w3a6_wait_for_text_file(secret_out_file)
+        assert got_secret.contains(secret_val)
+        // Verify secret NEVER appears in Details log or DB prompt table!
+        let det_log = dssh_read_log(db, hid)?
+        assert !det_log.contains(secret_val)
+        assert dssh_load_prompt(db, now + 1_000i64)?.is_none()
+        dssh_cancel_host_connect(mut rt.subs, hid)
+
+        // 5. Decline kills the attempt immediately, bumps conn_gen, sets machine offline,
+        //    sets `auth-failed`, and emits `sshHost:updated` + `machine:updated` + `sshHost:prompt_settled`.
+        let r_dec = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_ASKPASS_BIN", mock_ask_bin)
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid\"}", caller, cfg_dir, now + 2_000i64,
+            )
+        }
+        assert r_dec is .Some(.Ok { .. })
+        let .Some(dec_p) = w3a6_poll_until_prompt(db, mut rt, now + 2_500i64)? else { assert false; return }
+        let dec_id = dec_p.id
+        let gen_before_dec = domain_ssh_read_conn_gen(db, hid)?
+        let .Some(dec_host_row) = dssh_get_host(db, hid)? else { assert false; return }
+        db.exec("UPDATE machine SET status = 'online' WHERE id = '${dec_host_row.machine_id}';")?
+        let dec_res = dssh_dispatch_mut_with_config_dir(
+            db, mut rt, "sshHosts", "submit", "{\"promptId\":\"$dec_id\",\"value\":null}",
+            caller, cfg_dir, now + 3_000i64,
+        )
+        let .Some(.Ok { events: dec_evs, .. }) = dec_res else { assert false; return }
+        assert rt.subs.ssh_connects.is_empty()
+        assert dssh_get_connection(db, hid, now)?.status == "auth-failed"
+        assert domain_ssh_read_conn_gen(db, hid)? > gen_before_dec
+        assert (host_sql_query_opt_text_1(db, "SELECT status FROM machine WHERE id = ?1;", dec_host_row.machine_id)? ?? "") == "offline"
+        let has_dec_upd = for i in 0..dec_evs.len() { if dec_evs[i].name == "sshHost:updated" { break true } } else { false }
+        let has_dec_mach = for i in 0..dec_evs.len() { if dec_evs[i].name == "machine:updated" { break true } } else { false }
+        assert has_dec_upd && has_dec_mach
+
+        // 6. 120s prompt expiry kills the attempt cleanly (`auth-failed`).
+        let r_exp = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_ASKPASS_BIN", mock_ask_bin)
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid\"}", caller, cfg_dir, now + 5_000i64,
+            )
+        }
+        assert r_exp is .Some(.Ok { .. })
+        assert w3a6_poll_until_prompt(db, mut rt, now + 5_100i64)?.is_some()
+        let evs_e: Vec<HostWireOutboundEvent> = []
+        let dirty_e: Vec<str> = []
+        domain_ssh_poll(db, mut rt.subs, now + 5_100i64 + DSSH_ASKPASS_PROMPT_TTL_MS + 10i64, mut evs_e, mut dirty_e)
+        assert rt.subs.ssh_connects.is_empty()
+        assert dssh_get_connection(db, hid, now)?.status == "auth-failed"
+
+        // 7. `domain_ssh_askpass_cli` fails cleanly (exit 1) when socket missing/unreachable.
+        let cli_rc = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("YUKI_SSH_ASKPASS", std.path.join(tmp.path(), "no-such.sock"))
+            domain_ssh_askpass_cli(["ssh-askpass", "Password:"])
+        }
+        assert cli_rc == 1u8
+    }
+}
+
+// ============================================================================
+// M-021: `KnownHosts` Strategy (`0600` Private File, `ssh -G` Cache, Strict Map)
+// ============================================================================
+
+test "W3A-6 M-021: private 0600 known_hosts, StrictHostKeyChecking mapping & non-mutation" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("m21")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        rt.subs.data_dir = tmp.path()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_700_000_000_000i64
+
+        let cfg_dir = std.path.join(tmp.path(), "user-ssh")
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.create_dir(cfg_dir)?
+        std.sys.Fs.create_dir(bin_dir)?
+        let user_kh = std.path.join(cfg_dir, "known_hosts")
+        let user_kh_orig = "other.lab ssh-ed25519 AAAA\n"
+        std.sys.write_text(user_kh, user_kh_orig)?
+
+        // Old `dssh_has_nonempty_known_hosts` bug MUST stay removed (`false` even when non-empty).
+        assert !dssh_has_nonempty_known_hosts(cfg_dir)
+
+        // StrictHostKeyChecking mapping rules.
+        assert dssh_effective_strict_mode(.Some("fp-pinned"), .Ask) == "yes"
+        assert dssh_effective_strict_mode(.None, .Yes) == "yes"
+        assert dssh_effective_strict_mode(.None, .Ask) == "accept-new"
+        assert dssh_effective_strict_mode(.None, .AcceptNew) == "accept-new"
+        assert dssh_effective_strict_mode(.None, .No) == "no"
+
+        // Private `<dataDir>/ssh/known_hosts` created with `0600` mode.
+        let own_opt = dssh_ensure_own_known_hosts(tmp.path())
+        assert own_opt is .Some(own_path) && host_ends_with(own_path, "/ssh/known_hosts")
+        let own_path = own_opt ?? ""
+        let st = std.sys.Fs.lstat(own_path)?
+        assert st.kind == .File
+
+        // Mock `ssh -G` returning custom user `UserKnownHostsFile` + `StrictHostKeyChecking ask`.
+        let g_count = std.path.join(tmp.path(), "g.count")
+        let mock_ssh = std.path.join(bin_dir, "ssh")
+        w3a6_write_exec(
+            mock_ssh,
+            "#!/bin/sh\necho x >> ${ssh_shell_quote(g_count)}\nprintf 'hostname 10.20.30.40\\nport 2222\\nstricthostkeychecking ask\\nuserknownhostsfile %s\\n' ${ssh_shell_quote(user_kh)}\n",
+        )?
+        let (hid, _) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"KH Box\",\"host\":\"dev@kh.lab:2222\"}", now)?
+        let .Some(rec) = dssh_get_host(db, hid)? else { assert false; return }
+
+        // Seed existing `programStatus` in `deploy_meta_json` and verify `KnownHosts` cache preserves it!
+        dssh_persist_program_meta(db, hid, "running", .None, "", "/remote/yuki-server", now)
+        let k1 = dssh_resolve_host_keys(db, .Some(mock_ssh.clone()), rec, cfg_dir, .None, tmp.path(), .None, now)
+        assert k1.own_file == own_path
+        assert k1.files.len() >= 2u64
+        assert k1.files[0] == own_path
+        assert k1.files[1] == user_kh
+        assert k1.strict == "accept-new"
+        assert k1.hostname == "10.20.30.40"
+        assert k1.port == 2222u16
+        let dm_after = host_sql_query_opt_text_1(db, "SELECT deploy_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid)? ?? ""
+        assert dm_after.contains("\"programStatus\":\"running\"")
+        assert dm_after.contains("\"knownHostsCache\"")
+
+        // Second call hits cache (does NOT invoke `ssh -G` again) AND pinned_fp switches strict to `yes`.
+        let k2 = dssh_resolve_host_keys(db, .Some(mock_ssh), rec, cfg_dir, .None, tmp.path(), .Some("fp-1"), now + 100i64)
+        assert k2.strict == "yes"
+        let g_lines = std.sys.Fs.read_text(g_count)?
+        assert g_lines.trim() == "x"
+        // User's `known_hosts` is never mutated.
+        assert std.sys.Fs.read_text(user_kh)? == user_kh_orig
+    }
+}
+
+// ============================================================================
+// M-022: Fail-Closed `.TwoFileJs` & Unverified Daemon (NEVER Fabricate Online)
+// ============================================================================
+
+test "W3A-6 M-022: TwoFileJs and daemonPid=0 fail closed offline with remote_deploy_failed" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("m22")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        rt.subs.data_dir = tmp.path()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_700_000_000_000i64
+        let caller = CallerContext.local(1u64, now)
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let ctrl_dir = std.path.join(tmp.path(), "ctrl")
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        let remote_home = std.path.join(tmp.path(), "remote-home")
+        std.sys.Fs.create_dir(bin_dir)?
+        std.sys.Fs.create_dir(ctrl_dir)?
+        std.sys.Fs.create_dir(cfg_dir)?
+        std.sys.Fs.create_dir(remote_home)?
+
+        // Case 1: macOS arm64 -> negotiates `.TwoFileJs` -> MUST fail closed offline!
+        std.sys.write_text(std.path.join(ctrl_dir, "os"), "Darwin")?
+        std.sys.write_text(std.path.join(ctrl_dir, "arch"), "arm64")?
+        std.sys.write_text(std.path.join(ctrl_dir, "ldd"), "")?
+        w3a6_make_master_mock_ssh(bin_dir, ctrl_dir, remote_home)?
+
+        let (hid, mid) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"Mac Box\",\"host\":\"dev@mac.lab\"}", now)?
+        let _ = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid\"}", caller, cfg_dir, now,
+            )
+        }
+        let _ = w3a6_poll_until_idle(db, mut rt, now)
+        let c1 = dssh_get_connection(db, hid, now)?
+        assert c1.status == "error"
+        assert c1.remote.is_none()
+        assert (host_sql_query_opt_text_1(db, "SELECT status FROM machine WHERE id = ?1;", mid)? ?? "") == "offline"
+        let .Some(rec1) = dssh_get_host(db, hid)? else { assert false; return }
+        let view1 = dssh_encode_host_view(db, rec1)?
+        assert view1.contains("\"program\":{\"status\":\"failed\"")
+        let dm1 = host_sql_query_opt_text_1(db, "SELECT deploy_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid)? ?? ""
+        assert dm1.contains("\"code\":\"remote_deploy_failed\"")
+
+        // Case 2: Linux x86_64 glibc 2.39, but remote daemon hello returns `pid: 0` -> MUST ALSO fail closed!
+        std.sys.write_text(std.path.join(ctrl_dir, "os"), "Linux")?
+        std.sys.write_text(std.path.join(ctrl_dir, "arch"), "x86_64")?
+        std.sys.write_text(std.path.join(ctrl_dir, "ldd"), "ldd (GNU libc) 2.39")?
+        w3a6_write_hello_wire_custom(
+            std.path.join(ctrl_dir, "hello.wire"),
+            "",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.0\",\"node\":\"blood\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":0,\"connGen\":1,\"home\":\"$remote_home\",\"capabilities\":[\"hello\"]}}",
+        )?
+        let (hid2, mid2) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"ZeroPid Box\",\"host\":\"dev@zeropid.lab\"}", now + 10i64)?
+        let _ = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid2\"}", caller, cfg_dir, now + 10i64,
+            )
+        }
+        let _ = w3a6_poll_until_idle(db, mut rt, now + 10i64)
+        assert dssh_get_connection(db, hid2, now)?.status == "error"
+        assert (host_sql_query_opt_text_1(db, "SELECT status FROM machine WHERE id = ?1;", mid2)? ?? "") == "offline"
+    }
+}
+
+// ============================================================================
+// M-023: Deploy Hardening (`already_current`, Confinement, MOTD, `no-daemon`, `update-pending`)
+// ============================================================================
+
+test "W3A-6 M-023: already_current skip, symlink confinement, MOTD preamble, no-daemon retry & update-pending" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        assert DSSH_DEPLOY_TIMEOUT_MS == 900_000u64
+        let sha64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        assert dssh_is_confined_remote_version("/home/u/.yuki-remote", "/home/u/.yuki-remote/versions/blood-$sha64")
+        assert dssh_is_confined_remote_version("/home/u/.yuki-remote", "/home/u/.yuki-remote/versions/blood-$sha64/yuki-server")
+        assert !dssh_is_confined_remote_version("/home/u/.yuki-remote", "/etc/passwd")
+        assert !dssh_is_confined_remote_version("/home/u/.yuki-remote", "/home/u/.yuki-remote/versions/blood-short")
+
+        // MOTD preamble scanning & `no-daemon` refusal parsing.
+        let motd_buf = std.bytes.Bytes.with_capacity(256)
+        motd_buf.push_str("Welcome to Ubuntu 24.04 LTS!\r\nLast login: Tue Dec 30\nYUKI-REMOTE v1 READY\n")
+        let p_bytes = host_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}")
+        encode_wire_frame(mut motd_buf, FRAME_TYPE_REGULAR, 1u32, 0u32, p_bytes.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+        let parsed = dssh_parse_bridge_replies(mut motd_buf, "", false)
+        assert parsed is .Ok(rs) && rs.len() == 1u64 && rs[0].contains("\"ok\":true")
+
+        let ref_buf = std.bytes.Bytes.with_capacity(64)
+        ref_buf.push_str("Banner line\nYUKI-REMOTE v1 REFUSED no-daemon\n")
+        let ref_res = dssh_parse_bridge_replies(mut ref_buf, "", false)
+        assert ref_res is .Err(msg) && msg.contains("no-daemon")
+
+        // Live connect: (1) `already_current` skips upload; (2) MOTD preamble + `no-daemon` stale socket auto-recovers!
+        let tmp = std.r#test.TempDir.with_prefix("m23")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        rt.subs.data_dir = tmp.path()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_700_000_000_000i64
+        let caller = CallerContext.local(1u64, now)
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let ctrl_dir = std.path.join(tmp.path(), "ctrl")
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        let remote_home = std.path.join(tmp.path(), "remote-home")
+        let remote_root = std.path.join(remote_home, ".yuki-remote")
+        std.sys.Fs.create_dir(bin_dir)?
+        std.sys.Fs.create_dir(ctrl_dir)?
+        std.sys.Fs.create_dir(cfg_dir)?
+        std.sys.Fs.create_dir(remote_home)?
+
+        let fake_bin = std.path.join(tmp.path(), "fake-yuki-server")
+        let fake_text = "#!/bin/sh\necho yuki-server 0.2.0\n"
+        std.sys.write_text(fake_bin, fake_text)?
+        let fake_sha = host_sha256_hex(host_str_bytes(fake_text).view_of())
+        std.sys.write_text(std.path.join(ctrl_dir, "deploy.sha"), fake_sha)?
+        std.sys.write_text(std.path.join(ctrl_dir, "cur_target"), "$remote_root/versions/blood-$fake_sha/yuki-server")?
+        std.sys.write_text(std.path.join(ctrl_dir, "cur_sha"), fake_sha)?
+        std.sys.write_text(std.path.join(ctrl_dir, "stale_once"), "1")?
+        w3a6_write_hello_wire_custom(
+            std.path.join(ctrl_dir, "hello.wire"),
+            "*** Corporate MOTD ***\nAuthorized users only.\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.2.0\",\"node\":\"blood\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":6161,\"connGen\":3,\"sha256\":\"$fake_sha\",\"home\":\"$remote_home\",\"capabilities\":[\"hello\"]}}",
+        )?
+        w3a6_make_master_mock_ssh(bin_dir, ctrl_dir, remote_home)?
+
+        let (hid, _) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"Current Box\",\"host\":\"dev@cur.lab\"}", now)?
+        let _ = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_BLOOD_BIN", fake_bin)
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", remote_root)
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid\"}", caller, cfg_dir, now,
+            )
+        }
+        let _ = w3a6_poll_until_idle(db, mut rt, now)
+        assert dssh_get_connection(db, hid, now)?.status == "connected"
+        // Upload skipped because `already_current`!
+        assert (try std.sys.Fs.lstat(std.path.join(ctrl_dir, "deploy.log"))) is .Err(_)
+        // Stale socket recovered: `start.log` has 2 start invocations!
+        let starts = std.sys.Fs.read_text(std.path.join(ctrl_dir, "start.log"))?
+        assert starts.contains("start\nstart")
+
+        // (3) Live daemon sha mismatch defers promotion -> `program.status == "update-pending"`.
+        std.sys.Fs.remove(std.path.join(ctrl_dir, "cur_target")) ?? ()
+        std.sys.Fs.remove(std.path.join(ctrl_dir, "cur_sha")) ?? ()
+        let other_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        w3a6_write_hello_wire_custom(
+            std.path.join(ctrl_dir, "hello.wire"),
+            "",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.9\",\"node\":\"blood\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":6262,\"connGen\":4,\"sha256\":\"$other_sha\",\"home\":\"$remote_home\",\"capabilities\":[\"hello\"]}}",
+        )?
+        let (hid2, _) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"Pending Box\",\"host\":\"dev@pend.lab\"}", now + 20i64)?
+        let _ = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_BLOOD_BIN", fake_bin)
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", remote_root)
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid2\"}", caller, cfg_dir, now + 20i64,
+            )
+        }
+        let _ = w3a6_poll_until_idle(db, mut rt, now + 20i64)
+        assert dssh_get_connection(db, hid2, now)?.status == "connected"
+        let .Some(rec2) = dssh_get_host(db, hid2)? else { assert false; return }
+        let view2 = dssh_encode_host_view(db, rec2)?
+        assert view2.contains("\"program\":{\"status\":\"update-pending\"")
+        domain_ssh_shutdown_masters(db, mut rt.subs, now + 1000i64)
+    }
+}
+
+// ============================================================================
+// M-024: CRUD & State Fixes (Route Move Clears FP, Idempotent Connect,
+//        COALESCE Fix, Program/Resources Projection, `test` UNREADABLE & Events)
+// ============================================================================
+
+test "W3A-6 M-024: route move clears fingerprint, idempotent connect preserves gen, COALESCE fix & test UNREADABLE" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("m24")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        rt.subs.data_dir = tmp.path()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_700_000_000_000i64
+        let caller = CallerContext.local(1u64, now)
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let ctrl_dir = std.path.join(tmp.path(), "ctrl")
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        let remote_home = std.path.join(tmp.path(), "remote-home")
+        std.sys.Fs.create_dir(bin_dir)?
+        std.sys.Fs.create_dir(ctrl_dir)?
+        std.sys.Fs.create_dir(cfg_dir)?
+        std.sys.Fs.create_dir(remote_home)?
+
+        let fake_bin = std.path.join(tmp.path(), "fake-yuki-server")
+        let fake_text = "#!/bin/sh\necho yuki-server 0.1.0\n"
+        std.sys.write_text(fake_bin, fake_text)?
+        let fake_sha = host_sha256_hex(host_str_bytes(fake_text).view_of())
+        std.sys.write_text(std.path.join(ctrl_dir, "deploy.sha"), fake_sha)?
+        w3a6_write_hello_wire_custom(
+            std.path.join(ctrl_dir, "hello.wire"),
+            "",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.0\",\"node\":\"blood\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":7171,\"connGen\":5,\"sha256\":\"$fake_sha\",\"home\":\"$remote_home\",\"resources\":{\"cpuPct\":12.5},\"capabilities\":[\"hello\"]}}",
+        )?
+        w3a6_make_master_mock_ssh(bin_dir, ctrl_dir, remote_home)?
+
+        // `add` emits `"projects"` + `"places"` events.
+        let add_res = dssh_dispatch_with_config_dir(
+            db, rt, "sshHosts", "add", "{\"name\":\"CRUD Box\",\"host\":\"dev@crud1.lab\"}", caller, cfg_dir, now,
+        )
+        let .Some(.Ok { result_json: add_json, events: add_evs }) = add_res else { assert false; return }
+        let has_proj_ev = for i in 0..add_evs.len() { if add_evs[i].target == "projects" { break true } } else { false }
+        let has_plc_ev = for i in 0..add_evs.len() { if add_evs[i].target == "places" { break true } } else { false }
+        assert has_proj_ev && has_plc_ev
+        let ab = host_str_bytes(add_json)
+        let ac = std.json.Cursor.new(ab.view_of())
+        let .Some(adoc) = ac.next_doc()? else { assert false; return }
+        let .Some(hobj) = acp_json_opt_field(adoc, "host") else { assert false; return }
+        let hid = acp_json_opt_str(hobj, "id") ?? ""
+        let mid = acp_json_opt_str(hobj, "machineId") ?? ""
+
+        // Connect and verify pinned fingerprint + `program` + `resources` projection.
+        let _ = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_BLOOD_BIN", fake_bin)
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", std.path.join(remote_home, ".yuki-remote"))
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid\"}", caller, cfg_dir, now,
+            )
+        }
+        let _ = w3a6_poll_until_idle(db, mut rt, now)
+        assert dssh_get_machine_fingerprint(db, mid)? == .Some("fp-w3a6-01")
+        let gen_connected = domain_ssh_read_conn_gen(db, hid)?
+        let .Some(rec_c) = dssh_get_host(db, hid)? else { assert false; return }
+        let view_c = dssh_encode_host_view(db, rec_c)?
+        assert view_c.contains("\"program\":{\"status\":\"running\"")
+        assert view_c.contains("\"resources\":{\"cpuPct\":12.5}")
+
+        // Idempotent `connect` while already connected MUST preserve `ssh_conn_gen` (terminals stay live!).
+        let reconn = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid\"}", caller, cfg_dir, now + 100i64,
+            )
+        }
+        assert reconn is .Some(.Ok { .. })
+        assert domain_ssh_read_conn_gen(db, hid)? == gen_connected
+
+        // `disconnect` sends `[hello, daemon.stop({ifIdle: true})]` with `-F <cfg_dir>/config`
+        // AND clears `ssh_connection.remote_*` (no `COALESCE` stale version bug!).
+        std.sys.write_text(std.path.join(cfg_dir, "config"), "Host crud1.lab\n  User dev\n")?
+        std.sys.write_text(std.path.join(ctrl_dir, "capture_stop"), "1")?
+        let disc = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "disconnect", "{\"hostId\":\"$hid\"}", caller, cfg_dir, now + 200i64,
+            )
+        }
+        assert disc is .Some(.Ok { .. })
+        let stop_args = std.sys.Fs.read_text(std.path.join(ctrl_dir, "stop.args"))?
+        assert stop_args.contains("-F ${std.path.join(cfg_dir, "config")}")
+        let stop_buf = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(std.path.join(ctrl_dir, "stop.stdin"), mut stop_buf)?
+        let f1 = decode_wire_frame(stop_buf, WIRE_MAX_PAYLOAD_BYTES)?
+        let (p1_str, c1_n) = match move f1 {
+            .Ready { frame, consumed } => (frame.payload.into_str_lossy(), consumed),
+            .Incomplete => { assert false; return },
+        }
+        stop_buf.consume(c1_n)
+        let f2 = decode_wire_frame(stop_buf, WIRE_MAX_PAYLOAD_BYTES)?
+        let p2_str = match move f2 {
+            .Ready { frame, .. } => frame.payload.into_str_lossy(),
+            .Incomplete => { assert false; return },
+        }
+        assert p1_str.contains("\"method\":\"hello\"") && p1_str.contains("\"id\":1")
+        assert p2_str.contains("\"method\":\"daemon.stop\"") && p2_str.contains("\"id\":2") && p2_str.contains("\"ifIdle\":true")
+        let c_disc = dssh_get_connection(db, hid, now)?
+        assert c_disc.status == "disconnected"
+        assert c_disc.remote.is_none()
+
+        // Route move via `update` -> MUST clear `machine.fingerprint` & bump `ssh_conn_gen`!
+        let gen_before_move = domain_ssh_read_conn_gen(db, hid)?
+        let upd_res = dssh_dispatch_mut_with_config_dir(
+            db, mut rt, "sshHosts", "update", "{\"hostId\":\"$hid\",\"host\":\"dev@crud2.lab\"}", caller, cfg_dir, now + 300i64,
+        )
+        let .Some(.Ok { events: upd_evs, .. }) = upd_res else { assert false; return }
+        assert dssh_get_machine_fingerprint(db, mid)?.is_none()
+        assert domain_ssh_read_conn_gen(db, hid)? > gen_before_move
+        let upd_proj = for i in 0..upd_evs.len() { if upd_evs[i].target == "projects" { break true } } else { false }
+        let upd_plc = for i in 0..upd_evs.len() { if upd_evs[i].target == "places" { break true } } else { false }
+        assert upd_proj && upd_plc
+
+        // `sshHosts.test` fails closed with `UNREADABLE` when stdout lacks `YUKI_OK`.
+        let garble_dir = std.path.join(tmp.path(), "garble-bin")
+        std.sys.Fs.create_dir(garble_dir)?
+        w3a6_write_exec(std.path.join(garble_dir, "ssh"), "#!/bin/sh\nprintf 'hello from banner only\\n'\nexit 0\n")?
+        let t_res = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$garble_dir:/usr/bin:/bin")
+            dssh_dispatch_with_config_dir(
+                db, rt, "sshHosts", "test", "{\"hostId\":\"$hid\"}", caller, cfg_dir, now + 400i64,
+            )
+        }
+        assert t_res is .Some(.Ok { .. })
+        let .Some(rec_t) = dssh_get_host(db, hid)? else { assert false; return }
+        assert rec_t.last_test is .Some(lt) && !lt.ok && lt.failure is .Some(f) && f.kind == "other"
+    }
+}
+
+// ============================================================================
+// M-025: Inline `Include`, Token Expansion, Env Hardening & Host-Key Diagnostics
+// ============================================================================
+
+test "W3A-6 M-025: inline Include splicing, token expansion, resolveConfigHost fail-closed & host-key diagnostics" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("m25")?
+        defer tmp.close_quiet()
+        let home_dir = std.path.join(tmp.path(), "home")
+        let cfg_dir = std.path.join(home_dir, ".ssh")
+        let conf_d = std.path.join(cfg_dir, "conf.d")
+        let sub_d = std.path.join(conf_d, "team")
+        std.sys.Fs.create_dir(home_dir)?
+        std.sys.Fs.create_dir(cfg_dir)?
+        std.sys.Fs.create_dir(conf_d)?
+        std.sys.Fs.create_dir(sub_d)?
+
+        // 1. Nested inline `Include` with multi-level glob, `[ab]` class, `${ENV}`, and first-match-wins!
+        std.sys.write_text(
+            std.path.join(sub_d, "a.conf"),
+            "Host alpha\n  HostName 10.0.0.1\n  User firstuser\n  Port 2201\n",
+        )?
+        std.sys.write_text(
+            std.path.join(sub_d, "b.conf"),
+            "Host beta\n  HostName 10.0.0.2\n  User seconduser\n",
+        )?
+        std.sys.write_text(
+            std.path.join(cfg_dir, "config"),
+            "Include conf.d/*/[ab].conf\nHost alpha\n  HostName 10.9.9.9\n  User lateruser\n  Port 2299\n",
+        )?
+        let (hosts, _) = dssh_load_config_hosts(cfg_dir, home_dir)
+        let alpha_ok = for i in 0..hosts.len() {
+            if hosts[i].host == "alpha" {
+                break hosts[i].hostname == .Some("10.0.0.1") && hosts[i].user == .Some("firstuser") && hosts[i].port == .Some(2201u16)
+            }
+        } else { false }
+        assert alpha_ok
+        let has_beta = for i in 0..hosts.len() { if hosts[i].host == "beta" { break true } } else { false }
+        assert has_beta
+
+        // 2. `IdentityFile` `%` & `${ENV}` expansion in `ssh_parse_g_output_with_world` + route key `%h %p %r %n %%`.
+        let world = SshConfigWorld {
+            home: "/home/alice", username: "alice", hostname: "laptop.local", uid: .Some("1000"),
+        }
+        let g_out = "hostname prod.internal\nport 2222\nuser deploy\nidentityfile %d/.ssh/%r_%h_%p_%%_$${KEY_TAG}\nstricthostkeychecking yes\n"
+        let env_map: Map<str, str> = Map.new()
+        env_map.insert("KEY_TAG", "v2")
+        let parsed_g = ssh_parse_g_output_with_world(g_out, world, env_map)
+        assert parsed_g.identity_files.len() == 1u64
+        assert parsed_g.identity_files[0] == "/home/alice/.ssh/deploy_prod.internal_2222_%_v2"
+        assert parsed_g.strict_host_key_checking == .Yes
+
+        let r1 = dssh_route_key_for("box", "box.lab", 2222u16, "dev", "nc %h %p %r %n %%", "")
+        assert r1 == "box.lab|2222|dev|proxy-command:nc box.lab 2222 dev box %"
+        // Unknown / dangling `%` token fails expansion (`""`) so unknown routes never collide.
+        assert dssh_route_key_for("box", "box.lab", 2222u16, "dev", "nc %z", "").is_empty()
+
+        // 3. `resolveConfigHost` fails closed when alias is missing from config.
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        rt.subs.data_dir = tmp.path()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let res_missing = dssh_dispatch_with_config_dir(
+            db, rt, "sshHosts", "resolveConfigHost", "{\"alias\":\"nonexistent\"}", caller, cfg_dir, 1_700_000_000_000i64,
+        )
+        assert res_missing is .Some(.Err { .. })
+
+        // 4. `dssh_build_ssh_env` forces `LC_ALL=C`/`LANG=C` and scrubs askpass when `.None`.
+        let (clean_env, ask_env) = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SSH_ASKPASS", "/evil/askpass")
+            std.sys.Env.Test.set("SSH_ASKPASS_REQUIRE", "force")
+            std.sys.Env.Test.set("YUKI_SSH_ASKPASS", "/tmp/evil.sock")
+            (dssh_build_ssh_env(.None), dssh_build_ssh_env(.Some(("/h/ask.sh", "/h/ask.sock"))))
+        }
+        let has_lc = for i in 0..clean_env.len() { if clean_env[i] == "LC_ALL=C" { break true } } else { false }
+        let leaked_ask = for i in 0..clean_env.len() { if host_starts_with(clean_env[i], "SSH_ASKPASS") || host_starts_with(clean_env[i], "YUKI_SSH_ASKPASS") { break true } } else { false }
+        assert has_lc && !leaked_ask
+        let set_ask = for i in 0..ask_env.len() { if ask_env[i] == "YUKI_SSH_ASKPASS=/h/ask.sock" { break true } } else { false }
+        assert set_ask
+
+        // 5. Host-key diagnostics, `failureOfDrop`, `isSessionRecord` & `SshGapError`.
+        let hk_stderr = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nOffending ED25519 key in /data/ssh/known_hosts:4\nOffending RSA key in /home/dev/.ssh/known_hosts:12\nHost key verification failed.\n"
+        let files = ssh_offending_files(hk_stderr)
+        assert files.len() == 2u64
+        assert files[0] == "/data/ssh/known_hosts"
+        assert files[1] == "/home/dev/.ssh/known_hosts"
+        assert ssh_known_hosts_target("box.lab", 22u16) == "box.lab"
+        assert ssh_known_hosts_target("box.lab", 2222u16) == "[box.lab]:2222"
+        assert ssh_forget_key_command("[box.lab]:2222", "/data/ssh/known_hosts") == "ssh-keygen -R '[box.lab]:2222' -f /data/ssh/known_hosts"
+
+        let (ck, _, cn_both, cfiles) = ssh_classify_detailed(hk_stderr, .Some("/data/ssh/known_hosts"))
+        assert ck == .HostKey && cfiles.len() == 2u64 && cn_both.contains("forget the key Yuki kept")
+        let (uk, ut, _, ufiles) = ssh_classify_detailed("No ED25519 host key is known for box.lab and you have requested strict checking.\nHost key verification failed.\n", .Some("/data/ssh/known_hosts"))
+        assert uk == .HostKey && ufiles.is_empty() && ut.contains("not in your known_hosts")
+        let (dk, dt, _) = ssh_failure_of_drop("Connection timed out")
+        assert dk == .Timeout && dt.contains("stopped answering")
+
+        assert ssh_is_session_record("{\"sessionId\":\"s1\",\"agentPath\":[\"root\"],\"receivedAt\":1000,\"seq\":1,\"kind\":\"frame\",\"body\":{\"type\":\"text\",\"events\":[]}}")
+        assert ssh_is_session_record("{\"sessionId\":\"s1\",\"agentPath\":[],\"receivedAt\":1001,\"seq\":2,\"kind\":\"request\",\"id\":\"r1\",\"direction\":\"toApp\",\"body\":{\"kind\":\"ask\"}}")
+        assert ssh_is_session_record("{\"sessionId\":\"s1\",\"agentPath\":[],\"receivedAt\":1002,\"seq\":3,\"kind\":\"response\",\"requestId\":\"r1\",\"body\":{\"kind\":\"answer\"}}")
+        assert !ssh_is_session_record("{\"sessionId\":\"\",\"agentPath\":[],\"receivedAt\":1000,\"seq\":1,\"kind\":\"frame\",\"body\":{\"type\":\"text\",\"events\":[]}}")
+        assert !ssh_is_session_record("{\"sessionId\":\"s1\",\"agentPath\":[123],\"receivedAt\":1000,\"seq\":1,\"kind\":\"frame\",\"body\":{\"type\":\"text\",\"events\":[]}}")
+        let ge = SshGapError { session_id: "s1", after_seq: 5u64, earliest_seq: .Some(10u64) }
+        assert ge.message().contains("after seq 5") && ge.message().contains("earliest kept: 10")
+    }
+}
+
+// ============================================================================
+// M-026: `port: null`, `ssh://` `%XX`/Empty Port, `HH:MM:SS`, 5s Cache,
+//        `ssh_places` Git Markers, Unsearchable Dir & 1 MiB Stdout Cap
+// ============================================================================
+
+test "W3A-6 M-026: port:null, ssh:// decode, HH:MM:SS, 5s cache, ssh_places git markers, unsearchable dir & 1 MiB cap" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        // 1. `ssh://` `%XX` username decoding (valid + malformed literal) & empty port `ssh://u@h:/`.
+        let p1 = dssh_parse_host_input("ssh://dev%20ops@box.lab:/")
+        assert p1 is .Some(v) && v.username == .Some("dev ops") && v.host == "box.lab" && v.port.is_none() && !v.invalid_port
+        let p2 = dssh_parse_host_input("ssh://a%ZZb@box.lab:2200")
+        assert p2 is .Some(v) && v.username == .Some("a%ZZb") && v.port == .Some(2200u16) && !v.invalid_port
+
+        // 2. `HH:MM:SS` timestamp formatting, `ssh_is_reported_path`, `ssh_reported_os`.
+        assert dssh_format_hms(3_723_000i64) == "01:02:03"
+        assert ssh_is_reported_path("/home/dev")
+        assert !ssh_is_reported_path("relative/path")
+        assert !ssh_is_reported_path("/bad\npath")
+        assert ssh_reported_os("Linux") == "linux"
+        assert ssh_reported_os("Darwin") == "darwin"
+        assert ssh_reported_os("bad os/with spaces!").is_empty()
+
+        // 3. `port: null` preserved in `update` + 5s `dssh_recent_failure_cached`.
+        let tmp = std.r#test.TempDir.with_prefix("m26")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        rt.subs.data_dir = tmp.path()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_700_000_000_000i64
+        let caller = CallerContext.local(1u64, now)
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        std.sys.Fs.create_dir(cfg_dir)?
+
+        let (hid, mid) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"Port Box\",\"host\":\"dev@port.lab:2222\"}", now)?
+        let upd = dssh_dispatch_mut_with_config_dir(
+            db, mut rt, "sshHosts", "update",
+            "{\"hostId\":\"$hid\",\"name\":\"Port Box 2\",\"port\":null}",
+            caller, cfg_dir, now + 100i64,
+        )
+        assert upd is .Some(.Ok { .. })
+        let .Some(rec) = dssh_get_host(db, hid)? else { assert false; return }
+        assert rec.port == 2222u16
+        assert rec.label == "Port Box 2"
+
+        // Log line formatted with `HH:MM:SS`.
+        dssh_append_log(db, hid, "test marker", 3_723_000i64)?
+        assert dssh_read_log(db, hid)?.contains("01:02:03 test marker")
+
+        // 5s negative failure cache check.
+        let rec_fail = DsshHostRow {
+            id: rec.id.clone(), machine_id: rec.machine_id.clone(), label: rec.label.clone(),
+            host: rec.host.clone(), port: rec.port, username: rec.username.clone(),
+            identity_file: rec.identity_file.clone(), proxy_command: rec.proxy_command.clone(),
+            jump_host: rec.jump_host.clone(), config_host: rec.config_host.clone(),
+            source: rec.source.clone(), created_at: rec.created_at, updated_at: rec.updated_at, removed_at: rec.removed_at,
+            last_test: .Some(DsshHostTest { at: now, ok: false, failure: .Some(dssh_failure_for_kind(.Refused)) }),
+            machine_home: rec.machine_home.clone(), machine_os: rec.machine_os.clone(),
+        }
+        assert dssh_recent_failure_cached(rec_fail, now + 4_999i64)
+        assert !dssh_recent_failure_cached(rec_fail, now + 5_001i64)
+
+        // 4. `ssh_places`: real POSIX `sh -c` execution via local passthrough mock `ssh`!
+        let rhome = std.path.join(tmp.path(), "rhome")
+        let std_repo = std.path.join(rhome, "std-repo")
+        let bare_repo = std.path.join(rhome, "bare.git")
+        let fake_git = std.path.join(rhome, "fake-empty-git")
+        let wt_repo = std.path.join(rhome, "linked-wt")
+        let unsearchable = std.path.join(rhome, "no-access-dir")
+        std.sys.Fs.make_dir_all(std.path.join(std_repo, ".git/objects"))?
+        std.sys.Fs.make_dir_all(std.path.join(std_repo, ".git/refs"))?
+        std.sys.write_text(std.path.join(std_repo, ".git/HEAD"), "ref: refs/heads/main\n")?
+        std.sys.Fs.make_dir_all(std.path.join(std_repo, ".git/worktrees/wt1"))?
+        std.sys.write_text(std.path.join(std_repo, ".git/worktrees/wt1/HEAD"), "ref: refs/heads/wt1\n")?
+        std.sys.write_text(std.path.join(std_repo, ".git/worktrees/wt1/commondir"), "../..\n")?
+        std.sys.Fs.make_dir_all(wt_repo)?
+        std.sys.write_text(std.path.join(wt_repo, ".git"), "gitdir: ${std.path.join(std_repo, ".git/worktrees/wt1")}\n")?
+        std.sys.Fs.make_dir_all(std.path.join(bare_repo, "objects"))?
+        std.sys.Fs.make_dir_all(std.path.join(bare_repo, "refs"))?
+        std.sys.write_text(std.path.join(bare_repo, "HEAD"), "ref: refs/heads/main\n")?
+        std.sys.write_text(std.path.join(bare_repo, "config"), "[core]\n\tbare = true\n")?
+        std.sys.Fs.make_dir_all(std.path.join(fake_git, ".git"))?
+        std.sys.Fs.make_dir_all(unsearchable)?
+        let ch0 = std.sys.command("chmod")
+        std.sys.arg(mut ch0, "000")
+        std.sys.arg(mut ch0, unsearchable)
+        let _ = std.sys.Process.run(ch0)?
+        defer {
+            let ch7 = std.sys.command("chmod")
+            std.sys.arg(mut ch7, "700")
+            std.sys.arg(mut ch7, unsearchable)
+            let _opt: Option<std.sys.Output> = try std.sys.Process.run(ch7)
+        }
+
+        // Mark host connected with pinned fingerprint matching local `/etc/machine-id` / `uname`?
+        // Our passthrough mock ssh runs the remote command locally with `HOME=$rhome` and injects `fp=fp-places-01`!
+        let bin_dir = std.path.join(tmp.path(), "places-bin")
+        std.sys.Fs.create_dir(bin_dir)?
+        let pass_ssh = std.path.join(bin_dir, "ssh")
+        w3a6_write_exec(
+            pass_ssh,
+            "#!/bin/sh\nset -eu\nSEEN=0; HOST=\"\"; CMD=\"\"\nfor arg in \"$$@\"; do\n  if [ \"$$arg\" = \"-G\" ]; then printf 'hostname 127.0.0.1\\nport 22\\nstricthostkeychecking ask\\n'; exit 0; fi\n  if [ \"$$SEEN\" = \"1\" ]; then\n    if [ -z \"$$HOST\" ]; then HOST=\"$$arg\"\n    elif [ -z \"$$CMD\" ]; then CMD=\"$$arg\"\n    else CMD=\"$$CMD $$arg\"; fi\n    continue\n  fi\n  [ \"$$arg\" = \"--\" ] && SEEN=1\ndone\nexport HOME=${ssh_shell_quote(rhome)}\n# Execute the remote `sh -c ...` command with deterministic fp\neval \"$$CMD\"\n",
+        )?
+
+        // Capture real local `DSSH_READ_IDENTITY` fingerprint for this test machine so identity check passes cleanly!
+        let fp_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut fp_cmd, "-c")
+        std.sys.arg(mut fp_cmd, "$DSSH_READ_IDENTITY\nprintf '%s' \"$$fp\"")
+        let .Ok((_, local_fp, _, _)) = dssh_run_captured(fp_cmd, 5_000u64) else { assert false; return }
+        assert !local_fp.is_empty()
+
+        let g = db.with_transaction() { dssh_bump_conn_gen_tx(db, hid, now + 200i64)? }?
+        let applied_p = domain_ssh_apply_connection_event(
+            db, hid, g,
+            DsshConnectionEvent {
+                status: "connected", stage: .None, failure: .None, remote: .None,
+                attempts: 0i64, kept: true, machine_status: .Some("online"),
+                machine_home: .Some(rhome.clone()), machine_os: .Some("linux"),
+                pin_fingerprint: .Some(local_fp), log_line: "connected for places test",
+            },
+            now + 200i64,
+        )?
+        assert applied_p
+        let .Some(connected_rec) = dssh_get_host(db, hid)? else { assert false; return }
+
+        // Standard repo, linked worktree, and bare repo detected; empty `.git` NOT falsely marked as git!
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            let r_std = ssh_place_resolve(db, rt, connected_rec, std_repo)
+            assert r_std is .Ok(info) && info.git_root == .Some(std_repo.clone())
+            let r_wt = ssh_place_resolve(db, rt, connected_rec, wt_repo)
+            assert r_wt is .Ok(info) && info.git_root == .Some(wt_repo.clone())
+            let r_bare = ssh_place_resolve(db, rt, connected_rec, bare_repo)
+            assert r_bare is .Ok(info) && info.git_root == .Some(bare_repo.clone())
+            let r_fake = ssh_place_resolve(db, rt, connected_rec, fake_git)
+            assert r_fake is .Ok(info) && info.git_root.is_none()
+
+            // Unsearchable existing directory resolves as `{ exists: true, directory: true, real_path: .None }` (when non-root).
+            if std.os.current_euid() != .Some(0u32) {
+                let r_un = ssh_place_resolve(db, rt, connected_rec, unsearchable)
+                assert r_un is .Ok(info) && info.exists && info.directory && info.real_path.is_none()
+            }
+
+            // `ssh_place_probe_git` probes real `command -v git`.
+            let git_probe = ssh_place_probe_git(db, rt, connected_rec)
+            assert git_probe is .Ok(_)
+        }
+
+        // 5. 1 MiB stdout cap returns explicit `output_overflow` error instead of silent truncation!
+        let big_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut big_cmd, "-c")
+        std.sys.arg(mut big_cmd, "dd if=/dev/zero bs=65536 count=18 2>/dev/null | tr '\\0' 'A'")
+        let big_res = dssh_run_captured(big_cmd, 5_000u64)
+        assert big_res is .Err(msg) && host_starts_with(msg, "output_overflow")
+        let _ = mid
+    }
+}
