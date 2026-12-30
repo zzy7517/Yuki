@@ -368,6 +368,16 @@ test("checkPrerequisites verifies macOS happy path and reports actionable hints 
   assert.equal(macOk.ok, true);
   assert.equal(macOk.checks.length, 6);
 
+  const cachedSqlite = checkPrerequisites({
+    platform: "darwin",
+    arch: "arm64",
+    nodeVersion: "v24.22.3",
+    env: { YUKI_SQLITE_LIB: "/usr/lib/libsqlite3.dylib" },
+    execCommand: mockExecOk,
+    fileExists: () => false,
+  });
+  assert.equal(cachedSqlite.ok, true);
+
   // Fail-closed when YUKI_SQLITE_LIB points to a missing path
   const badSqlite = checkPrerequisites({
     platform: "darwin",

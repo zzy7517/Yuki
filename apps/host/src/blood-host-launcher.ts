@@ -128,7 +128,7 @@ function siblingSqliteLib(
  *
  * - Default (unset / `""` / `"node"`): `"node"` until full client ops parity is reached.
  * - `"blood"`: fail-closed when the platform is unsupported, `yuki-server` is missing,
- *   or an explicitly configured SQLite library path does not exist on disk.
+ *   or an explicit SQLite path is missing outside the macOS system cache.
  * - Any other value: fail-closed with an explicit error.
  */
 export function resolveHostBackend(
@@ -164,7 +164,10 @@ export function resolveHostBackend(
     nonEmpty(options?.sqliteLib) ?? nonEmpty(env.YUKI_SQLITE_LIB);
   if (explicitSqlite !== undefined) {
     const resolvedSqlite = resolvePath(explicitSqlite);
-    if (!isFile(resolvedSqlite)) {
+    // dyld can load this system install name without a file on disk.
+    const systemSqlite =
+      platform === "darwin" && resolvedSqlite === "/usr/lib/libsqlite3.dylib";
+    if (!systemSqlite && !isFile(resolvedSqlite)) {
       throw new Error(
         `Blood standalone host SQLite library not found at ${resolvedSqlite} (from sqliteLib / YUKI_SQLITE_LIB)`,
       );

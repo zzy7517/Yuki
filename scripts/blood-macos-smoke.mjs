@@ -421,7 +421,10 @@ export function checkPrerequisites({
   // 6. SQLite (>= 3.38.0 via YUKI_SQLITE_LIB, Homebrew libsqlite3.dylib, or system sqlite3)
   const explicitSqlite = env.YUKI_SQLITE_LIB?.trim();
   if (explicitSqlite) {
-    if (fileExists(explicitSqlite)) {
+    // The system library can live entirely in dyld's cache. The host probe checks the loaded version.
+    const systemSqlite =
+      platform === "darwin" && explicitSqlite === "/usr/lib/libsqlite3.dylib";
+    if (systemSqlite || fileExists(explicitSqlite)) {
       checks.push({
         name: "sqlite",
         ok: true,

@@ -28,6 +28,7 @@ import { WebSocket } from "ws";
 import {
   launchStandaloneBloodHost,
   resolveHostBackend,
+  type ResolveHostBackendOptions,
   type StandaloneBloodHostHandle,
 } from "../src/blood-host-launcher";
 import { openDatabase } from "../src/db";
@@ -234,6 +235,29 @@ describe("N7 Standalone Blood Host Launcher — resolveHostBackend", () => {
         { bloodServerBin: fakeBin, platform: "win32" },
       ),
     ).toThrow(/not supported on win32/u);
+  });
+
+  it("lets dyld resolve the macOS system SQLite install name", () => {
+    const sqliteLib = "/usr/lib/libsqlite3.dylib";
+    const options = {
+      bloodServerBin: process.execPath,
+      platform: "darwin",
+    } satisfies ResolveHostBackendOptions;
+    expect(
+      resolveHostBackend(
+        { YUKI_HOST_BACKEND: "blood", YUKI_SQLITE_LIB: sqliteLib },
+        options,
+      ),
+    ).toMatchObject({ backend: "blood", sqliteLib });
+    expect(() =>
+      resolveHostBackend(
+        {
+          YUKI_HOST_BACKEND: "blood",
+          YUKI_SQLITE_LIB: "/usr/lib/missing-sqlite.dylib",
+        },
+        options,
+      ),
+    ).toThrow(/SQLite library not found/u);
   });
 
   it("resolves blood backend with explicit binary and SQLite library when present", () => {
