@@ -52,38 +52,40 @@ priv fn reg_push_unique(mut out: Vec<str>, item: str) {
     out.push(item.clone())
 }
 
-/// Returns the exact union of all 27 canonical Wave 12 domain `*_ops()` functions:
-/// 292 canonical static ops matching `OPERATION_ACTIONS` in `@yuki/client-contracts`,
+/// Returns the exact union of all 29 canonical domain `*_ops()` functions:
+/// 325 canonical static ops matching `OPERATION_ACTIONS` in `@yuki/client-contracts` 100%,
 /// with zero duplicates and zero legacy non-canonical ops.
 pub fn host_registry_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(292)
-    reg_append_ops(mut ops, domain_agents_ops())           // 9
-    reg_append_ops(mut ops, domain_runtime_profiles_ops()) // 3
-    reg_append_ops(mut ops, domain_projects_ops())         // 23
-    reg_append_ops(mut ops, domain_places_ops())           // 10
-    reg_append_ops(mut ops, domain_attachments_ops())      // 1
-    reg_append_ops(mut ops, domain_sessions_ops())         // 11
-    reg_append_ops(mut ops, domain_conversations_ops())    // 50
-    reg_append_ops(mut ops, domain_tasks_ops())            // 24
-    reg_append_ops(mut ops, domain_inbox_ops())            // 3
-    reg_append_ops(mut ops, domain_swarms_ops())           // 4
-    reg_append_ops(mut ops, domain_workspace_ops())        // 19
-    reg_append_ops(mut ops, domain_terminal_ops())         // 5
-    reg_append_ops(mut ops, domain_browser_ops())          // 14
-    reg_append_ops(mut ops, domain_library_ops())          // 28
-    reg_append_ops(mut ops, domain_memory_ops())           // 8
-    reg_append_ops(mut ops, domain_artifacts_ops())        // 28
-    reg_append_ops(mut ops, domain_prompts_ops())          // 3
-    reg_append_ops(mut ops, domain_schedules_ops())        // 7
-    reg_append_ops(mut ops, domain_usage_ops())            // 3
-    reg_append_ops(mut ops, domain_machines_ops())         // 1
-    reg_append_ops(mut ops, domain_relay_devbox_ops())     // 8
-    reg_append_ops(mut ops, domain_ssh_ops())              // 11
-    reg_append_ops(mut ops, domain_subscription_ops())     // 2
-    reg_append_ops(mut ops, domain_channels_ops())         // 7
-    reg_append_ops(mut ops, domain_collaboration_ops())    // 2
-    reg_append_ops(mut ops, domain_upgrade_ops())          // 4
-    reg_append_ops(mut ops, domain_plugins_ops())          // 4
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(325)
+    reg_append_ops(mut ops, domain_agents_ops())            // 9
+    reg_append_ops(mut ops, domain_runtime_profiles_ops())  // 3
+    reg_append_ops(mut ops, domain_projects_ops())          // 23
+    reg_append_ops(mut ops, domain_places_ops())            // 10
+    reg_append_ops(mut ops, domain_attachments_ops())       // 1
+    reg_append_ops(mut ops, domain_sessions_ops())          // 15
+    reg_append_ops(mut ops, domain_conversations_ops())     // 50
+    reg_append_ops(mut ops, domain_tasks_ops())             // 25
+    reg_append_ops(mut ops, domain_inbox_ops())             // 11
+    reg_append_ops(mut ops, domain_swarms_ops())            // 5
+    reg_append_ops(mut ops, domain_workspace_ops())         // 20
+    reg_append_ops(mut ops, domain_terminal_ops())          // 6
+    reg_append_ops(mut ops, domain_browser_ops())           // 14
+    reg_append_ops(mut ops, domain_layerfs_ops())           // 6
+    reg_append_ops(mut ops, domain_rust_acceleration_ops()) // 6
+    reg_append_ops(mut ops, domain_library_ops())           // 28
+    reg_append_ops(mut ops, domain_memory_ops())            // 8
+    reg_append_ops(mut ops, domain_artifacts_ops())         // 29
+    reg_append_ops(mut ops, domain_prompts_ops())           // 3
+    reg_append_ops(mut ops, domain_schedules_ops())         // 7
+    reg_append_ops(mut ops, domain_usage_ops())             // 3
+    reg_append_ops(mut ops, domain_machines_ops())          // 1
+    reg_append_ops(mut ops, domain_relay_devbox_ops())      // 8
+    reg_append_ops(mut ops, domain_ssh_ops())               // 13
+    reg_append_ops(mut ops, domain_subscription_ops())      // 2
+    reg_append_ops(mut ops, domain_channels_ops())          // 7
+    reg_append_ops(mut ops, domain_collaboration_ops())     // 2
+    reg_append_ops(mut ops, domain_upgrade_ops())           // 4
+    reg_append_ops(mut ops, domain_plugins_ops())           // 4
     ops
 }
 
@@ -186,6 +188,14 @@ pub fn host_registry_dispatch(
         }
     } else if target == "workspaces" {
         if domain_workspace_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
+            return res
+        }
+    } else if target == "layerfs" {
+        if domain_layerfs_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
+            return res
+        }
+    } else if target == "rustAcceleration" {
+        if domain_rust_acceleration_dispatch(db, rt, target, action, args_raw, caller, now_ms) is .Some(res) {
             return res
         }
     } else if target == "mcp" || target == "skills" {
@@ -347,8 +357,8 @@ pub fn host_registry_project_state(
     if target == "plugins" {
         return domain_plugins_project_state(db, rt, target, compact, now_ms)
     }
-    if target == "upgrade" {
-        return domain_upgrade_project_state(db, rt, target, compact, now_ms)
+    if target == "rustAcceleration" {
+        return domain_rust_acceleration_project_state(db, rt, target, compact, now_ms)
     }
     if target == "attachments" {
         return domain_attachments_project_state(db, rt, target, compact, now_ms)
@@ -429,58 +439,141 @@ pub fn host_registry_eager_state_json(
     wire_build_hello_state_json(caller, defer_targets, snaps)
 }
 
+/// Returns `true` ONLY for `(target, action)` pairs that are strictly read-only and never
+/// mutate projected Wire state (`M-017`). Keyed strictly on `(target, action)` so mutating
+/// actions with read-like names (`conversations.read`, `agents.resolveRuntime`,
+/// `rustAcceleration.status`, `layerfs.status`, `layerfs.guide`) ALWAYS emit state pushes!
 priv fn reg_is_read_only_action(target: str, action: str) -> bool {
-    if action == "list"
-        || action == "get"
-        || action == "read"
-        || action == "history"
-        || action == "search"
-        || action == "status"
-        || action == "devices"
-        || action == "files"
-        || action == "versions"
-        || action == "readText"
-        || action == "readChunk"
-        || action == "resolve"
-        || action == "resolveRuntime"
-        || action == "verify"
-        || action == "export"
-        || action == "runs"
-        || action == "requests"
-        || action == "costFor"
-        || action == "summary"
-        || action == "diff"
-        || action == "diffBatch"
-        || action == "file"
-        || action == "tree"
-        || action == "gitLog"
-        || action == "gitBranches"
-        || action == "children"
-        || action == "browse"
-        || action == "gitInfo"
-        || action == "hasWorktree"
-        || action == "archiveInfo"
-        || action == "checkDelete"
-        || action == "previewCleanup"
-        || action == "attachment"
-        || action == "terminalAttach"
-        || action == "terminalInput"
-        || action == "terminalResize"
-        || action == "browserNodes"
-        || action == "browserList"
-        || action == "browserConsole"
-        || action == "browserFrameAck"
-    {
-        return true
+    if target == "agents" {
+        // NOTE: `agents.resolveRuntime` is NEVER read-only (mutates cached runtime resolution).
+        return action == "library" || action == "runtimes" || action == "runtimeAccount"
     }
-    if target == "memory" && (action == "status" || action == "search" || action == "stats" || action == "get") {
-        return true
+    if target == "projects" {
+        return action == "files"
+            || action == "scanNested"
+            || action == "listRemoteBranches"
+            || action == "discoverCheckouts"
     }
-    if target == "sshHosts" && (action == "sessions" || action == "resources" || action == "diagnose") {
-        return true
+    if target == "places" {
+        return action == "capabilities"
+            || action == "resolve"
+            || action == "list"
+            || action == "search"
+            || action == "repos"
     }
-    if target == "upgrade" && action == "check" {
-        return true
+    if target == "attachments" {
+        return action == "readChunk"
+    }
+    if target == "sessions" {
+        return action == "history"
+            || action == "image"
+            || action == "nativeChildDetail"
+            || action == "nativeActions"
+            || action == "resources"
+            || action == "nativeFile"
+            || action == "breakdown"
+            || action == "exportVoyage"
+    }
+    if target == "conversations" {
+        // NOTE: `conversations.read` is NEVER read-only (clears unread counts and pushes state!).
+        return action == "history"
+            || action == "attachment"
+            || action == "commands"
+            || action == "dictation"
+            || action == "inventory"
+            || action == "suggestReply"
+            || action == "readMemory"
+            || action == "readMemoryEvents"
+            || action == "searchMemory"
+            || action == "listMemoryCache"
+            || action == "testMemory"
+    }
+    if target == "tasks" {
+        return action == "list"
+            || action == "usage"
+            || action == "attachment"
+            || action == "workspaceFor"
+    }
+    if target == "swarms" {
+        return action == "list" || action == "get"
+    }
+    if target == "taskWorkspace" {
+        return action == "status"
+            || action == "pullRequest"
+            || action == "pullRequestDetails"
+            || action == "delivery"
+            || action == "diff"
+            || action == "diffBatch"
+            || action == "file"
+            || action == "tree"
+            || action == "search"
+            || action == "terminalList"
+            || action == "terminalAttach"
+            || action == "terminalInput"
+            || action == "terminalResize"
+            || action == "sessionList"
+            || action == "sessionHistory"
+            || action == "browserNodes"
+            || action == "browserList"
+            || action == "browserConsole"
+            || action == "browserFrameAck"
+    }
+    if target == "mcp" {
+        return action == "tools" || action == "market"
+    }
+    if target == "skills" {
+        return action == "read"
+            || action == "resolve"
+            || action == "files"
+            || action == "readFile"
+            || action == "market"
+    }
+    if target == "memory" {
+        return action == "overview"
+            || action == "readScope"
+            || action == "readEvents"
+            || action == "searchSessions"
+            || action == "readSession"
+    }
+    if target == "artifacts" {
+        return action == "list"
+            || action == "get"
+            || action == "readText"
+            || action == "readChunk"
+            || action == "versions"
+            || action == "diff"
+            || action == "kvGet"
+            || action == "kvList"
+            || action == "readSource"
+            || action == "resource"
+            || action == "runtime"
+            || action == "page"
+            || action == "data"
+            || action == "lan"
+    }
+    if target == "schedules" {
+        return action == "runs"
+    }
+    if target == "machines" {
+        return action == "resources"
+    }
+    if target == "relay" {
+        return action == "status" || action == "devices" || action == "devbox"
+    }
+    if target == "sshHosts" {
+        return action == "details"
+            || action == "sessions"
+            || action == "configHosts"
+            || action == "resolveConfigHost"
+    }
+    if target == "collaboration" {
+        return action == "list"
+    }
+    if target == "plugins" {
+        return action == "list"
+    }
+    if target == "upgrade" {
+        return action == "status" || action == "check"
     }
     false
 }
@@ -506,9 +599,11 @@ pub fn host_registry_dirty_targets_for_call(
         reg_push_unique(mut dirty, "conversations")
         reg_push_unique(mut dirty, "tasks")
         reg_push_unique(mut dirty, "schedules")
+        reg_push_unique(mut dirty, "subscription")
     } else if target == "runtimeProfiles" {
         reg_push_unique(mut dirty, "runtimeProfiles")
         reg_push_unique(mut dirty, "agents")
+        reg_push_unique(mut dirty, "subscription")
     } else if target == "projects" {
         reg_push_unique(mut dirty, "projects")
         reg_push_unique(mut dirty, "conversations")
@@ -516,40 +611,60 @@ pub fn host_registry_dirty_targets_for_call(
         reg_push_unique(mut dirty, "tasks")
         reg_push_unique(mut dirty, "schedules")
         reg_push_unique(mut dirty, "workspaces")
+        reg_push_unique(mut dirty, "skills")
     } else if target == "places" {
         reg_push_unique(mut dirty, "places")
         reg_push_unique(mut dirty, "projects")
+    } else if target == "attachments" {
+        reg_push_unique(mut dirty, "conversations")
+        reg_push_unique(mut dirty, "tasks")
     } else if target == "conversations" {
         reg_push_unique(mut dirty, "conversations")
         reg_push_unique(mut dirty, "archivedConversations")
         reg_push_unique(mut dirty, "inbox")
         reg_push_unique(mut dirty, "taskChats")
         reg_push_unique(mut dirty, "tasks")
+        reg_push_unique(mut dirty, "swarms")
     } else if target == "sessions" {
         reg_push_unique(mut dirty, "conversations")
         reg_push_unique(mut dirty, "inbox")
         reg_push_unique(mut dirty, "tasks")
+        reg_push_unique(mut dirty, "usage")
     } else if target == "tasks" {
         reg_push_unique(mut dirty, "tasks")
         reg_push_unique(mut dirty, "taskChats")
         reg_push_unique(mut dirty, "inbox")
         reg_push_unique(mut dirty, "workspaces")
         reg_push_unique(mut dirty, "swarms")
+        reg_push_unique(mut dirty, "conversations")
     } else if target == "inbox" {
         reg_push_unique(mut dirty, "inbox")
         reg_push_unique(mut dirty, "tasks")
+        reg_push_unique(mut dirty, "taskChats")
         reg_push_unique(mut dirty, "conversations")
     } else if target == "swarms" {
         reg_push_unique(mut dirty, "swarms")
         reg_push_unique(mut dirty, "tasks")
+        reg_push_unique(mut dirty, "taskChats")
         reg_push_unique(mut dirty, "conversations")
     } else if target == "workspaces" || target == "taskWorkspace" {
         reg_push_unique(mut dirty, "workspaces")
         reg_push_unique(mut dirty, "tasks")
+        reg_push_unique(mut dirty, "conversations")
+    } else if target == "browserHost" {
+        reg_push_unique(mut dirty, "tasks")
+    } else if target == "layerfs" {
+        reg_push_unique(mut dirty, "workspaces")
+        reg_push_unique(mut dirty, "conversations")
+        reg_push_unique(mut dirty, "tasks")
+    } else if target == "rustAcceleration" {
+        reg_push_unique(mut dirty, "rustAcceleration")
     } else if target == "mcp" {
         reg_push_unique(mut dirty, "mcp")
     } else if target == "skills" {
         reg_push_unique(mut dirty, "skills")
+    } else if target == "memory" {
+        reg_push_unique(mut dirty, "conversations")
     } else if target == "artifacts" {
         reg_push_unique(mut dirty, "artifacts")
     } else if target == "prompts" {
@@ -557,6 +672,8 @@ pub fn host_registry_dirty_targets_for_call(
     } else if target == "schedules" {
         reg_push_unique(mut dirty, "schedules")
         reg_push_unique(mut dirty, "tasks")
+        reg_push_unique(mut dirty, "inbox")
+        reg_push_unique(mut dirty, "conversations")
     } else if target == "usage" {
         reg_push_unique(mut dirty, "usage")
     } else if target == "machines" {
@@ -566,16 +683,19 @@ pub fn host_registry_dirty_targets_for_call(
     } else if target == "sshHosts" {
         reg_push_unique(mut dirty, "sshHosts")
         reg_push_unique(mut dirty, "machines")
+        reg_push_unique(mut dirty, "projects")
+        reg_push_unique(mut dirty, "places")
+        reg_push_unique(mut dirty, "rustAcceleration")
     } else if target == "subscription" {
         reg_push_unique(mut dirty, "subscription")
     } else if target == "channels" {
         reg_push_unique(mut dirty, "channels")
+        reg_push_unique(mut dirty, "conversations")
     } else if target == "collaboration" {
         reg_push_unique(mut dirty, "collaboration")
+        reg_push_unique(mut dirty, "conversations")
     } else if target == "plugins" {
         reg_push_unique(mut dirty, "plugins")
-    } else if target == "upgrade" {
-        reg_push_unique(mut dirty, "upgrade")
     }
     dirty
 }
@@ -605,14 +725,20 @@ pub fn host_registry_dynamic_prefixes_for_call(target: str, action: str) -> Vec<
     if target == "browserHost" {
         return ["browserHost.commands.", "taskWorkspace.browsers."]
     }
+    if target == "layerfs" {
+        return ["conversations.", "tasks."]
+    }
     if target == "swarms" {
         return ["tasks.", "conversations."]
     }
     if target == "inbox" {
         return ["tasks.", "conversations."]
     }
-    if target == "projects" || target == "agents" {
+    if target == "projects" || target == "agents" || target == "attachments" {
         return ["conversations.", "tasks."]
+    }
+    if target == "channels" || target == "collaboration" || target == "memory" {
+        return ["conversations."]
     }
     []
 }
@@ -621,9 +747,9 @@ pub fn host_registry_dynamic_prefixes_for_call(target: str, action: str) -> Vec<
 // Unit Tests (isolated temp dir, ZERO `~/.yuki` touches)
 // ============================================================================
 
-test "host_registry_ops exposes exact 311 unique canonical static ops with target.action names" {
+test "host_registry_ops exposes exact 325 unique canonical static ops with target.action names" {
     let ops = host_registry_ops()
-    assert ops.len() == 311u64
+    assert ops.len() == 325u64
     let seen: Map<str, bool> = Map.new()
     for i in 0..ops.len() {
         let op = ops[i]
@@ -640,7 +766,7 @@ test "host_registry_ops exposes exact 311 unique canonical static ops with targe
     assert seen.lookup("runtimes.list").is_none()
     assert seen.lookup("pairing.createInvite").is_none()
     assert seen.lookup("chat.send").is_none()
-    // Verify canonical client boot + Wave 12 ops are present.
+    // Verify canonical client boot + Wave 12/3D ops are present.
     assert seen.lookup("agents.resolveRuntime").is_some()
     assert seen.lookup("conversations.ensureGlobalLeader").is_some()
     assert seen.lookup("conversations.send").is_some()
@@ -648,7 +774,13 @@ test "host_registry_ops exposes exact 311 unique canonical static ops with targe
     assert seen.lookup("taskWorkspace.terminalOpen").is_some()
     assert seen.lookup("taskWorkspace.browserOpen").is_some()
     assert seen.lookup("browserHost.register").is_some()
+    assert seen.lookup("layerfs.status").is_some()
+    assert seen.lookup("layerfs.installChat").is_some()
+    assert seen.lookup("rustAcceleration.status").is_some()
+    assert seen.lookup("rustAcceleration.setEnabled").is_some()
     assert seen.lookup("sshHosts.add").is_some()
+    assert seen.lookup("sshHosts.sessions").is_some()
+    assert seen.lookup("sshHosts.stopSession").is_some()
     assert seen.lookup("subscription.refresh").is_some()
     assert seen.lookup("channels.add").is_some()
     assert seen.lookup("collaboration.list").is_some()
@@ -710,6 +842,8 @@ test "host_registry projects all 19 Eager static + non-eager subscription/plugin
         assert host_registry_project_state(db, rt, "archivedConversations", false, 1000i64).is_some()
         assert host_registry_project_state(db, rt, "places", false, 1000i64).is_some()
         assert host_registry_project_state(db, rt, "usage", false, 1000i64).is_some()
+        assert host_registry_project_state(db, rt, "rustAcceleration", false, 1000i64).is_some()
+        assert host_registry_project_state(db, rt, "upgrade", false, 1000i64).is_none()
 
         let json = host_registry_eager_state_json(db, rt, ["tasks"], caller, 1000i64)
         assert json.contains("\"agents\":{\"sections\"")

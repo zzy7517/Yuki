@@ -1630,9 +1630,8 @@ test "domain_upgrade: status, check, start, cancel, lost detection, HTTP routes,
         let .Some(hrv_d) = hv_dirty else { assert false; return }
         assert hrv_d.status == 204u16
 
-        // State projection target `upgrade` works cleanly.
-        let proj = domain_upgrade_project_state(db, rt, "upgrade", false, 4600i64)
-        assert proj.is_some()
+        // Canonical `upgrade.status` op returns current status (no unlisted `"upgrade"` wire target).
+        assert domain_upgrade_dispatch(db, mut rt, "upgrade", "status", "{}", caller, 4600i64) is .Some(.Ok { .. })
 
         // Early supervisor capture & child env stripping works cleanly.
         let sup_none = domain_upgrade_capture_supervisor_env()

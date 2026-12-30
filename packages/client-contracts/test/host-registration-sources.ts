@@ -349,6 +349,7 @@ export function bloodHostRegistrationSources(): HostRegistrationSource[] {
   const opsRegistryBody = extractBloodFnBody(registryText, "host_registry_ops");
   if (opsRegistryBody !== null) {
     const opFnRe = /\b(domain_[a-z0-9_]+_ops)\s*\(/gu;
+    const opHelperRe = /\b(domain_[a-z0-9_]+_ops_[a-z0-9_]+)\s*\(/gu;
     const opDescRe =
       /HostWireOpDesc\s*\{\s*name:\s*"([^"]+)",\s*target:\s*"([^"]+)",\s*action:\s*"([^"]+)"/gu;
     for (const match of opsRegistryBody.matchAll(opFnRe)) {
@@ -360,6 +361,7 @@ export function bloodHostRegistrationSources(): HostRegistrationSource[] {
       if (fnInfo === null) {
         continue;
       }
+      let emitted = 0;
       for (const opMatch of fnInfo.body.matchAll(opDescRe)) {
         const target = opMatch[2];
         const action = opMatch[3];
@@ -368,6 +370,29 @@ export function bloodHostRegistrationSources(): HostRegistrationSource[] {
             fnInfo.file,
             `op(wire, ${JSON.stringify(target)}, ${JSON.stringify(action)});`,
           );
+          emitted += 1;
+        }
+      }
+      if (emitted === 0) {
+        for (const helperMatch of fnInfo.body.matchAll(opHelperRe)) {
+          const [, helperName = ""] = helperMatch;
+          if (helperName === "") {
+            continue;
+          }
+          const helperInfo = findBloodFn(domainTexts, helperName);
+          if (helperInfo === null) {
+            continue;
+          }
+          for (const opMatch of helperInfo.body.matchAll(opDescRe)) {
+            const target = opMatch[2];
+            const action = opMatch[3];
+            if (target !== "" && action !== "") {
+              appendLine(
+                helperInfo.file,
+                `op(wire, ${JSON.stringify(target)}, ${JSON.stringify(action)});`,
+              );
+            }
+          }
         }
       }
     }

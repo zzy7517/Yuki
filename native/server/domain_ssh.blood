@@ -27,9 +27,9 @@ priv const DSSH_MAX_INCLUDE_DEPTH: u64 = 8u64
 priv const DSSH_MAX_INCLUDE_GLOB_MATCHES: u64 = 256u64
 priv const DSSH_MAX_CONFIG_BYTES: u64 = 1_048_576u64
 
-/// Returns the 11 canonical P1 `sshHosts.*` Wire operation descriptors.
+/// Returns the 13 canonical P1 `sshHosts.*` Wire operation descriptors.
 pub fn domain_ssh_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(11)
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(13)
     ops.push(HostWireOpDesc {
         name: "sshHosts.add",
         target: "sshHosts",
@@ -71,6 +71,18 @@ pub fn domain_ssh_ops() -> Vec<HostWireOpDesc> {
         target: "sshHosts",
         action: "details",
         description: "Return an SSH host's current view and bounded connection log",
+    })
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.sessions",
+        target: "sshHosts",
+        action: "sessions",
+        description: "List remote daemon sessions running on a connected SSH host",
+    })
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.stopSession",
+        target: "sshHosts",
+        action: "stopSession",
+        description: "Dispose a live remote daemon session on a connected SSH host",
     })
     ops.push(HostWireOpDesc {
         name: "sshHosts.test",
@@ -1612,6 +1624,7 @@ priv fn dssh_dispatch_with_config_dir(
     if action == "add" { return .Some(dssh_handle_add(db, rt, doc, config_dir, now_ms)) }
     if action == "submit" { return .Some(dssh_handle_submit_db(db, doc, now_ms)) }
     if action == "details" { return .Some(dssh_handle_details(db, doc)) }
+    if action == "sessions" { return .Some(dssh_handle_sessions(db, rt, doc, now_ms)) }
     if action == "test" { return .Some(dssh_handle_test(db, rt, doc, config_dir, now_ms)) }
     if action == "configHosts" { return .Some(dssh_handle_config_hosts(db, rt, config_dir)) }
     if action == "resolveConfigHost" { return .Some(dssh_handle_resolve_config_host(rt, doc, config_dir)) }
@@ -1638,7 +1651,7 @@ priv fn dssh_dispatch_mut_with_config_dir(
             problem_code: .Some("insufficient_scope"),
         })
     }
-    if action == "update" || action == "remove" || action == "connect" || action == "disconnect" || action == "submit" {
+    if action == "update" || action == "remove" || action == "connect" || action == "disconnect" || action == "submit" || action == "stopSession" {
         let bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
         let cur = std.json.Cursor.new(bytes.view_of())
         let doc_opt = try {
@@ -1663,6 +1676,7 @@ priv fn dssh_dispatch_mut_with_config_dir(
         if action == "connect" { return .Some(dssh_handle_connect(db, mut rt.subs, doc, config_dir, now_ms)) }
         if action == "disconnect" { return .Some(dssh_handle_disconnect(db, mut rt.subs, doc, now_ms)) }
         if action == "submit" { return .Some(dssh_handle_submit(db, mut rt.subs, doc, now_ms)) }
+        if action == "stopSession" { return .Some(dssh_handle_stop_session(db, mut rt, doc, now_ms)) }
     }
     dssh_dispatch_with_config_dir(db, rt, target, action, args_raw, caller, config_dir, now_ms)
 }

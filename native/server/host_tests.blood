@@ -525,7 +525,7 @@ test "host_wire auth gate, WebSocket upgrade check, RFC 6455 frames, fragmentati
     }
 }
 
-test "host_registry canonical 311-op dispatch, eager 19-target projection, and restart persistence" {
+test "host_registry canonical 325-op dispatch, eager 19-target projection, and restart persistence" {
     provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let ver_num = sqlite_version_number()?
         if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
@@ -538,7 +538,7 @@ test "host_registry canonical 311-op dispatch, eager 19-target projection, and r
         assert b64_dec2.into_str_lossy() == "Hello!"
 
         let ops = host_registry_ops()
-        assert ops.len() == 311u64
+        assert ops.len() == 325u64
         for i in 0..ops.len() {
             assert ops[i].name == "${ops[i].target}.${ops[i].action}"
         }
