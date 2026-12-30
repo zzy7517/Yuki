@@ -246,3 +246,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 195  | 2026-12-30 | [Cursor 会话误报共享进程，镜像与本机会话投递不一致](195-session-delivery-order.md)                                                     | Wave 7 复审       |
 | 196  | 2026-12-30 | [移除旧运行时后，Leader 首条消息找不到驱动](196-leader-driver-retired.md)                                                              | Wave 9 复审       |
 | 197  | 2026-12-30 | [两文件 SSH 部署没有可用的 Claude 会话驱动](197-ssh-cli-session.md)                                                                    | Wave 9 复审       |
+| 198  | 2026-12-30 | [客户端取消任务后，执行者仍在运行并把任务改回已完成](198-cancelled-task-kept-running.md)                                               | Wave 10 复审      |
+| 199  | 2026-12-30 | [独立主机归档项目后仍能启动计划，删除时漏检在途工作](199-archived-project-schedules.md)                                                | Wave 10 复审      |
+| 200  | 2026-12-30 | [独立 Blood 主机漏算供应商费用，免费请求也可能被计费](200-blood-usage-provider-cost.md)                                                | Wave 10 复审      |
+| 201  | 2026-12-30 | [独立主机首屏列表为空，任务多时重连失败](201-host-handshake-board-size.md)                                                             | Wave 10 复审      |

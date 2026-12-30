@@ -2511,6 +2511,10 @@ describe.skipIf(process.platform === "win32")(
       }
 
       // 5. [P1 + P2] Schedule recovery after chat.cancel, repeat manual triggers, & SIGTERM mid-run!
+      await client.callOk("projects", "create", {
+        id: "proj-rec",
+        name: "Recovery Project",
+      });
       await client.callOk("schedules", "create", {
         id: "sched-rec",
         name: "Recovery Schedule",

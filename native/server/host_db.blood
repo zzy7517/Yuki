@@ -3681,6 +3681,7 @@ pub fn host_db_advance_schedule(db: SqliteDb, id: str, next: Option<i64>) needs 
 pub fn host_db_due_schedules(db: SqliteDb, at: i64, startup: bool) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
         "SELECT id FROM schedule WHERE machine_id = 'primary' AND status = 'active' AND (?2 OR next_run_at <= ?1)
+         AND EXISTS (SELECT 1 FROM project p WHERE p.id = schedule.project_id AND p.archived = 0 AND p.deleted_at IS NULL)
          AND NOT EXISTS (SELECT 1 FROM schedule_run WHERE schedule_id = schedule.id AND status = 'running')
          ORDER BY next_run_at, created_at, id;",
     )?
@@ -4748,38 +4749,58 @@ pub struct HostUpdateProjectInput {
     pub at: i64
 }
 
-/// Updates an existing `project` row atomically.
-pub fn host_db_update_project(
+/// The standalone host cannot obtain the remote proof required by ADR-0013, even for paused plans.
+pub fn host_db_project_has_remote_schedule(db: SqliteDb, id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT 1 FROM schedule WHERE project_id = ?1 AND machine_id <> 'primary' LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    stmt.step()? is .Row
+}
+
+/// Return only schedules changed by this transaction, preserving previous pauses and history.
+pub fn host_db_pause_project_schedules_tx(db: SqliteDb, id: str, at: i64) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "UPDATE schedule SET status='paused', next_run_at=NULL, paused_at=?1, updated_at=?1
+         WHERE project_id=?2 AND machine_id='primary' AND status='active' RETURNING id;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, at)?
+    stmt.bind_text(2, id)?
+    let changed: Vec<str> = []
+    while stmt.step()? is .Row { changed.push(stmt.column_text(0)?) }
+    changed
+}
+
+/// Caller owns the project and schedule transaction.
+pub fn host_db_update_project_tx(
     db: SqliteDb,
     inp: HostUpdateProjectInput,
 ) -> HostProjectRow needs { SqliteFfi } fails { ServerError } {
-    db.with_transaction() {
-        let stmt = db.prepare(
-            "UPDATE project
-             SET name = ?1, description = ?2, archived = ?3, share_reports = ?4,
-                 rust_acceleration = ?5, updated_at = ?6
-             WHERE id = ?7 AND deleted_at IS NULL;",
-        )?
-        defer stmt.finalize_quiet()
-        stmt.bind_text(1, inp.name)?
-        stmt.bind_text(2, inp.description)?
-        stmt.bind_i64(3, if inp.archived { 1 } else { 0 })?
-        stmt.bind_i64(4, if inp.share_reports { 1 } else { 0 })?
-        stmt.bind_text(5, inp.rust_acceleration)?
-        stmt.bind_i64(6, inp.at)?
-        stmt.bind_text(7, inp.id)?
-        let _ = stmt.step()?
-        if inp.mark_reports_since {
-            let _ = host_db_set_setting(db, "reports.since.${inp.id}", "${inp.at}", inp.at)?
-        }
-    }?
+    let stmt = db.prepare(
+        "UPDATE project
+         SET name = ?1, description = ?2, archived = ?3, share_reports = ?4,
+             rust_acceleration = ?5, updated_at = ?6
+         WHERE id = ?7 AND deleted_at IS NULL;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, inp.name)?
+    stmt.bind_text(2, inp.description)?
+    stmt.bind_i64(3, if inp.archived { 1 } else { 0 })?
+    stmt.bind_i64(4, if inp.share_reports { 1 } else { 0 })?
+    stmt.bind_text(5, inp.rust_acceleration)?
+    stmt.bind_i64(6, inp.at)?
+    stmt.bind_text(7, inp.id)?
+    let _ = stmt.step()?
+    if inp.mark_reports_since {
+        let _ = host_db_set_setting(db, "reports.since.${inp.id}", "${inp.at}", inp.at)?
+    }
     match host_db_get_project(db, inp.id)? {
         .Some(row) => row,
         .None => fail ServerError.InvalidArg { detail: "project '${inp.id}' not found" },
     }
 }
 
-/// Returns true if `project_id` has an active task run or active schedule.
+/// A paused plan may still have a running prompt.
 pub fn host_db_project_has_active_work(
     db: SqliteDb,
     project_id: str,
@@ -4795,7 +4816,8 @@ pub fn host_db_project_has_active_work(
     }
     {
         let s = db.prepare(
-            "SELECT 1 FROM schedule WHERE project_id = ?1 AND status = 'active' LIMIT 1;",
+            "SELECT 1 FROM schedule_run r JOIN schedule s ON s.id = r.schedule_id
+             WHERE s.project_id = ?1 AND r.status = 'running' LIMIT 1;",
         )?
         defer s.finalize_quiet()
         s.bind_text(1, project_id)?
@@ -4805,45 +4827,43 @@ pub fn host_db_project_has_active_work(
 }
 
 /// Soft-deletes projects and safely cascades soft-deletion to their conversations and retires their sessions.
-pub fn host_db_soft_delete_projects(
+pub fn host_db_soft_delete_projects_tx(
     db: SqliteDb,
     ids: Vec<str>,
     at: i64,
 ) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
-    db.with_transaction() {
-        let deleted: Vec<str> = []
-        for i in 0..ids.len() {
-            let pid = ids[i]
-            let up = db.prepare(
-                "UPDATE project SET deleted_at = ?1, archived = 1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL;",
+    let deleted: Vec<str> = []
+    for i in 0..ids.len() {
+        let pid = ids[i]
+        let up = db.prepare(
+            "UPDATE project SET deleted_at = ?1, archived = 1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL;",
+        )?
+        defer up.finalize_quiet()
+        up.bind_i64(1, at)?
+        up.bind_text(2, pid)?
+        let _ = up.step()?
+        if db.query_i64("SELECT changes();")? > 0 {
+            let uc = db.prepare(
+                "UPDATE conversation SET deleted_at = ?1, archived = 1, archived_at = COALESCE(archived_at, ?1), updated_at = ?1
+                 WHERE project_id = ?2 AND deleted_at IS NULL;",
             )?
-            defer up.finalize_quiet()
-            up.bind_i64(1, at)?
-            up.bind_text(2, pid)?
-            let _ = up.step()?
-            if db.query_i64("SELECT changes();")? > 0 {
-                let uc = db.prepare(
-                    "UPDATE conversation SET deleted_at = ?1, archived = 1, archived_at = COALESCE(archived_at, ?1), updated_at = ?1
-                     WHERE project_id = ?2 AND deleted_at IS NULL;",
-                )?
-                defer uc.finalize_quiet()
-                uc.bind_i64(1, at)?
-                uc.bind_text(2, pid)?
-                let _ = uc.step()?
+            defer uc.finalize_quiet()
+            uc.bind_i64(1, at)?
+            uc.bind_text(2, pid)?
+            let _ = uc.step()?
 
-                let us = db.prepare(
-                    "UPDATE session SET retired = 1, updated_at = ?1 WHERE project_id = ?2 AND retired = 0;",
-                )?
-                defer us.finalize_quiet()
-                us.bind_i64(1, at)?
-                us.bind_text(2, pid)?
-                let _ = us.step()?
+            let us = db.prepare(
+                "UPDATE session SET retired = 1, updated_at = ?1 WHERE project_id = ?2 AND retired = 0;",
+            )?
+            defer us.finalize_quiet()
+            us.bind_i64(1, at)?
+            us.bind_text(2, pid)?
+            let _ = us.step()?
 
-                deleted.push(pid.clone())
-            }
+            deleted.push(pid.clone())
         }
-        deleted
-    }?
+    }
+    deleted
 }
 
 /// Reads a single non-deleted `conversation` row by `id`.
@@ -5039,38 +5059,60 @@ pub fn host_db_delete_task(db: SqliteDb, task_id: str) -> bool needs { SqliteFfi
     db.query_i64("SELECT changes();")? > 0
 }
 
-/// Cancels a task and interrupts all queued/starting/running `task_run` rows atomically.
+/// Follow parent links through finished tasks, but only cancel unfinished descendants.
+/// UNION also bounds traversal if a legacy database contains a parent cycle.
+pub fn host_db_task_cancel_ids(db: SqliteDb, task_id: str) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "WITH RECURSIVE tree(id) AS (
+            SELECT id FROM task WHERE id = ?1 AND status <> 'cancelled'
+            UNION
+            SELECT child.id FROM task child JOIN tree ON child.parent_id = tree.id
+         )
+         SELECT t.id FROM tree JOIN task t ON tree.id = t.id
+         WHERE t.id <> ?1 AND t.status NOT IN ('done', 'cancelled');",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    let ids: Vec<str> = [task_id.clone()]
+    while stmt.step()? is .Row {
+        ids.push(stmt.column_text(0)?)
+    }
+    ids
+}
+
+/// Caller holds the cancellation transaction for the entire confirmed tree.
 pub fn host_db_cancel_task(
     db: SqliteDb,
     task_id: str,
     reason: str,
     at: i64,
+    update: Option<HostUpdateTaskInput>,
 ) -> (HostTaskRow, i64) needs { SqliteFfi } fails { ServerError } {
-    let interrupted = db.with_transaction() {
+    let row = if update is .Some(inp) {
+        host_db_update_task(db, inp)?
+    } else {
         let tu = db.prepare("UPDATE task SET status = 'cancelled', updated_at = ?1 WHERE id = ?2;")?
         defer tu.finalize_quiet()
         tu.bind_i64(1, at)?
         tu.bind_text(2, task_id)?
         let _ = tu.step()?
-
-        let ru = db.prepare(
-            "UPDATE task_run
-             SET status = 'interrupted', error = COALESCE(error, ?1),
-                 finished_at = COALESCE(finished_at, ?2), last_event_at = ?2, reported = 1
-             WHERE task_id = ?3 AND status IN ('queued', 'starting', 'running');",
-        )?
-        defer ru.finalize_quiet()
-        ru.bind_text(1, reason)?
-        ru.bind_i64(2, at)?
-        ru.bind_text(3, task_id)?
-        let _ = ru.step()?
-        db.query_i64("SELECT changes();")?
-    }?
-    let row = match host_db_get_task(db, task_id)? {
-        .Some(r) => r,
-        .None => fail ServerError.InvalidArg { detail: "task '$task_id' not found" },
+        match host_db_get_task(db, task_id)? {
+            .Some(r) => r,
+            .None => fail ServerError.InvalidArg { detail: "task '$task_id' not found" },
+        }
     }
-    (row, interrupted)
+    let ru = db.prepare(
+        "UPDATE task_run
+         SET status = 'interrupted', error = COALESCE(error, ?1),
+             finished_at = COALESCE(finished_at, ?2), last_event_at = ?2, reported = 1
+         WHERE task_id = ?3 AND status IN ('queued', 'starting', 'running');",
+    )?
+    defer ru.finalize_quiet()
+    ru.bind_text(1, reason)?
+    ru.bind_i64(2, at)?
+    ru.bind_text(3, task_id)?
+    let _ = ru.step()?
+    (row, db.query_i64("SELECT changes();")?)
 }
 
 /// Lightweight node metadata for full-graph cycle detection via `task_graph_check_edge`.
@@ -5265,6 +5307,7 @@ pub struct HostUsageAggregate {
     pub reasoning_tokens: i64
     pub total_tokens: i64
     pub cost_micros: i64
+    pub unpriced_count: i64
     pub turn_count: i64
     pub by_provider: Vec<HostUsageProviderRow>
     pub by_model: Vec<HostUsageModelRow>
@@ -5289,7 +5332,7 @@ pub struct HostUsageRequestRow {
     pub cache_write: i64
     pub reasoning: i64
     pub total: i64
-    pub cost_micros: i64
+    pub cost_micros: Option<i64>
     pub status: str
     pub error: Option<str>
     pub usage_source: str
@@ -5306,6 +5349,13 @@ priv fn host_db_bind_usage_filter(stmt: SqliteStmt, f: HostUsageFilter) needs { 
     match f.model { .Some(v) if !v.is_empty() => stmt.bind_text(8, v)?, _ => stmt.bind_null(8)? }
     match f.status { .Some(v) if !v.is_empty() => stmt.bind_text(9, v)?, _ => stmt.bind_null(9)? }
 }
+
+// Standalone Blood has no live PriceCatalog. A finite, nonnegative provider
+// charge (including zero) overrides the stored quote. NULL means unpriced.
+priv const HOST_USAGE_COST_SQL: str =
+    "CASE WHEN provider_cost BETWEEN 0 AND 1.7976931348623157e308 THEN provider_cost
+          WHEN price_known = 1 AND cost BETWEEN 0 AND 1.7976931348623157e308 THEN cost
+     END"
 
 /// Aggregates persisted rows from `usage` and `usage_turn` with optional filters.
 pub fn host_db_usage_summary(
@@ -5333,6 +5383,7 @@ pub fn host_db_usage_summary(
     let reasoning_tokens: i64 = 0
     let total_tokens: i64 = 0
     let cost_micros: i64 = 0
+    let unpriced_count: i64 = 0
     {
         let stmt = db.prepare(
             "SELECT COUNT(*),
@@ -5345,8 +5396,9 @@ pub fn host_db_usage_summary(
                     COALESCE(SUM(COALESCE(cache_write, 0)), 0),
                     COALESCE(SUM(COALESCE(reasoning, 0)), 0),
                     COALESCE(SUM(COALESCE(total, COALESCE(input, 0) + COALESCE(output, 0))), 0),
-                    CAST(ROUND(COALESCE(SUM(COALESCE(cost, 0.0)), 0.0) * 1000000.0) AS INTEGER)
-             FROM usage $where_clause;",
+                    CAST(ROUND(TOTAL(charge) * 1000000.0) AS INTEGER),
+                    COUNT(*) - COUNT(charge)
+             FROM (SELECT *, $HOST_USAGE_COST_SQL AS charge FROM usage $where_clause);",
         )?
         defer stmt.finalize_quiet()
         host_db_bind_usage_filter(stmt, f)?
@@ -5362,6 +5414,7 @@ pub fn host_db_usage_summary(
             reasoning_tokens = stmt.column_i64(8)
             total_tokens = stmt.column_i64(9)
             cost_micros = stmt.column_i64(10)
+            unpriced_count = stmt.column_i64(11)
         }
     }
 
@@ -5479,6 +5532,7 @@ pub fn host_db_usage_summary(
         reasoning_tokens,
         total_tokens,
         cost_micros,
+        unpriced_count,
         turn_count,
         by_provider,
         by_model,
@@ -5520,7 +5574,7 @@ pub fn host_db_usage_requests(
                     provider, model, COALESCE(input, 0), COALESCE(output, 0), COALESCE(cache_read, 0),
                     COALESCE(cache_write, 0), COALESCE(reasoning, 0),
                     COALESCE(total, COALESCE(input, 0) + COALESCE(output, 0)),
-                    CAST(ROUND(COALESCE(cost, 0.0) * 1000000.0) AS INTEGER),
+                    CAST(ROUND(($HOST_USAGE_COST_SQL) * 1000000.0) AS INTEGER),
                     status, error, usage_source
              FROM usage $where_clause
              ORDER BY at DESC, id DESC
@@ -5549,7 +5603,7 @@ pub fn host_db_usage_requests(
                 cache_write: stmt.column_i64(14),
                 reasoning: stmt.column_i64(15),
                 total: stmt.column_i64(16),
-                cost_micros: stmt.column_i64(17),
+                cost_micros: stmt.column_i64_opt(17)?,
                 status: stmt.column_text(18)?,
                 error: stmt.column_text_opt(19)?,
                 usage_source: stmt.column_text(20)?,
@@ -5621,10 +5675,11 @@ pub fn host_db_ensure_primary_machine(
             }
         }
         if existing is .Some(pid) {
-            let upd = db.prepare("UPDATE machine SET status = 'online', last_seen_at = ?1 WHERE id = ?2;")?
+            let upd = db.prepare("UPDATE machine SET status = 'online', last_seen_at = ?1, os = ?3 WHERE id = ?2;")?
             defer upd.finalize_quiet()
             upd.bind_i64(1, at)?
             upd.bind_text(2, pid)?
+            upd.bind_text(3, os)?
             let _ = upd.step()?
             return pid
         }

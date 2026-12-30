@@ -8,6 +8,8 @@
 
 [主机推送](../../packages/host-core/src/pipe/wire-service.ts)在同一轮同步通知里为就绪的连接共享一次状态读取和区段版本计算。每个连接按自己的已送达版本计算差异，独立计费和限速。[调度器](../../packages/host-core/src/pipe/pacer.ts)等当前帧送达再处理重入推送，延迟到期时重读最新值。目标注销后，旧帧不能覆盖重新注册的版本。见[多连接与重入回归](../../apps/host/test/pipe-projections.test.ts)。
 
+[独立 Blood Host 的首屏](../../native/server/host_snapshot.blood)在 `hello.state` 中用 `sections.list` 提供智能体、项目、聊天、任务和机器。每个区段按实际内容生成版本号。任务列表不加载任务正文和运行历史。首屏仍受 4 MiB 发送上限约束，不能用这项握手测试代替订阅和增量更新验收。见[大库重连测试](../../apps/host/test/blood-n7-client-parity.test.ts)。
+
 [导航层](../../apps/client/src/navigation/task-links.ts)只描述想打开的任务和标签，以及如何判断选中状态。[工作区](../../apps/client/src/app/workspace.tsx)装配[标签操作](../../apps/client/src/app/task-links.ts)，让侧栏、任务页和会话跳转使用同一份选中记录。任务标记、[任务状态](../../apps/client/src/services/task-facts.ts)和[子智能体状态](../../apps/client/src/services/native-child-status.ts)由共享组件及服务提供。[依赖守卫](../../apps/host/test/architecture-boundaries.test.ts)检查导航直接引入页面的静态导入、类型导入、再导出和动态导入。
 
 ## 事实来源

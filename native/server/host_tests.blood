@@ -1009,6 +1009,8 @@ test "wave 10 client lifecycle CRUD, usage, machines, runtimes, settings, and ea
             }
             assert host_api_dispatch_call(db, mut rt, "projects", "delete", "{\"projectIds\":[\"p2\",123]}") is .Err { problem_code: .Some("invalid_args"), .. }
             assert host_api_dispatch_call(db, mut rt, "conversations", "create", "{\"id\":\"c-temp\",\"projectId\":\"p2\",\"name\":\"Temp Chat\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "projects", "delete", "{\"projectId\":\"p2\"}") is .Err { problem_code: .Some("project_not_archived"), .. }
+            assert host_api_dispatch_call(db, mut rt, "projects", "update", "{\"projectId\":\"p2\",\"archived\":true}") is .Ok { .. }
             match host_api_dispatch_call(db, mut rt, "projects", "delete", "{\"projectId\":\"p2\"}") {
                 .Ok { result_json, events } => {
                     assert result_json.contains("\"p2\"")
@@ -1316,7 +1318,7 @@ test "wave 10 client lifecycle CRUD, usage, machines, runtimes, settings, and ea
             assert state_json.contains("\"agents\":") && state_json.contains("\"defaultAgentId\":\"ag2\"") && !state_json.contains("\"Alpha Prime\"")
             assert state_json.contains("\"projects\":") && state_json.contains("\"Core v2\"") && !state_json.contains("\"Temp\"")
             assert state_json.contains("\"conversations\":") && state_json.contains("\"Design Review\"") && !state_json.contains("\"Scratch\"")
-            assert state_json.contains("\"tasks\":") && state_json.contains("\"Step 1 Refined\"") && state_json.contains("\"dependsOnId\":\"t1\"") && !state_json.contains("\"t-del\"")
+            assert state_json.contains("\"tasks\":") && state_json.contains("\"Step 1 Refined\"") && state_json.contains("\"taskId\":\"t1\"") && !state_json.contains("\"t-del\"")
             assert state_json.contains("\"machines\":") && state_json.contains("\"gpu-box\"") && state_json.contains("\"primary\"")
             assert state_json.contains("\"runtimes\":") && state_json.contains("\"oarFree\":true")
             assert state_json.contains("\"usage\":") && state_json.contains("\"totalTokens\":440")

@@ -112,13 +112,10 @@ function rawDataToUtf8(data: unknown): string {
   throw new TypeError(`unexpected WebSocket message payload: ${typeof data}`);
 }
 
-function stateSectionItems(
-  state: Record<string, unknown>,
-  target: string,
-): unknown[] {
+function stateList(state: Record<string, unknown>, target: string): unknown[] {
   const targetObj = recordField(state, target);
   const sections = recordField(targetObj, "sections");
-  return arrayField(sections, "items");
+  return arrayField(sections, "list");
 }
 
 function arrayField(obj: Record<string, unknown>, key: string): unknown[] {
@@ -1158,9 +1155,9 @@ describe.skipIf(process.platform === "win32")(
       const hello2 = await client2.hello(PROTOCOL_VERSION);
       expect(hello2.type).toBe("hello");
       const state2 = recordField(hello2, "state");
-      expect(stateSectionItems(state2, "projects")).toHaveLength(1);
-      expect(stateSectionItems(state2, "conversations")).toHaveLength(1);
-      expect(stateSectionItems(state2, "tasks")[0]).toMatchObject({
+      expect(stateList(state2, "projects")).toHaveLength(1);
+      expect(stateList(state2, "conversations")).toHaveLength(1);
+      expect(stateList(state2, "tasks")[0]).toMatchObject({
         id: "task-standalone-1",
         status: "done",
       });

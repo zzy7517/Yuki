@@ -15,6 +15,7 @@
  * projections for all 8 targets (`agents`, `projects`, `conversations`, `tasks`,
  * `machines`, `runtimes`, `usage`, `settings`).
  */
+import { AGENT_RUNTIMES, STATE_TARGET_SECTIONS } from "@yuki/client-contracts";
 import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
 import { type ChildProcess, spawn } from "node:child_process";
 import {
@@ -438,6 +439,346 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
     }
   });
 
+  async function fixture(seed?: (db: ReturnType<typeof openDatabase>) => void) {
+    const tmpDir = mkdtempSync(`${tempBaseDir}/yuki-host-`);
+    cleanups.push(() => {
+      rmSync(tmpDir, { recursive: true, force: true });
+    });
+    const dataDir = `${tmpDir}/data`;
+    if (seed) {
+      mkdirSync(dataDir, { mode: 0o700 });
+      const db = openDatabase(`${dataDir}/yuki.sqlite`);
+      try {
+        applyMigrations(db, loadMigrations(migrationsDir));
+        seed(db);
+      } finally {
+        db.close();
+      }
+    }
+    const token = "fixture-token";
+    const host = await spawnStandaloneHost({
+      dataDir,
+      readyFile: `${tmpDir}/ready.json`,
+      token,
+    });
+    cleanups.push(async () => {
+      await host.stop();
+    });
+    const connect = async () => {
+      const client = await ParityWireClient.connect(host.wsUrl, token);
+      cleanups.push(async () => client.close());
+      return client;
+    };
+    return { connect, tmpDir, dataDir };
+  }
+
+  it("uses the client list sections and revises changed snapshots after a rename", async () => {
+    const { connect } = await fixture();
+    const client = await connect();
+    const initial = recordField(await client.hello(), "state");
+    for (const target of Object.keys(initial)) {
+      const snapshot = recordField(initial, target);
+      const sections = recordField(snapshot, "sections");
+      expect(
+        Object.keys(recordField(snapshot, "revisions")).toSorted(),
+      ).toEqual(Object.keys(sections).toSorted());
+    }
+    for (const target of [
+      "agents",
+      "projects",
+      "tasks",
+      "conversations",
+      "machines",
+    ] as const) {
+      const sections = recordField(recordField(initial, target), "sections");
+      expect(STATE_TARGET_SECTIONS[target]).toContain("list");
+      expect(sections.list).toBeInstanceOf(Array);
+    }
+    expect(
+      recordField(recordField(initial, "machines"), "sections").list,
+    ).toContainEqual(
+      expect.objectContaining({ kind: "primary", os: process.platform }),
+    );
+    await client.callOk("agents", "create", {
+      id: "alpha",
+      name: "Alpha",
+      runtime: "codex",
+    });
+    const readAgents = async () => {
+      const reader = await connect();
+      try {
+        const state = recordField(await reader.hello(), "state");
+        return recordField(state, "agents");
+      } finally {
+        await reader.close();
+      }
+    };
+    const before = await readAgents();
+    await client.callOk("agents", "update", { agentId: "alpha", name: "Beta" });
+    const after = await readAgents();
+    expect(recordField(after, "sections").list).toContainEqual(
+      expect.objectContaining({ name: "Beta" }),
+    );
+    expect(recordField(after, "revisions").list).not.toBe(
+      recordField(before, "revisions").list,
+    );
+    const unchanged = await readAgents();
+    expect(unchanged.revisions).toEqual(after.revisions);
+  });
+
+  it("reconnects to a board larger than the outbox without loading task details", async () => {
+    const { connect } = await fixture((db) => {
+      db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 1100)
+        INSERT INTO task(id,title,description,status,workspace_mode,created_at,updated_at)
+        SELECT 't'||i,'Task '||i,hex(zeroblob(2048)),'todo','local',1,1 FROM n`);
+      db.exec(
+        "INSERT INTO machine(id,kind,name,status,os,created_at) VALUES ('primary','primary','Local','online','stale',1)",
+      );
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const client = await connect();
+      try {
+        const state = recordField(await client.hello(), "state");
+        const rows = arrayField(
+          recordField(recordField(state, "tasks"), "sections"),
+          "list",
+        );
+        expect(rows).toHaveLength(1100);
+        expect(rows.at(-1)).toMatchObject({
+          id: "t1100",
+          title: "Task 1100",
+          runStatus: null,
+        });
+        expect(rows[0]).not.toHaveProperty("description");
+        expect(rows[0]).not.toHaveProperty("runs");
+        const primary: unknown = expect.objectContaining({
+          kind: "primary",
+          os: process.platform,
+        });
+        expect(
+          recordField(recordField(state, "machines"), "sections").list,
+        ).toContainEqual(primary);
+        const machines = await client.callOk("machines", "list", {});
+        expect(machines.machines).toContainEqual(primary);
+      } finally {
+        await client.close();
+      }
+    }
+  }, 20_000);
+
+  it("cancels live ACP turns through tasks.update and verifies descendants before stopping any work", async () => {
+    const { connect, dataDir, tmpDir } = await fixture();
+    const client = await connect();
+    await client.hello();
+    await client.callOk("agents", "create", {
+      id: "worker",
+      name: "Worker",
+      runtime: "codex",
+    });
+    await client.callOk("projects", "create", { id: "p", name: "Project" });
+    for (const id of ["leaf", "parent", "done", "grandchild"]) {
+      await client.callOk("tasks", "create", {
+        id,
+        title: id,
+        projectId: "p",
+        assigneeAgent: "worker",
+      });
+    }
+    const start = async (taskId: string): Promise<number> => {
+      const run = await client.callOk("tasks", "run", {
+        taskId,
+        prompt: "delayed-turn:15000",
+        cwd: tmpDir,
+      });
+      const pid = numberField(run, "childPid");
+      expect(isPidAlive(pid)).toBe(true);
+      return pid;
+    };
+    const leafPid = await start("leaf");
+    const leaf = await client.callOk("tasks", "update", {
+      taskId: "leaf",
+      status: "cancelled",
+      expectedCancelledIds: [],
+    });
+    expect(isPidAlive(leafPid)).toBe(false);
+    expect(leaf.task).toMatchObject({
+      status: "cancelled",
+      runs: [{ status: "interrupted" }],
+    });
+
+    // Standalone tasks.create does not expose parentId. Seed a persisted tree.
+    const db = openDatabase(`${dataDir}/yuki.sqlite`);
+    cleanups.push(() => {
+      db.close();
+    });
+    db.exec(`
+      UPDATE task SET status = 'done', parent_id = 'parent' WHERE id = 'done';
+      UPDATE task SET parent_id = 'done' WHERE id = 'grandchild';
+    `);
+    const childPid = await start("grandchild");
+    const change = { taskId: "parent", status: "cancelled", pinned: true };
+    await client.callErr(
+      "tasks",
+      "update",
+      { ...change, expectedCancelledIds: ["grandchild", 3] },
+      "invalid_args",
+    );
+    await client.callErr(
+      "tasks",
+      "update",
+      { ...change, expectedCancelledIds: [] },
+      "task_subtasks_changed",
+    );
+    await client.callErr(
+      "tasks",
+      "update",
+      { ...change, expectedCancelledIds: [" grandchild "] },
+      "task_subtasks_changed",
+    );
+    const confirmed = { ...change, expectedCancelledIds: ["grandchild"] };
+    db.exec(`CREATE TRIGGER fail_cancel BEFORE UPDATE ON task_run
+        BEGIN SELECT RAISE(ABORT, 'simulated_cancel_failure'); END`);
+    await client.callErr("tasks", "update", confirmed, "db_error");
+    db.exec("DROP TRIGGER fail_cancel");
+    expect(isPidAlive(childPid)).toBe(true);
+    expect(
+      db.prepare("SELECT status, pinned FROM task WHERE id = 'parent'").get(),
+    ).toEqual({
+      status: "todo",
+      pinned: 0,
+    });
+    const parent = await client.callOk("tasks", "update", confirmed);
+    expect(parent.task).toMatchObject({ status: "cancelled", pinned: true });
+    expect(isPidAlive(childPid)).toBe(false);
+    const list = await client.callOk("tasks", "list", {});
+    expect(list.tasks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "done", status: "done" }),
+        expect.objectContaining({ id: "grandchild", status: "cancelled" }),
+        expect.objectContaining({ id: "leaf", status: "cancelled" }),
+      ]),
+    );
+  }, 30_000);
+
+  it("preserves provider charges, explicit zero and unknown prices in usage queries", async () => {
+    const { connect } = await fixture((db) => {
+      db.exec(`INSERT INTO usage
+        (at, provider, model, status, provider_cost, cost, price_known)
+        VALUES
+          (8, 'meter', 'reported', 'ok', 1.250001, 0, 0),
+          (7, 'meter', 'free', 'ok', 0, 8, 1),
+          (6, 'meter', 'stored', 'ok', NULL, 0.125, 1),
+          (5, 'meter', 'unknown', 'ok', NULL, 4, 0),
+          (4, 'meter', 'invalid', 'ok', -1, 0.25, 1),
+          (3, 'meter', 'tiny', 'ok', 0.0000004, 0, 0),
+          (2, 'meter', 'tiny', 'ok', 0.0000004, 0, 0),
+          (1, 'other', 'unrelated', 'ok', 7, 0, 0)`);
+    });
+    const client = await connect();
+    await client.hello();
+    const filter = { provider: "meter" };
+    const summary = await client.callOk("usage", "summary", filter);
+    // Sum before rounding so that two sub-micro charges contribute one micro.
+    expect.soft(summary).toMatchObject({
+      requestCount: 7,
+      costMicros: 1_625_002,
+      unpricedCount: 1,
+    });
+    const page = await client.callOk("usage", "requests", {
+      ...filter,
+      limit: 5,
+    });
+    expect(page).toMatchObject({
+      total: 7,
+      requests: [
+        { model: "reported", costMicros: 1_250_001, priceKnown: true },
+        { model: "free", costMicros: 0, priceKnown: true },
+        { model: "stored", costMicros: 125_000, priceKnown: true },
+        { model: "unknown", costMicros: 0, priceKnown: false },
+        { model: "invalid", costMicros: 250_000, priceKnown: true },
+      ],
+    });
+  });
+
+  it("archives local schedules atomically, preserves running work and refuses unverified remote plans", async () => {
+    const { connect, dataDir, tmpDir } = await fixture();
+    const client = await connect();
+    await client.hello();
+    client.subscribe("schedules");
+    const db = openDatabase(`${dataDir}/yuki.sqlite`);
+    cleanups.push(() => {
+      db.close();
+    });
+    const project = { projectId: "p" };
+    const archive = { ...project, archived: true };
+    const schedule = {
+      ...project,
+      id: "nightly",
+      name: "Nightly",
+      prompt: "delayed-turn:15000:15:10:ok",
+      cron: "0 0 1 1 *",
+    };
+    const trigger = { scheduleId: schedule.id, cwd: tmpDir };
+    await client.callOk("projects", "create", { id: "p", name: "Project" });
+    await client.callOk("schedules", "create", schedule);
+    db.exec(`CREATE TRIGGER deny_pause BEFORE UPDATE OF status ON schedule
+      BEGIN SELECT RAISE(ABORT, 'pause failed'); END`);
+    await client.callErr("projects", "update", archive, "db_error");
+    expect(
+      db.prepare("SELECT archived FROM project WHERE id='p'").get(),
+    ).toEqual({ archived: 0 });
+    db.exec("DROP TRIGGER deny_pause");
+    db.exec("UPDATE schedule SET machine_id='offline'");
+    await client.callErr("projects", "update", archive, "remote_offline");
+    db.exec("UPDATE schedule SET machine_id='primary'");
+    const run = await client.callOk("schedules", "trigger", trigger);
+    const start = client.frames.length;
+    await client.callOk("projects", "update", archive);
+    const event = await client.waitForEvent(
+      "schedules",
+      "schedule:paused",
+      start,
+    );
+    expect(event.data).toMatchObject({
+      id: schedule.id,
+      status: "paused",
+      nextRunAt: null,
+    });
+    expect(numberField(recordField(event, "data"), "pausedAt")).toBeGreaterThan(
+      0,
+    );
+    await client.callErr("projects", "delete", project, "project_in_use");
+    await client.callErr("schedules", "trigger", trigger, "schedule_paused");
+    await client.callErr(
+      "schedules",
+      "create",
+      { ...schedule, id: "other" },
+      "project_archived",
+    );
+    await client.callOk("sessions", "cancel", {
+      sessionId: stringField(run, "sessionId"),
+    });
+    // A stale enabled row from an older host may still point at an archived project.
+    db.exec("UPDATE schedule SET status='active', paused_at=NULL");
+    await client.callErr("schedules", "trigger", trigger, "project_archived");
+    db.exec("UPDATE schedule SET machine_id='offline', status='paused'");
+    await client.callErr("projects", "delete", project, "remote_offline");
+    db.exec("UPDATE schedule SET machine_id='primary', status='active'");
+    await client.callOk("projects", "delete", project);
+    expect(db.prepare("SELECT status FROM schedule").all()).toEqual([
+      { status: "paused" },
+    ]);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM schedule_run").get()).toEqual({
+      n: 1,
+    });
+    await client.callErr(
+      "schedules",
+      "create",
+      { ...schedule, id: "other" },
+      "not_found",
+    );
+  }, 30_000);
+
   it("exercises all 23 new client ops over real WS Wire, broadcasts, fail-closed validation, ACP reaping, eager hello.state, and full restart persistence", async () => {
     expect(existsSync(bloodServerBin)).toBe(true);
     const tmpDir = mkdtempSync(`${tempBaseDir}/yuki-w10-parity-`);
@@ -505,7 +846,12 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
       recordField(recordField(initState, "runtimes"), "sections"),
       "items",
     );
-    expect(initRuntimes.length).toBeGreaterThanOrEqual(15);
+    const registry = ["acp", ...AGENT_RUNTIMES].toSorted();
+    expect(
+      initRuntimes
+        .map((r) => stringField(isRecord(r) ? r : {}, "id"))
+        .toSorted(),
+    ).toEqual(registry);
 
     // Subscribe observer to all mutation targets.
     for (const target of [
@@ -673,6 +1019,16 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
       { projectIds: ["proj-drop", 42] },
       "invalid_args",
     );
+    await client.callErr(
+      "projects",
+      "delete",
+      { projectId: "proj-drop" },
+      "project_not_archived",
+    );
+    await client.callOk("projects", "update", {
+      projectId: "proj-drop",
+      archived: true,
+    });
     obsIdx = observer.frames.length;
     const delProj = await client.callOk("projects", "delete", {
       projectId: "proj-drop",
@@ -1012,10 +1368,7 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
     const rtIds = arrayField(rtList, "runtimes").map((r) =>
       stringField(isRecord(r) ? r : {}, "id"),
     );
-    expect(rtIds).toContain("acp");
-    expect(rtIds).toContain("claude");
-    expect(rtIds).toContain("codex");
-    expect(rtIds).toContain("cursor");
+    expect(rtIds.toSorted()).toEqual(registry);
     await client.callErr(
       "runtimes",
       "list",
@@ -1120,7 +1473,7 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
     // Verify all 8 eager `hello.state` snapshots match persisted mutations across process restart!
     const agentsSec = recordField(recordField(state2, "agents"), "sections");
     expect(agentsSec.defaultAgentId).toBe("ag-beta");
-    const agentIds = arrayField(agentsSec, "items").map((a) =>
+    const agentIds = arrayField(agentsSec, "list").map((a) =>
       stringField(isRecord(a) ? a : {}, "id"),
     );
     expect(agentIds).toContain("ag-beta");
@@ -1128,7 +1481,7 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
 
     const projItems = arrayField(
       recordField(recordField(state2, "projects"), "sections"),
-      "items",
+      "list",
     );
     expect(projItems).toHaveLength(1);
     expect(projItems[0]).toMatchObject({
@@ -1139,7 +1492,7 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
 
     const convItems = arrayField(
       recordField(recordField(state2, "conversations"), "sections"),
-      "items",
+      "list",
     );
     expect(convItems).toHaveLength(1);
     expect(convItems[0]).toMatchObject({
@@ -1151,20 +1504,20 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
 
     const taskItems = arrayField(
       recordField(recordField(state2, "tasks"), "sections"),
-      "items",
+      "list",
     );
     const taskIds = taskItems.map((t) =>
       stringField(isRecord(t) ? t : {}, "id"),
     );
     expect(taskIds).not.toContain("task-del");
     const t2After = taskItems.find((t) => isRecord(t) && t.id === "task-2");
-    expect(isRecord(t2After) ? t2After.dependencies : []).toEqual([
-      { dependsOnId: "task-1", requireDone: true },
+    expect(isRecord(t2After) ? t2After.dependsOn : []).toMatchObject([
+      { taskId: "task-1", requireDone: true },
     ]);
 
     const machItems = arrayField(
       recordField(recordField(state2, "machines"), "sections"),
-      "items",
+      "list",
     );
     expect(machItems).toHaveLength(2);
     expect(machItems.some((m) => isRecord(m) && m.id === "m-ssh-e2e")).toBe(
@@ -1389,6 +1742,31 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
       "conversation_busy",
     );
 
+    const verifyUnreadableSessionGuard = async (
+      wire: ParityWireClient,
+      projectId: string,
+    ): Promise<void> => {
+      await wire.callOk("projects", "update", { projectId, archived: true });
+      const db = openDatabase(`${dataDir}/yuki.sqlite`);
+      try {
+        db.prepare(
+          "UPDATE session SET cwd=CAST(x'FF' AS TEXT) WHERE project_id=?",
+        ).run(projectId);
+        await wire.callErr("projects", "delete", { projectId }, "db_error");
+        expect(
+          db
+            .prepare("SELECT deleted_at FROM project WHERE id=?")
+            .get(projectId),
+        ).toEqual({ deleted_at: null });
+        db.prepare("UPDATE session SET cwd=? WHERE project_id=?").run(
+          tmpDir,
+          projectId,
+        );
+      } finally {
+        db.close();
+      }
+    };
+    await verifyUnreadableSessionGuard(client, "p-reg");
     await client.callOk("sessions", "cancel", { sessionId: busySid });
     await delayMs(150);
     expect(isPidAlive(busyPid)).toBe(false);
@@ -1534,6 +1912,14 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
       "commit_pending",
     );
 
+    await clientPc.callErr(
+      "tasks",
+      "update",
+      { taskId: "t-pc", status: "cancelled", expectedCancelledIds: [] },
+      "commit_pending",
+    );
+
+    await verifyUnreadableSessionGuard(clientPc, "p-pc");
     await clientPc.close();
     await hostPc.stop();
   }, 60_000);

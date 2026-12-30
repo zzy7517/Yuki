@@ -1,0 +1,128 @@
+namespace yuki_server
+
+// Revisions identify the serialized sections the client actually receives.
+// An edit can change a value without changing the number of rows.
+priv fn snapshot_target(mut out: std.bytes.Bytes, target: str, sections: Vec<(str, str)>) {
+    if out.len() > 1 { out.push_byte(',') }
+    out.push_str("\"$target\":{\"sections\":{")
+    for i in 0..sections.len() {
+        if i > 0 { out.push_byte(',') }
+        let (key, json) = sections[i]
+        out.push_str("\"$key\":")
+        out.push_str(json)
+    }
+    out.push_str("},\"revisions\":{")
+    for i in 0..sections.len() {
+        if i > 0 { out.push_byte(',') }
+        let (key, json) = sections[i]
+        let revision = host_sha256_str(json)
+        out.push_str("\"$key\":\"$revision\"")
+    }
+    out.push_str("}}")
+}
+
+priv fn snapshot_array(rows: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(rows[i])
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+// BoardTaskView carries the latest run status, never the task body or the
+// complete run log. Select only board columns even for multi-MiB histories.
+priv fn snapshot_board(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    db.query_text(
+        "SELECT json_group_array(json(card)) FROM (SELECT json_object(
+           'id', t.id, 'number', t.number, 'title', t.title, 'status', t.status,
+           'createdBy', json_object('kind', CASE WHEN t.created_by_agent IS NULL THEN 'user' ELSE 'agent' END,
+                                    'agentId', t.created_by_agent),
+           'assigneeAgentId', t.assignee_agent, 'conversationId', t.conversation_id,
+           'projectId', t.project_id, 'parentId', t.parent_id, 'workspaceMode', t.workspace_mode,
+           'pinned', json(CASE WHEN t.pinned THEN 'true' ELSE 'false' END),
+           'createdAt', t.created_at, 'updatedAt', t.updated_at,
+           'comments', (SELECT count(*) FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'comment'),
+           'runId', r.id, 'runStatus', r.status,
+           'dependsOn', json((SELECT json_group_array(json(edge)) FROM (SELECT json_object(
+             'taskId', p.id, 'number', p.number, 'title', p.title, 'status', p.status,
+             'requireDone', json(CASE WHEN d.require_done THEN 'true' ELSE 'false' END),
+             'state', CASE WHEN p.status = 'cancelled' THEN 'cancelled'
+                       WHEN p.status = 'done' OR (p.status = 'in_review' AND NOT d.require_done)
+                       THEN 'resolved' ELSE 'waiting' END
+           ) AS edge FROM task_dependency d JOIN task p ON p.id = d.depends_on_id
+           WHERE d.task_id = t.id ORDER BY p.id)))
+         ) AS card
+         FROM task t LEFT JOIN task_run r ON r.rowid = (
+           SELECT last.rowid FROM task_run last WHERE last.task_id = t.id
+           ORDER BY last.created_at DESC, last.rowid DESC LIMIT 1)
+         WHERE t.archived_at IS NULL ORDER BY t.number);"
+    )?
+}
+
+pub fn host_api_initial_state_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_byte('{')
+    let default_agent = host_db_get_default_agent(db)?
+    let agents: Vec<str> = []
+    for a in host_db_list_agents(db)? { agents.push(host_client_encode_agent(a, default_agent)) }
+    let default_id = match default_agent {
+        .Some(id) => std.json.encode<str>(id),
+        .None => "null",
+    }
+    snapshot_target(mut out, "agents", [("list", snapshot_array(agents)), ("defaultAgentId", default_id)])
+
+    let projects: Vec<str> = []
+    for p in host_db_list_projects(db)? { projects.push(host_client_encode_project(p)) }
+    snapshot_target(mut out, "projects", [("list", snapshot_array(projects))])
+
+    let conversations: Vec<str> = []
+    for c in host_db_list_conversations(db, .None)? { conversations.push(host_client_encode_conversation(c)) }
+    snapshot_target(mut out, "conversations", [("list", snapshot_array(conversations))])
+    snapshot_target(mut out, "tasks", [("list", snapshot_board(db)?)])
+
+    let machines: Vec<str> = []
+    let rows = host_db_list_machines(db)?
+    if rows.is_empty() || rows[0].kind != "primary" {
+        machines.push(host_client_encode_machine(HostMachineRow {
+            id: "primary", kind: "primary", name: "local", status: "online",
+            fingerprint: .None, home: .None, os: .None, created_at: 0, last_seen_at: .None,
+            ssh_host: .None, ssh_port: .None, ssh_username: .None, ssh_label: .None,
+            ssh_source: .None, ssh_last_test_at: .None, ssh_last_test_ok: .None,
+        }))
+    }
+    for m in rows { machines.push(host_client_encode_machine(m)) }
+    snapshot_target(mut out, "machines", [("list", snapshot_array(machines))])
+
+    let runtimes: Vec<str> = []
+    for runtime in host_client_runtime_catalog_static() {
+        runtimes.push(host_client_encode_runtime(runtime, .None, .None))
+    }
+    snapshot_target(mut out, "runtimes", [("items", snapshot_array(runtimes))])
+
+    let usage = host_db_usage_summary(db, HostUsageFilter {
+        since: .None, until: .None, session_id: .None, agent_id: .None, conversation_id: .None,
+        task_id: .None, provider: .None, model: .None, status: .None,
+    })?
+    snapshot_target(mut out, "usage", [("summary", host_client_encode_usage_summary(usage))])
+
+    let items: Vec<str> = []
+    let values = std.json.Writer.with_capacity(256)
+    values.begin_object()
+    for setting in host_db_list_settings(db)? {
+        let entry = std.json.Writer.with_capacity(96)
+        entry.begin_object()
+        entry.field_str("key", setting.key)
+        entry.field_str("value", setting.value)
+        entry.field_i64("updatedAt", setting.updated_at)
+        entry.end_object()
+        items.push(entry.finish())
+        values.field_str(setting.key, setting.value)
+    }
+    values.end_object()
+    snapshot_target(mut out, "settings", [("items", snapshot_array(items)), ("values", values.finish())])
+    out.push_byte('}')
+    out.into_str_lossy()
+}

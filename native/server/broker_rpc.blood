@@ -1018,16 +1018,6 @@ pub fn broker_op_cache_put(
     session.ops = next_ops
 }
 
-priv fn broker_platform_str() -> str {
-    if std.os.macos() {
-        "darwin"
-    } else if std.os.windows() {
-        "win32"
-    } else {
-        "linux"
-    }
-}
-
 pub fn broker_arch_str() -> str {
     match std.os.host_cpu() {
         .X86_64 => "x64",
@@ -1166,7 +1156,7 @@ priv fn broker_hello_result_json(state: BrokerState, conn_gen: u64) -> str {
     w.field_str("execPath", state.config.exec_path)
     w.field_str("bundle", "")
     w.field_str("sha256", state.config.fingerprint)
-    w.field_str("platform", broker_platform_str())
+    w.field_str("platform", server_platform())
     w.field_str("arch", broker_arch_str())
     match broker_libc_str() {
         .Some(l) => w.field_str("libc", l),

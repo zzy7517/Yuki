@@ -2,6 +2,8 @@
 
 启用[长期记忆](memory.md)后，任务的新一轮可以读取所在项目的约定。恢复正在运行的轮次不会再次注入。
 
+独立 Blood Host 的 [`tasks.update` 取消与 `tasks.cancel`](../../native/server/host_client_ops.blood)共享一次事务。客户端提供 `expectedCancelledIds` 时，先对照仍未完成的后代集合。名单变化或结算待提交时拒绝整次取消，写入成功后再回收对应执行进程。见[取消回归](../../apps/host/test/blood-n7-client-parity.test.ts)。
+
 ## 临时 Worker
 
 新建任务和确认草稿时都能[选择 Worker](../../apps/client/src/pages/settings/agents/runtime.tsx)。Leader 的 [`draft_task`](../../apps/host/src/tasks/conversation-tools.ts) 和 Worker 的 [`draft_task`、`create_subtask`](../../apps/host/src/tasks/tools.ts) 共用[解析器](../../apps/host/src/tasks/worker-runtime.ts)。

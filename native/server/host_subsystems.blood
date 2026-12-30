@@ -849,6 +849,15 @@ pub fn host_schedule_next(expr: str, timezone: str, after_ms: i64) -> Option<i64
     sched_next_run_zoned(cron, after_ms, timezone)?
 }
 
+pub fn host_schedule_project_error(db: SqliteDb, id: str) -> Option<HostApiCallResult> needs { SqliteFfi } {
+    match try host_db_get_project(db, id) {
+        .Ok(.Some(p)) if !p.archived => .None,
+        .Ok(.Some(_)) => .Some(.Err { message: "project '$id' is archived", problem_code: .Some("project_archived") }),
+        .Ok(.None) => .Some(.Err { message: "project '$id' not found", problem_code: .Some("not_found") }),
+        .Err(err) => .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+}
+
 priv fn subs_handle_schedules_create(
     db: SqliteDb,
     mut subs: HostSubsystemsState,
@@ -874,6 +883,7 @@ priv fn subs_handle_schedules_create(
     if machine_id != "primary" {
         return .Err { message: "remote schedule requires a verified machine connection", problem_code: .Some("remote_offline") }
     }
+    if host_schedule_project_error(db, project_id) is .Some(err) { return err }
     if directory_id != "dir-default" {
         match try host_db_schedule_directory(db, project_id, directory_id) {
             .Ok(.Some(_)) => (),

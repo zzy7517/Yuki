@@ -2,6 +2,15 @@ namespace yuki_server
 
 pub const SERVER_VERSION: str = "0.1.0-n0"
 
+pub fn server_platform() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "darwin",
+        .Windows => "win32",
+        .Wasm => "wasm",
+    }
+}
+
 priv fn print_usage() needs { std.sys.Stdio } {
     let text = "yuki-server $SERVER_VERSION\nUsage:\n  yuki-server version\n  yuki-server probe [all|sqlite|unix|async|subprocess] [--dir <temp-dir>]\n  yuki-server broker --root <dir> [--fingerprint <fp>]\n  yuki-server host --data-dir <dir> --migrations-dir <dir> --port <0|port> [--ready-file <path>]\n  yuki-server relay-bridge --relay <ws://...> --data-dir <dir> --host-ws <ws://127.0.0.1:port/ws> [--relay-join-secret <secret>]\n  yuki-server devbox-serve --data-dir <dir> --host-ws <ws://127.0.0.1:port/ws> [--socket-path <path>] [--auth-token <tok>]\n  yuki-server db-check --db <path> --migrations-dir <dir> [--snapshot <path>] [--write-snapshot <path>]\n  yuki-server acp-run\n  yuki-server session-probe [--dir <temp-dir>]\n  yuki-server tasks-probe\n  yuki-server pty-probe [--dir <temp-dir>]\n  yuki-server pty-serve\n  yuki-server memory-probe [--dir <temp-dir>]\n  yuki-server memory-serve --host-db <path> --memory-db <path>\n  yuki-server workspace-probe [--dir <temp-dir>]\n  yuki-server surface-probe\n  yuki-server library-probe [--ext-serve]\n  yuki-server library-serve --db <path>\n  yuki-server help\n"
     std.sys.Stdio.write_out(str_to_bytes_out(text).view_of()) ?? ()

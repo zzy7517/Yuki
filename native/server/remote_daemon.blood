@@ -270,15 +270,6 @@ priv fn remote_session_owner_gen(state: BrokerState, remote: RemoteDaemonExt, se
     if eng_gen > tracked { eng_gen } else { tracked }
 }
 
-priv fn remote_platform_str() -> str {
-    match std.os.target() {
-        .Linux => "linux",
-        .MacOs => "darwin",
-        .Windows => "win32",
-        .Wasm => "wasm",
-    }
-}
-
 priv fn remote_libc_str() -> Option<str> {
     match std.os.target() {
         .Linux => .Some("glibc"),
@@ -297,7 +288,7 @@ priv fn remote_hello_result_json(state: BrokerState, remote: RemoteDaemonExt, co
     w.field_str("execPath", state.config.exec_path)
     w.field_str("bundle", "")
     w.field_str("sha256", state.config.fingerprint)
-    w.field_str("platform", remote_platform_str())
+    w.field_str("platform", server_platform())
     w.field_str("arch", broker_arch_str())
     match remote_libc_str() {
         .Some(l) => w.field_str("libc", l),
