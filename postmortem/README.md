@@ -267,3 +267,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 216  | 2026-12-30 | [已安装的 Adapter 未用于真实会话](216-managed-adapter-launch.md)                                                                       | Wave 13 复核      |
 | 217  | 2026-12-30 | [资源同步可能覆盖手改配置或移走链接外文件](217-library-ownership-check.md)                                                             | Wave 13 复核      |
 | 218  | 2026-12-30 | [暂停索引后记忆仍归原项目](218-paused-memory-visibility.md)                                                                            | Wave 13 复核      |
+| 219  | 2026-12-30 | [工作区清理误删新文件或误报卸载](219-workspace-cleanup-evidence.md)                                                                    | #460              |

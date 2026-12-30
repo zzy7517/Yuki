@@ -1523,9 +1523,9 @@ priv fn ws_verify_predelete_ownership_and_identity(
 pub fn ws_safe_take_away_worktree_live(
     mut guard: WsCleanupGuard,
     req: WsTakeRequest,
-    read_live: () -> WsLivePreDeleteSnapshot,
+    read_live: () -> WsLivePreDeleteSnapshot fails E,
     timeout_ms: u64,
-) -> WsTakeOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> WsTakeOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError, E } {
     if !ws_try_acquire_cleanup_lock(mut guard, req.task_id) {
         return .SkippedBusy
     }
@@ -1552,7 +1552,7 @@ pub fn ws_safe_take_away_worktree_live(
         .None => .None,
     }
     // Initial live ownership + dev:ino check; pin verified dev:ino across Git subprocess calls.
-    let snap0 = read_live()
+    let snap0 = read_live()?
     let pinned_id = match ws_verify_predelete_ownership_and_identity(
         wt_path,
         checkout,
@@ -1587,7 +1587,7 @@ pub fn ws_safe_take_away_worktree_live(
                 }
             }
         }
-        let current = read_live()
+        let current = read_live()?
         match ws_verify_predelete_ownership_and_identity(
             wt_path, checkout, req, .Some(pinned_id.clone()), current.claims,
         ) {
@@ -1698,9 +1698,9 @@ pub fn ws_safe_rollback_directory(path: str, expected_identity: str) -> WsRollba
         return .AbortedIdentityChanged
     }
     try {
-        std.sys.Fs.remove_tree(norm)?
+        std.sys.Fs.remove(norm)?
     } catch {
-        err => fail io_err("ws_safe_rollback_directory.remove_tree", err),
+        err => fail io_err("ws_safe_rollback_directory.remove", err),
     }
     .Removed
 }

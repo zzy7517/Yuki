@@ -470,6 +470,13 @@ test "trailing-slash symlink bypass, root path, trailing-slash live_claims, and 
         assert ws_directory_identity(sym_path) is .None
         assert ws_directory_identity("$sym_path/") is .None
 
+        let empty = std.path.join(target_dir, "empty")
+        std.sys.Fs.create_dir_mode(empty, 448u32)?
+        assert ws_safe_rollback_directory(empty, ws_directory_identity(empty) ?? "")? == .Removed
+        // A concurrent writer can add files without changing the directory identity.
+        assert (try ws_safe_rollback_directory(target_dir, target_id)) is .Err(_)
+        assert std.sys.Fs.exists(std.path.join(target_dir, "keep.txt"))?
+
         // Rollback with trailing-slash symlink MUST abort and leave target_dir intact!
         assert ws_safe_rollback_directory("$sym_path/", target_id)? == .AbortedIdentityChanged
         assert ws_safe_rollback_directory("/", target_id)? == .AbortedIdentityChanged

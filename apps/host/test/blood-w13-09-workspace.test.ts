@@ -4,8 +4,7 @@
  * Exercises live standalone Blood Host (`yuki-server host`) over real `@yuki/client-transport` Wire:
  * 1. Multi-repo task checkout (`positions 0..1`), branch collision resolution, partial preparation
  *    resume (preserving repo 0 checkout & user files when repo 1 fails), and per-repo `taskWorkspace.status`.
- * 2. LayerFS slot reclaim integrated with `tasks.rerun` and `workspaces.runNow` (skipping busy,
- *    running, and retained slots while reclaiming oldest idle finished slots).
+ * 2. Cached LayerFS mount state survives cleanup without an executor.
  * 3. PM 131 / PM 039 / PM 143 / PM 147 pre-delete live safety re-checks: active session/dispatch/PTY
  *    occupancy, hidden nested untracked files, and `keepIgnoredFiles` protection.
  * 4. D-05 regression: Node-upgraded DB with UUID primary machine (`kind = 'primary'`) works across
@@ -389,7 +388,7 @@ describe.skipIf(!hasBloodBin)(
       }
     }, 30_000);
 
-    it("reclaims idle finished LayerFS slots while skipping busy/running/retained slots and enforces PM 131 live safety re-checks", async () => {
+    it("preserves LayerFS slots and enforces PM 131 live safety re-checks", async () => {
       const dataDir = makeTempDir("ys-w1309-safety-data-");
       const rootDir = makeTempDir("ys-w1309-safety-repos-");
       const repoDir = join(rootDir, "repo-main");
@@ -511,7 +510,6 @@ describe.skipIf(!hasBloodBin)(
         ).run(`workspaces.layerfs.slots.${primaryId}`, slotsPayload, now);
 
         // 1. Active working agent message blocks BOTH automatic `workspaces.runNow` and manual `workspaces.remove`,
-        //    while `workspaces.runNow` still reclaims idle finished LayerFS slots (`w-old`, `w-new`) and skips busy/running/retained!
         const rn1 = await client.wire.call("workspaces", "runNow", {});
         expect(JSON.stringify(rn1)).toContain("run-going");
         expect(existsSync(wtSafe)).toBe(true);
@@ -519,32 +517,8 @@ describe.skipIf(!hasBloodBin)(
         const rawSlotsAfter = db
           .prepare("SELECT value FROM setting WHERE key = ?")
           .get(`workspaces.layerfs.slots.${primaryId}`);
-        expect(
-          isRecord(rawSlotsAfter) && typeof rawSlotsAfter.value === "string",
-        ).toBe(true);
-        const parsedSlots: unknown = JSON.parse(
-          isRecord(rawSlotsAfter) && typeof rawSlotsAfter.value === "string"
-            ? rawSlotsAfter.value
-            : "[]",
-        );
-        expect(Array.isArray(parsedSlots)).toBe(true);
-        const slotByName = new Map<string, boolean>();
-        if (Array.isArray(parsedSlots)) {
-          for (const entry of parsedSlots) {
-            if (
-              isRecord(entry) &&
-              typeof entry.workspace === "string" &&
-              typeof entry.mounted === "boolean"
-            ) {
-              slotByName.set(entry.workspace, entry.mounted);
-            }
-          }
-        }
-        expect(slotByName.get("w-busy")).toBe(true);
-        expect(slotByName.get("w-run")).toBe(true);
-        expect(slotByName.get("w-ret")).toBe(true);
-        expect(slotByName.get("w-old")).toBe(false);
-        expect(slotByName.get("w-new")).toBe(false);
+        expect(rawSlotsAfter).toMatchObject({ value: slotsPayload });
+        expect(JSON.stringify(rn1)).not.toContain("w-old");
 
         const rmWhileWorking = await client.wire.call("workspaces", "remove", {
           keys: ["task:t-safe:dir-s"],

@@ -3910,12 +3910,9 @@ priv fn dws_leftover_has_live_occupancy(db: SqliteDb, lpath: str) -> bool needs 
     false
 }
 
-priv fn dws_read_live_ws_claims_for_mode(db: SqliteDb, include_own_pty: bool) -> Vec<WsClaim> needs { SqliteFfi } {
+priv fn dws_read_live_ws_claims_for_mode(db: SqliteDb, include_own_pty: bool) -> Vec<WsClaim> needs { SqliteFfi } fails { ServerError } {
     let out: Vec<WsClaim> = []
-    let claimed = match try dws_list_claimed_worktrees(db) {
-        .Ok(r) => r,
-        .Err(_) => return out,
-    }
+    let claimed = dws_list_claimed_worktrees(db)?
     for i in 0..claimed.len() {
         let c = claimed[i]
         let scope = dws_make_scope(DwsScopeParts {
@@ -4457,7 +4454,7 @@ priv fn dws_take_one_claimed(
                 discard_ignored_files,
             })
             WsLivePreDeleteSnapshot {
-                claims: dws_read_live_ws_claims_for_mode(db, include_own_pty),
+                claims: dws_read_live_ws_claims_for_mode(db, include_own_pty)?,
                 keep_ignored_files: cur_keep,
                 discard_changes,
             }
@@ -4858,41 +4855,6 @@ priv fn dws_handle_workspaces_run_now(
         }
     }
 
-    // Reclaim idle finished / ghost / orphan LayerFS slots on the primary machine (skipping busy/locked slots).
-    let layer_guard = WsCleanupGuard.new()
-    for si in 0..snapshot_list.len() {
-        let tid = snapshot_list[si].task_id
-        if rt.subs.cleanup_lock.is_taking(tid) {
-            let _ = layer_guard.taking.insert(tid.clone())
-        }
-    }
-    match try task_checkout_reclaim_layer_slots(db, primary_id, false, mut layer_guard) {
-        .Ok(lrep) => {
-            for lri in 0..lrep.rows.len() {
-                let lr = lrep.rows[lri]
-                match lr.outcome {
-                    .Unmounted => {
-                        rows_json.push(dws_encode_run_row(lr.key, "removed", .Some("finished"), .None, .Some("none"), .None))
-                        removed_n += 1
-                    },
-                    .SkippedBusy | .SkippedRunning => {
-                        rows_json.push(dws_encode_run_row(lr.key, "kept", .None, .Some("run-going"), .None, .None))
-                        kept_n += 1
-                    },
-                    .SkippedRetained | .SkippedNotMounted => (),
-                    .Failed { error } => {
-                        rows_json.push(dws_encode_run_row(lr.key, "failed", .None, .None, .None, .Some(error.clone())))
-                        failed_n += 1
-                    },
-                }
-            }
-        },
-        .Err(lerr) => {
-            rows_json.push(dws_encode_run_row("layerfs:$primary_id", "failed", .None, .None, .None, .Some(lerr.format())))
-            failed_n += 1
-        },
-    }
-
     let rows_arr = std.bytes.Bytes.with_capacity(128 + rows_json.len() * 96)
     rows_arr.push_byte('[')
     for i in 0..rows_json.len() {
@@ -5086,7 +5048,13 @@ priv fn dws_handle_workspaces_remove(
                 _ => .None,
             }
             // Check if reclaimed by any task since scan!
-            let live_claims = dws_read_live_ws_claims_for_mode(db, true)
+            let live_claims = match try dws_read_live_ws_claims_for_mode(db, true) {
+                .Ok(v) => v,
+                .Err(err) => {
+                    rows_json.push(dws_encode_run_row(key, "failed", .None, .None, .None, .Some(err.format())))
+                    continue
+                },
+            }
             let reclaimed = for ci in 0..live_claims.len() {
                 if live_claims[ci].path == lpath { break true }
             } else { false }
@@ -5162,7 +5130,7 @@ priv fn dws_handle_workspaces_remove(
                     req,
                     { =>
                         let cs = dws_read_settings(db)
-                        let claims = dws_read_live_ws_claims_for_mode(db, true)
+                        let claims = dws_read_live_ws_claims_for_mode(db, true)?
                         if dws_leftover_has_live_occupancy(db, lpath) {
                             claims.push(WsClaim {
                                 task_id: key.clone(),

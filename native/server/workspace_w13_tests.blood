@@ -13,9 +13,7 @@ namespace yuki_server
 //    without duplicating or corrupting repo 0.
 // 3. Remote machine workspace descriptors (`RemoteSsh` verified vs
 //    `TemporarilyOffline` vs `IdentityMismatch` — ZERO local fallback).
-// 4. LayerFS slot reclaim integrated with `task_checkout_prepare` &
-//    `workspaces.runNow` (skipping busy/running/retained slots, reclaiming
-//    oldest idle finished slots).
+// 4. No simulated LayerFS unmounts from cached slot metadata.
 // 5. PM 131 / PM 039 / PM 143 / PM 147 pre-delete live safety re-checks:
 //    live session/dispatch/PTY occupancy, newly created untracked & hidden
 //    files, and late ignored files (`keepIgnoredFiles` race).
@@ -330,7 +328,15 @@ test "W13-09 remote machine workspace descriptors validate SSH identity and neve
     }
 }
 
-test "W13-09 LayerFS slot reclaim skips busy/running/retained slots and reclaims oldest idle finished slots" {
+test "W13-09 cleanup refuses an unreadable live claim table" {
+    provide { std.sys.Host, SqliteFfi } {
+        let db = SqliteDb.open(":memory:", 5000)?
+        defer db.close_quiet()
+        assert (try dws_read_live_ws_claims_for_mode(db, true)) is .Err(_)
+    }
+}
+
+test "W13-09 cached LayerFS slots cannot prove an unmount" {
     provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w1309-layerfs")?
         defer tmp.close_quiet()
@@ -378,33 +384,22 @@ test "W13-09 LayerFS slot reclaim skips busy/running/retained slots and reclaims
         slots_buf.push_str("{\"workspace\":\"w4\",\"path\":${std.json.encode<str>(p_old)},\"directoryId\":\"d0\",\"claimedPath\":${std.json.encode<str>(p_old)},\"ghost\":false,\"retained\":false,\"busy\":false,\"mounted\":true},")
         slots_buf.push_str("{\"workspace\":\"w5\",\"path\":${std.json.encode<str>(p_new)},\"directoryId\":\"d0\",\"claimedPath\":${std.json.encode<str>(p_new)},\"ghost\":false,\"retained\":false,\"busy\":false,\"mounted\":true}]")
         let slots_json = slots_buf.into_str_lossy()
-        let _ = host_db_set_setting(db, "${LAYERFS_SLOTS_SETTING_PREFIX}primary", slots_json, 100i64)?
+        let _ = host_db_set_setting(db, "workspaces.layerfs.slots.primary", slots_json, 100i64)?
 
-        // Allocating a new worktree frees ONE slot (oldest idle finished `t-old`), skipping busy/running/retained!
-        let batch = task_checkout_prepare(db, "t-fresh", wt_root)?
-        assert batch.layerfs_reclaimed == 1u64
-        let after1 = match host_db_get_setting(db, "${LAYERFS_SLOTS_SETTING_PREFIX}primary")? {
-            .Some(r) => r.value,
-            .None => { assert false; return },
-        }
-        assert after1.contains("\"workspace\":\"w4\"")
-        // w4 (t-old) is now unmounted, while w5 (t-new), w1 (busy), w2 (running), w3 (retained) remain mounted!
-        let parsed1 = checkout_parse_layer_slots(after1)
-        assert parsed1.len() == 5u64
-        assert parsed1[0].mounted && parsed1[1].mounted && parsed1[2].mounted && !parsed1[3].mounted && parsed1[4].mounted
+        let _ = task_checkout_prepare(db, "t-fresh", wt_root)?
+        let .Some(after) = host_db_get_setting(db, "workspaces.layerfs.slots.primary")? else { assert false; return }
+        assert after.value == slots_json
 
-        // Now run `workspaces.runNow` -> reclaims remaining idle slot `w5` while still skipping busy/running/retained!
         let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
         defer { let _ = host_api_shutdown_all(db, move rt) }
         let caller = CallerContext.local(1u64, 500i64)
         let r_run = domain_workspace_dispatch(db, mut rt, "workspaces", "runNow", "{}", caller, 500i64)
         assert r_run is .Some(.Ok { .. })
-        let after2 = match host_db_get_setting(db, "${LAYERFS_SLOTS_SETTING_PREFIX}primary")? {
+        let after2 = match host_db_get_setting(db, "workspaces.layerfs.slots.primary")? {
             .Some(r) => r.value,
             .None => { assert false; return },
         }
-        let parsed2 = checkout_parse_layer_slots(after2)
-        assert parsed2[0].mounted && parsed2[1].mounted && parsed2[2].mounted && !parsed2[3].mounted && !parsed2[4].mounted
+        assert after2 == slots_json
     }
 }
 

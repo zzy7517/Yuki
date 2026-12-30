@@ -89,7 +89,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 ### 任务分支
 
-独立 Blood 主机在[创建任务](../../native/server/domain_tasks.blood)时登记项目目录和执行会话。对于工作树模式的本机任务，[重跑](../../native/server/host_api.blood)和[打开终端](../../native/server/domain_terminal.blood)共用[工作树分配逻辑](../../native/server/task_checkout.blood)。首次使用核对仓库根目录和起点，重开核对已登记的目录、仓库和分支。当前支持单个已绑定的本机 Git 仓库，遇到多目录、起点不明确或分支已切换时拒绝打开并保留现场。见[复盘 211](../../postmortem/211-blood-task-create-workspace.md) 和[复盘 212](../../postmortem/212-host-turn-dispatch.md)。
+独立 Blood 主机在[创建任务](../../native/server/domain_tasks.blood)时登记项目目录和执行会话。对于工作树模式的本机任务，[重跑](../../native/server/host_api.blood)和[打开终端](../../native/server/domain_terminal.blood)共用[工作树分配逻辑](../../native/server/task_checkout.blood)。首次使用核对仓库根目录和起点，重开核对已登记的目录、仓库和分支。本机多仓库逐个分配，部分失败时保留已核实的工作树供重试。远端目录只在其所属机器上使用。清理读取不到实时占用时停止。独立 Host 尚无原生 LayerFS 卸载执行器，清理会保留挂载快照。见[复盘 211](../../postmortem/211-blood-task-create-workspace.md) 和[复盘 212](../../postmortem/212-host-turn-dispatch.md)。
 
 任务编号用于看板、依赖和工作树目录。Git 分支描述工作内容，例如 `yuki/fix-pr-status`。`local` 模式直接使用项目目录。
 

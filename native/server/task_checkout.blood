@@ -1,6 +1,5 @@
 namespace yuki_server
 
-pub const LAYERFS_SLOTS_SETTING_PREFIX: str = "workspaces.layerfs.slots."
 
 /// Resolved workspace descriptor for one repository slot (`task_workspace` position `0..N-1`).
 @derive(Eq, Show)
@@ -43,7 +42,6 @@ pub struct TaskCheckoutBatch {
     pub task_id: str
     pub primary_path: str
     pub entries: Vec<TaskWorkspaceCheckoutEntry>
-    pub layerfs_reclaimed: u64
 }
 
 priv fn checkout_git(repo: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
@@ -277,360 +275,6 @@ priv fn checkout_remote_base(db: SqliteDb, plan: CheckoutPlan) -> str needs { Sq
 }
 
 // ============================================================================
-// DB-Backed LayerFS Slot Reclaim (PM 131 Live Claim & Busy-Slot Guard)
-// ============================================================================
-
-priv struct CheckoutLayerSlotRow {
-    workspace: str
-    path: str
-    directory_id: Option<str>
-    claimed_path: Option<str>
-    ghost: bool
-    retained: bool
-    busy: bool
-    mounted: bool
-}
-
-priv fn checkout_layerfs_task_active(db: SqliteDb, task_id: str, path_opt: Option<str>) -> bool needs { SqliteFfi } {
-    let run_busy = match try host_task_running(db, task_id) {
-        .Ok(v) => v,
-        .Err(_) => true,
-    }
-    if run_busy {
-        return true
-    }
-    let msg_busy = match try {
-        let s = db.prepare(
-            "SELECT 1 FROM message m
-             JOIN conversation c ON c.id = m.conversation_id
-             WHERE (c.task_id = ?1 OR c.workspace_task_id = ?1)
-               AND m.author = 'agent'
-               AND m.status IN ('working', 'waiting_for_input')
-             LIMIT 1;",
-        )?
-        defer s.finalize_quiet()
-        s.bind_text(1, task_id)?
-        s.step()? is .Row
-    } {
-        .Ok(v) => v,
-        .Err(_) => true,
-    }
-    if msg_busy {
-        return true
-    }
-    // Check live execution dispatch ledger rows targeting this task's sessions or path.
-    let disp_pat = "$EXECUTION_DISPATCH_SETTING_PREFIX%"
-    let disp_busy = match try {
-        let s = db.prepare("SELECT value FROM setting WHERE key LIKE ?1;")?
-        defer s.finalize_quiet()
-        s.bind_text(1, disp_pat)?
-        let active = false
-        while s.step()? is .Row {
-            let raw = s.column_text(0)?
-            if dispatch_ledger_from_json(raw) is .Some(rec) {
-                if rec.phase is .Pending | .Claimed | .Delivered {
-                    let ss = db.prepare("SELECT task_id, cwd FROM session WHERE id = ?1 AND retired = 0 LIMIT 1;")?
-                    defer ss.finalize_quiet()
-                    ss.bind_text(1, rec.run_ref.session_id)?
-                    if ss.step()? is .Row {
-                        let stid = ss.column_text_opt(0)?
-                        let scwd = ss.column_text(1)?
-                        if stid == .Some(task_id.clone()) {
-                            active = true
-                            break
-                        }
-                        if path_opt is .Some(p) && !p.is_empty() && ws_is_under_dir(scwd, p) {
-                            active = true
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        active
-    } {
-        .Ok(v) => v,
-        .Err(_) => true,
-    }
-    disp_busy
-}
-
-priv fn checkout_parse_layer_slots(raw: str) -> Vec<CheckoutLayerSlotRow> {
-    let out: Vec<CheckoutLayerSlotRow> = []
-    if raw.is_empty() {
-        return out
-    }
-    let buf = std.bytes.Bytes.with_capacity(raw.len())
-    buf.push_str(raw)
-    let cur = std.json.Cursor.new(buf.view_of())
-    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
-    let .Some(doc) = doc_opt else { return out }
-    let arr = doc
-    loop {
-        let .Some(item) = acp_json_next_elem(mut arr) else { break }
-        let dir_id: Option<str> = match acp_json_opt_str(item, "directoryId") {
-            .Some(d) if !d.is_empty() => .Some(d),
-            _ => .None,
-        }
-        let claimed: Option<str> = match acp_json_opt_str(item, "claimedPath") {
-            .Some(c) if !c.is_empty() => .Some(c),
-            _ => .None,
-        }
-        out.push(CheckoutLayerSlotRow {
-            workspace: acp_json_opt_str(item, "workspace") ?? "",
-            path: acp_json_opt_str(item, "path") ?? "",
-            directory_id: dir_id,
-            claimed_path: claimed,
-            ghost: acp_json_bool_or(item, "ghost", false),
-            retained: acp_json_bool_or(item, "retained", false),
-            busy: acp_json_bool_or(item, "busy", false),
-            mounted: acp_json_bool_or(item, "mounted", true),
-        })
-    }
-    out
-}
-
-priv fn checkout_encode_layer_slots(rows: Vec<CheckoutLayerSlotRow>) -> str {
-    let w = std.json.Writer.with_capacity(128 + rows.len() * 128)
-    w.begin_array()
-    for i in 0..rows.len() {
-        let r = rows[i]
-        w.begin_object()
-        w.field_str("workspace", r.workspace)
-        w.field_str("path", r.path)
-        match r.directory_id {
-            .Some(d) => w.field_str("directoryId", d),
-            .None => w.field_null("directoryId"),
-        }
-        match r.claimed_path {
-            .Some(c) => w.field_str("claimedPath", c),
-            .None => w.field_null("claimedPath"),
-        }
-        w.field_bool("ghost", r.ghost)
-        w.field_bool("retained", r.retained)
-        w.field_bool("busy", r.busy)
-        w.field_bool("mounted", r.mounted)
-        w.end_object()
-    }
-    w.end_array()
-    w.finish()
-}
-
-/// Reclaims idle/ghost/orphan LayerFS slots persisted for `machine_id` while skipping busy,
-/// running, retained, and mid-scan re-claimed slots (PM 131). Persists updated slot inventory.
-pub fn task_checkout_reclaim_layer_slots(
-    db: SqliteDb,
-    machine_id: str,
-    stop_after_freeing_one: bool,
-    mut guard: WsCleanupGuard,
-) -> WsLayerReclaimReport needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
-    let primary_mid = host_db_primary_machine_id(db)?
-    let is_primary = machine_id == primary_mid || machine_id == "primary"
-    let key = "$LAYERFS_SLOTS_SETTING_PREFIX$machine_id"
-    let raw_row: Option<(str, str)> = match host_db_get_setting(db, key)? {
-        .Some(r) => .Some((key.clone(), r.value)),
-        .None => if is_primary && machine_id != "primary" {
-            let fallback_key = "${LAYERFS_SLOTS_SETTING_PREFIX}primary"
-            match host_db_get_setting(db, fallback_key)? {
-                .Some(r) => .Some((fallback_key, r.value)),
-                .None => .None,
-            }
-        } else {
-            .None
-        },
-    }
-    let .Some((active_key, raw_json)) = raw_row else {
-        return WsLayerReclaimReport {
-            rows: [],
-            unmounted: 0,
-            skipped_running: 0,
-            skipped_busy: 0,
-            skipped_other: 0,
-            failed: 0,
-        }
-    }
-    let parsed_slots = checkout_parse_layer_slots(raw_json)
-    if parsed_slots.is_empty() {
-        return WsLayerReclaimReport {
-            rows: [],
-            unmounted: 0,
-            skipped_running: 0,
-            skipped_busy: 0,
-            skipped_other: 0,
-            failed: 0,
-        }
-    }
-
-    let ws_slots: Vec<WsLayerSlot> = []
-    let mounted_paths: Set<str> = Set.new()
-    let busy_paths: Set<str> = Set.new()
-    for i in 0..parsed_slots.len() {
-        let s = parsed_slots[i]
-        if s.mounted {
-            ws_slots.push(WsLayerSlot {
-                workspace: s.workspace.clone(),
-                path: s.path.clone(),
-                directory_id: s.directory_id.clone(),
-                claimed_path: s.claimed_path.clone(),
-                ghost: s.ghost,
-                retained: s.retained,
-            })
-            if !s.path.is_empty() {
-                let _ = mounted_paths.insert(s.path.clone())
-            }
-            if s.claimed_path is .Some(cp) {
-                let _ = mounted_paths.insert(cp.clone())
-            }
-        }
-        if s.busy {
-            if !s.path.is_empty() {
-                let _ = busy_paths.insert(s.path.clone())
-            }
-            if s.claimed_path is .Some(cp) {
-                let _ = busy_paths.insert(cp.clone())
-            }
-        }
-    }
-
-    let owned_dirs: Set<str> = Set.new()
-    let ds = db.prepare(
-        "SELECT id FROM directory WHERE machine_id = ?1 OR (?2 = 1 AND machine_id IN (?3, 'primary'));",
-    )?
-    defer ds.finalize_quiet()
-    ds.bind_text(1, machine_id)?
-    ds.bind_i64(2, if is_primary { 1i64 } else { 0i64 })?
-    ds.bind_text(3, primary_mid)?
-    while ds.step()? is .Row {
-        let _ = owned_dirs.insert(ds.column_text(0)?)
-    }
-
-    let live_tasks: Vec<WsLayerTask> = []
-    let initial_claims: Vec<WsClaim> = []
-    let ts = db.prepare(
-        "SELECT t.id, t.number, tw.directory_id, tw.path, t.status, t.archived_at, t.updated_at
-         FROM task_workspace tw
-         JOIN task t ON t.id = tw.task_id
-         JOIN directory d ON d.id = tw.directory_id
-         WHERE d.machine_id = ?1 OR (?2 = 1 AND d.machine_id IN (?3, 'primary'))
-         ORDER BY t.updated_at ASC, tw.position ASC;",
-    )?
-    defer ts.finalize_quiet()
-    ts.bind_text(1, machine_id)?
-    ts.bind_i64(2, if is_primary { 1i64 } else { 0i64 })?
-    ts.bind_text(3, primary_mid)?
-    while ts.step()? is .Row {
-        let tid = ts.column_text(0)?
-        let tnum = ts.column_i64(1)
-        let did = ts.column_text(2)?
-        let p_opt = ts.column_text_opt(3)?
-        let st = ts.column_text(4)?
-        let arch = ts.column_i64_opt(5)?.is_some()
-        let upd = ts.column_i64(6)
-        let is_fin = st == "done" || st == "cancelled" || arch
-        let is_run = checkout_layerfs_task_active(db, tid, p_opt)
-        live_tasks.push(WsLayerTask {
-            task_id: tid.clone(),
-            number: if tnum > 0 { tnum.to_u64() } else { 0u64 },
-            directory_id: did.clone(),
-            path: p_opt.clone(),
-            finished: is_fin,
-            running: is_run,
-            updated_at: if upd > 0 { upd.to_u64() } else { 0u64 },
-        })
-        if p_opt is .Some(p) && !p.is_empty() {
-            initial_claims.push(WsClaim {
-                task_id: tid,
-                directory_id: did,
-                path: p,
-                finished: is_fin,
-                running: is_run,
-            })
-        }
-    }
-
-    let live = WsLayerLiveState {
-        tasks: live_tasks,
-        cleanup_guard: WsCleanupGuard { taking: guard.taking.clone() },
-    }
-    let unmounted_paths: Set<str> = Set.new()
-    let rep = ws_reclaim_layer_slots(
-        machine_id,
-        ws_slots,
-        initial_claims,
-        mounted_paths,
-        owned_dirs,
-        stop_after_freeing_one,
-        mut live,
-        { mut _st, path =>
-            if busy_paths.contains(path) {
-                return WsLayerUnmountOutcome.SkippedBusy
-            }
-            // Live DB recheck right before unmount (PM 131): abort if newly claimed/running.
-            let still_safe = match try {
-                let cs = db.prepare(
-                    "SELECT tw.task_id, t.status, t.archived_at
-                     FROM task_workspace tw JOIN task t ON t.id = tw.task_id
-                     WHERE tw.path = ?1 LIMIT 1;",
-                )?
-                defer cs.finalize_quiet()
-                cs.bind_text(1, path)?
-                match cs.step()? {
-                    .Done => true,
-                    .Row => {
-                        let owner_tid = cs.column_text(0)?
-                        let owner_st = cs.column_text(1)?
-                        let owner_arch = cs.column_i64_opt(2)?.is_some()
-                        let owner_fin = owner_st == "done" || owner_st == "cancelled" || owner_arch
-                        owner_fin && !checkout_layerfs_task_active(db, owner_tid, .Some(path.clone()))
-                    },
-                }
-            } {
-                .Ok(v) => v,
-                .Err(_) => false,
-            }
-            if !still_safe {
-                return WsLayerUnmountOutcome.SkippedRunning
-            }
-            let _ = unmounted_paths.insert(path.clone())
-            WsLayerUnmountOutcome.Unmounted
-        },
-    )
-
-    if unmounted_paths.len() > 0 {
-        let next_rows: Vec<CheckoutLayerSlotRow> = []
-        for i in 0..parsed_slots.len() {
-            let s = parsed_slots[i]
-            let hit_path = !s.path.is_empty() && unmounted_paths.contains(s.path)
-            let hit_claimed = match s.claimed_path {
-                .Some(cp) => unmounted_paths.contains(cp),
-                .None => false,
-            }
-            if hit_path || hit_claimed {
-                if s.claimed_path.is_some() && !s.ghost {
-                    // Claimed finished task slot: mark unmounted so slot capacity is freed.
-                    next_rows.push(CheckoutLayerSlotRow {
-                        workspace: s.workspace.clone(),
-                        path: s.path.clone(),
-                        directory_id: s.directory_id.clone(),
-                        claimed_path: s.claimed_path.clone(),
-                        ghost: s.ghost,
-                        retained: s.retained,
-                        busy: false,
-                        mounted: false,
-                    })
-                }
-            } else {
-                next_rows.push(s.clone())
-            }
-        }
-        let now_ms = std.sys.Clock.wall().ns / 1_000_000
-        let _ = host_db_set_setting(db, active_key, checkout_encode_layer_slots(next_rows), now_ms)?
-    }
-
-    rep
-}
-
-// ============================================================================
 // Multi-Repo & Remote-Descriptor Task Workspace Preparation (`0..N-1`)
 // ============================================================================
 
@@ -689,7 +333,7 @@ priv fn checkout_path_matches_candidates(path: str, dir: str, cands: Vec<str>) -
 
 /// Prepares all bound `task_workspace` slots (`positions 0..N-1`) for task `tid`, supporting:
 /// - Single-repo and multi-repo local Git worktrees with `dev:ino` identity verification,
-///   base ref resolution, branch collision resolution, and LayerFS slot reclaim.
+///   base ref resolution and branch collision resolution.
 /// - Remote machine workspace descriptors resolved via `execution_resolve_target` (strictly
 ///   rejecting offline or identity-mismatched machines without ever falling back to local disk).
 /// - Partial preparation resume: each position commits atomically upon verification; if repo `k`
@@ -762,8 +406,6 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
     }
 
     let entries: Vec<TaskWorkspaceCheckoutEntry> = Vec.with_capacity(specs.len())
-    let layerfs_reclaimed: u64 = 0u64
-    let reclaimed_machines: Set<str> = Set.new()
 
     for idx in 0..specs.len() {
         let sp = specs[idx]
@@ -946,13 +588,6 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
                 let resumed = !path.is_empty()
                 if path.is_empty() {
                     if !branch.is_empty() { fail ServerError.InvalidArg { detail: "unverified existing task branch" } }
-                    // Before allocating a new local worktree, reclaim idle LayerFS slots once per machine.
-                    if !reclaimed_machines.contains(machine_id) {
-                        let _ = reclaimed_machines.insert(machine_id.clone())
-                        let lguard = WsCleanupGuard.new()
-                        let rep = task_checkout_reclaim_layer_slots(db, machine_id, true, mut lguard)?
-                        layerfs_reclaimed += rep.unmounted
-                    }
                     let (b, hash, sync) = checkout_base(db, plan)?
                     base = b
                     oid = hash
@@ -1062,14 +697,13 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
         task_id: tid.clone(),
         primary_path,
         entries,
-        layerfs_reclaimed,
     }
 }
 
 /// Allocate only into an exclusively created directory. A failed add never
 /// authorizes deleting a branch or directory (postmortems 040 and 051).
 /// Supports multi-repo (`task_workspace` positions `0..N-1`), partial preparation resume,
-/// remote machine workspace descriptors, and LayerFS slot reclaim.
+/// remote machine workspace descriptors.
 pub fn task_checkout(db: SqliteDb, tid: str, root: str) -> str
     needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
     let batch = task_checkout_prepare(db, tid, root)?
