@@ -13,7 +13,7 @@ namespace yuki_server
 // ============================================================================
 
 priv const DA_MAX_NAME_LEN: u64 = 80
-priv const DA_MAX_AVATAR_SEEDS: u64 = 12
+priv const DA_MAX_AVATAR_SEEDS: u64 = 8
 priv const DA_RUNTIME_BINDINGS_KEY: str = "runtime.bindings"
 
 pub fn domain_agents_ops() -> Vec<HostWireOpDesc> {
@@ -362,6 +362,7 @@ priv fn da_agent_status(db: SqliteDb, rt: HostRuntimeState, agent_id: str) -> st
         let s = db.prepare(
             "SELECT status FROM message
              WHERE agent_id = ?1 AND status IN ('queued', 'working', 'waiting_for_input', 'stopping')
+             ORDER BY CASE WHEN status = 'waiting_for_input' THEN 0 ELSE 1 END ASC
              LIMIT 1;",
         )?
         defer s.finalize_quiet()
@@ -493,35 +494,20 @@ priv fn da_encode_deleted_agent(d: DaDeletedAgentRow) -> str {
     w.finish()
 }
 
-priv fn da_check_machine_online(db: SqliteDb, machine_id: str) -> Result<(), HostApiCallResult> needs { SqliteFfi } {
-    if machine_id == "primary" || (host_db_primary_machine_id(db) ?? "") == machine_id {
-        return .Ok(())
-    }
-    let exists = match (try {
-        let s = db.prepare("SELECT 1 FROM machine WHERE id = ?1 LIMIT 1;")?
-        defer s.finalize_quiet()
-        s.bind_text(1, machine_id)?
-        s.step()? is .Row
-    }) {
-        .Ok(b) => b,
-        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
-    }
-    if !exists {
-        return .Err(.Err { message: "Unknown machine $machine_id", problem_code: .Some("unknown_machine") })
-    }
-    .Err(.Err { message: "Machine $machine_id is offline.", problem_code: .Some("machine_offline") })
-}
+// Trim helper moved to adapter_bundle.blood to keep domain_agents.blood <= 1,800 lines.
 
 // ============================================================================
 // All 9 Canonical `agents.*` Op Handlers
 // ============================================================================
+
+// `da_ensure_primary_machine_tx` & `da_ensure_agent_home_tx` live in `domain_runtime_profiles_assets.blood`.
 
 priv fn da_handle_create(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let name_raw = match host_json_opt_str_checked(doc, "name") {
         .Ok(.Some(v)) => v.trim(),
         .Ok(.None) => "",
@@ -541,21 +527,45 @@ priv fn da_handle_create(
         .Ok(v) => v ?? "",
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
+    if !persona.is_empty() {
+        return .Err {
+            message: "an agent on an external runtime wears no persona card; give it instructions",
+            problem_code: .Some("no_persona"),
+        }
+    }
+    let plugins = match host_json_str_array_or_empty(doc, "plugins") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if !plugins.is_empty() {
+        return .Err {
+            message: "this host has no plugins; an agent runs its runtime's tools",
+            problem_code: .Some("no_plugins"),
+        }
+    }
     let runtime = match host_json_opt_str_checked(doc, "runtime") {
         .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
         .Ok(_) => "claude",
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    if !domain_agents_is_valid_runtime(runtime) {
-        return .Err { message: "unknown runtime '$runtime'", problem_code: .Some("unknown_runtime") }
-    }
-    let machine_id = match host_json_opt_nullable_str(doc, "machineId") {
-        .Ok(.Some(.Some(m))) if !m.trim().is_empty() => m.trim(),
-        .Ok(_) => "primary",
+    let raw_mid: Option<str> = match host_json_opt_nullable_str(doc, "machineId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    if da_check_machine_online(db, machine_id) is .Err(e) {
+    let (machine_id, is_primary) = match da_resolve_machine_target(db, raw_mid) {
+        .Ok(pair) => pair,
+        .Err(e) => return e,
+    }
+    if da_check_machine_online(db, rt, machine_id) is .Err(e) {
         return e
+    }
+    if is_primary {
+        if !domain_agents_is_valid_runtime(runtime) || !da_runtime_is_installed_primary(db, rt, machine_id, runtime) {
+            return .Err { message: "this machine has no runtime '$runtime'", problem_code: .Some("unknown_runtime") }
+        }
+    } else if !domain_agents_is_valid_runtime(runtime) {
+        return .Err { message: "that SSH host has no runtime '$runtime'", problem_code: .Some("unknown_runtime") }
     }
     let model: Option<str> = match host_json_opt_nullable_str(doc, "model") {
         .Ok(.Some(.Some(m))) if !m.trim().is_empty() => {
@@ -602,40 +612,38 @@ priv fn da_handle_create(
     }
 
     let agent_id = da_new_id(now_ms)
-    let home_path = std.path.join(std.path.join(rt.subs.data_dir, "agents"), agent_id)
-    if (try std.sys.Fs.make_dir_all(home_path)) is .Err(err) {
-        return .Err { message: "failed to create agent home directory: ${err.kind.message()}", problem_code: .Some("io_error") }
+    let home_path = if is_primary {
+        let local_home = std.path.join(std.path.join(rt.subs.data_dir, "agents"), agent_id)
+        if (try std.sys.Fs.make_dir_all(local_home)) is .Err(err) {
+            return .Err { message: "failed to create agent home directory: ${err.kind.message()}", problem_code: .Some("io_error") }
+        }
+        local_home
+    } else {
+        match da_create_remote_agent_home(db, rt, machine_id, agent_id, runtime) {
+            .Ok(p) => p,
+            .Err(e) => return e,
+        }
     }
 
     let created = match (try db.with_transaction() {
-        domain_projects_ensure_primary_machine(db, now_ms)?
+        da_ensure_primary_machine_tx(db, now_ms)?
         let ins = db.prepare(
             "INSERT INTO agent (id, name, instructions, persona, runtime, model, thinking_level, machine_id, profile_id, avatar_seed, avatar_seeds, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, '[]', ?10, ?10);",
+             VALUES (?1, ?2, ?3, '', ?4, ?5, ?6, ?7, ?8, NULL, '[]', ?9, ?9);",
         )?
         defer ins.finalize_quiet()
         ins.bind_text(1, agent_id)?
         ins.bind_text(2, name_raw)?
         ins.bind_text(3, instructions)?
-        ins.bind_text(4, persona)?
-        ins.bind_text(5, runtime)?
-        match model { .Some(m) => ins.bind_text(6, m)?, .None => ins.bind_null(6)? }
-        match thinking_level { .Some(tl) => ins.bind_text(7, tl)?, .None => ins.bind_null(7)? }
-        ins.bind_text(8, machine_id)?
-        match profile_id { .Some(p) => ins.bind_text(9, p)?, .None => ins.bind_null(9)? }
-        ins.bind_i64(10, now_ms)?
+        ins.bind_text(4, runtime)?
+        match model { .Some(m) => ins.bind_text(5, m)?, .None => ins.bind_null(5)? }
+        match thinking_level { .Some(tl) => ins.bind_text(6, tl)?, .None => ins.bind_null(6)? }
+        ins.bind_text(7, machine_id)?
+        match profile_id { .Some(p) => ins.bind_text(8, p)?, .None => ins.bind_null(8)? }
+        ins.bind_i64(9, now_ms)?
         let _ = ins.step()?
 
-        let _ = domain_projects_ensure_agent_home_tx(
-            db,
-            AgentHomeProjectInput {
-                agent_id: agent_id.clone(),
-                agent_name: name_raw.clone(),
-                machine_id: machine_id.clone(),
-                home_path: home_path.clone(),
-                now_ms,
-            },
-        )?
+        let _ = da_ensure_agent_home_tx(db, AgentHomeProjectInput { agent_id: agent_id.clone(), agent_name: name_raw.clone(), machine_id: machine_id.clone(), home_path: home_path.clone(), now_ms })?
         let .Some(row) = da_get_full_agent(db, agent_id)? else {
             fail ServerError.Assertion { detail: "newly created agent '$agent_id' missing" }
         }
@@ -662,7 +670,7 @@ priv fn da_handle_update(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let agent_id = match host_json_opt_str_checked(doc, "agentId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "agents.update requires agentId", problem_code: .Some("invalid_args") },
@@ -687,6 +695,7 @@ priv fn da_handle_update(
     let name_opt = match host_json_opt_str_checked(doc, "name") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
     let instr_opt = match host_json_opt_str_checked(doc, "instructions") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
     let persona_opt = match host_json_opt_str_checked(doc, "persona") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let plugins = match host_json_str_array_or_empty(doc, "plugins") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
     let runtime_opt = match host_json_opt_str_checked(doc, "runtime") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
     let model_opt = match host_json_opt_nullable_str(doc, "model") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
     let tl_opt = match host_json_opt_nullable_str(doc, "thinkingLevel") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
@@ -694,9 +703,34 @@ priv fn da_handle_update(
     let profile_opt = match host_json_opt_nullable_str(doc, "profileId") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
     let avatar_opt = match host_json_opt_str_checked(doc, "avatarSeed") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
 
-    let current_mid = existing.machine_id ?? "primary"
+    let eff_persona = persona_opt ?? existing.persona
+    if !eff_persona.is_empty() {
+        return .Err {
+            message: "an agent on an external runtime wears no persona card; give it instructions",
+            problem_code: .Some("no_persona"),
+        }
+    }
+    if !plugins.is_empty() {
+        return .Err {
+            message: "this host has no plugins; an agent runs its runtime's tools",
+            problem_code: .Some("no_plugins"),
+        }
+    }
+
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(pid) => pid,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let current_mid = match existing.machine_id {
+        .Some(m) if !m.trim().is_empty() => if m == "primary" { primary_id.clone() } else { m.trim() },
+        _ => primary_id.clone(),
+    }
+    let is_primary = current_mid == primary_id
     if machine_opt is .Some(m_val) {
-        let req_mid = match m_val { .Some(m) if !m.trim().is_empty() => m.trim(), _ => "primary" }
+        let req_mid = match m_val {
+            .Some(m) if !m.trim().is_empty() => if m.trim() == "primary" { primary_id.clone() } else { m.trim() },
+            _ => primary_id.clone(),
+        }
         if req_mid != current_mid {
             return .Err {
                 message: "an agent's machine cannot be changed",
@@ -732,10 +766,14 @@ priv fn da_handle_update(
             if !domain_agents_is_valid_runtime(trimmed) {
                 return .Err { message: "unknown runtime '$trimmed'", problem_code: .Some("unknown_runtime") }
             }
+            if is_primary && trimmed != existing.runtime && !da_runtime_is_installed_primary(db, rt, primary_id, trimmed) {
+                return .Err { message: "this machine has no runtime '$trimmed'", problem_code: .Some("unknown_runtime") }
+            }
             trimmed
         },
         .None => existing.runtime.clone(),
     }
+    let switching_runtime = next_runtime != existing.runtime
 
     let next_model: Option<str> = match model_opt {
         .Some(.Some(m)) if !m.trim().is_empty() => {
@@ -746,13 +784,7 @@ priv fn da_handle_update(
             .Some(tm)
         },
         .Some(_) => .None,
-        .None => {
-            if next_runtime != existing.runtime {
-                .None
-            } else {
-                existing.model
-            }
-        },
+        .None => if switching_runtime { .None } else { existing.model },
     }
 
     let next_tl: Option<str> = match tl_opt {
@@ -764,13 +796,13 @@ priv fn da_handle_update(
             .Some(ttl)
         },
         .Some(_) => .None,
-        .None => existing.thinking_level,
+        .None => if switching_runtime { .None } else { existing.thinking_level },
     }
 
     let next_profile: Option<str> = match profile_opt {
         .Some(.Some(p)) if !p.trim().is_empty() => .Some(p.trim()),
         .Some(_) => .None,
-        .None => if next_runtime != existing.runtime { .None } else { existing.profile_id },
+        .None => if switching_runtime { .None } else { existing.profile_id },
     }
     if next_profile is .Some(pid) {
         match try domain_runtime_profiles_require_for(db, pid, current_mid, next_runtime) {
@@ -780,6 +812,7 @@ priv fn da_handle_update(
         }
     }
 
+    let next_instructions = instr_opt ?? existing.instructions
     let changes_execution = runtime_opt.is_some()
         || profile_opt.is_some()
         || model_opt.is_some()
@@ -809,23 +842,22 @@ priv fn da_handle_update(
     let updated = match (try db.with_transaction() {
         let stmt = db.prepare(
             "UPDATE agent
-             SET name = ?1, instructions = ?2, persona = ?3, runtime = ?4,
-                 model = ?5, thinking_level = ?6, avatar_seed = ?7, avatar_seeds = ?8,
-                 profile_id = ?9, updated_at = ?10
-             WHERE id = ?11 AND deleted_at IS NULL;",
+             SET name = ?1, instructions = ?2, persona = '', runtime = ?3,
+                 model = ?4, thinking_level = ?5, avatar_seed = ?6, avatar_seeds = ?7,
+                 profile_id = ?8, updated_at = ?9
+             WHERE id = ?10 AND deleted_at IS NULL;",
         )?
         defer stmt.finalize_quiet()
         stmt.bind_text(1, next_name)?
-        stmt.bind_text(2, instr_opt ?? existing.instructions)?
-        stmt.bind_text(3, persona_opt ?? existing.persona)?
-        stmt.bind_text(4, next_runtime)?
-        match next_model { .Some(m) => stmt.bind_text(5, m)?, .None => stmt.bind_null(5)? }
-        match next_tl { .Some(tl) => stmt.bind_text(6, tl)?, .None => stmt.bind_null(6)? }
-        match next_avatar { .Some(av) => stmt.bind_text(7, av)?, .None => stmt.bind_null(7)? }
-        stmt.bind_text(8, next_seeds_json)?
-        match next_profile { .Some(p) => stmt.bind_text(9, p)?, .None => stmt.bind_null(9)? }
-        stmt.bind_i64(10, now_ms)?
-        stmt.bind_text(11, agent_id)?
+        stmt.bind_text(2, next_instructions)?
+        stmt.bind_text(3, next_runtime)?
+        match next_model { .Some(m) => stmt.bind_text(4, m)?, .None => stmt.bind_null(4)? }
+        match next_tl { .Some(tl) => stmt.bind_text(5, tl)?, .None => stmt.bind_null(5)? }
+        match next_avatar { .Some(av) => stmt.bind_text(6, av)?, .None => stmt.bind_null(6)? }
+        stmt.bind_text(7, next_seeds_json)?
+        match next_profile { .Some(p) => stmt.bind_text(8, p)?, .None => stmt.bind_null(8)? }
+        stmt.bind_i64(9, now_ms)?
+        stmt.bind_text(10, agent_id)?
         let _ = stmt.step()?
 
         if next_name != existing.name {
@@ -847,8 +879,16 @@ priv fn da_handle_update(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
-    if next_runtime != existing.runtime || next_profile != existing.profile_id {
+    // Session lifecycle matching `apps/host/src/agent-ops.ts`:
+    // - Runtime/profile switch: retire & release sessions
+    // - Instructions-only change: release idle sessions
+    // - Model or thinkingLevel change: remodel sessions
+    if switching_runtime || next_profile != existing.profile_id {
         let _ = host_api_reap_sessions_for_agent(mut rt, agent_id, "agent_updated")
+    } else if next_instructions != existing.instructions && next_model == existing.model && next_tl == existing.thinking_level {
+        let _ = host_api_reap_sessions_for_agent(mut rt, agent_id, "instructions_changed")
+    } else if next_model != existing.model || next_tl != existing.thinking_level {
+        let _ = host_api_reap_sessions_for_agent(mut rt, agent_id, "remodel")
     }
 
     let def_id: Option<str> = match try host_db_get_default_agent(db) { .Ok(v) => v, .Err(_) => .None }
@@ -860,7 +900,45 @@ priv fn da_handle_update(
         HostWireOutboundEvent { target: "agents", name: "agent:updated", data_json: view.clone(), at_ms: now_ms },
         HostWireOutboundEvent { target: "agents.$agent_id", name: "agent:updated", data_json: view.clone(), at_ms: now_ms },
     ]
+    if switching_runtime {
+        evs.push(HostWireOutboundEvent { target: "skills", name: "skills:placements_changed", data_json: "{\"agentId\":${std.json.encode<str>(agent_id)}}", at_ms: now_ms })
+    }
     .Ok { result_json: "{\"agent\":$view}", events: move evs }
+}
+
+priv fn da_unquote_setting_str(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || t == "null" { return "" }
+    if t.byte(0) == '"' {
+        let b = host_str_bytes(t)
+        let cur = std.json.Cursor.new(b.view_of())
+        if (try cur.next_doc()) is .Ok(.Some(doc)) {
+            if acp_json_as_str_opt(doc) is .Some(s) {
+                return s
+            }
+        }
+    }
+    t
+}
+
+/// Checks whether `agent_id` is the steward of the active Global Leader chat (`leader.globalChat`).
+/// NEVER reads the nonexistent `leader.globalAgent` setting key (`M-040`).
+pub fn da_is_global_leader_agent(
+    db: SqliteDb,
+    agent_id: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = host_db_get_setting(db, "leader.globalChat")? else { return false }
+    let cid = da_unquote_setting_str(row.value)
+    if cid.is_empty() { return false }
+    let stmt = db.prepare(
+        "SELECT 1 FROM conversation
+         WHERE id = ?1 AND archived = 0 AND scope = 'free' AND steward_id = ?2
+         LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, cid)?
+    stmt.bind_text(2, agent_id)?
+    stmt.step()? is .Row
 }
 
 priv fn da_setting_references_agent(
@@ -950,15 +1028,7 @@ priv fn da_agent_has_in_flight_work_tx(
             return .Some("agent has a pending task question")
         }
     }
-    // 6. Active schedules & bound messaging channels.
-    {
-        let s = db.prepare("SELECT 1 FROM schedule WHERE agent_id = ?1 AND status = 'active' LIMIT 1;")?
-        defer s.finalize_quiet()
-        s.bind_text(1, agent_id)?
-        if s.step()? is .Row {
-            return .Some("agent is bound to an active schedule")
-        }
-    }
+    // 6. Bound messaging channels (idle active schedules are auto-paused during delete).
     {
         let s = db.prepare("SELECT 1 FROM channel WHERE agent_id = ?1 LIMIT 1;")?
         defer s.finalize_quiet()
@@ -970,10 +1040,102 @@ priv fn da_agent_has_in_flight_work_tx(
     .None
 }
 
+priv fn da_cleanup_agent_skills_tx(
+    db: SqliteDb,
+    agent_id: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if !host_sql_has_table(db, "skill") { return }
+    let updates: Vec<(str, str)> = []
+    {
+        let stmt = db.prepare("SELECT id, agents FROM skill;")?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            let sid = stmt.column_text(0)?
+            let raw = stmt.column_text(1)?
+            let ids = da_parse_avatar_seeds(raw)
+            if !host_vec_contains_str(ids, agent_id) { continue }
+            let next: Vec<str> = []
+            for i in 0..ids.len() {
+                if ids[i] != agent_id {
+                    next.push(ids[i].clone())
+                }
+            }
+            updates.push((sid, host_json_encode_str_array(next)))
+        }
+    }
+    for i in 0..updates.len() {
+        let upd = db.prepare("UPDATE skill SET agents = ?1, updated_at = ?2 WHERE id = ?3;")?
+        defer upd.finalize_quiet()
+        upd.bind_text(1, updates[i].1)?
+        upd.bind_i64(2, now_ms)?
+        upd.bind_text(3, updates[i].0)?
+        let _ = upd.step()?
+    }
+}
+
+priv fn da_verify_ssh_schedule_guard_for_agent(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    agent_id: str,
+) -> Result<bool, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ssh_mids: Vec<str> = match (try {
+        let out: Vec<str> = []
+        let s = db.prepare(
+            "SELECT DISTINCT s.machine_id FROM schedule s
+             JOIN machine m ON m.id = s.machine_id
+             WHERE s.agent_id = ?1 AND m.kind = 'ssh';",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, agent_id)?
+        while s.step()? is .Row {
+            out.push(s.column_text(0)?)
+        }
+        out
+    }) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    if ssh_mids.is_empty() {
+        return .Ok(false)
+    }
+    for i in 0..ssh_mids.len() {
+        let mid = ssh_mids[i]
+        let pw = std.json.Writer.with_capacity(128)
+        pw.begin_object()
+        pw.field_str("subject", "agent")
+        pw.field_str("id", agent_id)
+        pw.field_str("action", "delete")
+        pw.end_object()
+        match ssh_remote_machine_rpc(db, rt, mid, "schedules.guard", pw.finish(), 15_000u64, .None) {
+            .Ok((raw, _)) => {
+                let b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+                let c = std.json.Cursor.new(b.view_of())
+                if (try c.next_doc()) is .Ok(.Some(gdoc)) {
+                    if acp_json_opt_bool(gdoc, "busy") == .Some(true) || acp_json_opt_bool(gdoc, "allowed") == .Some(false) {
+                        return .Err(.Err {
+                            message: "agent is currently executing a running remote schedule",
+                            problem_code: .Some("agent_in_use"),
+                        })
+                    }
+                }
+            },
+            .Err(_) => {
+                return .Err(.Err {
+                    message: "Verify the associated SSH schedules before changing this record.",
+                    problem_code: .Some("machine_offline"),
+                })
+            },
+        }
+    }
+    .Ok(true)
+}
+
 priv fn da_delete_agent_tx(
     db: SqliteDb,
     rt: HostRuntimeState,
     agent_id: str,
+    ssh_guard_verified: bool,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } fails { ServerError } {
     let bindings = da_load_runtime_bindings(db)?
@@ -989,7 +1151,7 @@ priv fn da_delete_agent_tx(
     if existing.system_role.is_some() {
         return .Err { message: "Built-in system agents cannot be deleted.", problem_code: .Some("agent_in_use") }
     }
-    if da_setting_references_agent(db, "leader.globalAgent", agent_id)? {
+    if da_is_global_leader_agent(db, agent_id)? {
         return .Err {
             message: "This agent is with the chat that is the global Leader's door. Choose another door, or end it, first.",
             problem_code: .Some("global_leader_chat"),
@@ -1017,20 +1179,37 @@ priv fn da_delete_agent_tx(
     if host_api_has_active_turn_for_agent(rt, agent_id) {
         return .Err { message: "agent '$agent_id' is currently working on a live session", problem_code: .Some("agent_in_use") }
     }
-    // ADR-0013: refuse deleting an agent referenced by remote schedules.
-    {
-        let s = db.prepare("SELECT 1 FROM schedule WHERE agent_id = ?1 AND machine_id <> 'primary' LIMIT 1;")?
+    // ADR-0013: re-check SSH schedules inside final transaction using `machine.kind = 'ssh'`
+    // (NEVER `machine_id <> 'primary'`, which breaks UUID-keyed primary DBs!).
+    if !ssh_guard_verified {
+        let s = db.prepare(
+            "SELECT 1 FROM schedule s JOIN machine m ON m.id = s.machine_id
+             WHERE s.agent_id = ?1 AND m.kind = 'ssh' LIMIT 1;",
+        )?
         defer s.finalize_quiet()
         s.bind_text(1, agent_id)?
         if s.step()? is .Row {
             return .Err {
-                message: "remote schedule requires a verified machine connection (ADR-0013)",
-                problem_code: .Some("remote_offline"),
+                message: "Verify the associated SSH schedules before changing this record.",
+                problem_code: .Some("machine_offline"),
             }
         }
     }
     if da_agent_has_in_flight_work_tx(db, agent_id)? is .Some(reason) {
         return .Err { message: reason, problem_code: .Some("agent_in_use") }
+    }
+
+    // Auto-pause any idle active schedules bound to this agent.
+    {
+        let ps = db.prepare(
+            "UPDATE schedule
+             SET status = 'paused', paused_at = ?1, next_run_at = NULL, updated_at = ?1
+             WHERE agent_id = ?2 AND status = 'active';",
+        )?
+        defer ps.finalize_quiet()
+        ps.bind_i64(1, now_ms)?
+        ps.bind_text(2, agent_id)?
+        let _ = ps.step()?
     }
 
     // Perform soft-delete & nullable reference cleanup atomically in this same transaction.
@@ -1067,11 +1246,16 @@ priv fn da_delete_agent_tx(
         clr_stew.bind_text(2, agent_id)?
         let _ = clr_stew.step()?
     }
+    da_cleanup_agent_skills_tx(db, agent_id, now_ms)?
 
     let json = "{\"agentId\":${std.json.encode<str>(agent_id)}}"
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "agents", name: "agent:deleted", data_json: json.clone(), at_ms: now_ms },
         HostWireOutboundEvent { target: "agents.$agent_id", name: "agent:deleted", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "channels", name: "agent:deleted", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "places", name: "agent:deleted", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "skills", name: "skills:placements_changed", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "schedules", name: "schedule:paused", data_json: json.clone(), at_ms: now_ms },
     ]
     .Ok { result_json: json, events: move evs }
 }
@@ -1081,14 +1265,18 @@ priv fn da_handle_delete(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let agent_id = match host_json_opt_str_checked(doc, "agentId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "agents.delete requires agentId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
+    let ssh_guard_verified = match da_verify_ssh_schedule_guard_for_agent(db, rt, agent_id) {
+        .Ok(v) => v,
+        .Err(e) => return e,
+    }
     let reply = match (try db.with_transaction() {
-        da_delete_agent_tx(db, rt, agent_id, now_ms)?
+        da_delete_agent_tx(db, rt, agent_id, ssh_guard_verified, now_ms)?
     }) {
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -1141,22 +1329,30 @@ priv fn da_handle_resolve_runtime(
     rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let runtime = match host_json_opt_str_checked(doc, "runtime") {
         .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
         .Ok(_) => return .Err { message: "Choose a runtime.", problem_code: .Some("unknown_runtime") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    if !domain_agents_is_valid_runtime(runtime) {
-        return .Err { message: "unknown runtime '$runtime'", problem_code: .Some("unknown_runtime") }
-    }
-    let machine_id = match host_json_opt_nullable_str(doc, "machineId") {
-        .Ok(.Some(.Some(m))) if !m.trim().is_empty() => m.trim(),
-        .Ok(_) => "primary",
+    let raw_mid: Option<str> = match host_json_opt_nullable_str(doc, "machineId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    if da_check_machine_online(db, machine_id) is .Err(e) {
+    let (machine_id, is_primary) = match da_resolve_machine_target(db, raw_mid) {
+        .Ok(pair) => pair,
+        .Err(e) => return e,
+    }
+    if da_check_machine_online(db, rt, machine_id) is .Err(e) {
         return e
+    }
+    if is_primary {
+        if !domain_agents_is_valid_runtime(runtime) || !da_runtime_is_installed_primary(db, rt, machine_id, runtime) {
+            return .Err { message: "this machine has no runtime '$runtime'", problem_code: .Some("unknown_runtime") }
+        }
+    } else if !domain_agents_is_valid_runtime(runtime) {
+        return .Err { message: "that SSH host has no runtime '$runtime'", problem_code: .Some("unknown_runtime") }
     }
     let model: Option<str> = match host_json_opt_nullable_str(doc, "model") {
         .Ok(.Some(.Some(m))) if !m.trim().is_empty() => {
@@ -1202,8 +1398,11 @@ priv fn da_handle_resolve_runtime(
     for i in 0..bindings.len() {
         let bid = bindings[i]
         if (try da_get_full_agent(db, bid)) is .Ok(.Some(rec)) {
-            let rec_mid = rec.machine_id ?? "primary"
-            if rec_mid == machine_id
+            let same_mach = match rec.machine_id {
+                .Some(rec_mid) => rec_mid == machine_id || (is_primary && rec_mid == "primary"),
+                .None => true,
+            }
+            if same_mach
                 && rec.runtime == runtime
                 && rec.profile_id == profile_id
                 && rec.model == model
@@ -1251,13 +1450,21 @@ priv fn da_handle_resolve_runtime(
     }
 
     let agent_id = da_new_id(now_ms)
-    let home_path = std.path.join(std.path.join(rt.subs.data_dir, "agents"), agent_id)
-    if (try std.sys.Fs.make_dir_all(home_path)) is .Err(err) {
-        return .Err { message: "failed to create agent home directory: ${err.kind.message()}", problem_code: .Some("io_error") }
+    let home_path = if is_primary {
+        let local_home = std.path.join(std.path.join(rt.subs.data_dir, "agents"), agent_id)
+        if (try std.sys.Fs.make_dir_all(local_home)) is .Err(err) {
+            return .Err { message: "failed to create agent home directory: ${err.kind.message()}", problem_code: .Some("io_error") }
+        }
+        local_home
+    } else {
+        match da_create_remote_agent_home(db, rt, machine_id, agent_id, runtime) {
+            .Ok(p) => p,
+            .Err(e) => return e,
+        }
     }
 
     let created = match (try db.with_transaction() {
-        domain_projects_ensure_primary_machine(db, now_ms)?
+        da_ensure_primary_machine_tx(db, now_ms)?
         let ins = db.prepare(
             "INSERT INTO agent (id, name, instructions, persona, runtime, model, thinking_level, machine_id, profile_id, avatar_seed, avatar_seeds, created_at, updated_at)
              VALUES (?1, ?2, '', '', ?3, ?4, ?5, ?6, ?7, NULL, '[]', ?8, ?8);",
@@ -1273,16 +1480,7 @@ priv fn da_handle_resolve_runtime(
         ins.bind_i64(8, now_ms)?
         let _ = ins.step()?
 
-        let _ = domain_projects_ensure_agent_home_tx(
-            db,
-            AgentHomeProjectInput {
-                agent_id: agent_id.clone(),
-                agent_name: chosen_name.clone(),
-                machine_id: machine_id.clone(),
-                home_path: home_path.clone(),
-                now_ms,
-            },
-        )?
+        let _ = da_ensure_agent_home_tx(db, AgentHomeProjectInput { agent_id: agent_id.clone(), agent_name: chosen_name.clone(), machine_id: machine_id.clone(), home_path: home_path.clone(), now_ms })?
         let next_bindings = da_load_runtime_bindings(db)?
         next_bindings.push(agent_id.clone())
         da_save_runtime_bindings(db, next_bindings, now_ms)?
@@ -1309,14 +1507,18 @@ priv fn da_handle_resolve_runtime(
 }
 
 priv fn da_handle_runtimes(
-    db: SqliteDb, mut subs: HostSubsystemsState, doc: std.json.Cursor,
+    db: SqliteDb, mut rt: HostRuntimeState, doc: std.json.Cursor,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    let machine_id = match host_json_opt_nullable_str(doc, "machineId") {
-        .Ok(.Some(.Some(m))) if !m.trim().is_empty() => m.trim(),
-        .Ok(_) => "primary",
+    let raw_mid: Option<str> = match host_json_opt_nullable_str(doc, "machineId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    if da_check_machine_online(db, machine_id) is .Err(e) {
+    let (machine_id, is_primary) = match da_resolve_machine_target(db, raw_mid) {
+        .Ok(pair) => pair,
+        .Err(e) => return e,
+    }
+    if da_check_machine_online(db, rt, machine_id) is .Err(e) {
         return e
     }
     let ids_only = match host_json_opt_bool_checked(doc, "ids") {
@@ -1327,6 +1529,13 @@ priv fn da_handle_runtimes(
         .Ok(v) => v,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
+    let filter = (runtime_filter ?? "").trim()
+    let fresh = acp_json_bool_or(doc, "fresh", false)
+
+    if !is_primary {
+        return da_forward_remote_runtimes(db, rt, machine_id, ids_only, filter, fresh)
+    }
+
     let catalog = da_runtime_catalog_17()
     if ids_only {
         let w = std.json.Writer.with_capacity(256)
@@ -1343,12 +1552,14 @@ priv fn da_handle_runtimes(
         w.end_object()
         return .Ok { result_json: w.finish(), events: [] }
     }
-    let filter = (runtime_filter ?? "").trim()
-    if !filter.is_empty() && da_lookup_builtin_runtime(filter).is_none() {
+    if !filter.is_empty() && !domain_agents_is_valid_runtime(filter) {
         return .Err { message: "unknown runtime '$filter'", problem_code: .Some("unknown_runtime") }
     }
-    let fresh = acp_json_bool_or(doc, "fresh", false)
-    let result = da_runtime_rows(db, mut subs, filter, .Some(fresh))
+    if !filter.is_empty() && da_is_valid_acp_slug(filter) {
+        let acp_info = da_encode_acp_runtime_info(db, rt, machine_id, filter)
+        return .Ok { result_json: "{\"runtimes\":[$acp_info]}", events: [] }
+    }
+    let result = da_runtime_rows(db, mut rt.subs, filter, .Some(fresh))
     .Ok { result_json: result, events: [] }
 }
 
@@ -1371,9 +1582,10 @@ priv fn da_runtime_rows(
 
 priv fn da_handle_library(
     db: SqliteDb,
+    rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
-    let machine_id = match host_json_opt_str_checked(doc, "machineId") {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let machine_raw = match host_json_opt_str_checked(doc, "machineId") {
         .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
         .Ok(_) => return .Err { message: "agents.library requires machineId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1383,8 +1595,23 @@ priv fn da_handle_library(
         .Ok(_) => return .Err { message: "Unknown library", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    if da_check_machine_online(db, machine_id) is .Err(e) {
+    let (machine_id, is_primary) = match da_resolve_machine_target(db, .Some(machine_raw)) {
+        .Ok(pair) => pair,
+        .Err(e) => return e,
+    }
+    if da_check_machine_online(db, rt, machine_id) is .Err(e) {
         return e
+    }
+    if !is_primary {
+        let act_opt = match host_json_opt_str_checked(doc, "action") {
+            .Ok(v) => v,
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        }
+        let inp_opt: Option<str> = match acp_json_opt_field(doc, "input") {
+            .Some(f) => match try acp_cursor_raw_str(f) { .Ok(s) => .Some(s), .Err(_) => .None },
+            .None => .None,
+        }
+        return da_forward_remote_library(db, rt, machine_id, lib_target, act_opt, inp_opt)
     }
     // Primary machine read-only catalog snapshot from yuki.sqlite (`mcp_server` or `skill`).
     let list_json = if lib_target == "mcp" {
@@ -1433,176 +1660,6 @@ priv fn da_handle_library(
     }
 }
 
-priv fn da_encode_runtime_account(db: SqliteDb, data_dir: str, item: DaRuntimeCatalogItem) -> str
-    needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    let (probed, _) = da_runtime_command(db, data_dir, item)
-    let installed = probed.is_some() || item.bundled
-    let w = std.json.Writer.with_capacity(256)
-    w.begin_object()
-    w.key("actions")
-    w.begin_array()
-    w.str("check")
-    if installed {
-        w.str("login")
-        w.str("logout")
-    } else {
-        w.str("plan")
-    }
-    w.end_array()
-    w.key("auth")
-    w.begin_object()
-    if installed {
-        w.field_str("kind", "unknown")
-        w.field_str("detail", "CLI installed; interactive account probe not yet executed")
-    } else {
-        w.field_str("kind", "logged_out")
-        w.field_str("detail", "CLI binary not found on PATH")
-    }
-    w.end_object()
-    w.key("usage")
-    w.begin_object()
-    w.field_str("kind", "unsupported")
-    w.field_str("reason", "native usage query unavailable in offline probe")
-    w.end_object()
-    w.end_object()
-    w.finish()
-}
-
-priv fn da_handle_runtime_account(
-    db: SqliteDb, rt: HostRuntimeState, doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    let runtime = match host_json_opt_str_checked(doc, "runtime") {
-        .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
-        .Ok(_) => return .Err { message: "agents.runtimeAccount requires runtime", problem_code: .Some("invalid_args") },
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    let .Some(item) = da_lookup_builtin_runtime(runtime) else {
-        return .Err { message: "Unknown machine runtime", problem_code: .Some("unknown_runtime") }
-    }
-    let machine_id = match host_json_opt_str_checked(doc, "machineId") {
-        .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
-        .Ok(_) => "primary",
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    if da_check_machine_online(db, machine_id) is .Err(e) {
-        return e
-    }
-    if host_json_opt_str_checked(doc, "profileId") is .Ok(.Some(pid)) && !pid.trim().is_empty() {
-        match try domain_runtime_profiles_require_for(db, pid.trim(), machine_id, runtime) {
-            .Ok(.Ok(_)) => (),
-            .Ok(.Err(e)) => return e,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-    }
-    let account_json = da_encode_runtime_account(db, rt.subs.data_dir, item)
-    .Ok { result_json: "{\"account\":$account_json}", events: [] }
-}
-
-priv fn da_handle_runtime_admin(
-    db: SqliteDb,
-    rt: HostRuntimeState,
-    doc: std.json.Cursor,
-) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let runtime = match host_json_opt_str_checked(doc, "runtime") {
-        .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
-        .Ok(_) => return .Err { message: "agents.runtimeAdmin requires runtime", problem_code: .Some("invalid_args") },
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    let .Some(item) = da_lookup_builtin_runtime(runtime) else {
-        return .Err { message: "Unknown machine runtime", problem_code: .Some("unknown_runtime") }
-    }
-    let machine_id = match host_json_opt_str_checked(doc, "machineId") {
-        .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
-        .Ok(_) => "primary",
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    if da_check_machine_online(db, machine_id) is .Err(e) {
-        return e
-    }
-    let profile_id_opt: Option<str> = match host_json_opt_str_checked(doc, "profileId") {
-        .Ok(.Some(pid)) if !pid.trim().is_empty() => {
-            let trimmed_pid = pid.trim()
-            match try domain_runtime_profiles_require_for(db, trimmed_pid, machine_id, runtime) {
-                .Ok(.Ok(_)) => .Some(trimmed_pid),
-                .Ok(.Err(e)) => return e,
-                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-            }
-        },
-        .Ok(_) => .None,
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    let .Some(req_field) = acp_json_opt_field(doc, "request") else {
-        return .Err { message: "agents.runtimeAdmin requires request object", problem_code: .Some("invalid_args") }
-    }
-    let .Some(req_action) = acp_json_opt_str(req_field, "action") else {
-        return .Err { message: "agents.runtimeAdmin requires request.action", problem_code: .Some("invalid_args") }
-    }
-
-    if req_action == "account" {
-        let acct = da_encode_runtime_account(db, rt.subs.data_dir, item)
-        return .Ok { result_json: "{\"kind\":\"account\",\"account\":$acct}", events: [] }
-    }
-    let vendor_cli: Option<str> = if req_action == "check" || req_action == "plan" {
-        let primary = match rp_machine_arg(db, doc) {
-            .Ok(id) => id,
-            .Err(e) => return e,
-        }
-        let cfg = match try mcli_load_config(db, primary, runtime) {
-            .Ok(c) => c,
-            .Err(e) => return .Err { message: e.format(), problem_code: .Some("db_error") },
-        }
-        if mcli_is_managed_vendor_runtime(runtime) || cfg.explicit_cli_path.is_some() {
-            let resolution = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, 0i64)
-            if cfg.explicit_cli_path.is_some() && resolution.binary_path.is_none() {
-                return .Err { message: resolution.detail ?? "Invalid CLI path", problem_code: resolution.error_code }
-            }
-            resolution.binary_path
-        } else { Option.None }
-    } else { .None }
-    if req_action == "plan" {
-        let (steps, source) = adapter_runtime_admin_plan(runtime, "primary", profile_id_opt, rt.subs.data_dir, vendor_cli)
-        let w = std.json.Writer.with_capacity(256)
-        w.begin_object()
-        w.field_str("kind", "plan")
-        w.key("steps")
-        w.begin_array()
-        for i in 0..steps.len() {
-            w.str(steps[i])
-        }
-        w.end_array()
-        w.field_str("source", source)
-        w.end_object()
-        return .Ok { result_json: w.finish(), events: [] }
-    }
-    if req_action == "check" {
-        let (installed, latest, available) = adapter_runtime_admin_check(runtime, "primary", rt.subs.data_dir, vendor_cli)
-        let w = std.json.Writer.with_capacity(160)
-        w.begin_object()
-        w.field_str("kind", "update")
-        w.field_str("installed", installed)
-        w.field_str("latest", latest)
-        w.field_bool("available", available)
-        w.end_object()
-        return .Ok { result_json: w.finish(), events: [] }
-    }
-    if req_action == "providers" {
-        return .Ok { result_json: "{\"kind\":\"providers\",\"providers\":[]}", events: [] }
-    }
-    if req_action == "cancel" {
-        return .Ok { result_json: "{\"kind\":\"done\",\"status\":\"cancelled\"}", events: [] }
-    }
-    if req_action == "poll" || req_action == "answer" {
-        return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"no_active_ticket\"}", events: [] }
-    }
-    if req_action == "install" || req_action == "upgrade" || req_action == "login" || req_action == "logout" {
-        return .Ok {
-            result_json: "{\"kind\":\"failed\",\"reason\":\"interactive_runtime_admin_unsupported\"}",
-            events: [],
-        }
-    }
-    .Err { message: "unknown runtimeAdmin action '$req_action'", problem_code: .Some("invalid_args") }
-}
-
 /// Standard Wave 11B domain dispatch entrypoint for `agents.*`.
 pub fn domain_agents_dispatch(
     db: SqliteDb,
@@ -1612,7 +1669,7 @@ pub fn domain_agents_dispatch(
     args_raw: str,
     _caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { std.sys.Net, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<HostApiCallResult> needs { std.sys.Net, SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if target != "agents" {
         return .None
     }
@@ -1627,10 +1684,10 @@ pub fn domain_agents_dispatch(
     if action == "delete" { return .Some(da_handle_delete(db, mut rt, doc, now_ms)) }
     if action == "setDefault" { return .Some(da_handle_set_default(db, doc, now_ms)) }
     if action == "resolveRuntime" { return .Some(da_handle_resolve_runtime(db, rt, doc, now_ms)) }
-    if action == "runtimes" { return .Some(da_handle_runtimes(db, mut rt.subs, doc)) }
-    if action == "library" { return .Some(da_handle_library(db, doc)) }
-    if action == "runtimeAccount" { return .Some(da_handle_runtime_account(db, rt, doc)) }
-    if action == "runtimeAdmin" { return .Some(da_handle_runtime_admin(db, rt, doc)) }
+    if action == "runtimes" { return .Some(da_handle_runtimes(db, mut rt, doc)) }
+    if action == "library" { return .Some(da_handle_library(db, rt, doc)) }
+    if action == "runtimeAccount" { return .Some(da_handle_runtime_account_v2(db, mut rt, doc, now_ms)) }
+    if action == "runtimeAdmin" { return .Some(da_handle_runtime_admin_v2(db, mut rt, doc, now_ms)) }
     .None
 }
 
