@@ -859,6 +859,8 @@ test "D15 regressions: plain non-git folder, binary/missing file, committed diff
         db.exec(
             "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at)
              VALUES ('conv-1', 'proj-1', 'group', 'Chat', 'project', 1000, 1000);
+             INSERT INTO participant (conversation_id, agent_id, invited_at)
+             VALUES ('conv-1', 'ag-1', 1000);
              INSERT INTO conversation_directory (conversation_id, directory_id, position)
              VALUES ('conv-1', 'dir-1', 0);",
         )?

@@ -23,7 +23,7 @@ namespace yuki_server
 //   `ws_safe_take_away_worktree_live`!
 // ============================================================================
 
-priv const DWS_GIT_TIMEOUT_MS: u64 = 15_000
+priv const DWS_GIT_TIMEOUT_MS: u64 = 60_000
 priv const DWS_FILE_BYTES_MAX: u64 = 524_288
 priv const DWS_FILE_LINES_MAX: u64 = 8_000
 priv const DWS_LINE_CHARS_MAX: u64 = 2_000
@@ -65,9 +65,9 @@ pub struct DomainWorkspaceWhere {
     pub is_git: bool
 }
 
-/// Returns the EXACT 19 canonical non-browser Wire ops owned by `D15 Workspace` (15 P0 + 4 P1).
+/// Returns the canonical non-browser Wire ops owned by `D15 Workspace` (17 `taskWorkspace.*` + 5 `workspaces.*`).
 pub fn domain_workspace_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(19)
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(22)
     ops.push(HostWireOpDesc { name: "taskWorkspace.status", target: "taskWorkspace", action: "status", description: "Read workspace Git status, diff counts, and branch comparison" })
     ops.push(HostWireOpDesc { name: "taskWorkspace.setComparison", target: "taskWorkspace", action: "setComparison", description: "Set or reset the remote comparison target branch for a workspace" })
     ops.push(HostWireOpDesc { name: "taskWorkspace.diff", target: "taskWorkspace", action: "diff", description: "Read one file's working or committed unified diff" })
@@ -79,6 +79,8 @@ pub fn domain_workspace_ops() -> Vec<HostWireOpDesc> {
     ops.push(HostWireOpDesc { name: "taskWorkspace.commit", target: "taskWorkspace", action: "commit", description: "Stage and commit workspace changes with a validated commit message" })
     ops.push(HostWireOpDesc { name: "taskWorkspace.sessionCreate", target: "taskWorkspace", action: "sessionCreate", description: "Create or resume a temporary draft session bound to a task workspace" })
     ops.push(HostWireOpDesc { name: "taskWorkspace.sessionDiscard", target: "taskWorkspace", action: "sessionDiscard", description: "Discard an unsaved temporary workspace session draft" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.sessionList", target: "taskWorkspace", action: "sessionList", description: "List persisted workspace sessions bound to a task" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.sessionHistory", target: "taskWorkspace", action: "sessionHistory", description: "List recent task-workspace sessions with user messages" })
     ops.push(HostWireOpDesc { name: "taskWorkspace.pullRequest", target: "taskWorkspace", action: "pullRequest", description: "Lookup cached or linked pull/merge request status for a workspace branch" })
     ops.push(HostWireOpDesc { name: "taskWorkspace.pullRequestDetails", target: "taskWorkspace", action: "pullRequestDetails", description: "Inspect pull request checks, mergeability, and delivery evidence for a branch" })
     ops.push(HostWireOpDesc { name: "taskWorkspace.delivery", target: "taskWorkspace", action: "delivery", description: "Read current delivery state, PR badge, token, and available actions for a task branch" })
@@ -87,6 +89,7 @@ pub fn domain_workspace_ops() -> Vec<HostWireOpDesc> {
     ops.push(HostWireOpDesc { name: "workspaces.setSettings", target: "workspaces", action: "setSettings", description: "Update automatic workspace cleanup rules and keepIgnoredFiles protection" })
     ops.push(HostWireOpDesc { name: "workspaces.runNow", target: "workspaces", action: "runNow", description: "Run automatic workspace cleanup with PM 131/143/147 pre-delete rechecks" })
     ops.push(HostWireOpDesc { name: "workspaces.remove", target: "workspaces", action: "remove", description: "Manually remove selected worktrees with live pre-delete recheck and keepIgnoredFiles guard" })
+    ops.push(HostWireOpDesc { name: "workspaces.unmountFinished", target: "workspaces", action: "unmountFinished", description: "Safely checkpoint and unmount finished tasks' LayerFS mounts" })
     ops
 }
 
@@ -243,17 +246,46 @@ priv fn dws_parse_i64(text: str) -> Option<i64> {
     .Some(if neg { -acc } else { acc })
 }
 
+/// Validates `tasks.branchPrefix` (`isTaskBranchPrefix` parity: 1..40 chars, lowercase alnum/`-`/`_`/`/`,
+/// no leading/trailing slash, no `//`, valid git ref prefix).
+pub fn domain_workspace_valid_branch_prefix(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 40u64 {
+        return false
+    }
+    if raw.byte(0) == '/' || raw.byte(raw.len() - 1) == '/' || raw.byte(0) == '-' {
+        return false
+    }
+    let prev_slash = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '/' {
+            if prev_slash { return false }
+            prev_slash = true
+            continue
+        }
+        prev_slash = false
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    ws_is_valid_branch_ref(raw)
+}
+
 priv fn dws_branch_prefix(db: SqliteDb) -> str needs { SqliteFfi } {
     match try host_db_get_setting(db, "tasks.branchPrefix") {
         .Ok(.Some(row)) => {
             let trimmed = row.value.trim()
-            if trimmed.len() >= 2 && trimmed.byte(0) == '"' && trimmed.byte(trimmed.len() - 1) == '"' {
-                let inner = host_str_slice(trimmed, 1, trimmed.len() - 1).trim()
-                if !inner.is_empty() { return inner }
-            } else if !trimmed.is_empty() {
-                return trimmed
+            let candidate = if trimmed.len() >= 2 && trimmed.byte(0) == '"' && trimmed.byte(trimmed.len() - 1) == '"' {
+                host_str_slice(trimmed, 1, trimmed.len() - 1).trim()
+            } else {
+                trimmed
             }
-            "yuki"
+            if domain_workspace_valid_branch_prefix(candidate) {
+                candidate
+            } else {
+                "yuki"
+            }
         },
         _ => "yuki",
     }
@@ -401,10 +433,26 @@ priv fn dws_resolve_confined(root: str, rel_path: str) -> DwsConfinedLookup need
 }
 
 priv fn dws_has_git_marker(root: str) -> bool needs { std.sys.Fs } {
-    let marker = std.path.join(root, ".git")
-    match try std.sys.Fs.lstat(marker) {
-        .Ok(st) => st.kind == .Dir || st.kind == .File,
-        .Err(_) => false,
+    let cur = host_trim_trailing_slash(root.trim())
+    if cur.is_empty() { return false }
+    for _step in 0..64u64 {
+        let marker = std.path.join(cur, ".git")
+        if (try std.sys.Fs.lstat(marker)) is .Ok(st) && (st.kind == .Dir || st.kind == .File) {
+            return true
+        }
+        let parent = dws_dirname(cur)
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        cur = parent
+    }
+    false
+}
+
+priv fn dws_agent_machine_id(db: SqliteDb, agent_id: str, primary_id: str) -> str needs { SqliteFfi } {
+    match try host_sql_query_opt_text_1(db, "SELECT machine_id FROM agent WHERE id = ?1 LIMIT 1;", agent_id) {
+        .Ok(.Some(m)) if !m.is_empty() => m,
+        _ => primary_id.clone(),
     }
 }
 
@@ -418,6 +466,7 @@ priv struct DwsDirRecord {
     path: str
     default_branch: Option<str>
     remote_name: Option<str>
+    canonical_key: Option<str>
 }
 
 priv fn dws_load_project_dirs(
@@ -441,14 +490,15 @@ priv fn dws_load_project_dirs(
             path: stmt.column_text(2)?,
             default_branch: stmt.column_text_opt(3)?,
             remote_name: .None,
+            canonical_key: .None,
         })
     }
     if out.is_empty() {
         let cstmt = db.prepare(
-            "SELECT d.id, d.machine_id, d.path, COALESCE(pr.default_branch, d.git_default_branch), prc.remote_name
+            "SELECT d.id, d.machine_id, d.path, COALESCE(pr.default_branch, d.git_default_branch), prc.remote_name, pr.canonical_key
              FROM project_repo_checkout prc
              JOIN directory d ON d.id = prc.directory_id
-             LEFT JOIN project_repo pr ON pr.id = prc.repo_id
+             JOIN project_repo pr ON pr.id = prc.repo_id
              WHERE prc.project_id = ?1
              ORDER BY pr.position ASC, prc.created_at ASC, d.id ASC;",
         )?
@@ -461,6 +511,7 @@ priv fn dws_load_project_dirs(
                 path: cstmt.column_text(2)?,
                 default_branch: cstmt.column_text_opt(3)?,
                 remote_name: cstmt.column_text_opt(4)?,
+                canonical_key: cstmt.column_text_opt(5)?,
             })
         }
     }
@@ -484,7 +535,105 @@ priv fn dws_get_directory(
             path: stmt.column_text(2)?,
             default_branch: stmt.column_text_opt(3)?,
             remote_name: .None,
+            canonical_key: .None,
         }),
+    }
+}
+
+priv struct DwsProjectMeta {
+    kind: str
+    mode: str
+    owner_agent_id: Option<str>
+}
+
+priv fn dws_load_project_meta(
+    db: SqliteDb,
+    project_id: str,
+) -> Option<DwsProjectMeta> needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT kind, project_mode, owner_agent_id FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, project_id)?
+    match s.step()? {
+        .Done => .None,
+        .Row => .Some(DwsProjectMeta {
+            kind: s.column_text(0)?,
+            mode: s.column_text(1)?,
+            owner_agent_id: s.column_text_opt(2)?,
+        }),
+    }
+}
+
+priv fn dws_validate_project_agents(
+    db: SqliteDb,
+    meta: DwsProjectMeta,
+    agents: Vec<str>,
+    dir_machine_id: str,
+    primary_id: str,
+) -> Result<(), (str, str)> needs { SqliteFfi } {
+    if meta.kind == "agent_home" {
+        if agents.len() != 1u64 {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+        match meta.owner_agent_id {
+            .Some(owner) if owner == agents[0] => (),
+            _ => return .Err(("no_workspace", "This workspace is unavailable")),
+        }
+    }
+    for i in 0..agents.len() {
+        let aid = agents[i]
+        let ag_mid_opt = match try host_sql_query_opt_text_1(db, "SELECT machine_id FROM agent WHERE id = ?1 LIMIT 1;", aid) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(("no_workspace", "This workspace is unavailable")),
+        }
+        let matches = match ag_mid_opt {
+            .Some(m) if !m.is_empty() => m == dir_machine_id,
+            _ => primary_id == dir_machine_id,
+        }
+        if !matches {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn dws_validate_git_project_checkout(
+    db: SqliteDb,
+    project_id: str,
+    directory_id: str,
+) -> Result<(Option<str>, Option<str>), (str, str)> needs { SqliteFfi } {
+    let res: Result<Option<(Option<str>, Option<str>)>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT prc.remote_name, pr.canonical_key
+             FROM project_repo_checkout prc
+             JOIN project_repo pr ON pr.id = prc.repo_id
+             WHERE prc.project_id = ?1 AND prc.directory_id = ?2
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, project_id)?
+        s.bind_text(2, directory_id)?
+        match s.step()? {
+            .Row => Option.Some((s.column_text_opt(0)?, s.column_text_opt(1)?)),
+            .Done => Option.None,
+        }
+    }
+    match res {
+        .Ok(.Some((rname, ckey))) => .Ok((rname, ckey)),
+        .Ok(.None) => .Err(("no_workspace", "This workspace is unavailable")),
+        .Err(err) => .Err(("db_error", err.format())),
+    }
+}
+
+priv fn dws_comparable_path(path: str, is_local: bool) -> str needs { std.sys.Fs } {
+    let trimmed = host_trim_trailing_slash(path.trim())
+    if !is_local {
+        return trimmed
+    }
+    match try std.sys.Fs.resolve(trimmed) {
+        .Ok(r) => host_trim_trailing_slash(r),
+        .Err(_) => trimmed,
     }
 }
 
@@ -607,12 +756,13 @@ priv fn dws_make_compare_key(project_id: str, directory_id: str) -> str {
 
 /// Resolves a validated managed workspace root & machine from `taskId` / `conversationId` +
 /// optional `directoryId` / legacy `projectId`. NEVER trusts raw client filesystem paths!
+/// Enforces Bug Review `readOnly`, `agent_home` single-owner, `machineForAgent`, fail-closed
+/// Swarm `share`/`branch` bindings, `task.layerfs_machine_id`, Git `matchedRepo`, and empty-participants guard.
 pub fn domain_workspace_where(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
 ) -> Result<DomainWorkspaceWhere, (str, str)> needs { SqliteFfi, std.sys.Fs } {
-    let _ = rt
     let task_id_opt = acp_json_opt_str(doc, "taskId")
     let conv_id_opt = acp_json_opt_str(doc, "conversationId")
     let req_dir_id = acp_json_opt_str(doc, "directoryId")
@@ -637,14 +787,24 @@ pub fn domain_workspace_where(
     let branch_prefix = dws_branch_prefix(db)
 
     if has_task {
-        let task_id = task_id_opt ?? ""
-        let task_res: Result<Option<(str, Option<str>, str, Option<str>, Option<i64>, Option<str>)>, ServerError> = try {
+        let orig_task_id = task_id_opt ?? ""
+        // M-086: Bug Review companion subtask reads parent's checkout read-only!
+        let (resolved_task_id, read_only) = match try host_sql_query_opt_text_1(
+            db,
+            "SELECT task_id FROM task_bug_review WHERE review_task_id = ?1 LIMIT 1;",
+            orig_task_id,
+        ) {
+            .Ok(.Some(parent_tid)) if !parent_tid.is_empty() => (parent_tid, true),
+            _ => (orig_task_id.clone(), false),
+        }
+
+        let task_res: Result<Option<(str, Option<str>, str, Option<str>, Option<i64>, Option<str>, Option<str>, Option<str>)>, ServerError> = try {
             let s = db.prepare(
-                "SELECT id, project_id, workspace_mode, base_branch, base_task_number, worktree_path
+                "SELECT id, project_id, workspace_mode, base_branch, base_task_number, worktree_path, assignee_agent, layerfs_machine_id
                  FROM task WHERE id = ?1 LIMIT 1;",
             )?
             defer s.finalize_quiet()
-            s.bind_text(1, task_id)?
+            s.bind_text(1, resolved_task_id)?
             match s.step()? {
                 .Done => Option.None,
                 .Row => Option.Some((
@@ -654,6 +814,8 @@ pub fn domain_workspace_where(
                     s.column_text_opt(3)?,
                     s.column_i64_opt(4)?,
                     s.column_text_opt(5)?,
+                    s.column_text_opt(6)?,
+                    s.column_text_opt(7)?,
                 )),
             }
         }
@@ -662,7 +824,7 @@ pub fn domain_workspace_where(
             .Ok(.None) => return .Err(("no_task", "No such task")),
             .Err(err) => return .Err(("db_error", err.format())),
         }
-        let (tid, proj_id_opt, ws_mode, base_branch, base_task_num, _wt_path) = task_tuple
+        let (tid, proj_id_opt, ws_mode, base_branch, base_task_num, _wt_path, assignee_agent, layer_mid_opt) = task_tuple
         let .Some(project_id) = proj_id_opt else {
             return .Err(("no_workspace", "This workspace is unavailable"))
         }
@@ -670,17 +832,11 @@ pub fn domain_workspace_where(
             return .Err(("no_workspace", "This workspace is unavailable"))
         }
 
-        // Check project exists & is not soft-deleted.
-        let proj_ok = match try {
-            let ps = db.prepare("SELECT id FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
-            defer ps.finalize_quiet()
-            ps.bind_text(1, project_id)?
-            ps.step()? is .Row
-        } {
-            .Ok(v) => v,
+        let proj_meta_opt = match try dws_load_project_meta(db, project_id) {
+            .Ok(m) => m,
             .Err(err) => return .Err(("db_error", err.format())),
         }
-        if !proj_ok {
+        let .Some(proj_meta) = proj_meta_opt else {
             return .Err(("no_workspace", "This workspace is unavailable"))
         }
 
@@ -734,7 +890,28 @@ pub fn domain_workspace_where(
             return .Err(("no_workspace", "This workspace is unavailable"))
         }
 
-        let root_path: str = if ws_mode == "local" {
+        // M-086: Validate `agent_home` single-owner and `machineForAgent`!
+        let bound_agents: Vec<str> = []
+        if assignee_agent is .Some(ag) && !ag.is_empty() {
+            bound_agents.push(ag)
+        }
+        dws_validate_project_agents(db, proj_meta, bound_agents, dir.machine_id, primary_id)?
+
+        // M-087: Git projects MUST match an active `project_repo` checkout!
+        let (eff_remote_name, _eff_canonical_key): (Option<str>, Option<str>) = if proj_meta.mode == "git" {
+            dws_validate_git_project_checkout(db, project_id, dir.id)?
+        } else {
+            (dir.remote_name.clone(), dir.canonical_key.clone())
+        }
+
+        let is_local = dir.machine_id == primary_id || dir.machine_id == "primary"
+        let root_path: str = if layer_mid_opt is .Some(lmid) && !lmid.is_empty() {
+            // M-083: `task.layerfs_machine_id` resolves to `<dataDir>/layerfs-tasks/<taskId>`
+            if rt.subs.data_dir.is_empty() || lmid != primary_id || dir.machine_id != lmid {
+                return .Err(("no_workspace", "This workspace is unavailable"))
+            }
+            domain_layerfs_task_directory(rt.subs.data_dir, tid)
+        } else if ws_mode == "local" {
             if bound_idx is .Some(bi) {
                 if tws[bi].path is .Some(bp) && !bp.is_empty() && bp != dir.path {
                     return .Err(("no_workspace", "This workspace is unavailable"))
@@ -751,13 +928,21 @@ pub fn domain_workspace_where(
             }
         }
 
-        // Validate root exists and is a real directory (not a symlink or missing).
-        if root_path.is_empty() || root_path.byte(0) != '/' {
+        if root_path.is_empty() || host_str_has_nul(root_path) {
             return .Err(("no_workspace", "This workspace is unavailable"))
         }
-        match try std.sys.Fs.lstat(root_path) {
-            .Ok(st) if st.kind == .Dir => (),
-            _ => return .Err(("no_workspace", "This workspace is unavailable")),
+        // M-082: NEVER call local `lstat` on non-local SSH paths!
+        let is_git = if is_local {
+            if root_path.byte(0) != '/' {
+                return .Err(("no_workspace", "This workspace is unavailable"))
+            }
+            match try std.sys.Fs.lstat(root_path) {
+                .Ok(st) if st.kind == .Dir => (),
+                _ => return .Err(("no_workspace", "This workspace is unavailable")),
+            }
+            dws_has_git_marker(root_path)
+        } else {
+            true
         }
 
         let is_first = match first_tw_dir {
@@ -783,32 +968,31 @@ pub fn domain_workspace_where(
             }
         }
 
-        let is_git = dws_has_git_marker(root_path)
         return .Ok(DomainWorkspaceWhere {
             owner_kind: "task",
-            owner_id: tid.clone(),
+            owner_id: orig_task_id.clone(),
             project_id: project_id.clone(),
             directory_id: dir.id.clone(),
             machine_id: dir.machine_id.clone(),
-            local: dir.machine_id == primary_id,
+            local: is_local,
             path: root_path,
-            scope: dws_make_scope(DwsScopeParts { owner_kind: "task", owner_id: tid.clone(), directory_id: dir.id.clone(), machine_id: dir.machine_id.clone() }),
+            scope: dws_make_scope(DwsScopeParts { owner_kind: "task", owner_id: orig_task_id.clone(), directory_id: dir.id.clone(), machine_id: dir.machine_id.clone() }),
             compare_key: dws_make_compare_key(project_id, dir.id),
             base,
             default_branch: match dir.default_branch { .Some(v) => .Some(v.clone()), .None => .None },
             explicit_base,
-            remote_name: match dir.remote_name { .Some(v) => .Some(v.clone()), .None => .None },
+            remote_name: eff_remote_name,
             task_branch_prefix: branch_prefix,
-            read_only: false,
+            read_only,
             is_git,
         })
     }
 
     // Conversation owner branch
     let conv_id = conv_id_opt ?? ""
-    let conv_res: Result<Option<(str, str, str, Option<str>, Option<str>)>, ServerError> = try {
+    let conv_res: Result<Option<(str, str, str, Option<str>, Option<str>, Option<str>)>, ServerError> = try {
         let s = db.prepare(
-            "SELECT id, project_id, kind, task_id, workspace_task_id
+            "SELECT id, project_id, kind, task_id, workspace_task_id, swarm_id
              FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
         )?
         defer s.finalize_quiet()
@@ -821,6 +1005,7 @@ pub fn domain_workspace_where(
                 s.column_text(2)?,
                 s.column_text_opt(3)?,
                 s.column_text_opt(4)?,
+                s.column_text_opt(5)?,
             )),
         }
     }
@@ -829,10 +1014,36 @@ pub fn domain_workspace_where(
         .Ok(.None) => return .Err(("no_workspace", "This workspace is unavailable")),
         .Err(err) => return .Err(("db_error", err.format())),
     }
-    let (cid, project_id, kind, c_task_id, c_ws_task_id) = conv_tuple
+    let (cid, project_id, kind, c_task_id, c_ws_task_id, c_swarm_id) = conv_tuple
     if kind != "group" || c_task_id.is_some() || c_ws_task_id.is_some() {
         return .Err(("no_workspace", "This workspace is unavailable"))
     }
+    let proj_meta_opt = match try dws_load_project_meta(db, project_id) {
+        .Ok(m) => m,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let .Some(proj_meta) = proj_meta_opt else {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+
+    // M-087: Empty-participants guard — a conversation with no participants has no bound workspace!
+    let members: Vec<str> = match try {
+        let out_m: Vec<str> = []
+        let ms = db.prepare("SELECT agent_id FROM participant WHERE conversation_id = ?1 ORDER BY invited_at ASC;")?
+        defer ms.finalize_quiet()
+        ms.bind_text(1, cid)?
+        while ms.step()? is .Row {
+            out_m.push(ms.column_text(0)?)
+        }
+        out_m
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if members.is_empty() {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+
     let resolved_dir_req = match dws_resolve_legacy_directory_id(db, .Some(project_id.clone()), req_dir_id, req_proj_id) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -856,9 +1067,57 @@ pub fn domain_workspace_where(
     if conv_dirs.is_empty() {
         return .Err(("no_workspace", "This workspace is unavailable"))
     }
+
+    // M-086: Fail-closed Swarm `share`/`branch` worker working-copy bindings!
+    let swarm_loc_opt: Option<(str, str)> = match try {
+        let ss = db.prepare(
+            "SELECT sm.cwd, s.task_id FROM swarm_member sm
+             JOIN swarm s ON s.id = sm.swarm_id
+             WHERE sm.conversation_id = ?1 AND sm.cwd <> '' LIMIT 1;",
+        )?
+        defer ss.finalize_quiet()
+        ss.bind_text(1, cid)?
+        match ss.step()? {
+            .Row => Option<(str, str)>.Some((ss.column_text(0)?, ss.column_text(1)?)),
+            .Done => Option<(str, str)>.None,
+        }
+    } {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    if c_swarm_id is .Some(swid) && !swid.is_empty() && swarm_loc_opt.is_none() {
+        // Missing worker binding MUST fail closed — never fall back to project checkout!
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+
+    let matched_swarm_dir: Option<str> = .None
+    let swarm_cwd_val: Option<str> = .None
+    if swarm_loc_opt is .Some((scwd, stask_id)) {
+        let chat_dir_recs: Vec<DwsDirRecord> = []
+        for ci in 0..conv_dirs.len() {
+            if (try dws_get_directory(db, conv_dirs[ci])) is .Ok(.Some(dr)) {
+                chat_dir_recs.push(dr)
+            }
+        }
+        let owner_tws: Vec<DwsTaskWorkspaceRow> = if !stask_id.is_empty() {
+            match try dws_list_task_workspaces(db, stask_id) { .Ok(v) => v, .Err(_) => [] }
+        } else { [] }
+        let is_sw_local = !chat_dir_recs.is_empty() && (chat_dir_recs[0].machine_id == primary_id || chat_dir_recs[0].machine_id == "primary")
+        let matched = dws_match_swarm_directory(scwd, chat_dir_recs, owner_tws, is_sw_local)
+        if matched.is_none() {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+        matched_swarm_dir = matched
+        swarm_cwd_val = .Some(scwd)
+    }
+
+    let default_target_dir = match matched_swarm_dir {
+        .Some(md) => md.clone(),
+        .None => conv_dirs[0].clone(),
+    }
     let target_dir_id = match resolved_dir_req {
         .Some(d) => d,
-        .None => conv_dirs[0].clone(),
+        .None => default_target_dir.clone(),
     }
     let in_conv = for i in 0..conv_dirs.len() {
         if conv_dirs[i] == target_dir_id { break true }
@@ -873,28 +1132,50 @@ pub fn domain_workspace_where(
     let .Some(dir) = dir_opt else {
         return .Err(("no_workspace", "This workspace is unavailable"))
     }
-    if dir.path.is_empty() || dir.path.byte(0) != '/' {
+
+    dws_validate_project_agents(db, proj_meta, members, dir.machine_id, primary_id)?
+    let (eff_remote_name, _eff_canonical_key): (Option<str>, Option<str>) = if proj_meta.mode == "git" {
+        dws_validate_git_project_checkout(db, project_id, dir.id)?
+    } else {
+        (Option<str>.None, Option<str>.None)
+    }
+
+    let use_swarm_cwd = match (swarm_cwd_val, matched_swarm_dir) {
+        (.Some(_), .Some(md)) => target_dir_id == md,
+        _ => false,
+    }
+    let eff_path = if use_swarm_cwd { swarm_cwd_val ?? dir.path } else { dir.path.clone() }
+    if eff_path.is_empty() || host_str_has_nul(eff_path) {
         return .Err(("no_workspace", "This workspace is unavailable"))
     }
-    match try std.sys.Fs.lstat(dir.path) {
-        .Ok(st) if st.kind == .Dir => (),
-        _ => return .Err(("no_workspace", "This workspace is unavailable")),
+    let is_local = dir.machine_id == primary_id || dir.machine_id == "primary"
+    let is_git = if is_local {
+        if eff_path.byte(0) != '/' {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+        match try std.sys.Fs.lstat(eff_path) {
+            .Ok(st) if st.kind == .Dir => (),
+            _ => return .Err(("no_workspace", "This workspace is unavailable")),
+        }
+        dws_has_git_marker(eff_path)
+    } else {
+        true
     }
-    let is_git = dws_has_git_marker(dir.path)
+
     .Ok(DomainWorkspaceWhere {
         owner_kind: "conversation",
         owner_id: cid.clone(),
         project_id: project_id.clone(),
         directory_id: dir.id.clone(),
         machine_id: dir.machine_id.clone(),
-        local: dir.machine_id == primary_id,
-        path: dir.path.clone(),
+        local: is_local,
+        path: eff_path,
         scope: dws_make_scope(DwsScopeParts { owner_kind: "conversation", owner_id: cid.clone(), directory_id: dir.id.clone(), machine_id: dir.machine_id.clone() }),
         compare_key: dws_make_compare_key(project_id, dir.id),
         base: .None,
         default_branch: dir.default_branch,
         explicit_base: false,
-        remote_name: .None,
+        remote_name: eff_remote_name,
         task_branch_prefix: branch_prefix,
         read_only: false,
         is_git,
@@ -948,6 +1229,14 @@ priv fn dws_ensure_temp_tables(db: SqliteDb) needs { SqliteFfi } fails { ServerE
             done INTEGER NOT NULL DEFAULT 0,
             total INTEGER NOT NULL DEFAULT 0,
             at INTEGER
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_workspace_git_locks (
+            lock_key TEXT PRIMARY KEY
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_workspace_pr_cache (
+            cache_key TEXT PRIMARY KEY,
+            result_json TEXT NOT NULL,
+            expires_at INTEGER NOT NULL
          );",
     )?
 }
@@ -976,6 +1265,12 @@ pub fn domain_workspace_dispatch(
     std.sys.Random,
 } {
     let _ = caller
+    if target == "layerfs" {
+        return domain_layerfs_dispatch(db, mut rt, target, action, args_raw, caller, now_ms)
+    }
+    if target == "rustAcceleration" {
+        return domain_rust_acceleration_dispatch(db, rt, target, action, args_raw, caller, now_ms)
+    }
     if target == "taskWorkspace" {
         let is_ours = action == "status"
             || action == "setComparison"
@@ -988,8 +1283,11 @@ pub fn domain_workspace_dispatch(
             || action == "commit"
             || action == "sessionCreate"
             || action == "sessionDiscard"
+            || action == "sessionList"
+            || action == "sessionHistory"
             || action == "pullRequest"
             || action == "pullRequestDetails"
+            || action == "pullRequestDiff"
             || action == "delivery"
             || action == "requestDelivery"
         if !is_ours {
@@ -1034,11 +1332,23 @@ pub fn domain_workspace_dispatch(
         if action == "sessionDiscard" {
             return .Some(dws_handle_session_discard(db, doc))
         }
+        if action == "sessionList" {
+            return .Some(dws_handle_session_list(db, doc))
+        }
+        if action == "sessionHistory" {
+            return .Some(dws_handle_session_history(db))
+        }
         if action == "pullRequest" {
-            return .Some(dws_handle_pull_request(db, rt, doc))
+            return .Some(dws_handle_pull_request(db, rt, doc, now_ms))
         }
         if action == "pullRequestDetails" {
             return .Some(dws_handle_pull_request_details(db, rt, doc))
+        }
+        if action == "pullRequestDiff" {
+            let tid = acp_json_opt_str(doc, "taskId") ?? ""
+            let url = acp_json_opt_str(doc, "url") ?? ""
+            let did = acp_json_opt_str(doc, "directoryId")
+            return .Some(domain_workspace_pull_request_diff(db, rt, tid, url, did))
         }
         if action == "delivery" {
             return .Some(dws_handle_delivery(db, rt, doc))
@@ -1054,6 +1364,8 @@ pub fn domain_workspace_dispatch(
             || action == "setSettings"
             || action == "runNow"
             || action == "remove"
+            || action == "unmountFinished"
+            || action == "_pollDelivery"
         if !is_ours {
             return .None
         }
@@ -1075,12 +1387,21 @@ pub fn domain_workspace_dispatch(
         if action == "remove" {
             return .Some(dws_handle_workspaces_remove(db, mut rt, doc, now_ms))
         }
+        if action == "unmountFinished" {
+            let mid_opt = acp_json_opt_str(doc, "machineId")
+            return .Some(domain_layerfs_unmount_finished(db, mut rt, mid_opt, false, now_ms))
+        }
+        if action == "_pollDelivery" {
+            let evs = domain_workspace_poll_delivery(db, rt, now_ms)
+            return .Some(.Ok { result_json: "{\"polled\":true}", events: move evs })
+        }
     }
     .None
 }
 
 /// Projects the `workspaces` state target (`list`, `settings`, `report`) matching
-/// `STATE_TARGET_SECTIONS.workspaces` & `WorkspaceSections` in `@yuki/client-contracts`.
+/// `STATE_TARGET_SECTIONS.workspaces` & `WorkspaceSections` in `@yuki/client-contracts`,
+/// and delegates `rustAcceleration` state projection cleanly until `W3D-1` mounts it top-level.
 pub fn domain_workspace_project_state(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -1088,6 +1409,9 @@ pub fn domain_workspace_project_state(
     compact: bool,
     now_ms: i64,
 ) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if target == "rustAcceleration" {
+        return domain_rust_acceleration_project_state(db, rt, target, compact, now_ms)
+    }
     let _ = rt
     let _ = compact
     if target != "workspaces" {
@@ -1139,6 +1463,10 @@ pub fn domain_workspace_project_state(
             list_buf.push_str(if one.archived { "true" } else { "false" })
             list_buf.push_str(",\"running\":")
             list_buf.push_str(if is_run { "true" } else { "false" })
+            if domain_layerfs_is_mounted(db, key) is .Some(lm) {
+                list_buf.push_str(",\"layerfsMounted\":")
+                list_buf.push_str(if lm { "true" } else { "false" })
+            }
             list_buf.push_str(",\"projectId\":")
             match one.project_id {
                 .Some(pid) => list_buf.push_str(std.json.encode<str>(pid)),
@@ -1215,7 +1543,12 @@ pub fn domain_workspace_project_state(
             list_count += 1
             list_buf.push_str("{\"key\":")
             list_buf.push_str(std.json.encode<str>(lkey))
-            list_buf.push_str(",\"kind\":\"leftover\",\"taskId\":null,\"number\":null,\"title\":null,\"status\":null,\"archived\":false,\"running\":false,\"projectId\":null,\"directoryId\":")
+            list_buf.push_str(",\"kind\":\"leftover\",\"taskId\":null,\"number\":null,\"title\":null,\"status\":null,\"archived\":false,\"running\":false")
+            if domain_layerfs_is_mounted(db, lkey) is .Some(lm) {
+                list_buf.push_str(",\"layerfsMounted\":")
+                list_buf.push_str(if lm { "true" } else { "false" })
+            }
+            list_buf.push_str(",\"projectId\":null,\"directoryId\":")
             list_buf.push_str(std.json.encode<str>(dir_id))
             list_buf.push_str(",\"projectName\":null,\"machineId\":")
             list_buf.push_str(std.json.encode<str>(mid))
@@ -1344,7 +1677,12 @@ pub fn domain_workspace_project_state(
         .Some(at) => rep_buf.push_i64(at),
         .None => rep_buf.push_str("null"),
     }
-    rep_buf.push_str("}}")
+    rep_buf.push_byte('}')
+    if domain_layerfs_project_slots_json(db) is .Some(slots_json) {
+        rep_buf.push_str(",\"layerfsMachines\":")
+        rep_buf.push_str(slots_json)
+    }
+    rep_buf.push_byte('}')
 
     let pairs: Vec<(str, str)> = [
         ("list", list_buf.into_str_lossy()),

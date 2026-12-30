@@ -383,8 +383,15 @@ priv fn dws_resolve_comparison_range(
                     "--refmap=",
                     "--",
                     chosen_remote.clone(),
-                    "+refs/heads/*:refs/remotes/$chosen_remote/*",
                 ]
+                // M-086: Explicit target branch refspec so deleted remote branch fails fetch explicitly!
+                if target_opt is .Some(t) && host_starts_with(t, "$chosen_remote/") {
+                    let t_branch = host_str_slice(t, chosen_remote.len() + 1u64, t.len())
+                    if ws_is_valid_branch_ref(t_branch) {
+                        fetch_args.push("+refs/heads/$t_branch:refs/remotes/$chosen_remote/$t_branch")
+                    }
+                }
+                fetch_args.push("+refs/heads/*:refs/remotes/$chosen_remote/*")
                 if (try ws_git_run(where.path, fetch_args, DWS_GIT_TIMEOUT_MS)) is .Ok(fr) && fr.ok {
                     fetched_ok = true
                 }
@@ -705,16 +712,238 @@ priv fn dws_encode_diff_view(d: DwsDiffView) -> str {
 // Confined File Snapshot, Edit Version Token, & Atomic Save
 // ============================================================================
 
+priv const DWS_IMAGE_BYTES_MAX: u64 = 2_097_152
+
+priv struct DwsImagePreview {
+    mime: str
+    width: u32
+    height: u32
+    data_b64: str
+}
+
 priv struct DwsFileSnapshot {
     path: str
     kind: str               // "text" | "binary" | "missing"
     lines: Vec<str>
     truncated: bool
+    image: Option<DwsImagePreview>
     edit_version: Option<str>
     final_newline: bool
     crlf: bool
     has_bom: bool
     mode: u32
+}
+
+priv fn dws_image_mime_for_path(path: str) -> Option<str> {
+    let low = host_ascii_lower(path)
+    if host_ends_with(low, ".png") { return .Some("image/png") }
+    if host_ends_with(low, ".jpg") || host_ends_with(low, ".jpeg") { return .Some("image/jpeg") }
+    if host_ends_with(low, ".webp") { return .Some("image/webp") }
+    if host_ends_with(low, ".gif") { return .Some("image/gif") }
+    .None
+}
+
+priv fn dws_fits_image(w: u32, h: u32) -> bool {
+    w > 0u32 && w <= 8192u32 && h > 0u32 && h <= 8192u32 && (w.to_u64() * h.to_u64()) <= 16_777_216u64
+}
+
+priv fn dws_be16(b: [u8], i: u64) -> u32 {
+    (b[i].to_u32() * 256u32) + b[i + 1u64].to_u32()
+}
+
+priv fn dws_be32(b: [u8], i: u64) -> u32 {
+    (dws_be16(b, i) * 65536u32) + dws_be16(b, i + 2u64)
+}
+
+priv fn dws_le16(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() + (b[i + 1u64].to_u32() * 256u32)
+}
+
+priv fn dws_le24(b: [u8], i: u64) -> u32 {
+    dws_le16(b, i) + (b[i + 2u64].to_u32() * 65536u32)
+}
+
+priv fn dws_le32(b: [u8], i: u64) -> u32 {
+    dws_le16(b, i) + (dws_le16(b, i + 2u64) * 65536u32)
+}
+
+priv fn dws_bytes_match(b: [u8], off: u64, tag: str) -> bool {
+    if off + tag.len() > b.len() { return false }
+    for k in 0..tag.len() {
+        if b[off + k] != tag.byte(k) { return false }
+    }
+    true
+}
+
+priv fn dws_crc32_ieee(b: [u8], start: u64, end: u64) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for i in start..end {
+        crc = crc ^ b[i].to_u32()
+        for _ in 0..8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+/// Validates a bounded single-frame raster image (`image/png`, `image/jpeg`, `image/gif`,
+/// `image/webp`) matching `native/core/image.blood` & `packages/reposcan/src/workspace-image.ts`.
+pub fn domain_workspace_parse_raster_image(mime: str, b: [u8]) -> Option<(u32, u32)> {
+    let size = b.len()
+    if size == 0u64 || size > DWS_IMAGE_BYTES_MAX {
+        return .None
+    }
+    if mime == "image/png" {
+        if size < 45u64 { return .None }
+        if b[0] != 0x89u8 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G' || b[4] != 0x0Du8 || b[5] != 0x0Au8 || b[6] != 0x1Au8 || b[7] != 0x0Au8 {
+            return .None
+        }
+        let w = dws_be32(b, 16u64)
+        let h = dws_be32(b, 20u64)
+        if !dws_fits_image(w, h) { return .None }
+        let depth = b[24]
+        let color = b[25]
+        let depth_ok = depth == 1u8 || depth == 2u8 || depth == 4u8 || depth == 8u8 || depth == 16u8
+        let color_ok = color == 0u8 || (color == 3u8 && depth != 16u8) || (depth >= 8u8 && (color == 2u8 || color == 4u8 || color == 6u8))
+        if !depth_ok || !color_ok || b[26] != 0u8 || b[27] != 0u8 || b[28] > 1u8 {
+            return .None
+        }
+        let pos: u64 = 8u64
+        let saw_idat = false
+        let saw_iend = false
+        while pos + 12u64 <= size {
+            let n = dws_be32(b, pos).to_u64()
+            let end = pos + 8u64 + n
+            if end + 4u64 > size { return .None }
+            let is_ihdr = dws_bytes_match(b, pos + 4u64, "IHDR")
+            if (pos == 8u64 && (!is_ihdr || n != 13u64)) || (pos != 8u64 && is_ihdr) || dws_bytes_match(b, pos + 4u64, "acTL") {
+                return .None
+            }
+            let expected_crc = dws_be32(b, end)
+            if dws_crc32_ieee(b, pos + 4u64, end) != expected_crc {
+                return .None
+            }
+            if dws_bytes_match(b, pos + 4u64, "IDAT") && n > 0u64 {
+                saw_idat = true
+            } else if dws_bytes_match(b, pos + 4u64, "IEND") {
+                if !saw_idat || n != 0u64 || end + 4u64 != size { return .None }
+                saw_iend = true
+                break
+            }
+            pos = end + 4u64
+        }
+        return if saw_iend { .Some((w, h)) } else { .None }
+    }
+    if mime == "image/jpeg" {
+        if size < 4u64 || b[0] != 0xFFu8 || b[1] != 0xD8u8 || b[2] != 0xFFu8 { return .None }
+        if b[size - 2u64] != 0xFFu8 || b[size - 1u64] != 0xD9u8 { return .None }
+        let i: u64 = 2u64
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let saw_sof = false
+        while i + 4u64 <= size {
+            if b[i] != 0xFFu8 { return .None }
+            while i < size && b[i] == 0xFFu8 { i += 1u64 }
+            if i >= size { return .None }
+            let marker = b[i]
+            i += 1u64
+            if marker == 0xD9u8 { break }
+            if i + 2u64 > size { return .None }
+            let n = dws_be16(b, i).to_u64()
+            if n < 2u64 || i + n > size - 2u64 { return .None }
+            if marker == 0xDAu8 {
+                if !saw_sof || n < 8u64 { return .None }
+                return if dws_fits_image(w, h) { .Some((w, h)) } else { .None }
+            }
+            if marker >= 0xC0u8 && marker <= 0xC2u8 {
+                if saw_sof || n < 11u64 { return .None }
+                saw_sof = true
+                h = dws_be16(b, i + 3u64)
+                w = dws_be16(b, i + 5u64)
+            }
+            i += n
+        }
+        return .None
+    }
+    if mime == "image/gif" {
+        if size < 14u64 { return .None }
+        if !dws_bytes_match(b, 0u64, "GIF87a") && !dws_bytes_match(b, 0u64, "GIF89a") { return .None }
+        let w = dws_le16(b, 6u64)
+        let h = dws_le16(b, 8u64)
+        if !dws_fits_image(w, h) { return .None }
+        let flags = b[10]
+        let gct: u64 = if flags >= 128u8 {
+            let p: u64 = 6u64
+            for _ in 0..(flags & 7u8).to_u64() { p *= 2u64 }
+            p
+        } else { 0u64 }
+        let pos: u64 = 13u64 + gct
+        let saw_img = false
+        while pos < size {
+            let tag = b[pos]
+            if tag == 0x3Bu8 {
+                return if pos + 1u64 == size && saw_img { .Some((w, h)) } else { .None }
+            } else if tag == 0x21u8 {
+                pos += 2u64
+                while pos < size && b[pos] != 0u8 { pos += 1u64 + b[pos].to_u64() }
+                if pos >= size { return .None }
+                pos += 1u64
+            } else if tag == 0x2Cu8 {
+                if saw_img || pos + 11u64 > size { return .None }
+                saw_img = true
+                let lflags = b[pos + 9u64]
+                let lct: u64 = if lflags >= 128u8 {
+                    let p: u64 = 6u64
+                    for _ in 0..(lflags & 7u8).to_u64() { p *= 2u64 }
+                    p
+                } else { 0u64 }
+                pos += 11u64 + lct
+                if pos >= size || b[pos] == 0u8 { return .None }
+                while pos < size && b[pos] != 0u8 { pos += 1u64 + b[pos].to_u64() }
+                if pos >= size { return .None }
+                pos += 1u64
+            } else {
+                return .None
+            }
+        }
+        return .None
+    }
+    if mime == "image/webp" {
+        if size < 30u64 || !dws_bytes_match(b, 0u64, "RIFF") || !dws_bytes_match(b, 8u64, "WEBP") { return .None }
+        if dws_le32(b, 4u64).to_u64() != size - 8u64 { return .None }
+        let pos: u64 = 12u64
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let saw_frame = false
+        while pos + 8u64 <= size {
+            let n = dws_le32(b, pos + 4u64).to_u64()
+            let data_pos = pos + 8u64
+            let next = data_pos + n + (n % 2u64)
+            if next > size || dws_bytes_match(b, pos, "ANIM") || dws_bytes_match(b, pos, "ANMF") { return .None }
+            if dws_bytes_match(b, pos, "VP8X") {
+                if pos != 12u64 || n != 10u64 || (b[data_pos] & 2u8) != 0u8 { return .None }
+                if !dws_fits_image(1u32 + dws_le24(b, data_pos + 4u64), 1u32 + dws_le24(b, data_pos + 7u64)) { return .None }
+            } else if dws_bytes_match(b, pos, "VP8 ") {
+                if saw_frame || n <= 10u64 || b[data_pos + 3u64] != 0x9Du8 || b[data_pos + 4u64] != 0x01u8 || b[data_pos + 5u64] != 0x2Au8 { return .None }
+                saw_frame = true
+                w = dws_le16(b, data_pos + 6u64) & 0x3FFFu32
+                h = dws_le16(b, data_pos + 8u64) & 0x3FFFu32
+            } else if dws_bytes_match(b, pos, "VP8L") {
+                if saw_frame || n <= 5u64 || b[data_pos] != 0x2Fu8 { return .None }
+                saw_frame = true
+                let packed = dws_le32(b, data_pos + 1u64)
+                w = (packed & 0x3FFFu32) + 1u32
+                h = ((packed >> 14) & 0x3FFFu32) + 1u32
+            }
+            pos = next
+        }
+        return if saw_frame && pos == size && dws_fits_image(w, h) { .Some((w, h)) } else { .None }
+    }
+    .None
 }
 
 priv fn dws_bytes_has_nul(bytes: [u8]) -> bool {
@@ -767,6 +996,7 @@ priv fn dws_snapshot_file(
     where: DomainWorkspaceWhere,
     rel_path: str,
     want_edit: bool,
+    want_image: bool,
 ) -> Result<DwsFileSnapshot, (str, str)> needs { std.sys.Fs } {
     let (full_path, st_len, st_dev, st_inode, st_nlink, st_mode) = match dws_resolve_confined(where.path, rel_path) {
         .File { full_path, len, dev, inode, nlink, mode } => (full_path, len, dev, inode, nlink, mode),
@@ -775,6 +1005,7 @@ priv fn dws_snapshot_file(
             kind: "missing",
             lines: [],
             truncated: false,
+            image: .None,
             edit_version: .None,
             final_newline: false,
             crlf: false,
@@ -793,11 +1024,28 @@ priv fn dws_snapshot_file(
     let capped_len = if truncated { dws_utf8_floor_bytes(slice, DWS_FILE_BYTES_MAX) } else { slice.len() }
 
     if dws_bytes_has_nul(slice) {
+        let preview_opt: Option<DwsImagePreview> = if want_image && slice.len() <= DWS_IMAGE_BYTES_MAX {
+            match dws_image_mime_for_path(rel_path) {
+                .Some(mime) => match domain_workspace_parse_raster_image(mime, slice) {
+                    .Some((w, h)) => .Some(DwsImagePreview {
+                        mime,
+                        width: w,
+                        height: h,
+                        data_b64: host_base64_encode(slice),
+                    }),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
         return .Ok(DwsFileSnapshot {
             path: rel_path.clone(),
             kind: "binary",
             lines: [],
-            truncated,
+            truncated: if preview_opt.is_some() { false } else { truncated },
+            image: preview_opt,
             edit_version: .None,
             final_newline: false,
             crlf: false,
@@ -899,6 +1147,7 @@ priv fn dws_snapshot_file(
         kind: "text",
         lines,
         truncated,
+        image: .None,
         edit_version,
         final_newline,
         crlf: has_crlf,
@@ -918,6 +1167,15 @@ priv fn dws_encode_file_view(snap: DwsFileSnapshot) -> str {
         w.str(snap.lines[i])
     }
     w.end_array()
+    if snap.image is .Some(img) {
+        w.key("image")
+        w.begin_object()
+        w.field_str("mime", img.mime)
+        w.field_u64("width", img.width.to_u64())
+        w.field_u64("height", img.height.to_u64())
+        w.field_str("data", img.data_b64)
+        w.end_object()
+    }
     if snap.edit_version is .Some(ver) {
         w.key("edit")
         w.begin_object()
