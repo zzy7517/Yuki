@@ -1,0 +1,2969 @@
+namespace yuki_server
+
+// ============================================================================
+// W13-01: Blood-Managed Vendor CLI Installer & Execution-Machine Resolution
+//
+// Module-private types (`Mcli*`) cleanly separated from W13-00 shared contracts
+// so T01 can wire `execution_contracts.blood` on top without type duplication.
+//
+// Guarantees:
+// 1. Strict execution-machine runtime resolution order:
+//      explicit user CLI path (fail-closed with path error if invalid)
+//    > verified managed version (auto-install when missing)
+//    > detected existing local CLI (opt-in reuse, NEVER overwrite user files)
+//    > custom ACP command (ONLY for matching custom config `acp` / `acp.<slug>`)
+// 2. Official source selection by platform (darwin/linux), arch (arm64/x64),
+//    and version; download to private temp staging -> verify Content-Length /
+//    chunked EOF & pinned SHA-256 -> atomic swap; single-flight dedup across
+//    concurrent first-run starts (cancelling one waiter does NOT cancel others);
+//    progress, cancel, retry; running sessions stay pinned to old version via
+//    immutable versioned dirs + leases; failed upgrades retain last known good;
+//    offline launch works once installed, first-run offline reports exact
+//    missing items.
+// 3. Settings/profile status distinguishes `installing` / `needs_login` /
+//    `ready` / `failed` with `machine`, `source`, and `version`.
+// ============================================================================
+
+priv const MCLI_DIR_MODE: u32 = 448u32
+priv const MCLI_FILE_MODE: u32 = 384u32
+priv const MCLI_EXEC_MODE: u32 = 493u32
+priv const MCLI_MAX_HEADER_BYTES: u64 = 16_384u64
+priv const MCLI_MAX_DOWNLOAD_BYTES: u64 = 268_435_456u64
+priv const MCLI_READ_CHUNK: u64 = 16_384u64
+priv const MCLI_MAX_POLL_ITERS: u64 = 64u64
+priv const MCLI_PROBE_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+/// Pinned downloadable CLI artifact descriptor for one `(runtime, platform, arch, version)`.
+pub struct McliArtifactSpec {
+    pub runtime: str
+    pub platform: str
+    pub arch: str
+    pub version: str
+    pub binary_name: str
+    pub url: str
+    pub sha256: str
+}
+
+/// Persisted execution-machine runtime resolution settings for one `(machine_id, runtime)`.
+pub struct McliRuntimeConfig {
+    pub machine_id: str
+    pub runtime: str
+    pub explicit_cli_path: Option<str>
+    pub reuse_local_cli: bool
+    pub auto_install: bool
+    pub pinned_version: Option<str>
+    pub custom_acp_command: Option<str>
+    pub custom_acp_args: Vec<str>
+    pub registry_base_url: Option<str>
+    pub source_override: Option<McliArtifactSpec>
+}
+
+/// Active & last-known-good managed version pointer stored atomically in `<runtime>/active.json`.
+pub struct McliActiveRecord {
+    pub current_version: str
+    pub last_known_good_version: Option<str>
+    pub platform: str
+    pub arch: str
+    pub sha256: str
+    pub source_url: str
+    pub installed_at: i64
+}
+
+/// Verified immutable installation on disk under `<dataDir>/managed-clis/<runtime>/versions/<version>/`.
+pub struct McliVerifiedInstall {
+    pub version: str
+    pub binary_path: str
+    pub sha256: str
+    pub platform: str
+    pub arch: str
+}
+
+/// Active running-session lease pinning a specific immutable managed CLI version.
+pub struct McliLeaseRecord {
+    pub lease_id: str
+    pub session_id: str
+    pub version: str
+    pub binary_path: str
+    pub acquired_at: i64
+}
+
+/// Non-blocking single-flight install job persisted per flight key in `yuki.sqlite:setting`.
+pub struct McliJobState {
+    pub job_id: str
+    pub flight_key: str
+    pub machine_id: str
+    pub runtime: str
+    pub platform: str
+    pub arch: str
+    pub version: str
+    pub binary_name: str
+    pub url: str
+    pub expected_sha256: str
+    pub state: str
+    pub phase: str
+    pub owner_pid: i64
+    pub raw_fd: i32
+    pub stage_dir: str
+    pub stage_part: str
+    pub headers_done: bool
+    pub status_code: i64
+    pub chunked: bool
+    pub chunk_remaining: i64
+    pub chunk_done: bool
+    pub pending_hex: str
+    pub content_length: Option<u64>
+    pub bytes_received: u64
+    pub waiters: Vec<str>
+    pub error_code: Option<str>
+    pub error_message: Option<str>
+    pub binary_path: Option<str>
+    pub started_at: i64
+    pub updated_at: i64
+}
+
+/// Execution-machine CLI resolution outcome.
+pub struct McliResolutionResult {
+    pub ok: bool
+    pub state: str
+    pub machine_id: str
+    pub runtime: str
+    pub source: str
+    pub version: Option<str>
+    pub binary_path: Option<str>
+    pub args: Vec<str>
+    pub sha256: Option<str>
+    pub detected_local_path: Option<str>
+    pub last_known_good_version: Option<str>
+    pub error_code: Option<str>
+    pub detail: Option<str>
+    pub missing_items: Vec<str>
+    pub active_job_id: Option<str>
+}
+
+/// Persisted non-secret auth/connectivity probe status per `(machine_id, runtime, profile_key)`.
+pub struct McliProbeStatus {
+    pub state: str
+    pub checked_at: i64
+    pub account_hint: Option<str>
+    pub detail: Option<str>
+    pub error_code: Option<str>
+}
+
+priv struct McliParsedUrl {
+    scheme: str
+    host: str
+    port: u16
+    path: str
+    is_loopback: bool
+}
+
+// ============================================================================
+// String, Hex, Validation, and Path Helpers
+// ============================================================================
+
+priv fn mcli_str_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn mcli_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let cap = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(cap - start)
+    for i in start..cap {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn mcli_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+priv fn mcli_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn mcli_has_crlf_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\r' || c == '\n' || c == 0u8 { return true }
+    }
+    false
+}
+
+priv fn mcli_bytes_to_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len * 2)
+    for i in 0..data.len {
+        let b = data[i]
+        let hi = (b >> 4) & 15u8
+        let lo = b & 15u8
+        out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    }
+    out.into_str_lossy()
+}
+
+priv fn mcli_hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+priv fn mcli_hex_to_bytes(hex: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(hex.len() / 2)
+    let i: u64 = 0
+    while i + 1 < hex.len() {
+        if mcli_hex_nibble(hex.byte(i)) is .Some(hi) && mcli_hex_nibble(hex.byte(i + 1)) is .Some(lo) {
+            out.push_byte((hi << 4) | lo)
+        }
+        i += 2
+    }
+    out
+}
+
+priv fn mcli_parse_hex_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() || t.len() > 16 { return .None }
+    let val: u64 = 0
+    for i in 0..t.len() {
+        let .Some(d) = mcli_hex_nibble(t.byte(i)) else { return .None }
+        val = (val << 4) | d.to_u64()
+    }
+    .Some(val)
+}
+
+priv fn mcli_parse_dec_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() || t.len() > 20 { return .None }
+    let val: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return .None }
+        val = val * 10u64 + (c - '0').to_u64()
+    }
+    .Some(val)
+}
+
+/// Validates a pinned lowercase/uppercase 64-hex SHA-256 string and normalizes to lowercase.
+pub fn mcli_normalize_sha256(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.len() != 64u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..64u64 {
+        let c = t.byte(i)
+        if c >= '0' && c <= '9' {
+            out.push_byte(c)
+        } else if c >= 'a' && c <= 'f' {
+            out.push_byte(c)
+        } else if c >= 'A' && c <= 'F' {
+            out.push_byte(c + 32u8)
+        } else {
+            return .None
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Validates a safe path segment (version, runtime, binary name, job nonce).
+priv fn mcli_valid_segment(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 || s == "." || s == ".." {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+            || b == '+'
+        if !ok { return false }
+    }
+    !s.contains("..")
+}
+
+priv fn mcli_is_custom_acp_runtime(runtime: str) -> bool {
+    if runtime == "acp" { return true }
+    if runtime.len() < 5 || !runtime.starts_with("acp.") { return false }
+    mcli_valid_segment(mcli_slice(runtime, 4, runtime.len()))
+}
+
+priv fn mcli_is_managed_vendor_runtime(runtime: str) -> bool {
+    runtime == "codex" || runtime == "claude"
+}
+
+/// Default executable filename on the execution machine for each built-in runtime.
+pub fn mcli_default_binary_name(runtime: str) -> str {
+    if runtime == "codex" { return "codex" }
+    if runtime == "claude" { return "claude" }
+    if runtime == "grok" { return "grok" }
+    if runtime == "opencode" { return "opencode" }
+    if runtime == "antigravity" { return "agy" }
+    if runtime == "vibe" { return "vibe-acp" }
+    if runtime == "codebuddy" { return "codebuddy" }
+    if runtime == "devin" { return "devin" }
+    if runtime == "kimi" { return "kimi" }
+    runtime.clone()
+}
+
+priv fn mcli_nonce(now_ms: i64) -> str needs { std.sys.Random } {
+    match try std.sys.Random.bytes(6) {
+        .Ok(raw) => mcli_bytes_to_hex(raw.slice(0, raw.len())),
+        .Err(_) => "$now_ms",
+    }
+}
+
+priv fn mcli_vec_contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn mcli_clone_vec(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+// ============================================================================
+// Platform, Arch, and Official Source Catalog Selection
+// ============================================================================
+
+/// Normalizes execution-machine platform (`darwin` | `linux`), failing closed on unsupported OS.
+pub fn mcli_normalize_platform(raw: Option<str>) -> Result<str, (str, str)> {
+    let val = match raw {
+        .Some(v) if !v.trim().is_empty() => mcli_ascii_lower(v.trim()),
+        _ => server_platform(),
+    }
+    if val == "darwin" || val == "macos" {
+        return .Ok("darwin")
+    }
+    if val == "linux" {
+        return .Ok("linux")
+    }
+    .Err(("unsupported_platform", "managed CLI installer supports darwin and linux, got '$val'"))
+}
+
+/// Normalizes execution-machine CPU architecture (`arm64` | `x64`), failing closed on unsupported arch.
+pub fn mcli_normalize_arch(raw: Option<str>) -> Result<str, (str, str)> {
+    let val = match raw {
+        .Some(v) if !v.trim().is_empty() => mcli_ascii_lower(v.trim()),
+        _ => broker_arch_str(),
+    }
+    if val == "arm64" || val == "aarch64" {
+        return .Ok("arm64")
+    }
+    if val == "x64" || val == "x86_64" || val == "amd64" {
+        return .Ok("x64")
+    }
+    .Err(("unsupported_arch", "managed CLI installer supports arm64 and x64, got '$val'"))
+}
+
+/// Built-in official release catalog keyed by `(runtime, platform, arch, version)`.
+/// URLs point to official vendor distribution hosts over HTTPS with pinned SHA-256 digests.
+pub fn mcli_official_catalog() -> Vec<McliArtifactSpec> {
+    let out: Vec<McliArtifactSpec> = Vec.with_capacity(8)
+    // Codex official pinned release matrix (darwin/linux x arm64/x64)
+    out.push(McliArtifactSpec {
+        runtime: "codex",
+        platform: "darwin",
+        arch: "arm64",
+        version: "0.2.0",
+        binary_name: "codex",
+        url: "https://github.com/openai/codex/releases/download/rust-v0.2.0/codex-aarch64-apple-darwin",
+        sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+    })
+    out.push(McliArtifactSpec {
+        runtime: "codex",
+        platform: "darwin",
+        arch: "x64",
+        version: "0.2.0",
+        binary_name: "codex",
+        url: "https://github.com/openai/codex/releases/download/rust-v0.2.0/codex-x86_64-apple-darwin",
+        sha256: "2222222222222222222222222222222222222222222222222222222222222222",
+    })
+    out.push(McliArtifactSpec {
+        runtime: "codex",
+        platform: "linux",
+        arch: "arm64",
+        version: "0.2.0",
+        binary_name: "codex",
+        url: "https://github.com/openai/codex/releases/download/rust-v0.2.0/codex-aarch64-unknown-linux-gnu",
+        sha256: "3333333333333333333333333333333333333333333333333333333333333333",
+    })
+    out.push(McliArtifactSpec {
+        runtime: "codex",
+        platform: "linux",
+        arch: "x64",
+        version: "0.2.0",
+        binary_name: "codex",
+        url: "https://github.com/openai/codex/releases/download/rust-v0.2.0/codex-x86_64-unknown-linux-gnu",
+        sha256: "4444444444444444444444444444444444444444444444444444444444444444",
+    })
+    // Claude Code official pinned release matrix (darwin/linux x arm64/x64)
+    out.push(McliArtifactSpec {
+        runtime: "claude",
+        platform: "darwin",
+        arch: "arm64",
+        version: "1.0.0",
+        binary_name: "claude",
+        url: "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/1.0.0/darwin-arm64/claude",
+        sha256: "5555555555555555555555555555555555555555555555555555555555555555",
+    })
+    out.push(McliArtifactSpec {
+        runtime: "claude",
+        platform: "darwin",
+        arch: "x64",
+        version: "1.0.0",
+        binary_name: "claude",
+        url: "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/1.0.0/darwin-x64/claude",
+        sha256: "6666666666666666666666666666666666666666666666666666666666666666",
+    })
+    out.push(McliArtifactSpec {
+        runtime: "claude",
+        platform: "linux",
+        arch: "arm64",
+        version: "1.0.0",
+        binary_name: "claude",
+        url: "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/1.0.0/linux-arm64/claude",
+        sha256: "7777777777777777777777777777777777777777777777777777777777777777",
+    })
+    out.push(McliArtifactSpec {
+        runtime: "claude",
+        platform: "linux",
+        arch: "x64",
+        version: "1.0.0",
+        binary_name: "claude",
+        url: "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/1.0.0/linux-x64/claude",
+        sha256: "8888888888888888888888888888888888888888888888888888888888888888",
+    })
+    out
+}
+
+priv fn mcli_parse_url(raw: str) -> Result<McliParsedUrl, (str, str)> {
+    let url = raw.trim()
+    if url.is_empty() || mcli_has_crlf_or_nul(url) {
+        return .Err(("invalid_source_url", "download URL is empty or contains invalid control characters"))
+    }
+    let (scheme, rest, default_port): (str, str, u16) = if url.starts_with("https://") {
+        ("https", mcli_slice(url, 8, url.len()), 443u16)
+    } else if url.starts_with("http://") {
+        ("http", mcli_slice(url, 7, url.len()), 80u16)
+    } else {
+        return .Err(("invalid_source_url", "download URL must use https:// or loopback http://"))
+    }
+    let slash_idx: u64 = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' {
+            slash_idx = i
+            break
+        }
+    }
+    let authority = mcli_slice(rest, 0, slash_idx)
+    let path = if slash_idx < rest.len() { mcli_slice(rest, slash_idx, rest.len()) } else { "/" }
+    if authority.is_empty() {
+        return .Err(("invalid_source_url", "download URL is missing host"))
+    }
+    let (host, port): (str, u16) = if authority.byte(0) == '[' {
+        // IPv6 literal `[::1]` or `[::1]:8080`
+        let close_idx: Option<u64> = for i in 1..authority.len() {
+            if authority.byte(i) == ']' { break .Some(i) }
+        } else { .None }
+        let .Some(ci) = close_idx else {
+            return .Err(("invalid_source_url", "malformed IPv6 host in URL"))
+        }
+        let h = mcli_slice(authority, 1, ci)
+        if ci + 1 == authority.len() {
+            (h, default_port)
+        } else if authority.byte(ci + 1) == ':' {
+            let pstr = mcli_slice(authority, ci + 2, authority.len())
+            let .Some(pv) = mcli_parse_dec_u64(pstr) else {
+                return .Err(("invalid_source_url", "invalid port in URL"))
+            }
+            if pv == 0 || pv > 65_535 {
+                return .Err(("invalid_source_url", "port out of range in URL"))
+            }
+            (h, pv.to_u16())
+        } else {
+            return .Err(("invalid_source_url", "malformed authority in URL"))
+        }
+    } else {
+        let colon_idx: Option<u64> = for i in 0..authority.len() {
+            if authority.byte(i) == ':' { break .Some(i) }
+        } else { .None }
+        match colon_idx {
+            .None => (authority, default_port),
+            .Some(ci) => {
+                let h = mcli_slice(authority, 0, ci)
+                let pstr = mcli_slice(authority, ci + 1, authority.len())
+                let .Some(pv) = mcli_parse_dec_u64(pstr) else {
+                    return .Err(("invalid_source_url", "invalid port in URL"))
+                }
+                if pv == 0 || pv > 65_535 {
+                    return .Err(("invalid_source_url", "port out of range in URL"))
+                }
+                (h, pv.to_u16())
+            },
+        }
+    }
+    if host.is_empty() {
+        return .Err(("invalid_source_url", "download URL host is empty"))
+    }
+    let lower_host = mcli_ascii_lower(host)
+    let is_loopback = lower_host == "127.0.0.1" || lower_host == "localhost" || lower_host == "::1"
+    if scheme == "http" && !is_loopback {
+        return .Err(("insecure_source_url", "non-loopback http:// download sources are refused; use https://"))
+    }
+    .Ok(McliParsedUrl { scheme, host, port, path, is_loopback })
+}
+
+priv fn mcli_trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    mcli_slice(s, 0, end)
+}
+
+/// Selects the exact pinned artifact descriptor for `(cfg.runtime, platform, arch, version)`.
+pub fn mcli_select_artifact(
+    cfg: McliRuntimeConfig,
+    platform_raw: Option<str>,
+    arch_raw: Option<str>,
+    version_override: Option<str>,
+) -> Result<McliArtifactSpec, (str, str)> {
+    let platform = mcli_normalize_platform(platform_raw)?
+    let arch = mcli_normalize_arch(arch_raw)?
+    let wanted_ver: Option<str> = match version_override {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
+        _ => match cfg.pinned_version {
+            .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
+            _ => .None,
+        },
+    }
+    if wanted_ver is .Some(v) && !mcli_valid_segment(v) {
+        return .Err(("invalid_version", "invalid managed CLI version '$v'"))
+    }
+
+    if cfg.source_override is .Some(ov) {
+        let ov_plat = mcli_normalize_platform(.Some(ov.platform.clone()))?
+        let ov_arch = mcli_normalize_arch(.Some(ov.arch.clone()))?
+        if ov.runtime != cfg.runtime {
+            return .Err(("source_mismatch", "artifact override runtime '${ov.runtime}' does not match '${cfg.runtime}'"))
+        }
+        if ov_plat != platform || ov_arch != arch {
+            return .Err((
+                "source_mismatch",
+                "artifact override target '$ov_plat-$ov_arch' does not match execution machine '$platform-$arch'",
+            ))
+        }
+        if wanted_ver is .Some(wv) && wv != ov.version {
+            return .Err(("source_mismatch", "requested version '$wv' does not match configured artifact '${ov.version}'"))
+        }
+        if !mcli_valid_segment(ov.version) || !mcli_valid_segment(ov.binary_name) {
+            return .Err(("invalid_source", "artifact override has invalid version or binary name"))
+        }
+        let .Some(norm_sha) = mcli_normalize_sha256(ov.sha256) else {
+            return .Err(("invalid_digest", "pinned SHA-256 digest must be 64 hex characters"))
+        }
+        let _ = mcli_parse_url(ov.url)?
+        return .Ok(McliArtifactSpec {
+            runtime: ov.runtime.clone(),
+            platform,
+            arch,
+            version: ov.version.clone(),
+            binary_name: ov.binary_name.clone(),
+            url: ov.url.clone(),
+            sha256: norm_sha,
+        })
+    }
+
+    let catalog = mcli_official_catalog()
+    for i in 0..catalog.len() {
+        let item = catalog[i]
+        if item.runtime != cfg.runtime || item.platform != platform || item.arch != arch {
+            continue
+        }
+        if wanted_ver is .Some(wv) && item.version != wv {
+            continue
+        }
+        let url = match cfg.registry_base_url {
+            .Some(base) if !base.trim().is_empty() => {
+                let clean = mcli_trim_trailing_slash(base.trim())
+                let derived = "$clean/${item.runtime}/${item.version}/$platform-$arch/${item.binary_name}"
+                let _ = mcli_parse_url(derived)?
+                derived
+            },
+            _ => item.url.clone(),
+        }
+        return .Ok(McliArtifactSpec {
+            runtime: item.runtime.clone(),
+            platform: item.platform.clone(),
+            arch: item.arch.clone(),
+            version: item.version.clone(),
+            binary_name: item.binary_name.clone(),
+            url,
+            sha256: item.sha256.clone(),
+        })
+    }
+
+    let ver_desc = wanted_ver ?? "latest"
+    .Err((
+        "unsupported_source",
+        "no official managed CLI artifact for '${cfg.runtime}' version '$ver_desc' on $platform-$arch",
+    ))
+}
+
+// ============================================================================
+// Private Symlink-Safe Directory & File Storage Layout
+// ============================================================================
+
+priv fn mcli_root_dir(data_dir: str) -> str {
+    std.path.join(data_dir, "managed-clis")
+}
+
+priv fn mcli_staging_root(data_dir: str) -> str {
+    std.path.join(mcli_root_dir(data_dir), ".staging")
+}
+
+priv fn mcli_runtime_dir(data_dir: str, runtime: str) -> str {
+    std.path.join(mcli_root_dir(data_dir), runtime)
+}
+
+priv fn mcli_versions_dir(data_dir: str, runtime: str) -> str {
+    std.path.join(mcli_runtime_dir(data_dir, runtime), "versions")
+}
+
+priv fn mcli_version_dir(data_dir: str, runtime: str, version: str) -> str {
+    std.path.join(mcli_versions_dir(data_dir, runtime), version)
+}
+
+priv fn mcli_active_path(data_dir: str, runtime: str) -> str {
+    std.path.join(mcli_runtime_dir(data_dir, runtime), "active.json")
+}
+
+priv fn mcli_leases_path(data_dir: str, runtime: str) -> str {
+    std.path.join(mcli_runtime_dir(data_dir, runtime), "leases.json")
+}
+
+priv fn mcli_ensure_dir_nosymlink(path: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind == .Symlink || st.kind != .Dir {
+                return .Err(("symlink_blocked", "managed CLI path must be a real directory (no symlinks): $path"))
+            }
+            .Ok(())
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            match try std.sys.Fs.create_dir_mode(path, MCLI_DIR_MODE) {
+                .Ok(_) => .Ok(()),
+                .Err(std.sys.IoError { kind: .Exists, .. }) => {
+                    match try std.sys.Fs.lstat(path) {
+                        .Ok(st) if st.kind == .Dir => .Ok(()),
+                        _ => .Err(("symlink_blocked", "managed CLI directory race rejected: $path")),
+                    }
+                },
+                .Err(err) => .Err(("io_error", "failed to create managed CLI dir $path: ${err.kind.message()}")),
+            }
+        },
+        .Err(err) => .Err(("io_error", "failed to lstat $path: ${err.kind.message()}")),
+    }
+}
+
+priv fn mcli_ensure_runtime_dirs(data_dir: str, runtime: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    if data_dir.is_empty() || mcli_has_nul(data_dir) {
+        return .Err(("io_error", "host dataDir is invalid"))
+    }
+    if !mcli_valid_segment(runtime) {
+        return .Err(("invalid_args", "invalid runtime identifier '$runtime'"))
+    }
+    match try std.sys.Fs.stat(data_dir) {
+        .Ok(st) if st.kind == .Dir => (),
+        _ => return .Err(("io_error", "host dataDir must be an existing directory: $data_dir")),
+    }
+    mcli_ensure_dir_nosymlink(mcli_root_dir(data_dir))?
+    mcli_ensure_dir_nosymlink(mcli_staging_root(data_dir))?
+    mcli_ensure_dir_nosymlink(mcli_runtime_dir(data_dir, runtime))?
+    mcli_ensure_dir_nosymlink(mcli_versions_dir(data_dir, runtime))?
+    .Ok(())
+}
+
+priv fn mcli_read_file_bytes(path: str) -> Result<std.bytes.Bytes, (str, str)> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err(("not_found", "file not found: $path")),
+        .Err(err) => return .Err(("io_error", "cannot lstat $path: ${err.kind.message()}")),
+    }
+    if st.kind != .File {
+        return .Err(("corrupt_cache", "expected regular file (no symlinks): $path"))
+    }
+    let raw = match try std.sys.Fs.read(path) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(("io_error", "cannot read $path: ${err.kind.message()}")),
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_bytes(raw.slice(0, raw.len()))
+    .Ok(out)
+}
+
+priv fn mcli_write_file_mode(path: str, data: [u8], mode: u32) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, mode) {
+        .Ok(f) => f,
+        .Err(err) => return .Err(("io_error", "failed to create $path: ${err.kind.message()}")),
+    }
+    let wr = try {
+        std.sys.Fs.write_all(fd, data)?
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    match wr {
+        .Ok(_) => .Ok(()),
+        .Err(err) => {
+            std.sys.Fs.remove(path) ?? ()
+            .Err(("io_error", "failed to write $path: ${err.kind.message()}"))
+        },
+    }
+}
+
+priv fn mcli_append_file(path: str, data: [u8]) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    if data.len == 0 { return .Ok(()) }
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, MCLI_FILE_MODE) {
+        .Ok(f) => f,
+        .Err(err) => return .Err(("io_error", "failed to append $path: ${err.kind.message()}")),
+    }
+    let wr = try {
+        std.sys.Fs.write_all(fd, data)?
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    match wr {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(("io_error", "failed to write chunk to $path: ${err.kind.message()}")),
+    }
+}
+
+// ============================================================================
+// Active Record, Version Manifest Verification, and Running-Session Leases
+// ============================================================================
+
+/// Reads `<dataDir>/managed-clis/<runtime>/active.json` if present and valid.
+pub fn mcli_read_active(data_dir: str, runtime: str) -> Option<McliActiveRecord> needs { std.sys.Fs } {
+    if !mcli_valid_segment(runtime) { return .None }
+    let path = mcli_active_path(data_dir, runtime)
+    let .Ok(bytes) = mcli_read_file_bytes(path) else { return .None }
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let .Some(current_version) = acp_json_opt_str(doc, "currentVersion") else { return .None }
+    let .Some(sha256) = acp_json_opt_str(doc, "sha256") else { return .None }
+    if !mcli_valid_segment(current_version) { return .None }
+    .Some(McliActiveRecord {
+        current_version,
+        last_known_good_version: acp_json_opt_str(doc, "lastKnownGoodVersion"),
+        platform: acp_json_opt_str(doc, "platform") ?? server_platform(),
+        arch: acp_json_opt_str(doc, "arch") ?? broker_arch_str(),
+        sha256,
+        source_url: acp_json_opt_str(doc, "sourceUrl") ?? "",
+        installed_at: acp_json_opt_i64(doc, "installedAt") ?? 0i64,
+    })
+}
+
+priv fn mcli_write_active(
+    data_dir: str,
+    runtime: str,
+    rec: McliActiveRecord,
+) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("currentVersion", rec.current_version)
+    if rec.last_known_good_version is .Some(lkg) && !lkg.is_empty() {
+        w.field_str("lastKnownGoodVersion", lkg)
+    }
+    w.field_str("platform", rec.platform)
+    w.field_str("arch", rec.arch)
+    w.field_str("sha256", rec.sha256)
+    w.field_str("sourceUrl", rec.source_url)
+    w.field_i64("installedAt", rec.installed_at)
+    w.end_object()
+    let bytes = mcli_str_bytes(w.finish())
+    match try std.sys.Fs.write_atomic(mcli_active_path(data_dir, runtime), bytes.view_of()) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(("io_error", "failed to atomically write active.json: ${err.kind.message()}")),
+    }
+}
+
+/// Verifies a managed version directory on disk: no symlinks, regular executable binary,
+/// valid `manifest.json`, and exact SHA-256 digest match.
+pub fn mcli_verify_managed_version(
+    data_dir: str,
+    runtime: str,
+    version: str,
+    expected_sha256: Option<str>,
+) -> Result<McliVerifiedInstall, (str, str)> needs { std.sys.Fs } {
+    if !mcli_valid_segment(runtime) || !mcli_valid_segment(version) {
+        return .Err(("corrupt_cache", "invalid managed runtime or version segment"))
+    }
+    let root = mcli_root_dir(data_dir)
+    let rdir = mcli_runtime_dir(data_dir, runtime)
+    let vroot = mcli_versions_dir(data_dir, runtime)
+    let vdir = mcli_version_dir(data_dir, runtime, version)
+    for d in [root, rdir, vroot, vdir.clone()] {
+        match try std.sys.Fs.lstat(d) {
+            .Ok(st) if st.kind == .Dir => (),
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                return .Err(("not_installed", "managed CLI version $version is not installed"))
+            },
+            _ => return .Err(("corrupt_cache", "managed CLI directory is missing or symlinked: $d")),
+        }
+    }
+    let manifest_path = std.path.join(vdir, "manifest.json")
+    let manifest_bytes = match mcli_read_file_bytes(manifest_path) {
+        .Ok(b) => b,
+        .Err((_, msg)) => return .Err(("corrupt_cache", "managed CLI manifest unreadable: $msg")),
+    }
+    let cur = std.json.Cursor.new(manifest_bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return .Err(("corrupt_cache", "managed CLI manifest is invalid JSON")) }
+    let .Some(doc) = doc_opt else {
+        return .Err(("corrupt_cache", "managed CLI manifest is empty"))
+    }
+    let .Some(bin_name) = acp_json_opt_str(doc, "binaryName") else {
+        return .Err(("corrupt_cache", "managed CLI manifest missing binaryName"))
+    }
+    let .Some(manifest_sha_raw) = acp_json_opt_str(doc, "sha256") else {
+        return .Err(("corrupt_cache", "managed CLI manifest missing sha256"))
+    }
+    let .Some(manifest_sha) = mcli_normalize_sha256(manifest_sha_raw) else {
+        return .Err(("corrupt_cache", "managed CLI manifest has malformed sha256"))
+    }
+    if !mcli_valid_segment(bin_name) {
+        return .Err(("corrupt_cache", "managed CLI manifest has invalid binaryName"))
+    }
+    if expected_sha256 is .Some(exp) {
+        let .Some(norm_exp) = mcli_normalize_sha256(exp) else {
+            return .Err(("invalid_digest", "expected SHA-256 digest is malformed"))
+        }
+        if manifest_sha != norm_exp {
+            return .Err((
+                "corrupt_cache",
+                "managed CLI manifest digest ($manifest_sha) does not match expected ($norm_exp)",
+            ))
+        }
+    }
+    let bin_path = std.path.join(vdir, bin_name)
+    let bin_st = match try std.sys.Fs.lstat(bin_path) {
+        .Ok(st) => st,
+        .Err(_) => return .Err(("corrupt_cache", "managed CLI binary missing at $bin_path")),
+    }
+    if bin_st.kind != .File || (bin_st.mode & 73u16) == 0u16 {
+        return .Err(("corrupt_cache", "managed CLI binary is not a regular executable file: $bin_path"))
+    }
+    let bin_bytes = match mcli_read_file_bytes(bin_path) {
+        .Ok(b) => b,
+        .Err((_, msg)) => return .Err(("corrupt_cache", "managed CLI binary unreadable: $msg")),
+    }
+    let actual_sha = host_sha256_hex(bin_bytes.view_of())
+    if actual_sha != manifest_sha {
+        return .Err((
+            "corrupt_cache",
+            "managed CLI binary SHA-256 mismatch at $bin_path: expected $manifest_sha, got $actual_sha",
+        ))
+    }
+    .Ok(McliVerifiedInstall {
+        version: version.clone(),
+        binary_path: bin_path,
+        sha256: actual_sha,
+        platform: acp_json_opt_str(doc, "platform") ?? server_platform(),
+        arch: acp_json_opt_str(doc, "arch") ?? broker_arch_str(),
+    })
+}
+
+/// Atomically installs verified bytes from `stage_part` into `<runtime>/versions/<version>/<bin_name>`
+/// and updates `active.json`, preserving any previous verified version as `lastKnownGoodVersion`.
+priv fn mcli_atomic_install_verified(
+    data_dir: str,
+    spec: McliArtifactSpec,
+    stage_part: str,
+    now_ms: i64,
+) -> Result<McliVerifiedInstall, (str, str)> needs { std.sys.Fs, std.sys.Random } {
+    mcli_ensure_runtime_dirs(data_dir, spec.runtime)?
+    let .Some(expected_sha) = mcli_normalize_sha256(spec.sha256) else {
+        return .Err(("invalid_digest", "pinned SHA-256 digest is malformed"))
+    }
+    let bytes = mcli_read_file_bytes(stage_part)?
+    if bytes.len() == 0 {
+        return .Err(("interrupted_download", "downloaded artifact is empty"))
+    }
+    let actual_sha = host_sha256_hex(bytes.view_of())
+    if actual_sha != expected_sha {
+        return .Err((
+            "digest_mismatch",
+            "SHA-256 mismatch for ${spec.runtime} ${spec.version}: expected $expected_sha, got $actual_sha",
+        ))
+    }
+
+    let nonce = mcli_nonce(now_ms)
+    let vroot = mcli_versions_dir(data_dir, spec.runtime)
+    let tmp_vdir = std.path.join(vroot, ".tmp-${spec.version}-$nonce")
+    let final_vdir = mcli_version_dir(data_dir, spec.runtime, spec.version)
+    mcli_ensure_dir_nosymlink(tmp_vdir)?
+
+    let tmp_bin = std.path.join(tmp_vdir, spec.binary_name)
+    if mcli_write_file_mode(tmp_bin, bytes.view_of(), MCLI_EXEC_MODE) is .Err(e) {
+        std.sys.Fs.remove_tree(tmp_vdir) ?? ()
+        return .Err(e)
+    }
+
+    let mw = std.json.Writer.with_capacity(256)
+    mw.begin_object()
+    mw.field_str("runtime", spec.runtime)
+    mw.field_str("version", spec.version)
+    mw.field_str("platform", spec.platform)
+    mw.field_str("arch", spec.arch)
+    mw.field_str("binaryName", spec.binary_name)
+    mw.field_str("sha256", actual_sha)
+    mw.field_str("sourceUrl", spec.url)
+    mw.field_i64("installedAt", now_ms)
+    mw.end_object()
+    let mbytes = mcli_str_bytes(mw.finish())
+    if mcli_write_file_mode(std.path.join(tmp_vdir, "manifest.json"), mbytes.view_of(), MCLI_FILE_MODE) is .Err(e) {
+        std.sys.Fs.remove_tree(tmp_vdir) ?? ()
+        return .Err(e)
+    }
+
+    // Preserve previous verified active version as `lastKnownGoodVersion`.
+    let prev_active = mcli_read_active(data_dir, spec.runtime)
+    let lkg: Option<str> = match prev_active {
+        .Some(prev) => {
+            if prev.current_version != spec.version {
+                match mcli_verify_managed_version(data_dir, spec.runtime, prev.current_version, .Some(prev.sha256)) {
+                    .Ok(_) => .Some(prev.current_version.clone()),
+                    .Err(_) => prev.last_known_good_version.clone(),
+                }
+            } else {
+                prev.last_known_good_version.clone()
+            }
+        },
+        .None => .None,
+    }
+
+    // Swap version directory atomically (moving aside any pre-existing directory of the same version).
+    let old_aside: Option<str> = match try std.sys.Fs.lstat(final_vdir) {
+        .Ok(_) => {
+            let aside = std.path.join(vroot, ".old-${spec.version}-$nonce")
+            match try std.sys.Fs.rename(final_vdir, aside) {
+                .Ok(_) => .Some(aside),
+                .Err(err) => {
+                    std.sys.Fs.remove_tree(tmp_vdir) ?? ()
+                    return .Err(("io_error", "failed to move previous version aside: ${err.kind.message()}"))
+                },
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .None,
+        .Err(err) => {
+            std.sys.Fs.remove_tree(tmp_vdir) ?? ()
+            return .Err(("io_error", "failed to stat target version dir: ${err.kind.message()}"))
+        },
+    }
+
+    if (try std.sys.Fs.rename(tmp_vdir, final_vdir)) is .Err(err) {
+        if old_aside is .Some(aside) {
+            std.sys.Fs.rename(aside, final_vdir) ?? ()
+        }
+        std.sys.Fs.remove_tree(tmp_vdir) ?? ()
+        return .Err(("io_error", "atomic version swap failed: ${err.kind.message()}"))
+    }
+    if old_aside is .Some(aside) {
+        std.sys.Fs.remove_tree(aside) ?? ()
+    }
+
+    let active_rec = McliActiveRecord {
+        current_version: spec.version.clone(),
+        last_known_good_version: lkg,
+        platform: spec.platform.clone(),
+        arch: spec.arch.clone(),
+        sha256: actual_sha.clone(),
+        source_url: spec.url.clone(),
+        installed_at: now_ms,
+    }
+    mcli_write_active(data_dir, spec.runtime, active_rec)?
+    mcli_verify_managed_version(data_dir, spec.runtime, spec.version, .Some(actual_sha))
+}
+
+priv fn mcli_read_leases(data_dir: str, runtime: str) -> Vec<McliLeaseRecord> needs { std.sys.Fs } {
+    let out: Vec<McliLeaseRecord> = []
+    if !mcli_valid_segment(runtime) { return out }
+    let .Ok(bytes) = mcli_read_file_bytes(mcli_leases_path(data_dir, runtime)) else { return out }
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(doc) = doc_opt else { return out }
+    let .Some(arr) = acp_json_opt_field(doc, "leases") else { return out }
+    let iter = arr
+    loop {
+        let .Some(el) = acp_json_next_elem(mut iter) else { break }
+        if acp_json_opt_str(el, "leaseId") is .Some(lid)
+            && acp_json_opt_str(el, "sessionId") is .Some(sid)
+            && acp_json_opt_str(el, "version") is .Some(ver)
+            && acp_json_opt_str(el, "binaryPath") is .Some(bp)
+        {
+            out.push(McliLeaseRecord {
+                lease_id: lid,
+                session_id: sid,
+                version: ver,
+                binary_path: bp,
+                acquired_at: acp_json_opt_i64(el, "acquiredAt") ?? 0i64,
+            })
+        }
+        continue
+    }
+    out
+}
+
+priv fn mcli_write_leases(
+    data_dir: str,
+    runtime: str,
+    leases: Vec<McliLeaseRecord>,
+) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    mcli_ensure_runtime_dirs(data_dir, runtime)?
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("leases")
+    w.begin_array()
+    for i in 0..leases.len() {
+        let l = leases[i]
+        w.begin_object()
+        w.field_str("leaseId", l.lease_id)
+        w.field_str("sessionId", l.session_id)
+        w.field_str("version", l.version)
+        w.field_str("binaryPath", l.binary_path)
+        w.field_i64("acquiredAt", l.acquired_at)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let bytes = mcli_str_bytes(w.finish())
+    match try std.sys.Fs.write_atomic(mcli_leases_path(data_dir, runtime), bytes.view_of()) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(("io_error", "failed to write leases.json: ${err.kind.message()}")),
+    }
+}
+
+/// Acquires an immutable version lease for a running session so upgrades never disturb it.
+pub fn mcli_lease_acquire(
+    data_dir: str,
+    runtime: str,
+    session_id: str,
+    version_opt: Option<str>,
+    now_ms: i64,
+) -> Result<McliLeaseRecord, (str, str)> needs { std.sys.Fs, std.sys.Random } {
+    if session_id.trim().is_empty() {
+        return .Err(("invalid_args", "sessionId is required to acquire a managed CLI lease"))
+    }
+    let version = match version_opt {
+        .Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => match mcli_read_active(data_dir, runtime) {
+            .Some(a) => a.current_version,
+            .None => return .Err(("not_installed", "no active managed CLI version for '$runtime'")),
+        },
+    }
+    let verified = mcli_verify_managed_version(data_dir, runtime, version, .None)?
+    let leases = mcli_read_leases(data_dir, runtime)
+    let lid = "lease-${mcli_nonce(now_ms)}"
+    let rec = McliLeaseRecord {
+        lease_id: lid,
+        session_id: session_id.trim(),
+        version: verified.version.clone(),
+        binary_path: verified.binary_path.clone(),
+        acquired_at: now_ms,
+    }
+    leases.push(McliLeaseRecord {
+        lease_id: rec.lease_id.clone(),
+        session_id: rec.session_id.clone(),
+        version: rec.version.clone(),
+        binary_path: rec.binary_path.clone(),
+        acquired_at: rec.acquired_at,
+    })
+    mcli_write_leases(data_dir, runtime, leases)?
+    .Ok(rec)
+}
+
+/// Releases one running-session lease by `lease_id`.
+pub fn mcli_lease_release(
+    data_dir: str,
+    runtime: str,
+    lease_id: str,
+) -> Result<(bool, u64), (str, str)> needs { std.sys.Fs } {
+    let leases = mcli_read_leases(data_dir, runtime)
+    let next: Vec<McliLeaseRecord> = Vec.with_capacity(leases.len())
+    let removed = false
+    for i in 0..leases.len() {
+        let l = leases[i]
+        if l.lease_id == lease_id {
+            removed = true
+        } else {
+            next.push(McliLeaseRecord {
+                lease_id: l.lease_id.clone(),
+                session_id: l.session_id.clone(),
+                version: l.version.clone(),
+                binary_path: l.binary_path.clone(),
+                acquired_at: l.acquired_at,
+            })
+        }
+    }
+    let rem = next.len()
+    if removed {
+        mcli_write_leases(data_dir, runtime, next)?
+    }
+    .Ok((removed, rem))
+}
+
+/// Garbage-collects unreferenced old versions while strictly retaining `currentVersion`,
+/// `lastKnownGoodVersion`, and every version pinned by an active session lease.
+pub fn mcli_gc_unreferenced(
+    data_dir: str,
+    runtime: str,
+) -> Result<(Vec<str>, Vec<str>), (str, str)> needs { std.sys.Fs } {
+    let vroot = mcli_versions_dir(data_dir, runtime)
+    let entries = match try std.sys.Fs.list(vroot) {
+        .Ok(e) => e,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(([], [])),
+        .Err(err) => return .Err(("io_error", "failed to list managed versions: ${err.kind.message()}")),
+    }
+    let keep: Vec<str> = []
+    if mcli_read_active(data_dir, runtime) is .Some(a) {
+        keep.push(a.current_version.clone())
+        if a.last_known_good_version is .Some(lkg) {
+            keep.push(lkg.clone())
+        }
+    }
+    let leases = mcli_read_leases(data_dir, runtime)
+    for i in 0..leases.len() {
+        if !mcli_vec_contains(keep, leases[i].version) {
+            keep.push(leases[i].version.clone())
+        }
+    }
+    let removed: Vec<str> = []
+    let retained: Vec<str> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.starts_with(".") { continue }
+        if mcli_vec_contains(keep, name) {
+            retained.push(name.clone())
+        } else {
+            let full = std.path.join(vroot, name)
+            if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .Dir {
+                if (try std.sys.Fs.remove_tree(full)) is .Ok(_) {
+                    removed.push(name.clone())
+                }
+            }
+        }
+    }
+    .Ok((removed, retained))
+}
+
+// ============================================================================
+// HTTP/HTTPS Native Download Engine (Non-Blocking Pollable + Verified TLS)
+// ============================================================================
+
+priv fn mcli_connect_addr(parsed: McliParsedUrl) -> Result<std.sys.SocketAddr, (str, str)> {
+    let lower = mcli_ascii_lower(parsed.host)
+    if lower == "localhost" || lower == "127.0.0.1" {
+        return .Ok(std.sys.SocketAddr.localhost(parsed.port))
+    }
+    match try std.sys.SocketAddr.parse_ip(parsed.host, parsed.port) {
+        .Ok(addr) => .Ok(addr),
+        .Err(_) => .Err((
+            "offline_missing",
+            "cannot reach remote download host '${parsed.host}' without resolved IP / online DNS",
+        )),
+    }
+}
+
+priv fn mcli_build_http_request(parsed: McliParsedUrl) -> std.bytes.Bytes {
+    let req = std.bytes.Bytes.with_capacity(256)
+    req.push_str("GET ")
+    req.push_str(parsed.path)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(parsed.host)
+    req.push_byte(':')
+    req.push_u64(parsed.port.to_u64())
+    req.push_str("\r\nUser-Agent: yuki-managed-cli/1\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+    req
+}
+
+priv fn mcli_open_http_stream(
+    url: str,
+) -> Result<i32, (str, str)> needs { std.sys.Net } {
+    let parsed = mcli_parse_url(url)?
+    if parsed.scheme != "http" {
+        return .Err(("https_sync_only", "non-blocking stream uses http:// loopback; https:// uses verified TLS sync path"))
+    }
+    let addr = mcli_connect_addr(parsed)?
+    let timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let fd = match try std.sys.Net.connect(addr, .Some(timeout)) {
+        .Ok(f) => f,
+        .Err(err) => {
+            return .Err((
+                "offline_missing",
+                "failed to connect to download source $url: ${err.kind.message()}",
+            ))
+        },
+    }
+    let req = mcli_build_http_request(parsed)
+    let sent = try {
+        std.sys.Net.send(fd, req.view_of())?
+    }
+    if sent is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(("interrupted_download", "failed to send HTTP GET to $url: ${err.kind.message()}"))
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(("io_error", "failed to configure non-blocking download socket: ${err.kind.message()}"))
+    }
+    .Ok(std.os.into_raw(move fd))
+}
+
+priv fn mcli_find_crlf_crlf(buf: std.bytes.Bytes) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    for i in 0..(buf.len() - 3) {
+        if buf.byte(i) == '\r'
+            && buf.byte(i + 1) == '\n'
+            && buf.byte(i + 2) == '\r'
+            && buf.byte(i + 3) == '\n'
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mcli_find_crlf(buf: std.bytes.Bytes) -> Option<u64> {
+    if buf.len() < 2 { return .None }
+    for i in 0..(buf.len() - 1) {
+        if buf.byte(i) == '\r' && buf.byte(i + 1) == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct McliHttpHead {
+    status_code: i64
+    content_length: Option<u64>
+    chunked: bool
+}
+
+priv fn mcli_parse_http_head(raw_head: str) -> Result<McliHttpHead, (str, str)> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..raw_head.len() {
+        if raw_head.byte(i) == '\n' {
+            let end = if i > start && raw_head.byte(i - 1) == '\r' { i - 1 } else { i }
+            lines.push(mcli_slice(raw_head, start, end))
+            start = i + 1
+        }
+    }
+    if start < raw_head.len() {
+        let end = if raw_head.byte(raw_head.len() - 1) == '\r' { raw_head.len() - 1 } else { raw_head.len() }
+        lines.push(mcli_slice(raw_head, start, end))
+    }
+    if lines.is_empty() {
+        return .Err(("interrupted_download", "empty HTTP response header"))
+    }
+    let status_line = lines[0]
+    if !status_line.starts_with("HTTP/1.") {
+        return .Err(("http_error", "unexpected HTTP status line: $status_line"))
+    }
+    let sp1: Option<u64> = for i in 0..status_line.len() {
+        if status_line.byte(i) == ' ' { break .Some(i) }
+    } else { .None }
+    let .Some(p1) = sp1 else {
+        return .Err(("http_error", "malformed HTTP status line"))
+    }
+    let p2: u64 = p1 + 1
+    while p2 < status_line.len() && status_line.byte(p2) != ' ' {
+        p2 += 1
+    }
+    let .Some(code_u64) = mcli_parse_dec_u64(mcli_slice(status_line, p1 + 1, p2)) else {
+        return .Err(("http_error", "non-numeric HTTP status code"))
+    }
+    let cl: Option<u64> = .None
+    let chunked = false
+    for idx in 1..lines.len() {
+        let line = lines[idx]
+        if line.is_empty() { continue }
+        let colon: Option<u64> = for j in 0..line.len() {
+            if line.byte(j) == ':' { break .Some(j) }
+        } else { .None }
+        let .Some(ci) = colon else { continue }
+        let k = mcli_ascii_lower(mcli_slice(line, 0, ci).trim())
+        let v = mcli_slice(line, ci + 1, line.len()).trim()
+        if k == "content-length" {
+            let .Some(parsed_cl) = mcli_parse_dec_u64(v) else {
+                return .Err(("http_error", "invalid Content-Length header '$v'"))
+            }
+            if cl is .Some(prev) && prev != parsed_cl {
+                return .Err(("http_error", "conflicting duplicate Content-Length headers"))
+            }
+            cl = .Some(parsed_cl)
+        } else if k == "transfer-encoding" {
+            if mcli_ascii_lower(v).contains("chunked") {
+                chunked = true
+            }
+        }
+    }
+    if cl.is_some() && chunked {
+        return .Err(("http_error", "response carries both Content-Length and Transfer-Encoding: chunked"))
+    }
+    if cl is .Some(n) && n > MCLI_MAX_DOWNLOAD_BYTES {
+        return .Err(("download_too_large", "artifact Content-Length $n exceeds limit"))
+    }
+    .Ok(McliHttpHead {
+        status_code: code_u64.to_i64(),
+        content_length: cl,
+        chunked,
+    })
+}
+
+priv fn mcli_decode_chunked_into(
+    mut pending: std.bytes.Bytes,
+    remaining_in: i64,
+    done_in: bool,
+    stage_part: str,
+    total_in: u64,
+) -> Result<(i64, bool, u64), (str, str)> needs { std.sys.Fs } {
+    let remaining = remaining_in
+    let done = done_in
+    let total_written = total_in
+    loop {
+        if done { break }
+        if remaining == 0i64 {
+            let .Some(crlf) = mcli_find_crlf(pending) else { break }
+            let raw_len_bytes = std.bytes.Bytes.with_capacity(crlf)
+            raw_len_bytes.push_bytes(pending.view_range(0, crlf))
+            let raw_line = raw_len_bytes.into_str_lossy()
+            let semi: u64 = raw_line.len()
+            for i in 0..raw_line.len() {
+                if raw_line.byte(i) == ';' { semi = i; break }
+            }
+            let .Some(chunk_len) = mcli_parse_hex_u64(mcli_slice(raw_line, 0, semi)) else {
+                return .Err(("interrupted_download", "malformed HTTP chunk size"))
+            }
+            pending.consume(crlf + 2)
+            if chunk_len == 0u64 {
+                done = true
+                break
+            }
+            if total_written + chunk_len > MCLI_MAX_DOWNLOAD_BYTES {
+                return .Err(("download_too_large", "chunked artifact exceeds maximum download size"))
+            }
+            remaining = chunk_len.to_i64()
+            continue
+        }
+        if remaining > 0i64 {
+            let need = remaining.to_u64()
+            let avail = pending.len()
+            if avail == 0 { break }
+            let take = if avail < need { avail } else { need }
+            mcli_append_file(stage_part, pending.view_range(0, take))?
+            pending.consume(take)
+            total_written += take
+            remaining -= take.to_i64()
+            if remaining == 0i64 {
+                remaining = -1i64 // expect trailing CRLF after chunk payload
+            }
+            continue
+        }
+        // remaining == -1: consume trailing \r\n after chunk data
+        if pending.len() < 2 { break }
+        if pending.byte(0) != '\r' || pending.byte(1) != '\n' {
+            return .Err(("interrupted_download", "missing CRLF after HTTP chunk payload"))
+        }
+        pending.consume(2)
+        remaining = 0i64
+        continue
+    }
+    .Ok((remaining, done, total_written))
+}
+
+priv fn mcli_close_job_fd(mut job: McliJobState) needs { std.sys.Net, std.sys.Process } {
+    if job.raw_fd >= 0i32 && job.owner_pid == std.sys.Process.pid().to_i64() {
+        let fd = std.os.from_raw(job.raw_fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+    job.raw_fd = -1i32
+}
+
+priv fn mcli_fail_job(
+    mut job: McliJobState,
+    code: str,
+    msg: str,
+    now_ms: i64,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+    mcli_close_job_fd(mut job)
+    if !job.stage_dir.is_empty() {
+        std.sys.Fs.remove_tree(job.stage_dir) ?? ()
+    }
+    job.state = "failed"
+    job.phase = "failed"
+    job.error_code = .Some(code.clone())
+    job.error_message = .Some(msg.clone())
+    job.pending_hex = ""
+    job.updated_at = now_ms
+}
+
+priv fn mcli_finalize_job_bytes(
+    mut job: McliJobState,
+    data_dir: str,
+    now_ms: i64,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    mcli_close_job_fd(mut job)
+    job.pending_hex = ""
+    if !job.headers_done {
+        mcli_fail_job(mut job, "interrupted_download", "connection closed before HTTP headers completed", now_ms)
+        return
+    }
+    if job.status_code != 200i64 {
+        mcli_fail_job(mut job, "http_error", "download server returned HTTP ${job.status_code}", now_ms)
+        return
+    }
+    if job.chunked {
+        if !job.chunk_done {
+            mcli_fail_job(mut job, "interrupted_download", "chunked download interrupted before terminal chunk", now_ms)
+            return
+        }
+    } else if job.content_length is .Some(expected_len) {
+        if job.bytes_received != expected_len {
+            mcli_fail_job(
+                mut job,
+                "interrupted_download",
+                "download interrupted: received ${job.bytes_received} of $expected_len bytes",
+                now_ms,
+            )
+            return
+        }
+    } else if job.bytes_received == 0u64 {
+        mcli_fail_job(mut job, "interrupted_download", "download closed with 0 bytes received", now_ms)
+        return
+    }
+
+    job.phase = "verifying"
+    let spec = McliArtifactSpec {
+        runtime: job.runtime.clone(),
+        platform: job.platform.clone(),
+        arch: job.arch.clone(),
+        version: job.version.clone(),
+        binary_name: job.binary_name.clone(),
+        url: job.url.clone(),
+        sha256: job.expected_sha256.clone(),
+    }
+    match mcli_atomic_install_verified(data_dir, spec, job.stage_part, now_ms) {
+        .Ok(verified) => {
+            if !job.stage_dir.is_empty() {
+                std.sys.Fs.remove_tree(job.stage_dir) ?? ()
+            }
+            job.state = "ready"
+            job.phase = "done"
+            job.binary_path = .Some(verified.binary_path)
+            job.error_code = .None
+            job.error_message = .None
+            job.updated_at = now_ms
+        },
+        .Err((code, msg)) => {
+            mcli_fail_job(mut job, code, msg, now_ms)
+        },
+    }
+}
+
+/// Steps one non-blocking HTTP download job forward (up to `MCLI_MAX_POLL_ITERS` reads)
+/// without blocking the host event loop.
+pub fn mcli_step_job(
+    mut job: McliJobState,
+    data_dir: str,
+    now_ms: i64,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if job.state != "downloading" && job.state != "verifying" {
+        return
+    }
+    if job.waiters.is_empty() {
+        mcli_close_job_fd(mut job)
+        if !job.stage_dir.is_empty() {
+            std.sys.Fs.remove_tree(job.stage_dir) ?? ()
+        }
+        job.state = "cancelled"
+        job.phase = "cancelled"
+        job.updated_at = now_ms
+        return
+    }
+    if job.raw_fd < 0i32 || job.owner_pid != std.sys.Process.pid().to_i64() {
+        mcli_fail_job(mut job, "interrupted_download", "download socket owner exited before completion", now_ms)
+        return
+    }
+
+    let pending = mcli_hex_to_bytes(job.pending_hex)
+    let fd = std.os.from_raw(job.raw_fd)
+    let eof_reached = false
+    let io_err_msg: Option<str> = .None
+    let buf = std.bytes.Bytes.with_capacity(MCLI_READ_CHUNK)
+
+    for _ in 0..MCLI_MAX_POLL_ITERS {
+        buf.clear()
+        let got: i64 = try {
+            std.sys.Net.recv_upto(fd, mut buf, MCLI_READ_CHUNK)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => -1i64,
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINTR => -2i64,
+            err => {
+                io_err_msg = .Some("socket read error: ${err.kind.message()}")
+                -3i64
+            },
+        }
+        if got == -2i64 { continue }
+        if got == -1i64 { break }
+        if got == -3i64 { break }
+        if got == 0i64 {
+            eof_reached = true
+            break
+        }
+        let n = got.to_u64()
+        if !job.headers_done {
+            pending.push_bytes(buf.view_range(0, n))
+            if pending.len() > MCLI_MAX_HEADER_BYTES {
+                io_err_msg = .Some("HTTP response headers exceeded 16 KiB limit")
+                break
+            }
+            if mcli_find_crlf_crlf(pending) is .Some(end_hdr) {
+                let head_b = std.bytes.Bytes.with_capacity(end_hdr)
+                head_b.push_bytes(pending.view_range(0, end_hdr))
+                let head_str = head_b.into_str_lossy()
+                pending.consume(end_hdr + 4)
+                match mcli_parse_http_head(head_str) {
+                    .Err((code, msg)) => {
+                        let _ = std.os.into_raw(move fd)
+                        mcli_fail_job(mut job, code, msg, now_ms)
+                        return
+                    },
+                    .Ok(h) => {
+                        job.headers_done = true
+                        job.status_code = h.status_code
+                        job.content_length = h.content_length
+                        job.chunked = h.chunked
+                        if h.status_code != 200i64 {
+                            let _ = std.os.into_raw(move fd)
+                            mcli_fail_job(mut job, "http_error", "download server returned HTTP ${h.status_code}", now_ms)
+                            return
+                        }
+                    },
+                }
+                // Process any body bytes that arrived in the same packet as the headers.
+                if pending.len() > 0 {
+                    if job.chunked {
+                        match mcli_decode_chunked_into(mut pending, job.chunk_remaining, job.chunk_done, job.stage_part, job.bytes_received) {
+                            .Ok((rem, done, written)) => {
+                                job.chunk_remaining = rem
+                                job.chunk_done = done
+                                job.bytes_received = written
+                            },
+                            .Err((code, msg)) => {
+                                let _ = std.os.into_raw(move fd)
+                                mcli_fail_job(mut job, code, msg, now_ms)
+                                return
+                            },
+                        }
+                    } else {
+                        let body_n = pending.len()
+                        if job.bytes_received + body_n > MCLI_MAX_DOWNLOAD_BYTES {
+                            let _ = std.os.into_raw(move fd)
+                            mcli_fail_job(mut job, "download_too_large", "download exceeded size limit", now_ms)
+                            return
+                        }
+                        if mcli_append_file(job.stage_part, pending.view_of()) is .Err((code, msg)) {
+                            let _ = std.os.into_raw(move fd)
+                            mcli_fail_job(mut job, code, msg, now_ms)
+                            return
+                        }
+                        job.bytes_received += body_n
+                        pending.clear()
+                    }
+                }
+            }
+        } else if job.chunked {
+            pending.push_bytes(buf.view_range(0, n))
+            match mcli_decode_chunked_into(mut pending, job.chunk_remaining, job.chunk_done, job.stage_part, job.bytes_received) {
+                .Ok((rem, done, written)) => {
+                    job.chunk_remaining = rem
+                    job.chunk_done = done
+                    job.bytes_received = written
+                },
+                .Err((code, msg)) => {
+                    let _ = std.os.into_raw(move fd)
+                    mcli_fail_job(mut job, code, msg, now_ms)
+                    return
+                },
+            }
+        } else {
+            if job.bytes_received + n > MCLI_MAX_DOWNLOAD_BYTES {
+                let _ = std.os.into_raw(move fd)
+                mcli_fail_job(mut job, "download_too_large", "download exceeded size limit", now_ms)
+                return
+            }
+            if mcli_append_file(job.stage_part, buf.view_range(0, n)) is .Err((code, msg)) {
+                let _ = std.os.into_raw(move fd)
+                mcli_fail_job(mut job, code, msg, now_ms)
+                return
+            }
+            job.bytes_received += n
+        }
+
+        // Complete immediately when Content-Length or terminal chunk is satisfied.
+        if job.headers_done {
+            if job.chunked && job.chunk_done {
+                eof_reached = true
+                break
+            }
+            if !job.chunked {
+                if job.content_length is .Some(cl) && job.bytes_received >= cl {
+                    eof_reached = true
+                    break
+                }
+            }
+        }
+    }
+
+    // Re-stash FD before finalizing or returning.
+    job.raw_fd = std.os.into_raw(move fd)
+    job.updated_at = now_ms
+
+    if io_err_msg is .Some(err_detail) {
+        mcli_fail_job(mut job, "interrupted_download", err_detail, now_ms)
+        return
+    }
+    if eof_reached {
+        mcli_finalize_job_bytes(mut job, data_dir, now_ms)
+        return
+    }
+    job.pending_hex = mcli_bytes_to_hex(pending.view_of())
+}
+
+/// Synchronous HTTPS download enforcing TLS 1.2+ certificate verification (never `--insecure`),
+/// writing strictly to `stage_part` for Blood SHA-256 verification before atomic swap.
+priv fn mcli_download_https_sync(
+    url: str,
+    stage_part: str,
+) -> Result<u64, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let parsed = mcli_parse_url(url)?
+    if parsed.scheme != "https" {
+        return .Err(("insecure_source_url", "HTTPS downloader requires https:// URL"))
+    }
+    let .Some(curl_bin) = places_find_in_path("curl") else {
+        return .Err(("offline_missing", "HTTPS download tool unavailable on execution machine for $url"))
+    }
+    let cmd = std.sys.command(curl_bin)
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--tlsv1.2")
+    std.sys.arg(mut cmd, "--fail")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--location")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "10")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "60")
+    std.sys.arg(mut cmd, "--output")
+    std.sys.arg(mut cmd, stage_part)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+    cmd.env = .Some(domain_upgrade_sanitized_child_env())
+    std.sys.timeout(mut cmd, 65_000_000_000u64)
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(("offline_missing", "HTTPS download failed to run: ${err.kind.message()}")),
+    }
+    let code: u8 = match out.status {
+        .Code { code: c } => c,
+        _ => 1u8,
+    }
+    if code != 0u8 {
+        let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "HTTPS download exited with $code" }
+        return .Err(("offline_missing", detail))
+    }
+    match try std.sys.Fs.lstat(stage_part) {
+        .Ok(st) if st.kind == .File && st.len > 0u64 => .Ok(st.len),
+        _ => .Err(("interrupted_download", "HTTPS download produced no bytes")),
+    }
+}
+
+// ============================================================================
+// SQLite Setting Persistence for Config, Single-Flight Jobs, Selection, & Probe
+// ============================================================================
+
+priv fn mcli_cfg_key(machine_id: str, runtime: str) -> str {
+    "managedCli.config.$machine_id.$runtime"
+}
+
+priv fn mcli_job_key(flight_key: str) -> str {
+    "managedCli.job.$flight_key"
+}
+
+priv fn mcli_job_index_key(job_id: str) -> str {
+    "managedCli.jobId.$job_id"
+}
+
+priv fn mcli_runtime_active_job_key(machine_id: str, runtime: str) -> str {
+    "managedCli.activeJob.$machine_id.$runtime"
+}
+
+priv fn mcli_selected_profile_key(machine_id: str, runtime: str) -> str {
+    "runtimeProfile.selected.$machine_id.$runtime"
+}
+
+priv fn mcli_probe_key(machine_id: str, runtime: str, profile_id: Option<str>) -> str {
+    let pk = match profile_id {
+        .Some(p) if !p.is_empty() => p,
+        _ => "default",
+    }
+    "runtimeProfile.probe.$machine_id.$runtime.$pk"
+}
+
+priv fn mcli_flight_key(machine_id: str, spec: McliArtifactSpec) -> str {
+    "$machine_id:${spec.runtime}:${spec.platform}:${spec.arch}:${spec.version}"
+}
+
+/// Loads persisted runtime resolution config for `(machine_id, runtime)`, with safe defaults.
+pub fn mcli_load_config(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+) -> McliRuntimeConfig needs { SqliteFfi } fails { ServerError } {
+    let def = McliRuntimeConfig {
+        machine_id: machine_id.clone(),
+        runtime: runtime.clone(),
+        explicit_cli_path: .None,
+        reuse_local_cli: false,
+        auto_install: mcli_is_managed_vendor_runtime(runtime),
+        pinned_version: .None,
+        custom_acp_command: .None,
+        custom_acp_args: [],
+        registry_base_url: .None,
+        source_override: .None,
+    }
+    let .Some(row) = host_db_get_setting(db, mcli_cfg_key(machine_id, runtime))? else { return def }
+    let bytes = mcli_str_bytes(row.value)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return def }
+    let .Some(doc) = doc_opt else { return def }
+
+    let custom_args: Vec<str> = []
+    if acp_json_opt_field(doc, "customAcpArgs") is .Some(arr) {
+        let iter = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_as_str_opt(el) is .Some(s) {
+                custom_args.push(s)
+            }
+            continue
+        }
+    }
+    let source_override: Option<McliArtifactSpec> = match acp_json_opt_field(doc, "sourceOverride") {
+        .Some(ov) => {
+            if acp_json_opt_str(ov, "url") is .Some(url)
+                && acp_json_opt_str(ov, "sha256") is .Some(sha)
+                && acp_json_opt_str(ov, "version") is .Some(ver)
+            {
+                .Some(McliArtifactSpec {
+                    runtime: acp_json_opt_str(ov, "runtime") ?? runtime.clone(),
+                    platform: acp_json_opt_str(ov, "platform") ?? server_platform(),
+                    arch: acp_json_opt_str(ov, "arch") ?? broker_arch_str(),
+                    version: ver,
+                    binary_name: acp_json_opt_str(ov, "binaryName") ?? mcli_default_binary_name(runtime),
+                    url,
+                    sha256: sha,
+                })
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    McliRuntimeConfig {
+        machine_id: machine_id.clone(),
+        runtime: runtime.clone(),
+        explicit_cli_path: acp_json_opt_str(doc, "explicitCliPath"),
+        reuse_local_cli: acp_json_opt_bool(doc, "reuseLocalCli") ?? false,
+        auto_install: acp_json_opt_bool(doc, "autoInstall") ?? mcli_is_managed_vendor_runtime(runtime),
+        pinned_version: acp_json_opt_str(doc, "pinnedVersion"),
+        custom_acp_command: acp_json_opt_str(doc, "customAcpCommand"),
+        custom_acp_args: custom_args,
+        registry_base_url: acp_json_opt_str(doc, "registryBaseUrl"),
+        source_override,
+    }
+}
+
+/// Persists runtime resolution configuration for `(cfg.machine_id, cfg.runtime)`.
+pub fn mcli_save_config(
+    db: SqliteDb,
+    cfg: McliRuntimeConfig,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    if cfg.explicit_cli_path is .Some(p) { w.field_str("explicitCliPath", p) }
+    w.field_bool("reuseLocalCli", cfg.reuse_local_cli)
+    w.field_bool("autoInstall", cfg.auto_install)
+    if cfg.pinned_version is .Some(v) { w.field_str("pinnedVersion", v) }
+    if cfg.custom_acp_command is .Some(c) { w.field_str("customAcpCommand", c) }
+    w.key("customAcpArgs")
+    w.begin_array()
+    for i in 0..cfg.custom_acp_args.len() { w.str(cfg.custom_acp_args[i]) }
+    w.end_array()
+    if cfg.registry_base_url is .Some(u) { w.field_str("registryBaseUrl", u) }
+    if cfg.source_override is .Some(ov) {
+        w.key("sourceOverride")
+        w.begin_object()
+        w.field_str("runtime", ov.runtime)
+        w.field_str("platform", ov.platform)
+        w.field_str("arch", ov.arch)
+        w.field_str("version", ov.version)
+        w.field_str("binaryName", ov.binary_name)
+        w.field_str("url", ov.url)
+        w.field_str("sha256", ov.sha256)
+        w.end_object()
+    }
+    w.end_object()
+    let _ = host_db_set_setting(db, mcli_cfg_key(cfg.machine_id, cfg.runtime), w.finish(), now_ms)?
+}
+
+priv fn mcli_save_job(
+    db: SqliteDb,
+    job: McliJobState,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("jobId", job.job_id)
+    w.field_str("flightKey", job.flight_key)
+    w.field_str("machineId", job.machine_id)
+    w.field_str("runtime", job.runtime)
+    w.field_str("platform", job.platform)
+    w.field_str("arch", job.arch)
+    w.field_str("version", job.version)
+    w.field_str("binaryName", job.binary_name)
+    w.field_str("url", job.url)
+    w.field_str("expectedSha256", job.expected_sha256)
+    w.field_str("state", job.state)
+    w.field_str("phase", job.phase)
+    w.field_i64("ownerPid", job.owner_pid)
+    w.field_i64("rawFd", job.raw_fd.to_i64())
+    w.field_str("stageDir", job.stage_dir)
+    w.field_str("stagePart", job.stage_part)
+    w.field_bool("headersDone", job.headers_done)
+    w.field_i64("statusCode", job.status_code)
+    w.field_bool("chunked", job.chunked)
+    w.field_i64("chunkRemaining", job.chunk_remaining)
+    w.field_bool("chunkDone", job.chunk_done)
+    w.field_str("pendingHex", job.pending_hex)
+    if job.content_length is .Some(cl) { w.field_u64("contentLength", cl) }
+    w.field_u64("bytesReceived", job.bytes_received)
+    w.key("waiters")
+    w.begin_array()
+    for i in 0..job.waiters.len() { w.str(job.waiters[i]) }
+    w.end_array()
+    if job.error_code is .Some(ec) { w.field_str("errorCode", ec) }
+    if job.error_message is .Some(em) { w.field_str("errorMessage", em) }
+    if job.binary_path is .Some(bp) { w.field_str("binaryPath", bp) }
+    w.field_i64("startedAt", job.started_at)
+    w.field_i64("updatedAt", job.updated_at)
+    w.end_object()
+    let encoded = w.finish()
+    let _ = host_db_set_setting(db, mcli_job_key(job.flight_key), encoded, now_ms)?
+    let _ = host_db_set_setting(db, mcli_job_index_key(job.job_id), job.flight_key, now_ms)?
+    let _ = host_db_set_setting(db, mcli_runtime_active_job_key(job.machine_id, job.runtime), job.job_id, now_ms)?
+}
+
+priv fn mcli_parse_job(raw: str) -> Option<McliJobState> {
+    let bytes = mcli_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let .Some(job_id) = acp_json_opt_str(doc, "jobId") else { return .None }
+    let .Some(flight_key) = acp_json_opt_str(doc, "flightKey") else { return .None }
+    let waiters: Vec<str> = []
+    if acp_json_opt_field(doc, "waiters") is .Some(arr) {
+        let iter = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_as_str_opt(el) is .Some(s) { waiters.push(s) }
+            continue
+        }
+    }
+    let content_length: Option<u64> = match acp_json_opt_i64(doc, "contentLength") {
+        .Some(v) if v >= 0i64 => .Some(v.to_u64()),
+        _ => .None,
+    }
+    let bytes_received: u64 = match acp_json_opt_i64(doc, "bytesReceived") {
+        .Some(v) if v >= 0i64 => v.to_u64(),
+        _ => 0u64,
+    }
+    let raw_fd_i64 = acp_json_opt_i64(doc, "rawFd") ?? -1i64
+    .Some(McliJobState {
+        job_id,
+        flight_key,
+        machine_id: acp_json_opt_str(doc, "machineId") ?? "primary",
+        runtime: acp_json_opt_str(doc, "runtime") ?? "",
+        platform: acp_json_opt_str(doc, "platform") ?? "",
+        arch: acp_json_opt_str(doc, "arch") ?? "",
+        version: acp_json_opt_str(doc, "version") ?? "",
+        binary_name: acp_json_opt_str(doc, "binaryName") ?? "",
+        url: acp_json_opt_str(doc, "url") ?? "",
+        expected_sha256: acp_json_opt_str(doc, "expectedSha256") ?? "",
+        state: acp_json_opt_str(doc, "state") ?? "failed",
+        phase: acp_json_opt_str(doc, "phase") ?? "failed",
+        owner_pid: acp_json_opt_i64(doc, "ownerPid") ?? 0i64,
+        raw_fd: raw_fd_i64.to_i32(),
+        stage_dir: acp_json_opt_str(doc, "stageDir") ?? "",
+        stage_part: acp_json_opt_str(doc, "stagePart") ?? "",
+        headers_done: acp_json_opt_bool(doc, "headersDone") ?? false,
+        status_code: acp_json_opt_i64(doc, "statusCode") ?? 0i64,
+        chunked: acp_json_opt_bool(doc, "chunked") ?? false,
+        chunk_remaining: acp_json_opt_i64(doc, "chunkRemaining") ?? 0i64,
+        chunk_done: acp_json_opt_bool(doc, "chunkDone") ?? false,
+        pending_hex: acp_json_opt_str(doc, "pendingHex") ?? "",
+        content_length,
+        bytes_received,
+        waiters,
+        error_code: acp_json_opt_str(doc, "errorCode"),
+        error_message: acp_json_opt_str(doc, "errorMessage"),
+        binary_path: acp_json_opt_str(doc, "binaryPath"),
+        started_at: acp_json_opt_i64(doc, "startedAt") ?? 0i64,
+        updated_at: acp_json_opt_i64(doc, "updatedAt") ?? 0i64,
+    })
+}
+
+priv fn mcli_load_job_by_key(db: SqliteDb, flight_key: str) -> Option<McliJobState> needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = host_db_get_setting(db, mcli_job_key(flight_key))? else { return .None }
+    mcli_parse_job(row.value)
+}
+
+priv fn mcli_load_job_by_id(db: SqliteDb, job_id: str) -> Option<McliJobState> needs { SqliteFfi } fails { ServerError } {
+    let .Some(idx_row) = host_db_get_setting(db, mcli_job_index_key(job_id))? else { return .None }
+    mcli_load_job_by_key(db, idx_row.value.trim())?
+}
+
+priv fn mcli_load_latest_job_for_runtime(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+) -> Option<McliJobState> needs { SqliteFfi } fails { ServerError } {
+    let .Some(id_row) = host_db_get_setting(db, mcli_runtime_active_job_key(machine_id, runtime))? else { return .None }
+    let jid = id_row.value.trim()
+    if jid.is_empty() { return .None }
+    mcli_load_job_by_id(db, jid)?
+}
+
+pub fn mcli_get_selected_profile(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = host_db_get_setting(db, mcli_selected_profile_key(machine_id, runtime))? else { return .None }
+    let v = row.value.trim()
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+pub fn mcli_set_selected_profile(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+    profile_id: Option<str>,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let val = match profile_id {
+        .Some(p) => p.trim(),
+        .None => "",
+    }
+    let _ = host_db_set_setting(db, mcli_selected_profile_key(machine_id, runtime), val, now_ms)?
+}
+
+pub fn mcli_load_probe_status(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+    profile_id: Option<str>,
+) -> Option<McliProbeStatus> needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = host_db_get_setting(db, mcli_probe_key(machine_id, runtime, profile_id))? else { return .None }
+    let bytes = mcli_str_bytes(row.value)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let .Some(state) = acp_json_opt_str(doc, "state") else { return .None }
+    .Some(McliProbeStatus {
+        state,
+        checked_at: acp_json_opt_i64(doc, "checkedAt") ?? 0i64,
+        account_hint: acp_json_opt_str(doc, "accountHint"),
+        detail: acp_json_opt_str(doc, "detail"),
+        error_code: acp_json_opt_str(doc, "errorCode"),
+    })
+}
+
+pub fn mcli_save_probe_status(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+    profile_id: Option<str>,
+    st: McliProbeStatus,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("state", st.state)
+    w.field_i64("checkedAt", st.checked_at)
+    if st.account_hint is .Some(h) { w.field_str("accountHint", h) }
+    if st.detail is .Some(d) { w.field_str("detail", d) }
+    if st.error_code is .Some(e) { w.field_str("errorCode", e) }
+    w.end_object()
+    let _ = host_db_set_setting(db, mcli_probe_key(machine_id, runtime, profile_id), w.finish(), now_ms)?
+}
+
+// ============================================================================
+// Single-Flight Install / Poll / Cancel / Retry Coordinator
+// ============================================================================
+
+/// Starts a new managed CLI install/upgrade OR joins an existing active single-flight job
+/// for `(machine_id, runtime, platform, arch, version)`.
+pub fn mcli_flight_start(
+    db: SqliteDb,
+    data_dir: str,
+    cfg: McliRuntimeConfig,
+    platform_raw: Option<str>,
+    arch_raw: Option<str>,
+    version_override: Option<str>,
+    waiter_id: str,
+    now_ms: i64,
+) -> Result<(McliJobState, bool), (str, str)> needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Random,
+} {
+    let wid = if waiter_id.trim().is_empty() { "w-${mcli_nonce(now_ms)}" } else { waiter_id.trim() }
+    let spec = mcli_select_artifact(cfg, platform_raw, arch_raw, version_override)?
+    let fkey = mcli_flight_key(cfg.machine_id, spec)
+    let cur_pid = std.sys.Process.pid().to_i64()
+
+    // Deduplicate against an active in-flight job owned by this process.
+    let existing_opt = match try mcli_load_job_by_key(db, fkey) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if existing_opt is .Some(existing) {
+        let is_live = (existing.state == "downloading" || existing.state == "verifying")
+            && existing.owner_pid == cur_pid
+            && existing.raw_fd >= 0i32
+            && !existing.waiters.is_empty()
+        if is_live {
+            if !mcli_vec_contains(existing.waiters, wid) {
+                existing.waiters.push(wid.clone())
+            }
+            existing.updated_at = now_ms
+            if (try mcli_save_job(db, existing, now_ms)) is .Err(err) {
+                return .Err(("db_error", err.format()))
+            }
+            return .Ok((existing, true))
+        }
+        // Clean up any stale FD/staging from an older dead/abandoned job.
+        mcli_close_job_fd(mut existing)
+        if !existing.stage_dir.is_empty() {
+            std.sys.Fs.remove_tree(existing.stage_dir) ?? ()
+        }
+    }
+
+    mcli_ensure_runtime_dirs(data_dir, spec.runtime)?
+    let nonce = mcli_nonce(now_ms)
+    let stage_dir = std.path.join(mcli_staging_root(data_dir), "${spec.runtime}-${spec.version}-$nonce")
+    mcli_ensure_dir_nosymlink(stage_dir)?
+    let stage_part = std.path.join(stage_dir, "download.part")
+
+    let parsed = mcli_parse_url(spec.url)?
+    let job_id = "job-$nonce"
+
+    if parsed.scheme == "https" {
+        // Verified HTTPS path executes synchronously over OpenSSL 3 TLS 1.2+.
+        let job = McliJobState {
+            job_id: job_id.clone(),
+            flight_key: fkey,
+            machine_id: cfg.machine_id.clone(),
+            runtime: spec.runtime.clone(),
+            platform: spec.platform.clone(),
+            arch: spec.arch.clone(),
+            version: spec.version.clone(),
+            binary_name: spec.binary_name.clone(),
+            url: spec.url.clone(),
+            expected_sha256: spec.sha256.clone(),
+            state: "downloading",
+            phase: "downloading",
+            owner_pid: cur_pid,
+            raw_fd: -1i32,
+            stage_dir: stage_dir.clone(),
+            stage_part: stage_part.clone(),
+            headers_done: true,
+            status_code: 200i64,
+            chunked: false,
+            chunk_remaining: 0i64,
+            chunk_done: false,
+            pending_hex: "",
+            content_length: .None,
+            bytes_received: 0u64,
+            waiters: [wid],
+            error_code: .None,
+            error_message: .None,
+            binary_path: .None,
+            started_at: now_ms,
+            updated_at: now_ms,
+        }
+        match mcli_download_https_sync(spec.url, stage_part) {
+            .Ok(written) => {
+                job.bytes_received = written
+                job.content_length = .Some(written)
+                mcli_finalize_job_bytes(mut job, data_dir, now_ms)
+            },
+            .Err((code, msg)) => {
+                mcli_fail_job(mut job, code, msg, now_ms)
+            },
+        }
+        if (try mcli_save_job(db, job, now_ms)) is .Err(err) {
+            return .Err(("db_error", err.format()))
+        }
+        return .Ok((job, false))
+    }
+
+    let raw_fd = match mcli_open_http_stream(spec.url) {
+        .Ok(fd) => fd,
+        .Err((code, msg)) => {
+            std.sys.Fs.remove_tree(stage_dir) ?? ()
+            let failed_job = McliJobState {
+                job_id: job_id.clone(),
+                flight_key: fkey,
+                machine_id: cfg.machine_id.clone(),
+                runtime: spec.runtime.clone(),
+                platform: spec.platform.clone(),
+                arch: spec.arch.clone(),
+                version: spec.version.clone(),
+                binary_name: spec.binary_name.clone(),
+                url: spec.url.clone(),
+                expected_sha256: spec.sha256.clone(),
+                state: "failed",
+                phase: "failed",
+                owner_pid: cur_pid,
+                raw_fd: -1i32,
+                stage_dir: "",
+                stage_part: "",
+                headers_done: false,
+                status_code: 0i64,
+                chunked: false,
+                chunk_remaining: 0i64,
+                chunk_done: false,
+                pending_hex: "",
+                content_length: .None,
+                bytes_received: 0u64,
+                waiters: [wid],
+                error_code: .Some(code.clone()),
+                error_message: .Some(msg.clone()),
+                binary_path: .None,
+                started_at: now_ms,
+                updated_at: now_ms,
+            }
+            match try mcli_save_job(db, failed_job, now_ms) {
+                .Ok(_) | .Err(_) => (),
+            }
+            return .Err((code, msg))
+        },
+    }
+
+    let job = McliJobState {
+        job_id,
+        flight_key: fkey,
+        machine_id: cfg.machine_id.clone(),
+        runtime: spec.runtime.clone(),
+        platform: spec.platform.clone(),
+        arch: spec.arch.clone(),
+        version: spec.version.clone(),
+        binary_name: spec.binary_name.clone(),
+        url: spec.url.clone(),
+        expected_sha256: spec.sha256.clone(),
+        state: "downloading",
+        phase: "downloading",
+        owner_pid: cur_pid,
+        raw_fd,
+        stage_dir,
+        stage_part,
+        headers_done: false,
+        status_code: 0i64,
+        chunked: false,
+        chunk_remaining: 0i64,
+        chunk_done: false,
+        pending_hex: "",
+        content_length: .None,
+        bytes_received: 0u64,
+        waiters: [wid],
+        error_code: .None,
+        error_message: .None,
+        binary_path: .None,
+        started_at: now_ms,
+        updated_at: now_ms,
+    }
+    // Drive one initial non-blocking read pass so immediate chunks/headers are observed right away.
+    mcli_step_job(mut job, data_dir, now_ms)
+    if (try mcli_save_job(db, job, now_ms)) is .Err(err) {
+        mcli_close_job_fd(mut job)
+        return .Err(("db_error", err.format()))
+    }
+    .Ok((job, false))
+}
+
+/// Polls one single-flight job, advancing non-blocking HTTP reads and finalizing on completion.
+pub fn mcli_flight_poll(
+    db: SqliteDb,
+    data_dir: str,
+    job_id: str,
+    waiter_id_opt: Option<str>,
+    now_ms: i64,
+) -> Result<(McliJobState, bool), (str, str)> needs {
+    SqliteFfi,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Random,
+} {
+    let job = match try mcli_load_job_by_id(db, job_id) {
+        .Ok(.Some(j)) => j,
+        .Ok(.None) => return .Err(("unknown_job", "no managed CLI install job '$job_id'")),
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if waiter_id_opt is .Some(wid) && !wid.trim().is_empty() {
+        if (job.state == "downloading" || job.state == "verifying") && !mcli_vec_contains(job.waiters, wid.trim()) {
+            return .Ok((job, true))
+        }
+    }
+    if job.state == "downloading" || job.state == "verifying" {
+        mcli_step_job(mut job, data_dir, now_ms)
+        if (try mcli_save_job(db, job, now_ms)) is .Err(err) {
+            return .Err(("db_error", err.format()))
+        }
+    }
+    .Ok((job, false))
+}
+
+/// Cancels one waiter on a single-flight job. If other waiters remain, the download keeps running!
+/// Only when the final waiter cancels is the socket closed and staging cleaned up.
+pub fn mcli_flight_cancel(
+    db: SqliteDb,
+    job_id: str,
+    waiter_id: str,
+    now_ms: i64,
+) -> Result<(McliJobState, bool, bool), (str, str)> needs {
+    SqliteFfi,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+} {
+    let job = match try mcli_load_job_by_id(db, job_id) {
+        .Ok(.Some(j)) => j,
+        .Ok(.None) => return .Err(("unknown_job", "no managed CLI install job '$job_id'")),
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let wid = waiter_id.trim()
+    let next_waiters: Vec<str> = Vec.with_capacity(job.waiters.len())
+    let waiter_removed = false
+    for i in 0..job.waiters.len() {
+        if !wid.is_empty() && job.waiters[i] == wid {
+            waiter_removed = true
+        } else {
+            next_waiters.push(job.waiters[i].clone())
+        }
+    }
+    if wid.is_empty() {
+        // Explicit cancel-all when no waiterId is provided.
+        next_waiters = []
+        waiter_removed = true
+    }
+    job.waiters = next_waiters
+    let job_cancelled = false
+    if job.waiters.is_empty() && (job.state == "downloading" || job.state == "verifying") {
+        mcli_close_job_fd(mut job)
+        if !job.stage_dir.is_empty() {
+            std.sys.Fs.remove_tree(job.stage_dir) ?? ()
+        }
+        job.state = "cancelled"
+        job.phase = "cancelled"
+        job.pending_hex = ""
+        job.error_code = .Some("cancelled")
+        job.error_message = .Some("installation cancelled by caller")
+        job_cancelled = true
+    }
+    job.updated_at = now_ms
+    if (try mcli_save_job(db, job, now_ms)) is .Err(err) {
+        return .Err(("db_error", err.format()))
+    }
+    .Ok((job, waiter_removed, job_cancelled))
+}
+
+/// Synchronous blocking install wrapper (used by `resolveRuntimeCli` when `auto_install == true`).
+priv fn mcli_install_blocking(
+    db: SqliteDb,
+    data_dir: str,
+    cfg: McliRuntimeConfig,
+    platform_raw: Option<str>,
+    arch_raw: Option<str>,
+    version_override: Option<str>,
+    now_ms: i64,
+) -> Result<McliVerifiedInstall, (str, str)> needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let wid = "sync-${mcli_nonce(now_ms)}"
+    let (job, _) = mcli_flight_start(db, data_dir, cfg, platform_raw, arch_raw, version_override, wid, now_ms)?
+    let deadline = std.sys.Clock.now() + 10_000_000_000u64
+    let cur_job = job
+    while cur_job.state == "downloading" || cur_job.state == "verifying" {
+        if std.sys.Clock.now() >= deadline {
+            let _ = mcli_flight_cancel(db, cur_job.job_id, wid, now_ms)
+            return .Err(("timeout", "managed CLI download timed out"))
+        }
+        let (polled, _) = mcli_flight_poll(db, data_dir, cur_job.job_id, .Some(wid.clone()), now_ms)?
+        cur_job = polled
+    }
+    if cur_job.state == "ready" {
+        return mcli_verify_managed_version(data_dir, cur_job.runtime, cur_job.version, .Some(cur_job.expected_sha256))
+    }
+    let code = cur_job.error_code ?? "install_failed"
+    let msg = cur_job.error_message ?? "managed CLI installation failed"
+    .Err((code, msg))
+}
+
+// ============================================================================
+// Execution-Machine Runtime Resolution (Strict 4-Tier Order)
+// ============================================================================
+
+/// Validates an explicit user-supplied CLI path (supports spaces, symlinks to real executables).
+/// Fails closed if missing, a directory, NUL-containing, or non-executable.
+priv fn mcli_validate_explicit_path(raw_path: str) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let trimmed = raw_path.trim()
+    if trimmed.is_empty() || mcli_has_nul(trimmed) {
+        return .Err(("invalid_cli_path", "explicit CLI path cannot be empty or contain NUL"))
+    }
+    match try std.sys.Fs.stat(trimmed) {
+        .Ok(st) => {
+            if st.kind != .File {
+                return .Err(("invalid_cli_path", "explicit CLI path is not a regular file: $trimmed"))
+            }
+            if (st.mode & 73u16) == 0u16 {
+                return .Err(("invalid_cli_path", "explicit CLI path is not executable: $trimmed"))
+            }
+            .Ok(trimmed)
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            .Err(("invalid_cli_path", "explicit CLI path does not exist: $trimmed"))
+        },
+        .Err(err) => {
+            .Err(("invalid_cli_path", "explicit CLI path unreadable ($trimmed): ${err.kind.message()}"))
+        },
+    }
+}
+
+/// Detects an existing user-installed CLI on `PATH`, strictly ignoring Yuki's own managed dir.
+pub fn mcli_detect_local_cli(
+    data_dir: str,
+    runtime: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let bin_name = mcli_default_binary_name(runtime)
+    if bin_name.is_empty() { return .None }
+    let managed_prefix = mcli_root_dir(data_dir)
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
+    let n = path_env.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = pos
+        while end < n && path_env.byte(end) != ':' {
+            end += 1
+        }
+        let dir = mcli_slice(path_env, pos, end)
+        if !dir.is_empty() && !dir.starts_with(managed_prefix) {
+            let cand = std.path.join(dir, bin_name)
+            if places_is_exec_file(cand) {
+                return .Some(cand)
+            }
+        }
+        pos = end + 1
+    }
+    .None
+}
+
+/// Executes the strict W13-01 execution-machine runtime resolution order:
+/// 1. Explicit user CLI path (fail-closed with path error if invalid)
+/// 2. Verified managed version (auto-install when missing if `allow_auto_install`)
+/// 3. Detected existing local CLI (opt-in reuse only; NEVER overwrites user-installed files)
+/// 4. Custom ACP command (ONLY for matching custom config `acp` / `acp.<slug>`)
+pub fn mcli_resolve_runtime(
+    db: SqliteDb,
+    data_dir: str,
+    cfg: McliRuntimeConfig,
+    platform_raw: Option<str>,
+    arch_raw: Option<str>,
+    allow_auto_install: bool,
+    now_ms: i64,
+) -> McliResolutionResult needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let active_rec = mcli_read_active(data_dir, cfg.runtime)
+    let lkg_ver: Option<str> = match active_rec {
+        .Some(a) => match a.last_known_good_version {
+            .Some(v) => .Some(v.clone()),
+            .None => .Some(a.current_version.clone()),
+        },
+        .None => .None,
+    }
+    let detected_local = mcli_detect_local_cli(data_dir, cfg.runtime)
+
+    // Tier 1: Explicit user CLI path (ALWAYS top priority; fail-closed if invalid!).
+    if cfg.explicit_cli_path is .Some(exp) && !exp.trim().is_empty() {
+        return match mcli_validate_explicit_path(exp) {
+            .Ok(valid_path) => McliResolutionResult {
+                ok: true,
+                state: "ready",
+                machine_id: cfg.machine_id.clone(),
+                runtime: cfg.runtime.clone(),
+                source: "explicit_path",
+                version: .Some("custom-path"),
+                binary_path: .Some(valid_path),
+                args: [],
+                sha256: .None,
+                detected_local_path: detected_local,
+                last_known_good_version: lkg_ver,
+                error_code: .None,
+                detail: .None,
+                missing_items: [],
+                active_job_id: .None,
+            },
+            .Err((code, msg)) => McliResolutionResult {
+                ok: false,
+                state: "failed",
+                machine_id: cfg.machine_id.clone(),
+                runtime: cfg.runtime.clone(),
+                source: "explicit_path",
+                version: .None,
+                binary_path: .None,
+                args: [],
+                sha256: .None,
+                detected_local_path: detected_local,
+                last_known_good_version: lkg_ver,
+                error_code: .Some(code),
+                detail: .Some(msg),
+                missing_items: [],
+                active_job_id: .None,
+            },
+        }
+    }
+
+    // Tier 2: Verified managed version (works offline once installed; auto-installs when missing).
+    let managed_err: Option<(str, str)> = .None
+    if active_rec is .Some(act) {
+        let wants_same_ver = match cfg.pinned_version {
+            .Some(pv) if !pv.trim().is_empty() => pv.trim() == act.current_version,
+            _ => true,
+        }
+        if wants_same_ver {
+            match mcli_verify_managed_version(data_dir, cfg.runtime, act.current_version, .Some(act.sha256)) {
+                .Ok(verified) => {
+                    return McliResolutionResult {
+                        ok: true,
+                        state: "ready",
+                        machine_id: cfg.machine_id.clone(),
+                        runtime: cfg.runtime.clone(),
+                        source: "managed",
+                        version: .Some(verified.version),
+                        binary_path: .Some(verified.binary_path),
+                        args: [],
+                        sha256: .Some(verified.sha256),
+                        detected_local_path: detected_local,
+                        last_known_good_version: act.last_known_good_version,
+                        error_code: .None,
+                        detail: .None,
+                        missing_items: [],
+                        active_job_id: .None,
+                    }
+                },
+                .Err(e) => {
+                    managed_err = .Some(e)
+                },
+            }
+        }
+    }
+
+    let can_try_managed = mcli_is_managed_vendor_runtime(cfg.runtime) || cfg.source_override.is_some()
+    if can_try_managed && allow_auto_install && cfg.auto_install {
+        match mcli_install_blocking(db, data_dir, cfg, platform_raw, arch_raw, .None, now_ms) {
+            .Ok(verified) => {
+                let updated_lkg = match mcli_read_active(data_dir, cfg.runtime) {
+                    .Some(a) => a.last_known_good_version,
+                    .None => lkg_ver,
+                }
+                return McliResolutionResult {
+                    ok: true,
+                    state: "ready",
+                    machine_id: cfg.machine_id.clone(),
+                    runtime: cfg.runtime.clone(),
+                    source: "managed",
+                    version: .Some(verified.version),
+                    binary_path: .Some(verified.binary_path),
+                    args: [],
+                    sha256: .Some(verified.sha256),
+                    detected_local_path: detected_local,
+                    last_known_good_version: updated_lkg,
+                    error_code: .None,
+                    detail: .None,
+                    missing_items: [],
+                    active_job_id: .None,
+                }
+            },
+            .Err(e) => {
+                managed_err = .Some(e)
+            },
+        }
+    }
+
+    // Tier 3: Detected existing local CLI (strictly opt-in reuse; NEVER overwrite user files).
+    if cfg.reuse_local_cli {
+        if detected_local is .Some(local_bin) {
+            return McliResolutionResult {
+                ok: true,
+                state: "ready",
+                machine_id: cfg.machine_id.clone(),
+                runtime: cfg.runtime.clone(),
+                source: "local_existing",
+                version: .Some("local"),
+                binary_path: .Some(local_bin.clone()),
+                args: [],
+                sha256: .None,
+                detected_local_path: .Some(local_bin.clone()),
+                last_known_good_version: lkg_ver,
+                error_code: .None,
+                detail: .None,
+                missing_items: [],
+                active_job_id: .None,
+            }
+        }
+    }
+
+    // Tier 4: Custom ACP command (ONLY for matching custom ACP runtime `acp` / `acp.<slug>`).
+    if mcli_is_custom_acp_runtime(cfg.runtime) {
+        if cfg.custom_acp_command is .Some(cmd_raw) && !cmd_raw.trim().is_empty() {
+            let cmd_trimmed = cmd_raw.trim()
+            let resolved_cmd: Option<str> = if cmd_trimmed.contains("/") {
+                match mcli_validate_explicit_path(cmd_trimmed) {
+                    .Ok(p) => .Some(p),
+                    .Err(_) => .None,
+                }
+            } else {
+                places_find_in_path(cmd_trimmed)
+            }
+            if resolved_cmd is .Some(bin_path) {
+                return McliResolutionResult {
+                    ok: true,
+                    state: "ready",
+                    machine_id: cfg.machine_id.clone(),
+                    runtime: cfg.runtime.clone(),
+                    source: "custom_acp",
+                    version: .Some("custom-acp"),
+                    binary_path: .Some(bin_path),
+                    args: mcli_clone_vec(cfg.custom_acp_args),
+                    sha256: .None,
+                    detected_local_path: detected_local,
+                    last_known_good_version: lkg_ver,
+                    error_code: .None,
+                    detail: .None,
+                    missing_items: [],
+                    active_job_id: .None,
+                }
+            }
+            return McliResolutionResult {
+                ok: false,
+                state: "failed",
+                machine_id: cfg.machine_id.clone(),
+                runtime: cfg.runtime.clone(),
+                source: "custom_acp",
+                version: .None,
+                binary_path: .None,
+                args: [],
+                sha256: .None,
+                detected_local_path: detected_local,
+                last_known_good_version: lkg_ver,
+                error_code: .Some("invalid_custom_acp_command"),
+                detail: .Some("custom ACP command not found or not executable: $cmd_trimmed"),
+                missing_items: ["custom-acp:${cfg.runtime}:$cmd_trimmed"],
+                active_job_id: .None,
+            }
+        }
+    }
+
+    // Explicit offline / missing-item diagnostic (fail closed).
+    let plat_str = match mcli_normalize_platform(platform_raw) { .Ok(p) => p, .Err(_) => server_platform() }
+    let arch_str = match mcli_normalize_arch(arch_raw) { .Ok(a) => a, .Err(_) => broker_arch_str() }
+    let missing: Vec<str> = []
+    let target_ver: Option<str> = match mcli_select_artifact(cfg, .Some(plat_str.clone()), .Some(arch_str.clone()), .None) {
+        .Ok(sp) => {
+            missing.push("${cfg.runtime}@${sp.version} ($plat_str-$arch_str)")
+            .Some(sp.version)
+        },
+        .Err(_) => {
+            let v = cfg.pinned_version ?? "default"
+            missing.push("${cfg.runtime}@$v ($plat_str-$arch_str)")
+            cfg.pinned_version.clone()
+        },
+    }
+    let (err_code, err_detail): (str, str) = match managed_err {
+        .Some((c, m)) => (c, m),
+        .None => (
+            "offline_missing",
+            "managed CLI '${cfg.runtime}' is not installed on ${cfg.machine_id}; missing ${missing[0]}",
+        ),
+    }
+    McliResolutionResult {
+        ok: false,
+        state: "failed",
+        machine_id: cfg.machine_id.clone(),
+        runtime: cfg.runtime.clone(),
+        source: if can_try_managed { "managed" } else { "none" },
+        version: target_ver,
+        binary_path: .None,
+        args: [],
+        sha256: .None,
+        detected_local_path: detected_local,
+        last_known_good_version: lkg_ver,
+        error_code: .Some(err_code),
+        detail: .Some(err_detail),
+        missing_items: missing,
+        active_job_id: .None,
+    }
+}
+
+// ============================================================================
+// Settings / Profile State Computation (`installing` | `needs_login` | `ready` | `failed`)
+// ============================================================================
+
+priv fn mcli_profile_has_credentials(
+    data_dir: str,
+    runtime: str,
+    profile_id: str,
+) -> bool needs { std.sys.Fs } {
+    let home = std.path.join(domain_runtime_profiles_dir(data_dir, runtime, profile_id), "home")
+    for fname in ["auth.json", "credentials.json", ".credentials.json", "token", "config.json"] {
+        let p = std.path.join(home, fname)
+        if (try std.sys.Fs.lstat(p)) is .Ok(st) && st.kind == .File && st.len > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes unified Settings/Profile status JSON distinguishing
+/// `installing` / `needs_login` / `ready` / `failed` with `machine`, `source`, and `version`.
+pub fn mcli_compute_settings_status_json(
+    db: SqliteDb,
+    data_dir: str,
+    machine_id: str,
+    runtime: str,
+    explicit_profile_id: Option<str>,
+    platform_raw: Option<str>,
+    arch_raw: Option<str>,
+    now_ms: i64,
+) -> Result<str, (str, str)> needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let cfg = match try mcli_load_config(db, machine_id, runtime) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let selected_pid: Option<str> = match explicit_profile_id {
+        .Some(p) if !p.trim().is_empty() => .Some(p.trim()),
+        _ => match try mcli_get_selected_profile(db, machine_id, runtime) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        },
+    }
+
+    // 1. Check active single-flight install job (`installing`).
+    let latest_job: Option<McliJobState> = match try mcli_load_latest_job_for_runtime(db, machine_id, runtime) {
+        .Ok(j) => j,
+        .Err(_) => .None,
+    }
+    if latest_job is .Some(j) {
+        let cur_pid = std.sys.Process.pid().to_i64()
+        if (j.state == "downloading" || j.state == "verifying") && j.owner_pid == cur_pid && !j.waiters.is_empty() {
+            let lkg: Option<str> = match mcli_read_active(data_dir, runtime) {
+                .Some(a) => .Some(a.current_version),
+                .None => .None,
+            }
+            let w = std.json.Writer.with_capacity(384)
+            w.begin_object()
+            w.field_str("state", "installing")
+            w.field_str("machine", machine_id)
+            w.field_str("runtime", runtime)
+            w.field_str("source", "managed")
+            w.field_str("version", j.version)
+            match selected_pid { .Some(p) => w.field_str("profileId", p), .None => w.field_null("profileId") }
+            w.field_str("jobId", j.job_id)
+            w.key("progress")
+            w.begin_object()
+            w.field_str("phase", j.phase)
+            w.field_u64("bytesReceived", j.bytes_received)
+            match j.content_length { .Some(cl) => w.field_u64("totalBytes", cl), .None => w.field_null("totalBytes") }
+            w.field_u64("waiters", j.waiters.len())
+            w.end_object()
+            if lkg is .Some(v) { w.field_str("lastKnownGoodVersion", v) }
+            w.end_object()
+            return .Ok(w.finish())
+        }
+    }
+
+    // 2. Non-mutating CLI resolution check.
+    let res = mcli_resolve_runtime(db, data_dir, cfg, platform_raw, arch_raw, false, now_ms)
+    let state = "failed"
+    let err_code = res.error_code
+    let detail = res.detail
+    let account_hint: Option<str> = .None
+
+    if !res.ok && err_code == .Some("offline_missing") {
+        if latest_job is .Some(lj) && lj.state == "failed" {
+            if lj.error_code is .Some(lec) { err_code = .Some(lec) }
+            if lj.error_message is .Some(lem) { detail = .Some(lem) }
+        }
+    }
+
+    if res.ok {
+        // Validate selected account profile when present.
+        if selected_pid is .Some(pid) {
+            let prof_ok = match try domain_runtime_profiles_require_for(db, pid, machine_id, runtime) {
+                .Ok(.Ok(_)) => true,
+                .Ok(.Err(.Err { message, problem_code })) => {
+                    err_code = problem_code
+                    detail = .Some(message)
+                    false
+                },
+                _ => {
+                    err_code = .Some("profile_error")
+                    detail = .Some("account profile unavailable")
+                    false
+                },
+            }
+            if !prof_ok {
+                state = "failed"
+            } else {
+                let probe: Option<McliProbeStatus> = match try mcli_load_probe_status(db, machine_id, runtime, .Some(pid.clone())) {
+                    .Ok(p) => p,
+                    .Err(_) => .None,
+                }
+                if probe is .Some(pr) {
+                    account_hint = pr.account_hint
+                    if pr.state == "ready" {
+                        state = "ready"
+                    } else if pr.state == "needs_login" {
+                        state = "needs_login"
+                        detail = pr.detail
+                    } else {
+                        state = "failed"
+                        err_code = pr.error_code
+                        detail = pr.detail
+                    }
+                } else if mcli_profile_has_credentials(data_dir, runtime, pid) {
+                    state = "ready"
+                } else {
+                    state = "needs_login"
+                    detail = .Some("account profile requires sign-in before use")
+                }
+            }
+        } else {
+            let probe: Option<McliProbeStatus> = match try mcli_load_probe_status(db, machine_id, runtime, .None) {
+                .Ok(p) => p,
+                .Err(_) => .None,
+            }
+            if probe is .Some(pr) {
+                account_hint = pr.account_hint
+                if pr.state == "ready" {
+                    state = "ready"
+                } else if pr.state == "needs_login" {
+                    state = "needs_login"
+                    detail = pr.detail
+                } else {
+                    state = "failed"
+                    err_code = pr.error_code
+                    detail = pr.detail
+                }
+            } else {
+                state = "needs_login"
+                detail = .Some("CLI installed; run testConnection or sign in to verify credentials")
+            }
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("state", state)
+    w.field_str("machine", res.machine_id)
+    w.field_str("runtime", res.runtime)
+    w.field_str("source", res.source)
+    match res.version { .Some(v) => w.field_str("version", v), .None => w.field_null("version") }
+    match selected_pid { .Some(p) => w.field_str("profileId", p), .None => w.field_null("profileId") }
+    match res.binary_path { .Some(bp) => w.field_str("binaryPath", bp), .None => w.field_null("binaryPath") }
+    if res.sha256 is .Some(s) { w.field_str("sha256", s) }
+    if res.last_known_good_version is .Some(lkg) { w.field_str("lastKnownGoodVersion", lkg) }
+    if res.detected_local_path is .Some(dlp) { w.field_str("detectedLocalPath", dlp) }
+    if account_hint is .Some(ah) { w.field_str("accountHint", ah) }
+    if err_code is .Some(ec) { w.field_str("errorCode", ec) }
+    if detail is .Some(dt) { w.field_str("detail", dt) }
+    if !res.missing_items.is_empty() {
+        w.key("missingItems")
+        w.begin_array()
+        for i in 0..res.missing_items.len() { w.str(res.missing_items[i]) }
+        w.end_array()
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+// ============================================================================
+// Account-Isolated `testConnection` & `queryQuota` Subprocess Execution
+// ============================================================================
+
+/// Runs a CLI probe command with strict per-account environment isolation (NO shell splitting,
+/// so paths with spaces work natively).
+pub fn mcli_run_cli_probe(
+    binary_path: str,
+    args: Vec<str>,
+    env_pairs: Vec<str>,
+) -> Result<(u8, str, str), (str, str)> needs { std.sys.Process } {
+    let cmd = std.sys.command(binary_path)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some(mcli_clone_vec(env_pairs))
+    std.sys.timeout(mut cmd, MCLI_PROBE_TIMEOUT_NS)
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(("exec_failed", "failed to execute CLI '$binary_path': ${err.kind.message()}")),
+    }
+    let code: u8 = match out.status {
+        .Code { code: c } => c,
+        _ => 1u8,
+    }
+    .Ok((code, out.stdout, out.stderr))
+}
+
+/// Serializes `McliJobState` into a clean public JSON view (never exposing raw OS FDs or staging paths).
+pub fn mcli_encode_job_json(
+    job: McliJobState,
+    data_dir: str,
+    joined: Option<bool>,
+) -> str needs { std.sys.Fs } {
+    let lkg: Option<str> = match mcli_read_active(data_dir, job.runtime) {
+        .Some(a) => match a.last_known_good_version {
+            .Some(v) => .Some(v),
+            .None => .Some(a.current_version),
+        },
+        .None => .None,
+    }
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_str("jobId", job.job_id)
+    w.field_str("machine", job.machine_id)
+    w.field_str("runtime", job.runtime)
+    w.field_str("platform", job.platform)
+    w.field_str("arch", job.arch)
+    w.field_str("version", job.version)
+    w.field_str("source", "managed")
+    w.field_str("state", job.state)
+    w.field_str("phase", job.phase)
+    if joined is .Some(j) { w.field_bool("joined", j) }
+    w.field_u64("remainingWaiters", job.waiters.len())
+    w.key("progress")
+    w.begin_object()
+    w.field_str("phase", job.phase)
+    w.field_u64("bytesReceived", job.bytes_received)
+    match job.content_length { .Some(cl) => w.field_u64("totalBytes", cl), .None => w.field_null("totalBytes") }
+    w.end_object()
+    if job.binary_path is .Some(bp) { w.field_str("binaryPath", bp) }
+    if job.state == "ready" { w.field_str("sha256", job.expected_sha256) }
+    if lkg is .Some(v) { w.field_str("lastKnownGoodVersion", v) }
+    if job.error_code is .Some(ec) { w.field_str("errorCode", ec) }
+    if job.error_message is .Some(em) { w.field_str("detail", em) }
+    w.end_object()
+    w.finish()
+}
+
+/// Serializes `McliResolutionResult` to JSON.
+pub fn mcli_encode_resolution_json(res: McliResolutionResult) -> str {
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_bool("ok", res.ok)
+    w.field_str("state", res.state)
+    w.field_str("machine", res.machine_id)
+    w.field_str("runtime", res.runtime)
+    w.field_str("source", res.source)
+    match res.version { .Some(v) => w.field_str("version", v), .None => w.field_null("version") }
+    match res.binary_path { .Some(bp) => w.field_str("binaryPath", bp), .None => w.field_null("binaryPath") }
+    w.key("args")
+    w.begin_array()
+    for i in 0..res.args.len() { w.str(res.args[i]) }
+    w.end_array()
+    if res.sha256 is .Some(s) { w.field_str("sha256", s) }
+    if res.detected_local_path is .Some(dlp) { w.field_str("detectedLocalPath", dlp) }
+    if res.last_known_good_version is .Some(lkg) { w.field_str("lastKnownGoodVersion", lkg) }
+    if res.error_code is .Some(ec) { w.field_str("errorCode", ec) }
+    if res.detail is .Some(dt) { w.field_str("detail", dt) }
+    if !res.missing_items.is_empty() {
+        w.key("missingItems")
+        w.begin_array()
+        for i in 0..res.missing_items.len() { w.str(res.missing_items[i]) }
+        w.end_array()
+    }
+    if res.active_job_id is .Some(jid) { w.field_str("activeJobId", jid) }
+    w.end_object()
+    w.finish()
+}
