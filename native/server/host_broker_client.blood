@@ -1315,7 +1315,7 @@ pub fn host_broker_reattach_local_dispatches(
             purpose, restricted: is_restricted,
             capabilities: SessionCapabilities {
                 steer: caps.steer, queue: true, withdraw: caps.withdraw, stop_task: caps.stop_task,
-                resume: caps.resume, images: .Some(false),
+                resume: caps.resume, images: host_broker_image_cap_opt(caps.images),
                 subagent_no_terminal: caps.subagent_terminal_semantics == .NoTerminalEvent,
             },
             model: model_name.clone(),
@@ -1343,7 +1343,7 @@ pub fn host_broker_reattach_local_dispatches(
             turn_input_tokens: 0, turn_output_tokens: 0,
             cumulative_input_tokens: base_in, cumulative_output_tokens: base_out,
             remote_seq: init_rseq, usage_seq: init_useq, pending_commit: .None,
-            open_model_override: .None, open_leader: is_restricted,
+            open_model_override: srow.model.clone(), open_leader: is_restricted,
             open_profile_id: rec.config_ref.profile_id.clone(), open_dirs: [], open_rust_sig: "off",
             inline_instructions: .None, is_draining_gen: gen_fp != rt.local_broker.fingerprint,
         }
@@ -1358,6 +1358,50 @@ pub fn host_broker_reattach_local_dispatches(
         attached_count += 1u64
     }
     attached_count
+}
+
+/// Named arguments for `host_broker_encode_prompt_args`.
+pub struct HostBrokerPromptArgs {
+    pub turn_id: str
+    pub input: str
+    pub dispatch_key: str
+    pub run_token: str
+}
+
+/// Encodes `session.control(op: "prompt")` args including optional ACP multimodal `images`.
+pub fn host_broker_encode_prompt_args(req: HostBrokerPromptArgs, images: Vec<AcpImageBlock>) -> str {
+    let extra: u64 = 0u64
+    for img in images {
+        extra += img.mime_type.len() + img.data.len() + 32u64
+    }
+    let pw = std.json.Writer.with_capacity(192u64 + req.input.len() + extra)
+    pw.begin_object()
+    pw.field_str("turnId", req.turn_id)
+    pw.field_str("input", req.input)
+    pw.field_str("dispatchKey", req.dispatch_key)
+    pw.field_str("runToken", req.run_token)
+    if !images.is_empty() {
+        pw.key("images")
+        pw.begin_array()
+        for img in images {
+            pw.begin_object()
+            pw.field_str("mimeType", img.mime_type)
+            pw.field_str("data", img.data)
+            pw.end_object()
+        }
+        pw.end_array()
+    }
+    pw.end_object()
+    pw.finish()
+}
+
+/// Maps broker `DriverImageSupport` to `SessionCapabilities.images`.
+pub fn host_broker_image_cap_opt(cap: DriverImageSupport) -> Option<bool> {
+    match cap {
+        .Supported => .Some(true),
+        .Unsupported => .Some(false),
+        .Unknown => .None,
+    }
 }
 
 /// Filters replayed `BrokerRing` events so earlier turns before `target_tid`'s `.TurnStarted`

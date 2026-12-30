@@ -875,16 +875,13 @@ priv fn api_start_acp_turn(
             move r
         },
         .Broker { conn, gen_fp, native_id, capabilities } => {
-            let pw = std.json.Writer.with_capacity(192 + effective_prompt.len())
-            pw.begin_object()
-            pw.field_str("turnId", turn_id)
-            pw.field_str("input", effective_prompt)
-            pw.field_str("dispatchKey", dispatch_key)
-            pw.field_str("runToken", fence.turn.run_token)
-            pw.end_object()
+            let prompt_args = host_broker_encode_prompt_args(HostBrokerPromptArgs {
+                turn_id: turn_id.clone(), input: effective_prompt.clone(),
+                dispatch_key: dispatch_key.clone(), run_token: fence.turn.run_token.clone(),
+            }, images)
             let side: Vec<DriverEvent> = []
             let r: Result<Vec<DriverEvent>, ServerError> = match host_broker_session_control(mut conn, HostBrokerControlReq {
-                native_id: native_id.clone(), host_id: sess.session_id.clone(), op: "prompt", args_json: pw.finish(),
+                native_id: native_id.clone(), host_id: sess.session_id.clone(), op: "prompt", args_json: prompt_args,
             }, 15_000u64, mut side) {
                 .Ok(_) => .Ok(move side),
                 .Err(msg) => .Err(ServerError.Process { detail: msg }),

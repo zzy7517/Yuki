@@ -804,5 +804,31 @@ test "W3A-3 #967 regressions: conv mark_told, codex delta reconcile, Antigravity
         assert filtered.len() == 2u64
         assert filtered[0].seq == 4u64
         assert filtered[1].seq == 5u64
+
+        // Regression #7 (W3A integration): `.Broker` prompt args encode multimodal `images`
+        // matching `broker_parse_prompt_images`, and broker reattach preserves `DriverImageSupport`.
+        let sample_imgs: Vec<AcpImageBlock> = [
+            AcpImageBlock { mime_type: "image/png", data: "iVBORw0KGgo=" },
+        ]
+        let encoded_args = host_broker_encode_prompt_args(HostBrokerPromptArgs {
+            turn_id: "t-img", input: "Review screen.png", dispatch_key: "dk-img", run_token: "rt-img",
+        }, sample_imgs)
+        let eb = host_str_bytes(encoded_args)
+        let ecur = std.json.Cursor.new(eb.view_of())
+        let .Ok(.Some(edoc)) = try ecur.next_doc() else { assert false; return }
+        let parsed_imgs = match broker_parse_prompt_images(.Some(edoc)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert parsed_imgs.len() == 1u64
+        assert parsed_imgs[0].mime_type == "image/png"
+        assert parsed_imgs[0].data == "iVBORw0KGgo="
+        let no_imgs = host_broker_encode_prompt_args(HostBrokerPromptArgs {
+            turn_id: "t-plain", input: "Plain", dispatch_key: "dk-plain", run_token: "rt-plain",
+        }, [])
+        assert !no_imgs.contains("\"images\"")
+        assert host_broker_image_cap_opt(.Supported) == .Some(true)
+        assert host_broker_image_cap_opt(.Unsupported) == .Some(false)
+        assert host_broker_image_cap_opt(.Unknown) == .None
     }
 }
