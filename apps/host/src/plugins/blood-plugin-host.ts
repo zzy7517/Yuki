@@ -198,23 +198,56 @@ interface PendingRpc {
   readonly reject: (reason: Error) => void;
 }
 
-class PluginModuleInvalidError extends Error {
-  readonly code = "plugin_module_invalid";
-  constructor(message: string) {
-    super(message);
-    this.name = "PluginModuleInvalidError";
-  }
+interface PluginModuleInvalidError extends Error {
+  readonly code: "plugin_module_invalid";
 }
 
-class HostCallbackError extends Error {
+function createPluginModuleInvalidError(
+  message: string,
+): PluginModuleInvalidError {
+  return Object.assign(new Error(message), {
+    name: "PluginModuleInvalidError",
+    code: "plugin_module_invalid" as const,
+  });
+}
+
+function isPluginModuleInvalidError(
+  error: unknown,
+): error is PluginModuleInvalidError {
+  return (
+    error instanceof Error &&
+    error.name === "PluginModuleInvalidError" &&
+    "code" in error &&
+    error.code === "plugin_module_invalid"
+  );
+}
+
+interface HostCallbackError extends Error {
   readonly rpcCode: number;
   readonly errorCode: string;
-  constructor(rpcCode: number, message: string, errorCode: string) {
-    super(message);
-    this.name = "HostCallbackError";
-    this.rpcCode = rpcCode;
-    this.errorCode = errorCode;
-  }
+}
+
+function createHostCallbackError(
+  rpcCode: number,
+  message: string,
+  errorCode: string,
+): HostCallbackError {
+  return Object.assign(new Error(message), {
+    name: "HostCallbackError",
+    rpcCode,
+    errorCode,
+  });
+}
+
+function isHostCallbackError(error: unknown): error is HostCallbackError {
+  return (
+    error instanceof Error &&
+    error.name === "HostCallbackError" &&
+    "rpcCode" in error &&
+    typeof error.rpcCode === "number" &&
+    "errorCode" in error &&
+    typeof error.errorCode === "string"
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1559,105 +1592,107 @@ function requiredCapabilityForHostMethod(method: string): string | null {
 // ============================================================================
 
 /** Zero-dependency `Args` implementation matching `@yuki/host-core/args`. */
-class WorkerArgs {
-  readonly #values: Record<string, unknown>;
-  readonly #call: string;
+interface WorkerArgs {
+  string(key: string): string;
+  optionalString(key: string): string | undefined;
+  legacyString(key: string): string | undefined;
+  nullableString(key: string): string | null | undefined;
+  optionalBoolean(key: string): boolean | undefined;
+  integer(key: string): number;
+  optionalInteger(key: string): number | undefined;
+  nullableInteger(key: string): number | null | undefined;
+  raw(key: string): unknown;
+  strings(key: string): string[];
+}
 
-  constructor(target: string, action: string, raw: unknown) {
-    this.#call = `${target}.${action}`;
-    if (raw === undefined || raw === null) {
-      this.#values = {};
-      return;
-    }
-    if (!isRecord(raw)) {
-      throw new Error(`${this.#call} takes an object`);
-    }
-    this.#values = raw;
+function createWorkerArgs(
+  target: string,
+  action: string,
+  raw: unknown,
+): WorkerArgs {
+  const call = `${target}.${action}`;
+  const rawValues = raw ?? {};
+  if (!isRecord(rawValues)) {
+    throw new Error(`${call} takes an object`);
   }
+  const values: Record<string, unknown> = rawValues;
 
-  #string(key: string): string | undefined {
-    const value = this.#values[key];
+  const readString = (key: string): string | undefined => {
+    const value = values[key];
     if (value === undefined) {
       return undefined;
     }
     if (typeof value !== "string") {
-      throw new TypeError(`${this.#call}: ${key} must be a string`);
+      throw new TypeError(`${call}: ${key} must be a string`);
     }
     return value;
-  }
+  };
 
-  #integer(key: string): number | undefined {
-    const value = this.#values[key];
+  const readInteger = (key: string): number | undefined => {
+    const value = values[key];
     if (value === undefined) {
       return undefined;
     }
     if (typeof value !== "number" || !Number.isInteger(value)) {
-      throw new TypeError(`${this.#call}: ${key} must be an integer`);
+      throw new TypeError(`${call}: ${key} must be an integer`);
     }
     return value;
-  }
+  };
 
-  string(key: string): string {
-    const value = this.#string(key);
-    if (value === undefined || value.trim() === "") {
-      throw new Error(`${this.#call} needs ${key}`);
-    }
-    return value;
-  }
-
-  optionalString(key: string): string | undefined {
-    return this.#string(key);
-  }
-
-  legacyString(key: string): string | undefined {
-    return this.#string(key);
-  }
-
-  nullableString(key: string): string | null | undefined {
-    return this.#values[key] === null ? null : this.#string(key);
-  }
-
-  optionalBoolean(key: string): boolean | undefined {
-    const value = this.#values[key];
-    if (value === undefined) {
-      return undefined;
-    }
-    if (typeof value !== "boolean") {
-      throw new TypeError(`${this.#call}: ${key} must be true or false`);
-    }
-    return value;
-  }
-
-  integer(key: string): number {
-    const value = this.#integer(key);
-    if (value === undefined) {
-      throw new TypeError(`${this.#call} needs ${key}`);
-    }
-    return value;
-  }
-
-  optionalInteger(key: string): number | undefined {
-    return this.#integer(key);
-  }
-
-  nullableInteger(key: string): number | null | undefined {
-    return this.#values[key] === null ? null : this.#integer(key);
-  }
-
-  raw(key: string): unknown {
-    return this.#values[key];
-  }
-
-  strings(key: string): string[] {
-    const value = this.#values[key];
-    if (value === undefined) {
-      return [];
-    }
-    if (!isStringArray(value)) {
-      throw new TypeError(`${this.#call}: ${key} must be a list of strings`);
-    }
-    return value;
-  }
+  return {
+    string(key: string): string {
+      const value = readString(key);
+      if (value === undefined || value.trim() === "") {
+        throw new Error(`${call} needs ${key}`);
+      }
+      return value;
+    },
+    optionalString(key: string): string | undefined {
+      return readString(key);
+    },
+    legacyString(key: string): string | undefined {
+      return readString(key);
+    },
+    nullableString(key: string): string | null | undefined {
+      return values[key] === null ? null : readString(key);
+    },
+    optionalBoolean(key: string): boolean | undefined {
+      const value = values[key];
+      if (value === undefined) {
+        return undefined;
+      }
+      if (typeof value !== "boolean") {
+        throw new TypeError(`${call}: ${key} must be true or false`);
+      }
+      return value;
+    },
+    integer(key: string): number {
+      const value = readInteger(key);
+      if (value === undefined) {
+        throw new TypeError(`${call} needs ${key}`);
+      }
+      return value;
+    },
+    optionalInteger(key: string): number | undefined {
+      return readInteger(key);
+    },
+    nullableInteger(key: string): number | null | undefined {
+      return values[key] === null ? null : readInteger(key);
+    },
+    raw(key: string): unknown {
+      return values[key];
+    },
+    strings(key: string): string[] {
+      const value = values[key];
+      if (value === undefined) {
+        return [];
+      }
+      if (!isStringArray(value)) {
+        throw new TypeError(`${call}: ${key} must be a list of strings`);
+      }
+      return value;
+    },
+  };
 }
 
 interface WorkerHostPluginManifest {
@@ -1798,7 +1833,7 @@ async function loadPluginModule(
   expectedPluginId: string,
 ): Promise<LoadedPluginModule> {
   if (modulePath.trim() === "") {
-    throw new PluginModuleInvalidError(
+    throw createPluginModuleInvalidError(
       `plugin_module_invalid: missing modulePath for ${expectedPluginId}`,
     );
   }
@@ -1806,12 +1841,12 @@ async function loadPluginModule(
   try {
     stat = statSync(modulePath);
   } catch (error) {
-    throw new PluginModuleInvalidError(
+    throw createPluginModuleInvalidError(
       `plugin_module_invalid: cannot stat ${modulePath}: ${errorText(error)}`,
     );
   }
   if (!stat.isFile()) {
-    throw new PluginModuleInvalidError(
+    throw createPluginModuleInvalidError(
       `plugin_module_invalid: modulePath is not a regular file: ${modulePath}`,
     );
   }
@@ -1822,12 +1857,12 @@ async function loadPluginModule(
   try {
     mod = await import(pathToFileURL(modulePath).href);
   } catch (error) {
-    throw new PluginModuleInvalidError(
+    throw createPluginModuleInvalidError(
       `plugin_module_invalid: failed to import ${modulePath}: ${errorText(error)}`,
     );
   }
   if (!isRecord(mod)) {
-    throw new PluginModuleInvalidError(
+    throw createPluginModuleInvalidError(
       `plugin_module_invalid: module namespace is not an object: ${modulePath}`,
     );
   }
@@ -1835,7 +1870,7 @@ async function loadPluginModule(
   // 1. Check default export (HostPlugin object or constructor).
   if (isHostPluginObject(mod.default)) {
     if (mod.default.manifest.id !== expectedPluginId) {
-      throw new PluginModuleInvalidError(
+      throw createPluginModuleInvalidError(
         `plugin_module_invalid: manifest id "${mod.default.manifest.id}" does not match "${expectedPluginId}"`,
       );
     }
@@ -1844,7 +1879,7 @@ async function loadPluginModule(
   const fromDefaultCtor = tryInstantiateHostPlugin(mod.default);
   if (fromDefaultCtor !== null) {
     if (fromDefaultCtor.manifest.id !== expectedPluginId) {
-      throw new PluginModuleInvalidError(
+      throw createPluginModuleInvalidError(
         `plugin_module_invalid: manifest id "${fromDefaultCtor.manifest.id}" does not match "${expectedPluginId}"`,
       );
     }
@@ -1877,7 +1912,7 @@ async function loadPluginModule(
   }
 
   if (fallbackPlugin !== null) {
-    throw new PluginModuleInvalidError(
+    throw createPluginModuleInvalidError(
       `plugin_module_invalid: manifest id "${fallbackPlugin.manifest.id}" does not match "${expectedPluginId}"`,
     );
   }
@@ -1892,7 +1927,7 @@ async function loadPluginModule(
     };
   }
 
-  throw new PluginModuleInvalidError(
+  throw createPluginModuleInvalidError(
     `plugin_module_invalid: module exports neither HostPlugin nor invoke(): ${modulePath}`,
   );
 }
@@ -1951,7 +1986,7 @@ async function invokeModulePlugin(
   payload: string,
 ): Promise<string> {
   if (pl.modulePath === null) {
-    throw new PluginModuleInvalidError(
+    throw createPluginModuleInvalidError(
       `plugin_module_invalid: missing modulePath for ${pl.pluginId}`,
     );
   }
@@ -1966,7 +2001,7 @@ async function invokeModulePlugin(
   }
   const actEntry = pl.activeHostPlugin?.actions.get(action);
   if (!actEntry) {
-    throw new PluginModuleInvalidError(
+    throw createPluginModuleInvalidError(
       `plugin_module_invalid: HostPlugin ${pl.pluginId} does not support raw invoke("${action}")`,
     );
   }
@@ -2003,7 +2038,7 @@ function runIsolatedPluginWorker(): void {
     timeoutMs = REVERSE_CALL_TIMEOUT_MS,
   ): Promise<Record<string, unknown>> {
     if (signal?.aborted === true) {
-      throw new HostCallbackError(
+      throw createHostCallbackError(
         PLUGIN_STALE_GENERATION_CODE,
         "plugin_disabled: activation aborted",
         "stale_generation",
@@ -2020,7 +2055,7 @@ function runIsolatedPluginWorker(): void {
         const onAbort = (): void => {
           cleanup();
           reject(
-            new HostCallbackError(
+            createHostCallbackError(
               PLUGIN_STALE_GENERATION_CODE,
               "plugin_disabled: activation aborted",
               "stale_generation",
@@ -2030,7 +2065,7 @@ function runIsolatedPluginWorker(): void {
         const timer = setTimeout(() => {
           cleanup();
           reject(
-            new HostCallbackError(
+            createHostCallbackError(
               -32_000,
               `host callback timeout (${method})`,
               "host_callback_timeout",
@@ -2203,7 +2238,7 @@ function runIsolatedPluginWorker(): void {
 
     const requireActive = (): void => {
       if (controller.signal.aborted) {
-        throw new HostCallbackError(
+        throw createHostCallbackError(
           PLUGIN_STALE_GENERATION_CODE,
           "plugin_disabled: activation is inactive",
           "stale_generation",
@@ -2214,7 +2249,7 @@ function runIsolatedPluginWorker(): void {
     const requireCapability = (cap: string): void => {
       requireActive();
       if (!effectiveCaps.has(cap)) {
-        throw new HostCallbackError(
+        throw createHostCallbackError(
           PLUGIN_CAPABILITY_DENIED_CODE,
           `capability_denied: plugin ${pl.pluginId} lacks ${cap}`,
           "capability_denied",
@@ -2640,14 +2675,14 @@ function runIsolatedPluginWorker(): void {
         } catch (error) {
           pl.enabled = false;
           pl.activeHostPlugin = null;
-          if (error instanceof PluginModuleInvalidError) {
+          if (isPluginModuleInvalidError(error)) {
             sendWorkerErr(req.id, PLUGIN_MODULE_INVALID_CODE, error.message, {
               code: "plugin_module_invalid",
               pluginId,
             });
             return;
           }
-          if (error instanceof HostCallbackError) {
+          if (isHostCallbackError(error)) {
             sendWorkerErr(req.id, error.rpcCode, error.message, {
               code: error.errorCode,
               pluginId,
@@ -2787,7 +2822,7 @@ function runIsolatedPluginWorker(): void {
           subscriptions: current.subscriptions.size,
         });
       } catch (error) {
-        if (error instanceof PluginModuleInvalidError) {
+        if (isPluginModuleInvalidError(error)) {
           sendWorkerErr(req.id, PLUGIN_MODULE_INVALID_CODE, error.message, {
             code: "plugin_module_invalid",
             pluginId,
@@ -2795,7 +2830,7 @@ function runIsolatedPluginWorker(): void {
           });
           return;
         }
-        if (error instanceof HostCallbackError) {
+        if (isHostCallbackError(error)) {
           sendWorkerErr(req.id, error.rpcCode, error.message, {
             code: error.errorCode,
             pluginId,
@@ -2852,7 +2887,7 @@ function runIsolatedPluginWorker(): void {
           ? p.connId
           : undefined;
       try {
-        const args = new WorkerArgs(target, action, p.args);
+        const args = createWorkerArgs(target, action, p.args);
         const peer = makePeerForConn(pl, active, gen, target, connId);
         const result = await Promise.resolve(entry.handler(args, peer));
         const current = plugins.get(pluginId);
@@ -2876,7 +2911,7 @@ function runIsolatedPluginWorker(): void {
           result: result ?? null,
         });
       } catch (error) {
-        if (error instanceof HostCallbackError) {
+        if (isHostCallbackError(error)) {
           sendWorkerErr(req.id, error.rpcCode, error.message, {
             code: error.errorCode,
             pluginId,
@@ -2954,7 +2989,7 @@ function runIsolatedPluginWorker(): void {
           result: enriched ?? null,
         });
       } catch (error) {
-        if (error instanceof HostCallbackError) {
+        if (isHostCallbackError(error)) {
           sendWorkerErr(req.id, error.rpcCode, error.message, {
             code: error.errorCode,
             pluginId,
@@ -3061,7 +3096,7 @@ function runIsolatedPluginWorker(): void {
           result: enriched ?? null,
         });
       } catch (error) {
-        if (error instanceof HostCallbackError) {
+        if (isHostCallbackError(error)) {
           sendWorkerErr(req.id, error.rpcCode, error.message, {
             code: error.errorCode,
             pluginId,
@@ -3158,7 +3193,7 @@ function runIsolatedPluginWorker(): void {
             ? parsed.error.data.code
             : "host_rpc_error";
         pending.reject(
-          new HostCallbackError(rpcCode, parsed.error.message, errCode),
+          createHostCallbackError(rpcCode, parsed.error.message, errCode),
         );
         return;
       }

@@ -223,10 +223,9 @@ export class BloodDrivers {
     }
     const isAcpLaunch =
       options.driverProtocol === "acp" ||
-      (options.driverProtocol === undefined &&
-        (record.runtime === "acp" ||
-          record.runtime.startsWith("acp.") ||
-          (options.acpCommand !== undefined && options.acpCommand !== "")));
+      record.runtime === "acp" ||
+      record.runtime.startsWith("acp.") ||
+      (options.acpCommand !== undefined && options.acpCommand !== "");
     if (isAcpLaunch) {
       const hasEnvPairs =
         options.envPairs !== undefined && options.envPairs.length > 0;
