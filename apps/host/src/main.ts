@@ -1,12 +1,11 @@
 /*
- * The host's entry: the flags, the startup line, and the signals. Select the backend before loading the Node Host.
+ * The host's CLI entry: parses flags and execs the standalone Blood host (`yuki-server host`).
  */
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { startupLines } from "./announce";
 import { DEFAULT_PORT, VERSION } from "./host-defaults";
 import { execBloodHost, resolveHostBackend } from "./blood-host-launcher";
 
@@ -28,19 +27,8 @@ interface Flags {
   version: boolean;
 }
 
-/**
- * How long any signal after the first is nothing, the first one's stop being given the time its
- * longest waits could take together (the tasks' and the sessions' graces): one after that ends
- * the host, for a stop that will not end.
- */
-const FORCE_MS = 30_000;
-
-/** A commit as a person names it. */
-const short = (commit: string): string => commit.slice(0, 7);
-
 const HELP = `Yuki host ${VERSION}: agents on runtimes (Claude Code, Codex, ...), in conversations.
-The Node host supports updates via its supervisor ("pnpm start").
-YUKI_HOST_BACKEND=blood runs the standalone Blood host (--port, --host, --data-dir, --worktrees-dir, --web-dir, --token-file, --allow-origin, --relay, --relay-join-secret, --devbox, --checkout, --dev).
+Runs the standalone Blood host (yuki-server host) directly. Supports updates via its supervisor ("pnpm start").
 
   --port <n>            the port to listen on (default ${DEFAULT_PORT}; 0 takes any free one)
   --host <addr>         the interface to listen on (default 127.0.0.1; beyond loopback the token gate is on)
@@ -175,115 +163,27 @@ async function main(): Promise<number> {
     console.log(HELP);
     return 0;
   }
-  const backend = resolveHostBackend();
   if (parsed.version) {
-    // The supervisor uses --version to verify that the upgraded Node Host loads.
-    if (backend.backend === "node") {
-      await import("./host");
-    }
     console.log(VERSION);
     return 0;
   }
+  const backend = resolveHostBackend();
   const dataDir = parsed.dataDir ?? join(homedir(), ".yuki");
   const webDir = parsed.webDir ?? builtClient();
-  if (backend.backend === "blood") {
-    return execBloodHost(backend, {
-      dataDir,
-      port: parsed.port ?? DEFAULT_PORT,
-      host: parsed.hostname,
-      webDir,
-      tokenFile: parsed.tokenFile,
-      allowOrigins: parsed.allowOrigins,
-      worktreesDir: parsed.worktreesDir,
-      relayUrl: parsed.relayUrl,
-      relayJoinSecret: parsed.relayJoinSecret,
-      devbox: parsed.devbox,
-      checkout: parsed.checkout,
-      dev: parsed.dev,
-    });
-  }
-  const { startHost } = await import("./host");
-  const host = await startHost({
-    devbox: parsed.devbox,
+  return execBloodHost(backend, {
     dataDir,
-    ...(parsed.worktreesDir === undefined
-      ? {}
-      : { worktreesDir: parsed.worktreesDir }),
-    ...(parsed.hostname === undefined ? {} : { hostname: parsed.hostname }),
-    ...(parsed.port === undefined ? {} : { port: parsed.port }),
-    ...(webDir === undefined ? {} : { webDir }),
-    ...(parsed.tokenFile === undefined ? {} : { tokenFile: parsed.tokenFile }),
-    ...(parsed.relayUrl === undefined && parsed.relayJoinSecret === undefined
-      ? {}
-      : {
-          relay: {
-            url: parsed.relayUrl,
-            joinSecret: parsed.relayJoinSecret,
-          },
-        }),
+    port: parsed.port ?? DEFAULT_PORT,
+    host: parsed.hostname,
+    webDir,
+    tokenFile: parsed.tokenFile,
     allowOrigins: parsed.allowOrigins,
-    upgrade: {
-      dev: parsed.dev,
-      ...(parsed.checkout === undefined ? {} : { root: parsed.checkout }),
-      // The web client given is the person's own: an update does not build over it.
-      ...(parsed.webDir === undefined ? {} : { webDir: parsed.webDir }),
-    },
+    worktreesDir: parsed.worktreesDir,
+    relayUrl: parsed.relayUrl,
+    relayJoinSecret: parsed.relayJoinSecret,
+    devbox: parsed.devbox,
+    checkout: parsed.checkout,
+    dev: parsed.dev,
   });
-  // What the checkout was when this started: the disk may move under the process (an update).
-  const commit = await host.upgrade.commit();
-  const everywhere = parsed.hostname === "0.0.0.0" || parsed.hostname === "::";
-
-  let stopping: Promise<void> | undefined;
-  let askedAt = 0;
-  const stop = (): void => {
-    // A signal while stopping changes nothing: the first one is finishing. One comes all the
-    // same, from a Ctrl-C pressed twice and from `tsx`, which `start` runs the host under: its
-    // wrapper sends the signal again when the host was busy and did not say so in 30 ms. Heard
-    // with no listener left (as `once` leaves it), it would end the host in the middle of its
-    // stop; so the listeners stay. One after FORCE_MS ends the host at once: its ssh was taken
-    // first (`host.ts`), so nothing is left to outlive it.
-    if (stopping !== undefined) {
-      if (Date.now() - askedAt >= FORCE_MS) {
-        process.exit(1);
-      }
-      return;
-    }
-    askedAt = Date.now();
-    stopping = host.stop().then(
-      () => process.exit(0),
-      (error: unknown) => {
-        console.error(error);
-        process.exit(1);
-      },
-    );
-  };
-  // A hang-up is the terminal the host ran in going: a stop the same, since the ssh the host
-  // started would else outlive it (their sessions are their own, `ssh/run.ts`). Heard from
-  // before the host says it is up: a Ctrl-C at the line that says so would else end it as any
-  // process, with its ssh still there.
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
-  process.on("SIGHUP", stop);
-  if (parsed.devbox) {
-    // Journald must never receive a browser token or a pairing link.
-    console.log(`Yuki Devbox ${VERSION} ready (${host.dataDir})`);
-    return 0;
-  }
-  for (const line of startupLines({
-    version: VERSION,
-    ...(commit === null ? {} : { commit: short(commit) }),
-    url: host.url,
-    port: host.port,
-    dataDir: host.dataDir,
-    everywhere,
-    webClient: webDir !== undefined,
-    ...(host.token === undefined ? {} : { token: host.token }),
-    ...(host.tokenFile === undefined ? {} : { tokenFile: host.tokenFile }),
-  })) {
-    console.log(line);
-  }
-
-  return 0;
 }
 
 void main().then(

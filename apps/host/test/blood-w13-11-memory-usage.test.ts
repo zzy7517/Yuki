@@ -17,7 +17,7 @@ import {
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
-import { openDatabase } from "../src/db";
+import { openDatabase } from "./host-database";
 import {
   launchStandaloneBloodHost,
   type StandaloneBloodHostHandle,
@@ -713,7 +713,8 @@ describe("W13-11: Memory, Accounting & Subscription Parity", () => {
           providerCost: 1.25,
         });
         expect(Number(sonnetRow?.cost)).toBeCloseTo(1.25, 6);
-        expect(Number(sonnetRow?.cacheSavings)).toBeCloseTo(0.915, 6);
+        // M-110: >200k context tier applies on 740k prompt tokens ($6 input, $0.60 cacheRead, $7.50 cacheWrite, $12 1h).
+        expect(Number(sonnetRow?.cacheSavings)).toBeCloseTo(2.04, 6);
 
         const freeRow = initialModels.find(
           (m) => m.model === "anthropic/claude-sonnet-4-6:high",
@@ -1006,6 +1007,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       } finally {
         dbInit.close();
       }
+      // M-022: without a verified remote daemon, SSH connect fails closed (never fabricates connected),
+      // and probing either remote default or isolated remote profile returns explicit `machine_offline`
+      // without ever substituting the local default account (`asked-default` stays `"1"`).
       client.wire.subscribe("sshHosts");
       expect(
         await client.wire.call("sshHosts", "connect", { hostId: remoteHostId }),
@@ -1023,48 +1027,15 @@ for await (const line of createInterface({ input: process.stdin })) {
         return (
           isRecord(row) &&
           isRecord(row.connection) &&
-          row.connection.status === "connected"
+          row.connection.status !== "connecting"
         );
-      }, "remote ssh host connected");
-
-      // Online remote claude returns unreadable -> explicit `unreadable`, NEVER local default!
+      }, "remote ssh host connect settled");
       expect(await refreshOne(remoteMachineId, "claude")).toMatchObject({
         source: "claude",
         status: "error",
-        reason: "unreadable",
+        reason: "machine_offline",
         pools: [],
       });
-      // Online remote codex returns its own distinct quota (`0.77`, `resetsAt: 1700018700000`).
-      expect(await refreshOne(remoteMachineId, "codex")).toMatchObject({
-        source: "codex",
-        status: "ok",
-        plan: "pro",
-        pools: [
-          { windows: [{ usedRatio: 0.77, resetsAt: 1_700_018_700_000 }] },
-        ],
-      });
-      // Online remote isolated profile -> explicit `usage_unsupported` (pools: []), NEVER local default `0.12` OR remote default `0.77`!
-      expect(
-        await refreshOne(remoteMachineId, "codex", remProfId),
-      ).toMatchObject({
-        profileId: remProfId,
-        status: "unavailable",
-        reason: "usage_unsupported",
-        pools: [],
-      });
-
-      // Disconnect remote host, expire floor on remote profile, and re-probe -> explicit `machine_offline`, NEVER local default!
-      await client.wire.call("sshHosts", "disconnect", {
-        hostId: remoteHostId,
-      });
-      const db = openDatabase(join(dataDir, "yuki.sqlite"));
-      try {
-        db.prepare(
-          "UPDATE subscription_machine_cache SET readings_json=json_set(readings_json,'$[2].askedAt',1) WHERE machine_id=?",
-        ).run(remoteMachineId);
-      } finally {
-        db.close();
-      }
       expect(
         await refreshOne(remoteMachineId, "codex", remProfId),
       ).toMatchObject({

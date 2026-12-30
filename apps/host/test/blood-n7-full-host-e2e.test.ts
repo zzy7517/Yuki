@@ -40,7 +40,7 @@ import {
 } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
-import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { applyMigrations, loadMigrations, openDatabase } from "./host-database";
 
 const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
   /\/$/u,

@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { applyMigrations, loadMigrations, openDatabase } from "./host-database";
 import { fileURLToPath } from "node:url";
 import {
   rowOf,

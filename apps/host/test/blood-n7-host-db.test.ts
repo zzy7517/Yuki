@@ -5,7 +5,6 @@
  *
  * Uses isolated temporary directories and loopback TCP only. NEVER touches `~/.yuki`.
  */
-import { Store } from "@yuki/host-core/store";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -28,10 +27,7 @@ import {
   type DB,
   loadMigrations,
   openDatabase,
-} from "../src/db";
-import { Fold } from "../src/sessions/fold";
-import { SessionStore } from "../src/sessions/store";
-import { PriceCatalog } from "../src/usage/pricing";
+} from "./host-database";
 
 const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
   /\/$/u,
@@ -104,36 +100,92 @@ function bloodEnv(
   return env;
 }
 
-function sessionsOf(db: DB): SessionStore {
-  return new SessionStore(
-    new Store(db),
-    () => 100,
-    new PriceCatalog(),
-    undefined,
-  );
+function readSessionRow(db: DB, id: string) {
+  const row: unknown = db
+    .prepare(
+      "SELECT agent_id, conversation_id, last_seq, remote_seq, usage_seq, charged_usage FROM session WHERE id = ?",
+    )
+    .get(id);
+  if (
+    typeof row !== "object" ||
+    row === null ||
+    !("agent_id" in row) ||
+    typeof row.agent_id !== "string" ||
+    !("last_seq" in row) ||
+    typeof row.last_seq !== "number"
+  ) {
+    return undefined;
+  }
+  const conversationId =
+    "conversation_id" in row && typeof row.conversation_id === "string"
+      ? row.conversation_id
+      : null;
+  const remoteSeq =
+    "remote_seq" in row && typeof row.remote_seq === "number"
+      ? row.remote_seq
+      : null;
+  const usageSeq =
+    "usage_seq" in row && typeof row.usage_seq === "number"
+      ? row.usage_seq
+      : null;
+  const chargedRaw =
+    "charged_usage" in row && typeof row.charged_usage === "string"
+      ? row.charged_usage
+      : null;
+  const chargedUsage: unknown =
+    chargedRaw === null ? null : JSON.parse(chargedRaw);
+  return {
+    agentId: row.agent_id,
+    conversationId,
+    lastSeq: row.last_seq,
+    remoteSeq,
+    usageSeq,
+    chargedUsage,
+  };
 }
 
 function appendNodeTurn(db: DB, turn: number, text: string): void {
-  const store = sessionsOf(db);
-  const record = requirePresent(store.get("chat"), "session chat");
-  const fold = new Fold("claude", "model", record.chargedUsage ?? undefined);
+  const row = requirePresent(readSessionRow(db, "chat"), "session chat");
   const seq = turn * 2;
-  const event = { sessionId: "native", agentPath: [], receivedAt: seq };
-  fold.see({
-    ...event,
-    kind: "text_delta",
-    seq: seq - 1,
-    text,
-    messageId: `node-reply-${String(turn)}`,
+  const entrySeq = row.lastSeq + 1;
+  const message = JSON.stringify({
+    id: `node-reply-${String(turn)}`,
+    role: "assistant",
+    content: [{ type: "text", text }],
+    timestamp: seq,
+    status: "complete",
   });
-  fold.see({
-    ...event,
-    kind: "usage",
-    seq,
-    usage: { tokens: { input: 10 * turn, output: turn } },
-  });
-  fold.end({ status: "completed" });
-  store.append(record, fold.take(), fold, seq, fold.takeRequests(), null);
+  db.exec("BEGIN");
+  try {
+    db.prepare(
+      "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?, ?, ?, ?, ?)",
+    ).run("chat", entrySeq, `node-entry-${String(turn)}`, message, seq);
+    db.prepare(
+      `INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id,
+        provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported,
+        cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source)
+       VALUES (?, ?, ?, ?, NULL, NULL, 'claude', 'model', 10, 1, 0, 0, 0, NULL, 11, 0, 0, 0, 0, 'ok', NULL, 'native', 'native', NULL, NULL, ?, 'delta')`,
+    ).run(
+      100,
+      "chat",
+      row.agentId,
+      row.conversationId,
+      `node-req-${String(turn)}`,
+    );
+    db.prepare(
+      "UPDATE session SET last_seq = ?, remote_seq = ?, usage_seq = ?, charged_usage = ?, updated_at = 100 WHERE id = ?",
+    ).run(
+      entrySeq,
+      seq,
+      seq,
+      JSON.stringify({ root: { input: 10 * turn, output: turn } }),
+      "chat",
+    );
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 function computeExpectedMigrationsDigest(): {
@@ -591,8 +643,10 @@ describe.skipIf(process.platform === "win32")(
             [],
           );
 
-          const store = sessionsOf(db);
-          const rec = requirePresent(store.get("chat"), "session chat");
+          const rec = requirePresent(
+            readSessionRow(db, "chat"),
+            "session chat",
+          );
           expect(rec).toMatchObject({
             lastSeq: 2,
             remoteSeq: 4,
@@ -600,8 +654,12 @@ describe.skipIf(process.platform === "win32")(
             chargedUsage: { root: { input: 20, output: 2 } },
           });
 
-          const transcript = store.transcript(rec);
-          expect(transcript.messages).toHaveLength(2);
+          const entryCount = db
+            .prepare(
+              "SELECT COUNT(*) AS n FROM session_entry WHERE session_id = 'chat'",
+            )
+            .get();
+          expect(entryCount).toEqual({ n: 2 });
           expect(
             db
               .prepare(

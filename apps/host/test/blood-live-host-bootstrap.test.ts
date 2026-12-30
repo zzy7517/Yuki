@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -21,7 +21,11 @@ const client = join(root, "apps/client");
 const binary = process.env.YUKI_TEST_SERVER_BIN;
 const nsh = process.env.NSH ?? pinnedBinaryPath(resolveToolsDir({ root }));
 
-it.skipIf(binary === undefined || !existsSync(nsh))(
+const nativeNshRuns =
+  existsSync(nsh) &&
+  spawnSync(nsh, ["--version"], { stdio: "ignore" }).status === 0;
+
+it.skipIf(binary === undefined || !nativeNshRuns)(
   "mounts Workspace across graceful and forced Blood restarts",
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "yuki-nsh-live-"));

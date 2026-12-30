@@ -129,6 +129,7 @@ priv struct HostLiveSession {
     open_dirs: Vec<str> = []
     open_rust_sig: str = "off"
     inline_instructions: Option<str> = .None
+    local_pending_events: Vec<DriverEvent> = []
     is_draining_gen: bool = false
     reply_fold: HostReplyFoldState = HostReplyFoldState.new()
     mcp_server: Option<HostMcpServer> = .None
@@ -747,7 +748,8 @@ pub fn host_api_session_send_steer(
             w.field_str("input", text)
             w.end_object()
             let res: Result<str, ServerError> = try {
-                let (ack, _) = client.control("steer", std.json.Cursor.new(w.finish()))?
+                let (ack, side) = client.control("steer", std.json.Cursor.new(w.finish()))?
+                for ev in move side { sess.local_pending_events.push(move ev) }
                 .Ok(ack)
             } catch {
                 err => .Err(err),
@@ -819,9 +821,10 @@ pub fn host_api_session_answer_approval(
         .Closed => "rejected",
         .Local { client } => {
             let out = match try client.answer_approval_fenced(conn_gen, reply) {
-                .Ok((.Accepted { .. }, _)) => "answered",
-                .Ok((.Unknown { .. }, _)) => "unknown",
-                _ => "rejected",
+                .Ok((.Accepted { .. }, side)) => { for ev in move side { sess.local_pending_events.push(move ev) }; "answered" },
+                .Ok((.Unknown { .. }, side)) => { for ev in move side { sess.local_pending_events.push(move ev) }; "unknown" },
+                .Ok((_, side)) => { for ev in move side { sess.local_pending_events.push(move ev) }; "rejected" },
+                .Err(_) => "rejected",
             }
             api_restore_backend(mut sess, .Local { client: move client })
             out
@@ -892,7 +895,7 @@ pub fn host_api_session_answer_input(
         .Closed => "rejected",
         .Local { client } => {
             let out = match try client.control_fenced(conn_gen, "answerInput", std.json.Cursor.new(form_args)) {
-                .Ok((reply, _)) => ext_str(std.json.Cursor.new(reply), "kind"),
+                .Ok((reply, side)) => { for ev in move side { sess.local_pending_events.push(move ev) }; ext_str(std.json.Cursor.new(reply), "kind") },
                 .Err(_) => "rejected",
             }
             api_restore_backend(mut sess, .Local { client: move client })

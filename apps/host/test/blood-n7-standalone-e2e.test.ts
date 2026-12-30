@@ -20,7 +20,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { connect } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
-import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { applyMigrations, loadMigrations, openDatabase } from "./host-database";
 
 const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
   /\/$/u,
@@ -448,7 +448,7 @@ describe.skipIf(process.platform === "win32")(
       expect(opsHttpRes.status).toBe(200);
       const opsHttpJson = parseJsonRecord(await opsHttpRes.text());
       expect(opsHttpJson.protocolVersion).toBe(PROTOCOL_VERSION);
-      expect(arrayField(opsHttpJson, "ops")).toHaveLength(292);
+      expect(arrayField(opsHttpJson, "ops")).toHaveLength(325);
 
       await expect(WireTestClient.connect(wsUrl)).rejects.toThrow(/401/u);
       await expect(
@@ -478,7 +478,7 @@ describe.skipIf(process.platform === "win32")(
       const ops = arrayField(hello, "ops").map((entry) =>
         stringField(asRecord(entry, "op"), "name"),
       );
-      expect(ops).toHaveLength(292);
+      expect(ops).toHaveLength(325);
       expect(ops.filter((name) => !ALL_CANONICAL_OPS.has(name))).toEqual([]);
       expect(ops).toContain("agents.resolveRuntime");
       expect(ops).toContain("conversations.ensureGlobalLeader");
@@ -703,11 +703,17 @@ describe.skipIf(process.platform === "win32")(
         path: projDir,
       });
       const projectId = stringField(recordField(proj, "project"), "id");
+      const agentRes = await client.callOk("agents", "create", {
+        name: "ACP Sched Agent",
+        runtime: "codex",
+      });
+      const schedAgentId = stringField(recordField(agentRes, "agent"), "id");
       const sched = await client.callOk("schedules", "create", {
         name: "Unattended ACP Slot",
         prompt: "delayed-turn:15:40:10:acp-due-slot-ok",
         cron: "0 0 1 1 *",
         projectId,
+        agentId: schedAgentId,
         maxRuns: 1,
       });
       const scheduleId = stringField(recordField(sched, "schedule"), "id");
@@ -901,6 +907,12 @@ describe.skipIf(process.platform === "win32")(
                 }
                 len = afterHdr.readUInt16BE(off + 2);
                 hlen = 4;
+              } else if (len === 127) {
+                if (off + 10 > afterHdr.length) {
+                  break;
+                }
+                len = Number(afterHdr.readBigUInt64BE(off + 2));
+                hlen = 10;
               }
               if (off + hlen + len > afterHdr.length) {
                 break;

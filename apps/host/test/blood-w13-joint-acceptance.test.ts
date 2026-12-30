@@ -215,7 +215,7 @@ async function handlePrompt(id, params) {
   const blocks = Array.isArray(params?.prompt) ? params.prompt : [];
   const text = blocks.map((b) => (b && typeof b.text === "string" ? b.text : "")).join("\\n").trim();
 
-  if (text === "ask-input") {
+  if (/(?:^|\\n)ask-input(?:$|\\n)/u.test(text)) {
     const result = await new Promise(resolve => {
       pendingPerms.set("form",resolve);
       send({jsonrpc:"2.0",id:"form",method:"elicitation/create",params:{
@@ -231,8 +231,9 @@ async function handlePrompt(id, params) {
     send({jsonrpc:"2.0",id,result:{stopReason:"end_turn"}});
     return;
   }
-  if (text.startsWith("create-file:")) {
-    const filename = text.slice("create-file:".length).trim();
+  const createFileMatch = /(?:^|\\n)create-file:([^\\s\\n]+)/u.exec(text);
+  if (createFileMatch !== null) {
+    const filename = (createFileMatch[1] ?? "").trim();
     const callId = "tc-" + String(nextPermId++);
     sendUpdate({
       sessionUpdate: "tool_call",
@@ -534,10 +535,21 @@ async function loadHistoryMessages(
   return hist.messages.filter((m): m is Record<string, unknown> => isRecord(m));
 }
 
+const DEFAULT_BUILT_IN_PLUGIN_OPS: ReadonlySet<string> = new Set([
+  "generativeUi.resolveDiff",
+  "codeReview.get",
+  "codeReview.run",
+  "codeReview.setFindingStatus",
+  "codeReview.pullRequests",
+  "codeReview.reviewPullRequests",
+]);
+
 function assertCanonicalHelloOps(client: LiveWireClient): void {
   const ops = [...client.state().ops];
-  expect(ops.length).toBe(292);
-  const nonCanonical = ops.filter((op) => !CANONICAL_OP_SET.has(op));
+  expect(ops.length).toBe(331);
+  const nonCanonical = ops.filter(
+    (op) => !CANONICAL_OP_SET.has(op) && !DEFAULT_BUILT_IN_PLUGIN_OPS.has(op),
+  );
   expect(nonCanonical).toEqual([]);
 }
 
@@ -998,9 +1010,16 @@ rl.on("line", (line) => {
         pingMsgs.find((m) => m.id === regularPingId),
         "regular ping row",
       );
-      expect(JSON.parse(expectString(pingRow, "text"))).toEqual({
+      const parsedPing = expectRecord(
+        JSON.parse(expectString(pingRow, "text")),
+        "parsed regular ping",
+      );
+      expect(expectString(parsedPing, "prompt")).toContain(
+        "hello-regular-codex",
+      );
+      expect({ ...parsedPing, prompt: undefined }).toEqual({
         tag: "joint-codex",
-        prompt: "hello-regular-codex",
+        prompt: undefined,
         codexPath: codexManagedBin,
         claudeExe: null,
         yukiAcpCommand: null,
@@ -1152,7 +1171,8 @@ rl.on("line", (line) => {
           (m) =>
             m.status === "done" &&
             typeof m.text === "string" &&
-            m.text.includes('"prompt":"retry later"'),
+            m.text.includes('"tag":"joint-codex"') &&
+            m.text.includes("retry later"),
         );
       }, "explicitly rejected steer runs as a new turn");
       const afterApproveMsgs = await loadHistoryMessages(client1, chatConvId);

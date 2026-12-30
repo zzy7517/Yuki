@@ -1,5 +1,5 @@
 /*
- * Opt-in N7 Standalone Blood Host launcher (`YUKI_HOST_BACKEND=blood|node`).
+ * Standalone Blood Host launcher (`yuki-server host`).
  *
  * Spawns compiled `yuki-server host` directly with zero Node Host and zero
  * legacy runtime involvement: waits for atomic `--ready-file` publication and
@@ -16,15 +16,13 @@ import {
   resolveBloodServerBinary,
 } from "./blood-server";
 
-export type HostBackend = "node" | "blood";
+export type HostBackend = "blood";
 
-export type ResolvedHostBackend =
-  | { readonly backend: "node" }
-  | {
-      readonly backend: "blood";
-      readonly binaryPath: string;
-      readonly sqliteLib: string | undefined;
-    };
+export interface ResolvedHostBackend {
+  readonly backend: "blood";
+  readonly binaryPath: string;
+  readonly sqliteLib: string | undefined;
+}
 
 export interface ResolveHostBackendOptions {
   readonly bloodServerBin?: string | undefined;
@@ -134,24 +132,20 @@ function siblingSqliteLib(
 }
 
 /**
- * Resolve the Host runtime backend from `YUKI_HOST_BACKEND`.
+ * Resolve the standalone Blood Host runtime backend from `YUKI_HOST_BACKEND`.
  *
- * - Default (unset / `""` / `"node"`): `"node"` until full client ops parity is reached.
- * - `"blood"`: fail-closed when the platform is unsupported, `yuki-server` is missing,
- *   or an explicit SQLite path is missing outside the macOS system cache.
- * - Any other value: fail-closed with an explicit error.
+ * - Default (unset / `""` / `"blood"`): resolves compiled `yuki-server` and optional
+ *   SQLite library; fails closed on win32, missing binary, or missing explicit SQLite path.
+ * - Any other value (including retired `"node"`): fails closed with an explicit error.
  */
 export function resolveHostBackend(
   env: NodeJS.ProcessEnv = process.env,
   options?: ResolveHostBackendOptions,
 ): ResolvedHostBackend {
   const raw = env.YUKI_HOST_BACKEND?.trim().toLowerCase();
-  if (raw === undefined || raw === "" || raw === "node") {
-    return { backend: "node" };
-  }
-  if (raw !== "blood") {
+  if (raw !== undefined && raw !== "" && raw !== "blood") {
     throw new Error(
-      `Invalid YUKI_HOST_BACKEND=${JSON.stringify(env.YUKI_HOST_BACKEND)}; expected "node" or "blood"`,
+      `Invalid YUKI_HOST_BACKEND=${JSON.stringify(env.YUKI_HOST_BACKEND)}; expected "blood"`,
     );
   }
   const platform = options?.platform ?? process.platform;
@@ -619,9 +613,6 @@ export async function launchStandaloneBloodHost(
     bloodServerBin: options.bloodServerBin,
     sqliteLib: options.sqliteLib,
   });
-  if (resolved.backend !== "blood") {
-    throw new Error("Failed to resolve standalone Blood Host backend");
-  }
 
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   if (resolved.sqliteLib !== undefined) {

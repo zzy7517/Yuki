@@ -36,7 +36,7 @@ import {
   validateStateSnapshot,
   type SchemaValidationError,
 } from "../../../packages/client-contracts/test/runtime-schema-validator";
-import { openDatabase } from "../src/db";
+import { openDatabase } from "./host-database";
 import {
   launchStandaloneBloodHost,
   type StandaloneBloodHostHandle,
@@ -217,8 +217,17 @@ const CORE_OPERATION_TARGETS = new Set<string>(Object.keys(OPERATION_ACTIONS));
  */
 export const KNOWN_LEGACY_NON_CANONICAL_OPS: ReadonlySet<string> = new Set();
 
-/** Exact canonical static ops count in Wave 12 (175 P0 + 117 Wave 12 = 292). */
-const EXACT_CANONICAL_BLOOD_OPS = 292;
+/** Exact canonical static core ops count (all 325 canonical operations in `OPERATION_ACTIONS`). */
+const EXACT_CANONICAL_BLOOD_OPS = 325;
+/** Built-in default-enabled plugin ops (`yuki.generative-ui` 1 + `yuki.code-review` 5 = 6). */
+const DEFAULT_ENABLED_PLUGIN_OPS: ReadonlySet<string> = new Set([
+  "generativeUi.resolveDiff",
+  "codeReview.get",
+  "codeReview.run",
+  "codeReview.setFindingStatus",
+  "codeReview.pullRequests",
+  "codeReview.reviewPullRequests",
+]);
 
 /** All 19 implemented Eager static state targets advertised in `hello.state`. */
 const EXPECTED_EAGER_STATE_TARGETS = [
@@ -306,6 +315,8 @@ export const DECLARED_PLUGIN_WIRE_OPS: readonly PublishedPluginOp[] = [
   { pluginId: "yuki.code-review", op: "codeReview.get" },
   { pluginId: "yuki.code-review", op: "codeReview.run" },
   { pluginId: "yuki.code-review", op: "codeReview.setFindingStatus" },
+  { pluginId: "yuki.code-review", op: "codeReview.pullRequests" },
+  { pluginId: "yuki.code-review", op: "codeReview.reviewPullRequests" },
   { pluginId: "yuki.market-watch", op: "marketWatch.watch" },
   { pluginId: "yuki.market-watch", op: "marketWatch.symbols" },
   { pluginId: "yuki.market-watch", op: "marketWatch.quotes" },
@@ -768,37 +779,38 @@ describe.skipIf(!hasBloodBin)(
       const wireState = client.state();
       expect(wireState.status).toBe("open");
 
-      // 1. No duplicate ops, all well-formed `target.action`, exact 292 canonical static ops
+      // 1. No duplicate ops, all well-formed `target.action`, 325 canonical core + 6 default-enabled plugin ops
       const uniqueOps = new Set(wireState.ops);
       expect(uniqueOps.size).toBe(wireState.ops.length);
-      expect(wireState.ops.length).toBe(EXACT_CANONICAL_BLOOD_OPS);
+      expect(wireState.ops.length).toBe(
+        EXACT_CANONICAL_BLOOD_OPS + DEFAULT_ENABLED_PLUGIN_OPS.size,
+      );
       for (const op of wireState.ops) {
         expect(splitOpName(op), `malformed op name "${op}"`).not.toBeNull();
       }
 
-      // 2. Partition into canonical vs non-canonical ops: ZERO non-canonical ops allowed!
+      // 2. Partition into canonical core vs default-enabled plugin ops: ZERO unknown ops allowed!
       const canonicalOps: string[] = [];
       const nonCanonicalOps: string[] = [];
       for (const op of wireState.ops) {
         if (CANONICAL_OPERATION_SET.has(op)) {
           canonicalOps.push(op);
-        } else {
+        } else if (!DEFAULT_ENABLED_PLUGIN_OPS.has(op)) {
           nonCanonicalOps.push(op);
         }
       }
 
       expect(
         nonCanonicalOps,
-        String.raw`non-canonical ops found in yuki-server host (hello.ops \ OPERATION_ACTIONS must be empty)`,
+        String.raw`non-canonical ops found in yuki-server host (hello.ops \ (OPERATION_ACTIONS U defaultBuiltInPlugins) must be empty)`,
       ).toEqual([]);
       expect(canonicalOps.length).toBe(EXACT_CANONICAL_BLOOD_OPS);
 
-      // 3. Layer 2: with no `wire:ops` plugins enabled, zero dynamic plugin ops may appear in hello.ops
-      const pluginOpNames = new Set(DECLARED_PLUGIN_WIRE_OPS.map((p) => p.op));
-      const leakedPluginOps = wireState.ops.filter((op) =>
-        pluginOpNames.has(op),
+      // 3. Layer 2: disabled plugins (market-watch) MUST NOT leak ops into hello.ops
+      const disabledPluginOps = wireState.ops.filter((op) =>
+        op.startsWith("marketWatch."),
       );
-      expect(leakedPluginOps).toEqual([]);
+      expect(disabledPluginOps).toEqual([]);
 
       // 4. Validate exact 19 Eager `hello.state` targets + TypeChecker `validateStateSnapshot` (0 errors!)
       const advertisedTargets = Object.keys(wireState.targets).toSorted();
@@ -1184,7 +1196,9 @@ describe.skipIf(!hasBloodBin)(
 
       const fullOps = master.state().ops;
       const fullStateTargets = Object.keys(master.state().targets);
-      expect(fullOps.length).toBe(EXACT_CANONICAL_BLOOD_OPS);
+      expect(fullOps.length).toBe(
+        EXACT_CANONICAL_BLOOD_OPS + DEFAULT_ENABLED_PLUGIN_OPS.size,
+      );
 
       expect(master.wire.can("relay.revokeDevice")).toBe(true);
       expect(master.wire.can("pairing.createInvite")).toBe(false);

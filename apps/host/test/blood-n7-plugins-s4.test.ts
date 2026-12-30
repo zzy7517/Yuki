@@ -41,9 +41,11 @@ import {
   CODE_REVIEW_ACTION_ID,
   CODE_REVIEW_MANIFEST,
   CODE_REVIEW_PLUGIN_ID,
+} from "../src/plugins/code-review/manifest";
+import {
   GENERATIVE_UI_MANIFEST,
   GENERATIVE_UI_PLUGIN_ID,
-} from "../src/plugins";
+} from "../src/plugins/generative-ui/manifest";
 import { marketWatchPlugin } from "../src/plugins/market-watch";
 
 const repoRoot = resolvePath(import.meta.dirname, "../../..");

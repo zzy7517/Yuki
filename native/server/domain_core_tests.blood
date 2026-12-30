@@ -1012,6 +1012,7 @@ test "domain_projects: all 13 P0 ops, state target sections, PM 199 archive/dele
         let nested_parent = std.path.join(tmp.path(), "workspace-root")
         let nested_a = std.path.join(nested_parent, "svc-a")
         std.sys.Fs.make_dir_all(std.path.join(dir1, ".git"))?
+        std.sys.Fs.write(std.path.join(std.path.join(dir1, ".git"), "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
         std.sys.Fs.make_dir_all(std.path.join(dir1, "src"))?
         std.sys.Fs.write(std.path.join(dir1, "README.md"), std.bytes.of_str("# One"))?
         std.sys.Fs.write(std.path.join(std.path.join(dir1, "src"), "main.blood"), std.bytes.of_str("fn main() {}"))?

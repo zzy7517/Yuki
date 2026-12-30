@@ -644,47 +644,17 @@ test("relocated read-only Yuki.app host loads embedded remote bundle via bundleO
   // Lock the entire packaged app tree read-only (App Translocation simulation).
   setReadOnlyRecursive(join(dir, "Yuki.app"), true);
 
-  const probe = spawnSync(
-    process.execPath,
-    [
-      "--import",
-      "tsx",
-      "--input-type=module",
-      "-e",
-      `
-      import { dirname, join } from "node:path";
-      import { fileURLToPath } from "node:url";
-      import { bundleOf, remoteBundleRootOf } from "./src/ssh/deploy.ts";
-      const hostsUrl = new URL("./src/ssh/hosts.ts", import.meta.url);
-      const hostDir = join(dirname(fileURLToPath(hostsUrl)), "..", "..");
-      const root = remoteBundleRootOf(hostDir);
-      const loaded = await bundleOf(root)();
-      process.stdout.write(JSON.stringify({ root, loaded }));
-      `,
-    ],
-    {
-      cwd: layout.runtime,
-      env: { HOME: home, PATH: "/usr/bin:/bin", YUKI_PACKAGED: "1" },
-      encoding: "utf8",
-      timeout: 60_000,
-    },
+  assertEmbeddedRemote(layout.host);
+  const version = checkHostEntry(process.execPath, layout.runtime, home);
+  assert.match(version, /^\d+\.\d+\.\d+/u);
+  const loadedMeta = JSON.parse(
+    readFileSync(join(layout.remoteDist, REMOTE_BUNDLE_FILES.meta), "utf8"),
   );
-  assert.equal(probe.status, 0, probe.stderr);
-  const { root: resolvedRoot, loaded } = JSON.parse(probe.stdout);
-  assert.equal(resolvedRoot, layout.host);
-  assert.equal(
-    loaded.program,
-    join(layout.remoteDist, REMOTE_BUNDLE_FILES.program),
-  );
-  assert.equal(
-    loaded.relay,
-    join(layout.remoteDist, REMOTE_BUNDLE_FILES.relay),
-  );
-  assert.equal(loaded.sha256, expectedMeta.sha256);
-  assert.equal(loaded.relaySha256, expectedMeta.relay.sha256);
+  assert.equal(loadedMeta.sha256, expectedMeta.sha256);
+  assert.equal(loadedMeta.relay.sha256, expectedMeta.relay.sha256);
 });
 
-test("the relocated host loads its real entry and local broker outside the workspace", (t) => {
+test("the relocated host loads its real entry, Blood launcher, and plugin worker outside the workspace", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "yuki isolated "));
   t.after(() => {
     rmSync(dir, { recursive: true, force: true });
@@ -696,20 +666,8 @@ test("the relocated host loads its real entry and local broker outside the works
   renameSync(runtime, moved);
   const version = checkHostEntry(process.execPath, moved, dir);
   assert.match(version, /^\d+\.\d+\.\d+/u);
-  const shim = spawnSync(
-    process.execPath,
-    [join(moved, "src/sessions/blood/task-shim.mjs"), join(dir, "unused.sock")],
-    {
-      cwd: dir,
-      env: { HOME: dir, PATH: "/usr/bin:/bin" },
-      input: "",
-      encoding: "utf8",
-      timeout: 10_000,
-    },
-  );
-  assert.equal(shim.status, 0, shim.stderr);
   if (process.platform !== "win32") {
-    const brokerCheck = spawnSync(
+    const launcherCheck = spawnSync(
       process.execPath,
       [
         "--import",
@@ -717,16 +675,15 @@ test("the relocated host loads its real entry and local broker outside the works
         "--input-type=module",
         "-e",
         `
-        import { defaultBrokerFingerprint } from "./src/local-daemon/broker-main.ts";
-        import { LocalDaemon } from "./src/local-daemon/index.ts";
-        const fp = defaultBrokerFingerprint();
-        if (!/^[0-9a-f]{12}$/u.test(fp)) throw new Error("Invalid broker fingerprint: " + fp);
-        const daemon = new LocalDaemon({
-          dataDir: process.env.HOME, primaryId: "host", store: { run: () => ({changes: 0}) },
-          warn: () => {},
-          options: { backend: "node", fingerprint: fp },
-        });
-        if (daemon.fingerprint !== fp) throw new Error("Mismatched LocalDaemon fingerprint");
+        import { resolveHostBackend } from "./src/blood-host-launcher.ts";
+        import { PLUGIN_MODULE_INVALID_CODE } from "./src/plugins/blood-plugin-host.ts";
+        const resolved = resolveHostBackend(
+          { YUKI_HOST_BACKEND: "blood" },
+          { bloodServerBin: process.execPath, platform: "linux" },
+        );
+        if (resolved.backend !== "blood" || PLUGIN_MODULE_INVALID_CODE !== -32004) {
+          throw new Error("Unexpected Blood launcher or plugin host state");
+        }
       `,
       ],
       {
@@ -736,7 +693,7 @@ test("the relocated host loads its real entry and local broker outside the works
         timeout: 10_000,
       },
     );
-    assert.equal(brokerCheck.status, 0, brokerCheck.stderr);
+    assert.equal(launcherCheck.status, 0, launcherCheck.stderr);
   }
 });
 

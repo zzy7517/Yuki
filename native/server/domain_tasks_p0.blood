@@ -182,7 +182,7 @@ priv fn dt_handle_create(
                     return .Err(("machine_mismatch", "Task directory is on another machine"))
                 }
                 machine_id = .Some(mid)
-                if chosen.column_i64_opt(1)? == .Some(0i64) { all_git = false }
+                if chosen.column_i64_opt(1)? != .Some(1i64) { all_git = false }
             }
             workspace_mode = if all_git { "worktree" } else { "local" }
         }

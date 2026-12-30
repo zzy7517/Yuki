@@ -734,9 +734,9 @@ priv fn host_try_handle_http(
         .Allowed { origin } => .Some(origin.clone()),
         _ => .None,
     }
-    // Restrict `403 origin_forbidden` strictly to WebSocket upgrades `/ws` & `/wire` (`M-016`, `access.ts:231`).
-    // Plain HTTP routes with a foreign Origin succeed without CORS headers (`cors_origin == .None`).
-    if origin_forbidden && (path == "/ws" || path == "/wire") {
+    // Restrict single foreign `Origin` 403 strictly to WebSocket upgrades `/ws` & `/wire` (`M-016`, `access.ts:231`),
+    // while always rejecting duplicate `Origin` header smuggling fail-closed with 403 on all routes.
+    if origin_forbidden && (path == "/ws" || path == "/wire" || host_count_header(headers_text, "origin") > 1) {
         host_write_http_response(
             mut conn.outbox,
             403u16,

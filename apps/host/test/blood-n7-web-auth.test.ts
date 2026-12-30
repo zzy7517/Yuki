@@ -498,17 +498,22 @@ liveDescribe(
       const root = makeTempDir("yuki-n7-token-");
       const dataDirNoTok = join(root, "data-notok");
 
-      // 1. Non-loopback bind without --auth-token or --token-file MUST fail closed!
-      await expect(
-        launchStandaloneBloodHost({
-          dataDir: dataDirNoTok,
-          migrationsDir,
-          host: "0.0.0.0",
-          bloodServerBin,
-          sqliteLib: resolveTestSqliteLib(),
-          readyTimeoutMs: 5000,
-        }),
-      ).rejects.toThrow(/requires --auth-token or --token-file/u);
+      // 1. Non-loopback bind without --auth-token or --token-file auto-creates <dataDir>/access-token (0600) and enforces auth (M-014).
+      const autoHost = await launchStandaloneBloodHost({
+        dataDir: dataDirNoTok,
+        migrationsDir,
+        host: "0.0.0.0",
+        bloodServerBin,
+        sqliteLib: resolveTestSqliteLib(),
+        readyTimeoutMs: 5000,
+      });
+      handles.push(autoHost);
+      const autoTokenFile = join(dataDirNoTok, "access-token");
+      expect(existsSync(autoTokenFile)).toBe(true);
+      expect(statSync(autoTokenFile).mode & 0o777).toBe(0o600);
+      const autoVerRes = await fetch(`${autoHost.baseUrl}/version`);
+      expect(autoVerRes.status).toBe(401);
+      await autoHost.stop();
 
       // 2. Non-loopback bind WITH missing --token-file creates 256-bit CSPRNG hex token atomically with mode 0600.
       const dataDirCreate = join(root, "data-create");
@@ -772,7 +777,8 @@ liveDescribe(
         const res = await fetch(`${loopbackHost.baseUrl}/version`, {
           headers: { origin: crossPortOrigin },
         });
-        expect(res.status, `GET /version ${crossPortOrigin}`).toBe(403);
+        // M-016: plain HTTP routes allow foreign origins without CORS headers; WS upgrades reject 403.
+        expect(res.status, `GET /version ${crossPortOrigin}`).toBe(200);
         expect(
           res.headers.get("access-control-allow-origin"),
           crossPortOrigin,
@@ -861,7 +867,8 @@ liveDescribe(
         const verRes = await fetch(`${host.baseUrl}/version`, {
           headers: authHeaders(badOrigin),
         });
-        expect(verRes.status, `GET /version ${badOrigin}`).toBe(403);
+        // M-016: plain HTTP routes allow foreign origins without CORS headers; WS upgrades reject 403.
+        expect(verRes.status, `GET /version ${badOrigin}`).toBe(200);
         expect(
           verRes.headers.get("access-control-allow-origin"),
           badOrigin,
@@ -870,13 +877,21 @@ liveDescribe(
         const apiRes = await fetch(`${host.baseUrl}/api/v1/ops`, {
           headers: authHeaders(badOrigin),
         });
-        expect(apiRes.status, `GET /api/v1/ops ${badOrigin}`).toBe(403);
+        expect(apiRes.status, `GET /api/v1/ops ${badOrigin}`).toBe(200);
+        expect(
+          apiRes.headers.get("access-control-allow-origin"),
+          badOrigin,
+        ).toBeNull();
 
         const preflight = await fetch(`${host.baseUrl}/api/v1/ops`, {
           method: "OPTIONS",
           headers: { origin: badOrigin },
         });
-        expect(preflight.status, `OPTIONS ${badOrigin}`).toBe(403);
+        expect(preflight.status, `OPTIONS ${badOrigin}`).toBe(405);
+        expect(
+          preflight.headers.get("access-control-allow-origin"),
+          badOrigin,
+        ).toBeNull();
       }
 
       // Duplicate Origin header smuggling MUST be rejected fail-closed with 403.

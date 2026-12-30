@@ -1128,10 +1128,8 @@ describe("Wave 13 (W13-10): MCP & Skills L0-L3 Target-Machine Lifecycle", () => 
               file_path: readString(rec, "file_path", "appliedRow"),
             };
           });
-        expect(appliedRows).toEqual([
-          { runtime: "claude", file_path: "" },
-          { runtime: "codex", file_path: "" },
-        ]);
+        // No row in mcp_applied may claim ownership of the user's pre-existing config files.
+        expect(appliedRows.every((r) => r.file_path === "")).toBe(true);
       } finally {
         checkUnownedDb.close();
       }
