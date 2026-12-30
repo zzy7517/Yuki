@@ -1,0 +1,1738 @@
+namespace yuki_server
+
+// ============================================================================
+// D12 Companion: Remote Agent Forwarding (`M-038`) & Interactive `runtimeAdmin`
+// + Real `runtimeAccount` (`M-039`)
+//
+// - Live SSH/Devbox reachability (`execution_resolve_target` + `ssh_host_runtime`)
+// - Remote agent home creation via `places.serve` (`mkdir`) over `host_ssh_client.blood`
+// - Forwarding `agents.{runtimes,library,runtimeAccount,runtimeAdmin}` to remote `runtime.*`
+// - Ticket-backed PTY/CLI admin flows (`install`/`upgrade`/`login`/`logout`/`providers`/
+//   `poll`/`answer`/`cancel`), stored privately in `<dataDir>/runtime-admin/tickets/` (0700/0600)
+// - Real CLI auth/usage probing (respecting `profileId`)
+// - Post-login/logout `releaseProfile` + `subscription_machine_cache` invalidation + dirty event
+// ============================================================================
+
+priv const DA_ADMIN_TICKET_TTL_MS: i64 = 600_000i64
+priv const DA_ADMIN_OUTPUT_TAIL_CAP: u64 = 8_192u64
+
+// ============================================================================
+// Section 1: Machine Resolution, Live SSH Reachability & Remote Agent Home
+// ============================================================================
+
+/// Resolves an optional `machineId` argument (`null`/empty/`"primary"`) to the concrete
+/// machine ID stored in `machine`, along with whether it is the primary machine.
+pub fn da_resolve_machine_target(
+    db: SqliteDb,
+    raw_opt: Option<str>,
+) -> Result<(str, bool), HostApiCallResult> needs { SqliteFfi } {
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(pid) => pid,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let req = match raw_opt {
+        .Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => return .Ok((primary_id, true)),
+    }
+    if req == "primary" || req == primary_id {
+        return .Ok((primary_id, true))
+    }
+    let kind_opt = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT kind FROM machine WHERE id = ?1 LIMIT 1;",
+        req,
+    ) {
+        .Ok(k) => k,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    match kind_opt {
+        .Some(k) if k == "primary" => .Ok((req, true)),
+        .Some(_) => .Ok((req, false)),
+        .None => .Err(.Err {
+            message: "Unknown machine $req",
+            problem_code: .Some("unknown_machine"),
+        }),
+    }
+}
+
+/// Verifies `machine_id` exists and is reachable (primary or live connected SSH/Devbox daemon).
+pub fn da_check_machine_online(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+) -> Result<bool, HostApiCallResult> needs { SqliteFfi } {
+    let (resolved, is_primary) = da_resolve_machine_target(db, .Some(machine_id.clone()))?
+    if is_primary {
+        return .Ok(true)
+    }
+    match try execution_resolve_target(db, resolved, .None, rt.writer_epoch) {
+        .Ok(.RemoteSsh { .. }) => .Ok(false),
+        .Ok(_) => .Err(.Err {
+            message: "Machine $resolved is offline.",
+            problem_code: .Some("machine_offline"),
+        }),
+        .Err(err) => .Err(.Err {
+            message: err.format(),
+            problem_code: .Some("db_error"),
+        }),
+    }
+}
+
+/// Reads persisted remote daemon metadata (`ssh_host_runtime.remote_meta_json`) for `machine_id`.
+pub fn da_read_ssh_remote_meta(db: SqliteDb, machine_id: str) -> Option<str> needs { SqliteFfi } {
+    match try host_sql_query_opt_text_1(
+        db,
+        "SELECT r.remote_meta_json FROM ssh_host h
+         JOIN ssh_host_runtime r ON r.host_id = h.id
+         WHERE h.machine_id = ?1 AND h.removed_at IS NULL LIMIT 1;",
+        machine_id,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+/// Extracts string array `key` from `ssh_host_runtime.remote_meta_json` if present.
+pub fn da_remote_meta_str_array(meta_json: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if meta_json.is_empty() { return out }
+    let bytes = host_str_bytes(meta_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return out }
+    let .Some(arr) = acp_json_opt_field(doc, key) else { return out }
+    let iter = arr
+    loop {
+        let .Some(el) = acp_json_next_elem(mut iter) else { break }
+        if acp_json_as_str_opt(el) is .Some(s) && !s.is_empty() {
+            out.push(s)
+        }
+        continue
+    }
+    out
+}
+
+/// Extracts a remote agent home path by creating `<home>/.yuki-remote/agents/<agent_id>` on the
+/// connected SSH daemon via `places.serve` (`mkdir`), and verifies `runtime` is offered there.
+pub fn da_create_remote_agent_home(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    agent_id: str,
+    runtime: str,
+) -> Result<str, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let (client, _) = move opened
+    if !client.hello.runtimes.is_empty() && !host_vec_contains_str(client.hello.runtimes, runtime) {
+        client.close()
+        return .Err(.Err {
+            message: "that SSH host has no runtime $runtime",
+            problem_code: .Some("unknown_runtime"),
+        })
+    }
+    let remote_home = client.hello.home.trim()
+    let base_home = if !remote_home.is_empty() {
+        host_trim_trailing_slash(remote_home)
+    } else {
+        match try host_sql_query_opt_text_1(db, "SELECT home FROM machine WHERE id = ?1 LIMIT 1;", machine_id) {
+            .Ok(.Some(h)) if !h.trim().is_empty() => host_trim_trailing_slash(h.trim()),
+            _ => {
+                client.close()
+                return .Err(.Err {
+                    message: "remote machine '$machine_id' did not report its home directory",
+                    problem_code: .Some("create_directory_failed"),
+                })
+            },
+        }
+    }
+    let root_dir = "$base_home/$SSH_REMOTE_ROOT_NAME"
+    let agents_dir = "$root_dir/agents"
+
+    // 1. Ensure `<home>/.yuki-remote/agents` exists using canonical `{ callId, op }` envelope.
+    let w1 = std.json.Writer.with_capacity(160)
+    w1.begin_object()
+    w1.field_str("callId", "agent-home-root-$agent_id")
+    w1.key("op")
+    w1.begin_object()
+    w1.field_str("op", "mkdir")
+    w1.field_str("parent", root_dir)
+    w1.field_str("name", "agents")
+    w1.end_object()
+    w1.end_object()
+    match client.rpc_call("places.serve", w1.finish(), 30_000u64) {
+        .Ok(raw1) => {
+            if !da_places_serve_ok_or_exists(raw1) {
+                client.close()
+                return .Err(.Err {
+                    message: "$agents_dir could not be made on the host",
+                    problem_code: .Some("create_directory_failed"),
+                })
+            }
+        },
+        .Err(err) => {
+            client.close()
+            return .Err(.Err {
+                message: "$agents_dir could not be made on the host: ${err.message}",
+                problem_code: .Some("create_directory_failed"),
+            })
+        },
+    }
+
+    // 2. Create `<home>/.yuki-remote/agents/<agent_id>` using canonical `{ callId, op }` envelope.
+    let w2 = std.json.Writer.with_capacity(192)
+    w2.begin_object()
+    w2.field_str("callId", "agent-home-$agent_id")
+    w2.key("op")
+    w2.begin_object()
+    w2.field_str("op", "mkdir")
+    w2.field_str("parent", agents_dir)
+    w2.field_str("name", agent_id)
+    w2.end_object()
+    w2.end_object()
+    let made = client.rpc_call("places.serve", w2.finish(), 30_000u64)
+    client.close()
+    match made {
+        .Ok(raw2) => {
+            let expected_path = "$agents_dir/$agent_id"
+            match da_places_serve_extract_path(raw2) {
+                .Some(p) => .Ok(p),
+                .None => {
+                    if da_places_serve_ok_or_exists(raw2) {
+                        .Ok(expected_path)
+                    } else {
+                        .Err(.Err {
+                            message: "$expected_path could not be made on the host",
+                            problem_code: .Some("create_directory_failed"),
+                        })
+                    }
+                },
+            }
+        },
+        .Err(err) => .Err(.Err {
+            message: "$agents_dir/$agent_id could not be made on the host: ${err.message}",
+            problem_code: .Some("create_directory_failed"),
+        }),
+    }
+}
+
+priv fn da_places_serve_ok_or_exists(raw: str) -> bool {
+    let bytes = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return false }
+    if acp_json_opt_bool(doc, "ok") == .Some(true) {
+        return true
+    }
+    if acp_json_opt_field(doc, "failure") is .Some(fail_obj) {
+        return acp_json_opt_str(fail_obj, "code") == .Some("exists")
+    }
+    false
+}
+
+priv fn da_places_serve_extract_path(raw: str) -> Option<str> {
+    let bytes = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
+    if acp_json_opt_bool(doc, "ok") != .Some(true) {
+        return .None
+    }
+    let .Some(val) = acp_json_opt_field(doc, "value") else { return .None }
+    let .Some(p) = acp_json_opt_str(val, "path") else { return .None }
+    if p.trim().is_empty() { .None } else { .Some(p.trim()) }
+}
+
+// ============================================================================
+// Section 2: Remote Forwarding for `agents.{runtimes,library,runtimeAdmin}`
+// ============================================================================
+
+// `da_forward_remote_runtimes` & `da_check_remote_runtime_available` live in `domain_runtime_profiles_assets.blood`.
+
+pub fn da_forward_remote_library(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    lib_target: str,
+    action_opt: Option<str>,
+    input_raw_opt: Option<str>,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("machineId", machine_id)
+    w.field_str("target", lib_target)
+    if action_opt is .Some(act) && !act.is_empty() {
+        w.field_str("action", act)
+        if input_raw_opt is .Some(inp) && !inp.is_empty() {
+            w.field_raw("input", inp) ?? ()
+        }
+    }
+    w.end_object()
+    match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.library", w.finish(), 120_000u64, .None) {
+        .Ok((raw, _)) => .Ok { result_json: raw, events: [] },
+        .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+    }
+}
+
+// ============================================================================
+// Section 3: Subscription Cache Invalidation & Post-Auth Side Effects (`M-039`)
+// ============================================================================
+
+pub fn da_is_subscription_source(runtime: str) -> bool {
+    runtime == "antigravity"
+        || runtime == "cursor"
+        || runtime == "codex"
+        || runtime == "claude"
+        || runtime == "vibe"
+}
+
+/// Invalidates cached subscription readings for `(machine_id, runtime, profile_id_opt)` in
+/// `subscription_machine_cache` AND clears any stale `runtime_profile_probe` row so the next
+/// refresh/read probes fresh credentials.
+pub fn da_invalidate_subscription_cache(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+    profile_id_opt: Option<str>,
+    now_ms: i64,
+) needs { SqliteFfi } {
+    // 1. Clear stale `runtime_profile_probe` cache for this `(machine_id, runtime, profile_key)`.
+    let pkey = match profile_id_opt {
+        .Some(p) if !p.is_empty() => p.clone(),
+        _ => "default",
+    }
+    match (try {
+        let del = db.prepare(
+            "DELETE FROM runtime_profile_probe
+             WHERE machine_id = ?1 AND runtime = ?2 AND profile_key = ?3;",
+        )?
+        defer del.finalize_quiet()
+        del.bind_text(1, machine_id)?
+        del.bind_text(2, runtime)?
+        del.bind_text(3, pkey)?
+        let _ = del.step()?
+    }) { .Ok(_) | .Err(_) => () }
+    if !da_is_subscription_source(runtime) {
+        return
+    }
+    // 2. Filter out the matching reading from `subscription_machine_cache.readings_json`.
+    let raw_opt = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT readings_json FROM subscription_machine_cache WHERE machine_id = ?1 LIMIT 1;",
+        machine_id,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let .Some(readings_raw) = raw_opt else { return }
+    let bytes = host_str_bytes(if readings_raw.is_empty() { "[]" } else { readings_raw })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(arr)) = (try cur.next_doc()) else { return }
+    let kept: Vec<str> = []
+    let iter = arr
+    loop {
+        let .Some(elem) = acp_json_next_elem(mut iter) else { break }
+        let src = acp_json_opt_str(elem, "source") ?? ""
+        let pid = acp_json_opt_str(elem, "profileId")
+        let matches_profile = match (pid, profile_id_opt) {
+            (.None, .None) => true,
+            (.Some(a), .Some(b)) => a == b,
+            _ => false,
+        }
+        if src == runtime && matches_profile {
+            continue
+        }
+        if (try acp_cursor_raw_str(elem)) is .Ok(raw_el) && !raw_el.is_empty() {
+            kept.push(raw_el)
+        }
+        continue
+    }
+    let out = std.bytes.Bytes.with_capacity(readings_raw.len() + 16u64)
+    out.push_byte('[')
+    for i in 0..kept.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(kept[i])
+    }
+    out.push_byte(']')
+    let next_json = out.into_str_lossy()
+    match (try {
+        let upd = db.prepare(
+            "UPDATE subscription_machine_cache SET readings_json = ?1, updated_at = ?2 WHERE machine_id = ?3;",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_text(1, next_json)?
+        upd.bind_i64(2, now_ms)?
+        upd.bind_text(3, machine_id)?
+        let _ = upd.step()?
+    }) { .Ok(_) | .Err(_) => () }
+}
+
+/// Releases idle sessions bound to `(machine_id, runtime, profile_id_opt)` (`releaseProfile`)
+/// and invalidates subscription cache + emits a `"subscription"` dirty event on auth transitions.
+pub fn da_post_auth_change(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    machine_id: str,
+    runtime: str,
+    profile_id_opt: Option<str>,
+    status: str,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let evs: Vec<HostWireOutboundEvent> = []
+    if status != "logged_in" && status != "logged_out" {
+        return evs
+    }
+    // 1. Release all idle sessions for agents matching `(machine_id, runtime, profile_id_opt)`.
+    let is_primary = match try host_sql_is_primary_machine(db, machine_id) {
+        .Ok(b) => b,
+        .Err(_) => machine_id == "primary",
+    }
+    let agent_ids: Vec<str> = []
+    match (try {
+        let stmt = db.prepare(
+            "SELECT id, machine_id, profile_id FROM agent WHERE runtime = ?1 AND deleted_at IS NULL;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, runtime)?
+        while stmt.step()? is .Row {
+            let aid = stmt.column_text(0)?
+            let amid = stmt.column_text_opt(1)?
+            let apid = stmt.column_text_opt(2)?
+            let mach_match = match amid {
+                .Some(m) => m == machine_id || (is_primary && (m == "primary" || m.is_empty())),
+                .None => is_primary,
+            }
+            let prof_match = match (apid, profile_id_opt) {
+                (.None, .None) => true,
+                (.Some(a), .Some(b)) => a == b,
+                _ => false,
+            }
+            if mach_match && prof_match {
+                agent_ids.push(aid)
+            }
+        }
+    }) { .Ok(_) | .Err(_) => () }
+    for i in 0..agent_ids.len() {
+        let _ = host_api_reap_sessions_for_agent(mut rt, agent_ids[i], "profile")
+    }
+    // 2. Invalidate subscription cache & probe cache and push dirty `"subscription"`.
+    da_invalidate_subscription_cache(db, machine_id, runtime, profile_id_opt, now_ms)
+    if da_is_subscription_source(runtime) {
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_str("machineId", machine_id)
+        w.field_str("source", runtime)
+        host_json_write_opt_str(mut w, "profileId", profile_id_opt)
+        w.field_str("status", status)
+        w.end_object()
+        evs.push(HostWireOutboundEvent {
+            target: "subscription",
+            name: "subscription:invalidated",
+            data_json: w.finish(),
+            at_ms: now_ms,
+        })
+    }
+    evs
+}
+
+// ============================================================================
+// Section 4: Per-Runtime CLI Resolution & Real `runtimeAccount` Probing
+// ============================================================================
+
+/// Resolves the runnable CLI executable on the primary machine for `runtime`.
+pub fn da_resolve_primary_cli_bin(
+    db: SqliteDb,
+    data_dir: str,
+    machine_id: str,
+    runtime: str,
+) -> Option<str> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    if (try mcli_load_config(db, machine_id, runtime)) is .Ok(cfg) {
+        if mcli_is_managed_vendor_runtime(runtime) || cfg.explicit_cli_path.is_some() {
+            let res = mcli_resolve_runtime(db, data_dir, cfg, .None, .None, false, 0i64)
+            if res.binary_path.is_some() {
+                return res.binary_path
+            }
+            if cfg.explicit_cli_path.is_some() {
+                return .None
+            }
+            if res.detected_local_path.is_some() {
+                return res.detected_local_path
+            }
+        }
+    }
+    let .Some(entry) = adapter_catalog_lookup(runtime) else { return .None }
+    ab_resolve_vendor_cli(runtime, entry.primary_cmd, entry.alt_cmd, .None, ab_collect_safe_process_env())
+}
+
+/// Returns per-runtime CLI arguments for native logout (`M-039` / `M-041`).
+pub fn da_native_logout_args(runtime: str, provider_opt: Option<str>) -> Vec<str> {
+    if provider_opt is .Some(prov) && !prov.is_empty() {
+        return ["auth", "logout", prov.clone()]
+    }
+    if runtime == "codex" || runtime == "grok" {
+        return ["logout"]
+    }
+    ["auth", "logout"]
+}
+
+/// Returns per-runtime CLI arguments for native interactive login (`M-039`).
+priv fn da_native_login_args(runtime: str, provider_opt: Option<str>, method_opt: Option<str>) -> Vec<str> {
+    if provider_opt is .Some(prov) && !prov.is_empty() {
+        let args: Vec<str> = ["auth", "login", prov.clone()]
+        if method_opt is .Some(m) && !m.is_empty() {
+            args.push("--method")
+            args.push(m.clone())
+        }
+        return args
+    }
+    if runtime == "codex" || runtime == "grok" {
+        return ["login"]
+    }
+    ["auth", "login"]
+}
+
+/// Returns per-runtime CLI arguments for auth status probing (`M-039`).
+priv fn da_native_auth_status_args(runtime: str) -> Vec<str> {
+    if runtime == "codex" {
+        return ["auth", "status"]
+    }
+    ["auth", "status"]
+}
+
+/// Probes real CLI auth status & usage for `agents.runtimeAccount` / `runtimeAdmin(account)`,
+/// strictly respecting `profileId` isolated storage when provided.
+pub fn da_probe_runtime_account(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    item: DaRuntimeCatalogItem,
+    profile_id_opt: Option<str>,
+    now_ms: i64,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let bin_opt = da_resolve_primary_cli_bin(db, rt.subs.data_dir, machine_id, item.id)
+    let installed = bin_opt.is_some() || item.bundled
+
+    let auth_kind = if installed { "unknown" } else { "logged_out" }
+    let auth_email: Option<str> = .None
+    let auth_plan: Option<str> = .None
+    let auth_method: Option<str> = .None
+    let auth_detail: Option<str> = if installed {
+        .None
+    } else {
+        .Some("CLI binary not found on PATH")
+    }
+
+    let usage_kind = "unsupported"
+    let usage_reason: Option<str> = .Some("native usage query unavailable")
+    let usage_plan: Option<str> = .None
+    let usage_email: Option<str> = .None
+    let usage_rate_limited = false
+    let usage_windows_json = "[]"
+
+    if bin_opt is .Some(bin_path) {
+        if domain_runtime_profiles_exec_env(rt.subs.data_dir, item.id, profile_id_opt, .Some(bin_path.clone())) is .Some(env_pairs) {
+            // 1. Probe real CLI auth status.
+            let status_args = da_native_auth_status_args(item.id)
+            match mcli_run_cli_probe(bin_path, status_args, env_pairs) {
+                .Ok((code, stdout_raw, stderr_raw)) => {
+                    let trimmed = stdout_raw.trim()
+                    let parsed_logged_in: Option<bool> = .None
+                    let parsed_status: Option<str> = .None
+                    if !trimmed.is_empty() && trimmed.byte(0) == '{' {
+                        let jb = host_str_bytes(trimmed)
+                        let jc = std.json.Cursor.new(jb.view_of())
+                        if (try jc.next_doc()) is .Ok(.Some(jdoc)) {
+                            parsed_logged_in = acp_json_opt_bool(jdoc, "loggedIn")
+                            parsed_status = acp_json_opt_str(jdoc, "status")
+                            auth_email = match acp_json_opt_str(jdoc, "email") { .Some(v) => .Some(v), .None => acp_json_opt_str(jdoc, "account") }
+                            auth_plan = acp_json_opt_str(jdoc, "plan")
+                            auth_method = match acp_json_opt_str(jdoc, "method") { .Some(v) => .Some(v), .None => acp_json_opt_str(jdoc, "authMethod") }
+                            if acp_json_opt_str(jdoc, "detail") is .Some(d) {
+                                auth_detail = .Some(d)
+                            }
+                        }
+                    }
+                    let combined_lower = host_ascii_lower("$trimmed ${stderr_raw.trim()}")
+                    let is_out = parsed_logged_in == .Some(false)
+                        || parsed_status == .Some("needs_login")
+                        || parsed_status == .Some("logged_out")
+                        || code == 2u8
+                        || combined_lower.contains("not logged in")
+                        || combined_lower.contains("needs_login")
+                        || combined_lower.contains("logged out")
+                        || combined_lower.contains("login required")
+                    let is_in = !is_out && (
+                        parsed_logged_in == .Some(true)
+                            || parsed_status == .Some("ready")
+                            || parsed_status == .Some("ok")
+                            || parsed_status == .Some("logged_in")
+                            || (code == 0u8 && (auth_email.is_some() || combined_lower.contains("logged in") || combined_lower.contains("authenticated")))
+                    )
+                    if is_in {
+                        auth_kind = "logged_in"
+                        auth_detail = .None
+                    } else if is_out {
+                        auth_kind = "logged_out"
+                        if auth_detail.is_none() {
+                            auth_detail = .Some(if !stderr_raw.trim().is_empty() { stderr_raw.trim() } else { "Not signed in" })
+                        }
+                    } else if code != 0u8 && !stderr_raw.trim().is_empty() {
+                        auth_kind = "unknown"
+                        auth_detail = .Some(stderr_raw.trim())
+                    }
+                    // Persist probe status into `runtime_profile_probe` table.
+                    let probe_state = if auth_kind == "logged_in" { "ready" } else if auth_kind == "logged_out" { "needs_login" } else { "failed" }
+                    match try mcli_save_probe_status(
+                        db,
+                        machine_id,
+                        item.id,
+                        profile_id_opt,
+                        McliProbeStatus {
+                            state: probe_state.clone(),
+                            checked_at: now_ms,
+                            account_hint: auth_email.clone(),
+                            detail: auth_detail.clone(),
+                            error_code: if probe_state == "needs_login" { .Some("needs_login") } else { .None },
+                        },
+                        now_ms,
+                    ) { .Ok(_) | .Err(_) => () }
+                },
+                .Err((_, em)) => {
+                    auth_kind = "unknown"
+                    auth_detail = .Some(em)
+                },
+            }
+
+            // 2. Probe real usage via CLI `quota --json` (when not logged out).
+            if auth_kind == "logged_out" {
+                usage_kind = "reauth_required"
+                usage_reason = .Some("not_logged_in")
+            } else if mcli_run_cli_probe(bin_path, ["quota", "--json"], env_pairs) is .Ok((qcode, qout, _)) {
+                let qt = qout.trim()
+                if !qt.is_empty() && qt.byte(0) == '{' {
+                    let qb = host_str_bytes(qt)
+                    let qc = std.json.Cursor.new(qb.view_of())
+                    if (try qc.next_doc()) is .Ok(.Some(qdoc)) {
+                        let qst = acp_json_opt_str(qdoc, "status") ?? (if qcode == 0u8 { "ok" } else { "failed" })
+                        if qst == "needs_login" || qcode == 2u8 {
+                            usage_kind = "reauth_required"
+                            usage_reason = .Some("needs_login")
+                        } else if qst == "ok" || qst == "available" {
+                            usage_kind = "available"
+                            usage_reason = .None
+                            usage_plan = match acp_json_opt_str(qdoc, "plan") { .Some(v) => .Some(v), .None => auth_plan.clone() }
+                            usage_email = match acp_json_opt_str(qdoc, "account") {
+                                .Some(v) => .Some(v),
+                                .None => match acp_json_opt_str(qdoc, "email") { .Some(v) => .Some(v), .None => auth_email.clone() },
+                            }
+                            usage_rate_limited = acp_json_bool_or(qdoc, "rateLimited", false)
+                            if acp_json_opt_field(qdoc, "windows") is .Some(wf) {
+                                if (try acp_cursor_raw_str(wf)) is .Ok(wr) && !wr.is_empty() {
+                                    usage_windows_json = wr
+                                }
+                            } else if acp_json_opt_field(qdoc, "pools") is .Some(pf) {
+                                usage_windows_json = da_pools_to_usage_windows(pf)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            auth_kind = "unknown"
+            auth_detail = .Some("isolated profile directory unavailable")
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.key("actions")
+    w.begin_array()
+    if profile_id_opt.is_none() {
+        w.str("check")
+        if !installed {
+            w.str("plan")
+            if mcli_is_managed_vendor_runtime(item.id) {
+                w.str("install")
+            }
+        } else if mcli_is_managed_vendor_runtime(item.id) {
+            w.str("upgrade")
+        }
+        w.str("providers")
+    }
+    if installed {
+        w.str("login")
+        w.str("logout")
+    }
+    w.end_array()
+
+    w.key("auth")
+    w.begin_object()
+    w.field_str("kind", auth_kind)
+    if auth_kind == "logged_in" {
+        if auth_email is .Some(e) { w.field_str("email", e) }
+        if auth_plan is .Some(p) { w.field_str("plan", p) }
+        if auth_method is .Some(m) { w.field_str("method", m) }
+    } else if auth_detail is .Some(d) {
+        w.field_str("detail", d)
+    }
+    w.end_object()
+
+    w.key("usage")
+    w.begin_object()
+    w.field_str("kind", usage_kind)
+    if usage_kind == "available" {
+        if usage_plan is .Some(p) { w.field_str("plan", p) }
+        if usage_email is .Some(e) { w.field_str("email", e) }
+        w.field_bool("rateLimited", usage_rate_limited)
+        w.field_raw("windows", usage_windows_json) ?? {
+            w.key("windows")
+            w.begin_array()
+            w.end_array()
+        }
+    } else if usage_reason is .Some(rsn) {
+        w.field_str("reason", rsn)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn da_pools_to_usage_windows(pools_cur: std.json.Cursor) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_array()
+    let iter = pools_cur
+    loop {
+        let .Some(el) = acp_json_next_elem(mut iter) else { break }
+        let label = acp_json_opt_str(el, "label") ?? acp_json_opt_str(el, "id") ?? "Usage"
+        let ratio = match acp_json_opt_field(el, "usedRatio") {
+            .Some(rf) => match try rf.as_f64() { .Ok(v) => v, .Err(_) => 0.0 },
+            .None => match acp_json_opt_field(el, "usedPercent") {
+                .Some(pf) => match try pf.as_f64() { .Ok(v) => v / 100.0, .Err(_) => 0.0 },
+                .None => 0.0,
+            },
+        }
+        w.begin_object()
+        w.field_str("label", label)
+        w.field_f64("usedRatio", ratio)
+        if acp_json_opt_str(el, "resetsAt") is .Some(ra) {
+            w.field_str("resetsAt", ra)
+        }
+        w.end_object()
+        continue
+    }
+    w.end_array()
+    w.finish()
+}
+
+// ============================================================================
+// Section 5: Ticket-Backed Interactive PTY/CLI Admin Flows (`M-039`)
+// ============================================================================
+
+priv struct DaAdminTicket {
+    ticket: str
+    lock_key: str
+    machine_id: str
+    runtime: str
+    profile_id: Option<str>
+    action: str
+    owner_pid: i64
+    master_fd: i32
+    child_pid: i32
+    child_start: u64
+    job_id: Option<str>
+    url: Option<str>
+    code: Option<str>
+    instructions: Option<str>
+    prompt_id: Option<str>
+    prompt_kind: Option<str>
+    prompt_message: Option<str>
+    prompt_seq: i64
+    output_tail: str
+    created_at: i64
+    expires_at: i64
+}
+
+priv fn da_admin_tickets_dir(data_dir: str) -> str {
+    std.path.join(std.path.join(data_dir, "runtime-admin"), "tickets")
+}
+
+priv fn da_admin_ensure_tickets_dir(data_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let parent = std.path.join(data_dir, "runtime-admin")
+    match try std.sys.Fs.lstat(parent) {
+        .Ok(st) => {
+            if st.kind != .Dir { return .Err("runtime-admin path is not a directory") }
+        },
+        .Err(_) => {
+            if (try std.sys.Fs.create_dir_mode(parent, HOST_DIR_MODE)) is .Err(e) {
+                return .Err(e.kind.message())
+            }
+        },
+    }
+    let dir = da_admin_tickets_dir(data_dir)
+    match try std.sys.Fs.lstat(dir) {
+        .Ok(st) => {
+            if st.kind != .Dir { return .Err("runtime-admin tickets path is not a directory") }
+        },
+        .Err(_) => {
+            if (try std.sys.Fs.create_dir_mode(dir, HOST_DIR_MODE)) is .Err(e) {
+                return .Err(e.kind.message())
+            }
+        },
+    }
+    .Ok(dir)
+}
+
+priv fn da_admin_ticket_path(data_dir: str, ticket: str) -> Option<str> {
+    if ticket.is_empty() || !domain_attachments_valid_id(ticket) {
+        return .None
+    }
+    .Some(std.path.join(da_admin_tickets_dir(data_dir), "$ticket.json"))
+}
+
+priv fn da_admin_lock_key(runtime: str, profile_id_opt: Option<str>) -> str {
+    match profile_id_opt {
+        .Some(pid) if !pid.is_empty() => "$runtime:$pid",
+        _ => runtime.clone(),
+    }
+}
+
+priv fn da_admin_save_ticket(data_dir: str, t: DaAdminTicket) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    let _ = da_admin_ensure_tickets_dir(data_dir)?
+    let .Some(path) = da_admin_ticket_path(data_dir, t.ticket) else {
+        return .Err("invalid ticket id")
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("ticket", t.ticket)
+    w.field_str("lockKey", t.lock_key)
+    w.field_str("machineId", t.machine_id)
+    w.field_str("runtime", t.runtime)
+    host_json_write_opt_str(mut w, "profileId", t.profile_id)
+    w.field_str("action", t.action)
+    w.field_i64("ownerPid", t.owner_pid)
+    w.field_i64("masterFd", t.master_fd.to_i64())
+    w.field_i64("childPid", t.child_pid.to_i64())
+    w.field_u64("childStart", t.child_start)
+    host_json_write_opt_str(mut w, "jobId", t.job_id)
+    host_json_write_opt_str(mut w, "url", t.url)
+    host_json_write_opt_str(mut w, "code", t.code)
+    host_json_write_opt_str(mut w, "instructions", t.instructions)
+    host_json_write_opt_str(mut w, "promptId", t.prompt_id)
+    host_json_write_opt_str(mut w, "promptKind", t.prompt_kind)
+    host_json_write_opt_str(mut w, "promptMessage", t.prompt_message)
+    w.field_i64("promptSeq", t.prompt_seq)
+    w.field_str("outputTail", t.output_tail)
+    w.field_i64("createdAt", t.created_at)
+    w.field_i64("expiresAt", t.expires_at)
+    w.end_object()
+    let bytes = host_str_bytes(w.finish())
+    let nonce = host_random_id("tmp-", 6u64) ?? "tmp-${t.owner_pid}-${t.prompt_seq}"
+    let staging = "$path.$nonce"
+    match mcli_write_file_mode(staging, bytes.view_of(), MCLI_FILE_MODE) {
+        .Ok(_) => (),
+        .Err((_, msg)) => return .Err(msg),
+    }
+    match try std.sys.Fs.rename(staging, path) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => {
+            match try std.sys.Fs.remove(staging) { .Ok(_) | .Err(_) => () }
+            .Err(err.kind.message())
+        },
+    }
+}
+
+priv fn da_admin_load_ticket_from_path(path: str) -> Option<DaAdminTicket> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return .None }
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
+    let .Some(ticket) = acp_json_opt_str(doc, "ticket") else { return .None }
+    let .Some(lock_key) = acp_json_opt_str(doc, "lockKey") else { return .None }
+    .Some(DaAdminTicket {
+        ticket,
+        lock_key,
+        machine_id: acp_json_opt_str(doc, "machineId") ?? "primary",
+        runtime: acp_json_opt_str(doc, "runtime") ?? "",
+        profile_id: acp_json_opt_str(doc, "profileId"),
+        action: acp_json_opt_str(doc, "action") ?? "login",
+        owner_pid: acp_json_opt_i64(doc, "ownerPid") ?? 0i64,
+        master_fd: (acp_json_opt_i64(doc, "masterFd") ?? -1i64).to_i32(),
+        child_pid: (acp_json_opt_i64(doc, "childPid") ?? 0i64).to_i32(),
+        child_start: acp_json_opt_u64(doc, "childStart") ?? 0u64,
+        job_id: acp_json_opt_str(doc, "jobId"),
+        url: acp_json_opt_str(doc, "url"),
+        code: acp_json_opt_str(doc, "code"),
+        instructions: acp_json_opt_str(doc, "instructions"),
+        prompt_id: acp_json_opt_str(doc, "promptId"),
+        prompt_kind: acp_json_opt_str(doc, "promptKind"),
+        prompt_message: acp_json_opt_str(doc, "promptMessage"),
+        prompt_seq: acp_json_opt_i64(doc, "promptSeq") ?? 0i64,
+        output_tail: acp_json_opt_str(doc, "outputTail") ?? "",
+        created_at: acp_json_opt_i64(doc, "createdAt") ?? 0i64,
+        expires_at: acp_json_opt_i64(doc, "expiresAt") ?? 0i64,
+    })
+}
+
+priv fn da_admin_delete_ticket_file(data_dir: str, ticket: str) needs { std.sys.Fs } {
+    if da_admin_ticket_path(data_dir, ticket) is .Some(path) {
+        match try std.sys.Fs.remove(path) { .Ok(_) | .Err(_) => () }
+    }
+}
+
+priv fn da_admin_cleanup_ticket_process(t: DaAdminTicket) needs { PtyFfi, std.sys.Fs } {
+    let cur_pid = std.os.current_pid().to_i64()
+    if t.owner_pid == cur_pid {
+        if t.child_pid > 1i32 {
+            // Verify PID identity before signaling (PM 141 / PM 146).
+            let pid_ok = if t.child_start == 0u64 {
+                true
+            } else {
+                match sysmon_read_proc_stat(t.child_pid.to_u32()) {
+                    .Some(st) => st.id.starttime_ticks == t.child_start,
+                    .None => false,
+                }
+            }
+            if pid_ok {
+                let _ = PtyFfi.kill_group(t.child_pid, PTY_SIG_TERM)
+                let _ = PtyFfi.kill_group(t.child_pid, PTY_SIG_KILL)
+                let oc: Vec<i32> = [0]
+                let os: Vec<i32> = [0]
+                let _ = PtyFfi.try_wait(t.child_pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1))
+            }
+        }
+        if t.master_fd >= 0i32 {
+            let _ = PtyFfi.close_fd(t.master_fd)
+        }
+    }
+}
+
+priv fn da_admin_find_active_for_lock(
+    data_dir: str,
+    lock_key: str,
+    now_ms: i64,
+) -> Option<DaAdminTicket> needs { PtyFfi, std.sys.Fs } {
+    let dir = da_admin_tickets_dir(data_dir)
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(e) => e,
+        .Err(_) => return .None,
+    }
+    let cur_pid = std.os.current_pid().to_i64()
+    for e in entries {
+        if !host_ends_with(e.name, ".json") { continue }
+        let full = std.path.join(dir, e.name)
+        let .Some(t) = da_admin_load_ticket_from_path(full) else { continue }
+        if t.owner_pid != cur_pid || now_ms >= t.expires_at {
+            da_admin_cleanup_ticket_process(t)
+            match try std.sys.Fs.remove(full) { .Ok(_) | .Err(_) => () }
+            continue
+        }
+        if t.lock_key == lock_key {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+/// Cancels and cleans up any active interactive login/admin tickets for `(runtime, profile_id)`
+/// before deleting the profile (`M-041` parity with `RuntimeAdmin.cancelProfile`).
+pub fn da_cancel_profile_admin_tickets(
+    data_dir: str,
+    runtime: str,
+    profile_id: str,
+) -> u64 needs { PtyFfi, std.sys.Fs } {
+    let lock_key = da_admin_lock_key(runtime, .Some(profile_id.clone()))
+    let dir = da_admin_tickets_dir(data_dir)
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(e) => e,
+        .Err(_) => return 0u64,
+    }
+    let cancelled: u64 = 0u64
+    for e in entries {
+        if !host_ends_with(e.name, ".json") { continue }
+        let full = std.path.join(dir, e.name)
+        let .Some(t) = da_admin_load_ticket_from_path(full) else { continue }
+        if t.lock_key == lock_key {
+            da_admin_cleanup_ticket_process(t)
+            match try std.sys.Fs.remove(full) { .Ok(_) | .Err(_) => () }
+            cancelled += 1u64
+        }
+    }
+    cancelled
+}
+
+priv fn da_strip_ansi_basic(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 27u8 && i + 1u64 < n && raw.byte(i + 1u64) == '[' {
+            i += 2u64
+            while i < n {
+                let c = raw.byte(i)
+                i += 1u64
+                if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+                    break
+                }
+            }
+            continue
+        }
+        if b != '\r' {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn da_extract_https_url(text: str) -> Option<str> {
+    let n = text.len()
+    if n < 8u64 { return .None }
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        if host_starts_with(host_str_slice(text, i, i + 8u64), "https://")
+            || (i + 7u64 <= n && host_starts_with(host_str_slice(text, i, i + 7u64), "http://"))
+        {
+            let end = i
+            while end < n {
+                let c = text.byte(end)
+                if c <= 32u8 || c == '"' || c == '\'' || c == '>' || c == ')' {
+                    break
+                }
+                end += 1u64
+            }
+            if end > i + 8u64 {
+                return .Some(host_str_slice(text, i, end))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn da_extract_device_code(text: str) -> Option<str> {
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        let lower = host_ascii_lower(line)
+        if lower.contains("code:") || lower.contains("enter code") || lower.contains("one-time code") {
+            let colon = host_str_find_byte(line, ':', 0u64)
+            if colon is .Some(pos) && pos + 1u64 < line.len() {
+                let tail = host_str_slice(line, pos + 1u64, line.len()).trim()
+                if !tail.is_empty() && tail.len() <= 32u64 {
+                    // Take first whitespace-delimited token as the code.
+                    let sp = host_str_find_byte(tail, ' ', 0u64) ?? tail.len()
+                    let tok = host_str_slice(tail, 0u64, sp).trim()
+                    if tok.len() >= 4u64 {
+                        return .Some(tok)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn da_parse_pty_output_into_ticket(mut t: DaAdminTicket, chunk: str) {
+    if chunk.is_empty() { return }
+    let clean = da_strip_ansi_basic(chunk)
+    let combined = "${t.output_tail}$clean"
+    if combined.len() > DA_ADMIN_OUTPUT_TAIL_CAP {
+        t.output_tail = host_str_slice(combined, combined.len() - DA_ADMIN_OUTPUT_TAIL_CAP, combined.len())
+    } else {
+        t.output_tail = combined
+    }
+    if da_extract_https_url(t.output_tail) is .Some(u) {
+        t.url = .Some(u)
+    }
+    if da_extract_device_code(t.output_tail) is .Some(c) {
+        t.code = .Some(c)
+    }
+    // Detect interactive prompt lines in newly received clean output.
+    let last_nonempty = ""
+    for line in clean.lines() {
+        let tr = line.trim()
+        if !tr.is_empty() {
+            last_nonempty = tr
+        }
+    }
+    if !last_nonempty.is_empty() {
+        let lower = host_ascii_lower(last_nonempty)
+        let detected_kind: Option<str> = if lower.contains("api key") || lower.contains("token:") || lower.contains("password") || lower.contains("secret") {
+            .Some("secret")
+        } else if lower.contains("paste") || lower.contains("verification code") || lower.contains("auth code") || lower.contains("enter code") || lower.ends_with("code:") {
+            .Some("manual_code")
+        } else if lower.ends_with("?") || lower.ends_with(":") || lower.contains("press enter") || lower.contains("enter ") {
+            .Some("text")
+        } else {
+            .None
+        }
+        if detected_kind is .Some(pk) && t.prompt_message != .Some(last_nonempty.clone()) {
+            t.prompt_seq += 1i64
+            t.prompt_id = .Some("p-${t.prompt_seq}")
+            t.prompt_kind = .Some(pk)
+            t.prompt_message = .Some(last_nonempty.clone())
+        }
+        if t.instructions.is_none() {
+            t.instructions = .Some(last_nonempty)
+        }
+    }
+}
+
+priv fn da_drain_pty_ticket(mut t: DaAdminTicket, wait_ms: i32) -> Option<i32> needs { PtyFfi, std.sys.Clock } {
+    let start_prompt_seq = t.prompt_seq
+    let deadline_ns = std.sys.Clock.now() + (if wait_ms > 0i32 { wait_ms.to_u64() } else { 0u64 }) * 1_000_000u64
+    let buf: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0..4096 { buf.push(0u8) }
+    let eof = false
+    for _ in 0..80 {
+        if !eof && t.master_fd >= 0i32 {
+            let now_ns = std.sys.Clock.now()
+            let slice_ms: i32 = if now_ns >= deadline_ns {
+                0i32
+            } else {
+                let rem_ms = (deadline_ns - now_ns) / 1_000_000u64
+                if rem_ms > 25u64 { 25i32 } else if rem_ms == 0u64 { 1i32 } else { rem_ms.to_i32() }
+            }
+            let n = PtyFfi.read(t.master_fd, mut buf.slice_mut(0u64, 4096u64), slice_ms)
+            if n > 0i32 {
+                let chunk = std.bytes.Bytes.with_capacity(n.to_u64())
+                chunk.push_bytes(buf.slice(0u64, n.to_u64()))
+                // Coalesce any immediately readable follow-up bytes in the same burst.
+                for _ in 0..4 {
+                    let n2 = PtyFfi.read(t.master_fd, mut buf.slice_mut(0u64, 4096u64), 0i32)
+                    if n2 > 0i32 {
+                        chunk.push_bytes(buf.slice(0u64, n2.to_u64()))
+                    } else {
+                        if n2 == 0i32 { eof = true }
+                        break
+                    }
+                }
+                da_parse_pty_output_into_ticket(mut t, chunk.into_str_lossy())
+            } else if n == 0i32 {
+                eof = true
+            }
+        }
+        if t.child_pid > 1i32 {
+            let oc: Vec<i32> = [0]
+            let os: Vec<i32> = [0]
+            let rc = PtyFfi.try_wait(t.child_pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1))
+            if rc == 1i32 {
+                if os[0] != 0i32 {
+                    return .Some(-(os[0]))
+                }
+                return .Some(oc[0])
+            }
+        }
+        if !eof && t.prompt_seq > start_prompt_seq && t.prompt_id.is_some() {
+            break
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            break
+        }
+        if eof {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+    .None
+}
+
+priv fn da_encode_pending_ticket(t: DaAdminTicket) -> str {
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_str("kind", "pending")
+    w.field_str("ticket", t.ticket)
+    if t.url is .Some(u) { w.field_str("url", u) }
+    if t.instructions is .Some(ins) { w.field_str("instructions", ins) }
+    if t.code is .Some(c) { w.field_str("code", c) }
+    if t.prompt_id is .Some(pid) {
+        w.key("prompt")
+        w.begin_object()
+        w.field_str("id", pid)
+        w.field_str("kind", t.prompt_kind ?? "text")
+        w.field_str("message", t.prompt_message ?? "")
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn da_encode_providers_for_runtime(
+    db: SqliteDb,
+    data_dir: str,
+    machine_id: str,
+    runtime: str,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    // Check if CLI supports `providers --json` first; fall back to authoritative vendor descriptor.
+    if da_resolve_primary_cli_bin(db, data_dir, machine_id, runtime) is .Some(bin_path) {
+        if domain_runtime_profiles_exec_env(data_dir, runtime, .None, .Some(bin_path.clone())) is .Some(env_pairs) {
+            if mcli_run_cli_probe(bin_path, ["providers", "--json"], env_pairs) is .Ok((0u8, out, _)) {
+                let t = out.trim()
+                if !t.is_empty() && t.byte(0) == '[' {
+                    return "{\"kind\":\"providers\",\"providers\":$t}"
+                }
+                if !t.is_empty() && t.byte(0) == '{' {
+                    let b = host_str_bytes(t)
+                    let c = std.json.Cursor.new(b.view_of())
+                    if (try c.next_doc()) is .Ok(.Some(doc)) {
+                        if acp_json_opt_field(doc, "providers") is .Some(pf) {
+                            if (try acp_cursor_raw_str(pf)) is .Ok(pr) && !pr.is_empty() {
+                                return "{\"kind\":\"providers\",\"providers\":$pr}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("kind", "providers")
+    w.key("providers")
+    w.begin_array()
+    if runtime == "claude" {
+        w.begin_object()
+        w.field_str("id", "anthropic")
+        w.field_str("name", "Anthropic")
+        w.field_bool("configured", std.sys.Env.var("ANTHROPIC_API_KEY").is_some())
+        w.key("methods"); w.begin_array(); w.str("oauth"); w.str("api_key"); w.end_array()
+        w.field_bool("canLogout", true)
+        w.end_object()
+    } else if runtime == "codex" {
+        w.begin_object()
+        w.field_str("id", "openai")
+        w.field_str("name", "OpenAI")
+        w.field_bool("configured", std.sys.Env.var("OPENAI_API_KEY").is_some())
+        w.key("methods"); w.begin_array(); w.str("oauth"); w.str("api_key"); w.end_array()
+        w.field_bool("canLogout", true)
+        w.end_object()
+    } else if runtime == "grok" {
+        w.begin_object()
+        w.field_str("id", "xai")
+        w.field_str("name", "xAI")
+        w.field_bool("configured", std.sys.Env.var("XAI_API_KEY").is_some())
+        w.key("methods"); w.begin_array(); w.str("api_key"); w.str("oauth"); w.end_array()
+        w.field_bool("canLogout", true)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Complete `agents.runtimeAccount` handler (local real CLI probe + remote SSH forwarding).
+pub fn da_handle_runtime_account_v2(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let runtime = match host_json_opt_str_checked(doc, "runtime") {
+        .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
+        .Ok(_) => return .Err { message: "agents.runtimeAccount requires runtime", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let .Some(item) = da_lookup_builtin_runtime(runtime) else {
+        return .Err { message: "Unknown machine runtime", problem_code: .Some("unknown_runtime") }
+    }
+    let raw_mid: Option<str> = match host_json_opt_nullable_str(doc, "machineId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let (machine_id, is_primary) = match da_resolve_machine_target(db, raw_mid) {
+        .Ok(p) => p,
+        .Err(e) => return e,
+    }
+    if !is_primary {
+        if da_check_machine_online(db, rt, machine_id) is .Err(e) {
+            return e
+        }
+    }
+    let profile_opt: Option<RuntimeProfileRow> = match host_json_opt_nullable_str(doc, "profileId") {
+        .Ok(.Some(.Some(pid))) if !pid.trim().is_empty() => {
+            match try domain_runtime_profiles_require_for(db, pid.trim(), machine_id, runtime) {
+                .Ok(.Ok(row)) => .Some(row),
+                .Ok(.Err(e)) => return e,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        },
+        .Ok(_) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if !is_primary {
+        let req_cap: Option<str> = if profile_opt.is_some() { .Some("runtime.profilePrepare") } else { .None }
+        let pw = std.json.Writer.with_capacity(256)
+        pw.begin_object()
+        pw.field_str("runtimeId", runtime)
+        pw.key("request"); pw.begin_object(); pw.field_str("action", "account"); pw.end_object()
+        if profile_opt is .Some(prof) {
+            pw.key("profile")
+            pw.begin_object()
+            pw.field_str("id", prof.id)
+            pw.field_bool("sharedHostAssets", prof.shared_host_assets)
+            pw.end_object()
+        }
+        pw.end_object()
+        return match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.admin", pw.finish(), 120_000u64, req_cap) {
+            .Ok((raw, _)) => {
+                let b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+                let c = std.json.Cursor.new(b.view_of())
+                if (try c.next_doc()) is .Ok(.Some(rdoc)) && acp_json_opt_str(rdoc, "kind") == .Some("account") {
+                    if acp_json_opt_field(rdoc, "account") is .Some(af) {
+                        if (try acp_cursor_raw_str(af)) is .Ok(araw) {
+                            return .Ok { result_json: "{\"account\":$araw}", events: [] }
+                        }
+                    }
+                }
+                .Err { message: "Runtime account unavailable", problem_code: .Some("account_unavailable") }
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+    let pid_opt: Option<str> = match profile_opt { .Some(p) => .Some(p.id), .None => .None }
+    let account_json = da_probe_runtime_account(db, rt, machine_id, item, pid_opt, now_ms)
+    .Ok { result_json: "{\"account\":$account_json}", events: [] }
+}
+
+/// Complete `agents.runtimeAdmin` handler (remote forwarding + interactive ticket-backed PTY/CLI flows
+/// + post-login/logout `releaseProfile` & `subscription` invalidation).
+pub fn da_handle_runtime_admin_v2(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let runtime = match host_json_opt_str_checked(doc, "runtime") {
+        .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
+        .Ok(_) => return .Err { message: "agents.runtimeAdmin requires runtime", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let .Some(item) = da_lookup_builtin_runtime(runtime) else {
+        return .Err { message: "Unknown machine runtime", problem_code: .Some("unknown_runtime") }
+    }
+    let raw_mid: Option<str> = match host_json_opt_nullable_str(doc, "machineId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let (machine_id, is_primary) = match da_resolve_machine_target(db, raw_mid) {
+        .Ok(p) => p,
+        .Err(e) => return e,
+    }
+    if !is_primary {
+        if da_check_machine_online(db, rt, machine_id) is .Err(e) {
+            return e
+        }
+    }
+    let profile_opt: Option<RuntimeProfileRow> = match host_json_opt_nullable_str(doc, "profileId") {
+        .Ok(.Some(.Some(pid))) if !pid.trim().is_empty() => {
+            match try domain_runtime_profiles_require_for(db, pid.trim(), machine_id, runtime) {
+                .Ok(.Ok(row)) => .Some(row),
+                .Ok(.Err(e)) => return e,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        },
+        .Ok(_) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let profile_id_opt: Option<str> = match profile_opt {
+        .Some(p) => .Some(p.id.clone()),
+        .None => .None,
+    }
+    let .Some(req_field) = acp_json_opt_field(doc, "request") else {
+        return .Err { message: "agents.runtimeAdmin requires request object", problem_code: .Some("invalid_args") }
+    }
+    let .Some(req_action) = acp_json_opt_str(req_field, "action") else {
+        return .Err { message: "agents.runtimeAdmin requires request.action", problem_code: .Some("invalid_args") }
+    }
+
+    // Remote machine forwarding (`runtime.admin` RPC).
+    if !is_primary {
+        let req_raw = match try acp_cursor_raw_str(req_field) {
+            .Ok(s) => s,
+            .Err(_) => return .Err { message: "invalid request object", problem_code: .Some("invalid_args") },
+        }
+        let req_cap: Option<str> = if profile_opt.is_some() { .Some("runtime.profilePrepare") } else { .None }
+        let pw = std.json.Writer.with_capacity(req_raw.len() + 192u64)
+        pw.begin_object()
+        pw.field_str("runtimeId", runtime)
+        pw.field_raw("request", req_raw) ?? ()
+        if profile_opt is .Some(prof) {
+            pw.key("profile")
+            pw.begin_object()
+            pw.field_str("id", prof.id)
+            pw.field_bool("sharedHostAssets", prof.shared_host_assets)
+            pw.end_object()
+        }
+        pw.end_object()
+        return match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.admin", pw.finish(), 660_000u64, req_cap) {
+            .Ok((raw, _)) => {
+                let evs: Vec<HostWireOutboundEvent> = []
+                let b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+                let c = std.json.Cursor.new(b.view_of())
+                if (try c.next_doc()) is .Ok(.Some(rdoc)) && acp_json_opt_str(rdoc, "kind") == .Some("done") {
+                    if acp_json_opt_str(rdoc, "status") is .Some(st) {
+                        evs = da_post_auth_change(db, mut rt, machine_id, runtime, profile_id_opt, st, now_ms)
+                    }
+                }
+                .Ok { result_json: raw, events: move evs }
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+
+    let lock_key = da_admin_lock_key(runtime, profile_id_opt)
+    let req_ticket = acp_json_opt_str(req_field, "ticket")
+    let req_provider = acp_json_opt_str(req_field, "provider")
+    let req_method = acp_json_opt_str(req_field, "method")
+
+    // Ticket operations: poll / answer / cancel.
+    if req_action == "poll" || req_action == "answer" || req_action == "cancel" {
+        return da_handle_admin_ticket_op(
+            db, mut rt, machine_id, runtime, profile_id_opt, lock_key,
+            req_action, req_ticket, acp_json_opt_str(req_field, "promptId"),
+            acp_json_opt_str(req_field, "answer"), now_ms,
+        )
+    }
+
+    // Account query.
+    if req_action == "account" {
+        let acct = da_probe_runtime_account(db, rt, machine_id, item, profile_id_opt, now_ms)
+        return .Ok { result_json: "{\"kind\":\"account\",\"account\":$acct}", events: [] }
+    }
+
+    // Isolated profiles only permit account/login/logout/poll/answer/cancel (matching TS `admin.ts:1357`).
+    if profile_id_opt.is_some()
+        && (req_action == "plan" || req_action == "install" || req_action == "check"
+            || req_action == "upgrade" || req_action == "providers" || req_provider.is_some())
+    {
+        return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"unsupported\"}", events: [] }
+    }
+
+    // Plan / Check.
+    if req_action == "plan" || req_action == "check" {
+        let cfg = match try mcli_load_config(db, machine_id, runtime) {
+            .Ok(c) => c,
+            .Err(e) => return .Err { message: e.format(), problem_code: .Some("db_error") },
+        }
+        let vendor_cli: Option<str> = if mcli_is_managed_vendor_runtime(runtime) || cfg.explicit_cli_path.is_some() {
+            let resolution = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, 0i64)
+            if cfg.explicit_cli_path.is_some() && resolution.binary_path.is_none() {
+                return .Err { message: resolution.detail ?? "Invalid CLI path", problem_code: resolution.error_code }
+            }
+            resolution.binary_path
+        } else { .None }
+        if req_action == "plan" {
+            let (steps, source) = adapter_runtime_admin_plan(runtime, machine_id, profile_id_opt, rt.subs.data_dir, vendor_cli)
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_str("kind", "plan")
+            host_json_write_str_array(mut w, "steps", steps)
+            w.field_str("source", source)
+            w.end_object()
+            return .Ok { result_json: w.finish(), events: [] }
+        }
+        let (installed, latest, available) = adapter_runtime_admin_check(runtime, machine_id, rt.subs.data_dir, vendor_cli)
+        let w = std.json.Writer.with_capacity(160)
+        w.begin_object()
+        w.field_str("kind", "update")
+        w.field_str("installed", installed)
+        w.field_str("latest", latest)
+        w.field_bool("available", available)
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+
+    // Providers list.
+    if req_action == "providers" {
+        return .Ok {
+            result_json: da_encode_providers_for_runtime(db, rt.subs.data_dir, machine_id, runtime),
+            events: [],
+        }
+    }
+
+    // Busy lock check for mutating actions.
+    if req_action == "install" || req_action == "upgrade" || req_action == "login" || req_action == "logout" {
+        if da_admin_find_active_for_lock(rt.subs.data_dir, lock_key, now_ms).is_some() {
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"busy\"}", events: [] }
+        }
+    }
+
+    // Install / Upgrade via managed CLI flight engine (`managed_cli.blood`).
+    if req_action == "install" || req_action == "upgrade" {
+        let cfg = match try mcli_load_config(db, machine_id, runtime) {
+            .Ok(c) => c,
+            .Err(e) => return .Err { message: e.format(), problem_code: .Some("db_error") },
+        }
+        if !mcli_is_managed_vendor_runtime(runtime) && cfg.source_override.is_none() {
+            if req_action == "install" && da_resolve_primary_cli_bin(db, rt.subs.data_dir, machine_id, runtime).is_some() {
+                return .Ok { result_json: "{\"kind\":\"done\",\"status\":\"already_installed\"}", events: [] }
+            }
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"unsupported\"}", events: [] }
+        }
+        let waiter = host_random_id("adm-w-", 6u64) ?? "adm-w-$now_ms"
+        return match mcli_flight_start(db, rt.subs.data_dir, cfg, .None, .None, .None, waiter, now_ms) {
+            .Ok((job, _)) => {
+                if job.state == "ready" {
+                    let st = if req_action == "upgrade" { "upgraded" } else { "installed" }
+                    .Ok { result_json: "{\"kind\":\"done\",\"status\":\"$st\"}", events: [] }
+                } else if job.state == "failed" || job.state == "cancelled" {
+                    let rsn = job.error_code ?? "install_failed"
+                    let w = std.json.Writer.with_capacity(96)
+                    w.begin_object(); w.field_str("kind", "failed"); w.field_str("reason", rsn); w.end_object()
+                    .Ok { result_json: w.finish(), events: [] }
+                } else {
+                    let tid = host_random_id("adm-", 8u64) ?? "adm-$now_ms"
+                    let t = DaAdminTicket {
+                        ticket: tid,
+                        lock_key,
+                        machine_id,
+                        runtime,
+                        profile_id: .None,
+                        action: req_action,
+                        owner_pid: std.os.current_pid().to_i64(),
+                        master_fd: -1i32,
+                        child_pid: 0i32,
+                        child_start: 0u64,
+                        job_id: .Some(job.job_id),
+                        url: .None,
+                        code: .None,
+                        instructions: .Some("Installing $runtime ${job.version}..."),
+                        prompt_id: .None,
+                        prompt_kind: .None,
+                        prompt_message: .None,
+                        prompt_seq: 0i64,
+                        output_tail: "",
+                        created_at: now_ms,
+                        expires_at: now_ms + DA_ADMIN_TICKET_TTL_MS,
+                    }
+                    let _ = da_admin_save_ticket(rt.subs.data_dir, t)
+                    .Ok { result_json: da_encode_pending_ticket(t), events: [] }
+                }
+            },
+            .Err((code, _)) => {
+                let w = std.json.Writer.with_capacity(96)
+                w.begin_object(); w.field_str("kind", "failed"); w.field_str("reason", code); w.end_object()
+                .Ok { result_json: w.finish(), events: [] }
+            },
+        }
+    }
+
+    // Logout: run per-runtime native logout in isolated env and fire post-auth side effects.
+    if req_action == "logout" {
+        let .Some(bin_path) = da_resolve_primary_cli_bin(db, rt.subs.data_dir, machine_id, runtime) else {
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"unsupported\"}", events: [] }
+        }
+        let .Some(env_pairs) = domain_runtime_profiles_exec_env(rt.subs.data_dir, runtime, profile_id_opt, .Some(bin_path.clone())) else {
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"profile_storage_error\"}", events: [] }
+        }
+        let logout_args = da_native_logout_args(runtime, req_provider)
+        return match mcli_run_cli_probe(bin_path, logout_args, env_pairs) {
+            .Ok((0u8, _, _)) => {
+                let evs = da_post_auth_change(db, mut rt, machine_id, runtime, profile_id_opt, "logged_out", now_ms)
+                .Ok { result_json: "{\"kind\":\"done\",\"status\":\"logged_out\"}", events: move evs }
+            },
+            _ => .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"logout_failed\"}", events: [] },
+        }
+    }
+
+    // Interactive PTY-backed Login.
+    if req_action == "login" {
+        let .Some(bin_path) = da_resolve_primary_cli_bin(db, rt.subs.data_dir, machine_id, runtime) else {
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"unsupported\"}", events: [] }
+        }
+        if profile_opt is .Some(prof) {
+            match try rp_prepare_local_dir(rt.subs.data_dir, prof.runtime, prof.id) { .Ok(_) | .Err(_) => () }
+        }
+        let .Some(env_pairs) = domain_runtime_profiles_exec_env(rt.subs.data_dir, runtime, profile_id_opt, .Some(bin_path.clone())) else {
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"profile_storage_error\"}", events: [] }
+        }
+        let login_args = da_native_login_args(runtime, req_provider, req_method)
+        let safe_cwd = if ab_is_safe_abs_dir(rt.subs.data_dir) { rt.subs.data_dir.clone() } else { "/tmp" }
+        let fbytes = host_str_bytes(bin_path)
+        let abytes = std.bytes.Bytes.new()
+        for i in 0..login_args.len() { abytes.push_str(login_args[i]); abytes.push_byte(0u8) }
+        let cbytes = host_str_bytes(safe_cwd)
+        let ebytes = std.bytes.Bytes.new()
+        for i in 0..env_pairs.len() { ebytes.push_str(env_pairs[i]); ebytes.push_byte(0u8) }
+        let fd_out: Vec<i32> = [-1i32]
+        let pid_out: Vec<i32> = [0i32]
+        let rc = PtyFfi.spawn(
+            fbytes.view_of(), abytes.view_of(), cbytes.view_of(), ebytes.view_of(),
+            120u16, 40u16, mut fd_out.slice_mut(0, 1), mut pid_out.slice_mut(0, 1),
+        )
+        if rc != 0i32 || fd_out[0] < 0i32 || pid_out[0] <= 0i32 {
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"login_spawn_failed\"}", events: [] }
+        }
+        let child_start = match sysmon_read_proc_stat(pid_out[0].to_u32()) {
+            .Some(st) => st.id.starttime_ticks,
+            .None => 0u64,
+        }
+        let tid = host_random_id("adm-", 8u64) ?? "adm-$now_ms"
+        let t = DaAdminTicket {
+            ticket: tid,
+            lock_key,
+            machine_id: machine_id.clone(),
+            runtime: runtime.clone(),
+            profile_id: profile_id_opt.clone(),
+            action: "login",
+            owner_pid: std.os.current_pid().to_i64(),
+            master_fd: fd_out[0],
+            child_pid: pid_out[0],
+            child_start,
+            job_id: .None,
+            url: .None,
+            code: .None,
+            instructions: .None,
+            prompt_id: .None,
+            prompt_kind: .None,
+            prompt_message: .None,
+            prompt_seq: 0i64,
+            output_tail: "",
+            created_at: now_ms,
+            expires_at: now_ms + DA_ADMIN_TICKET_TTL_MS,
+        }
+        // Brief non-blocking drain to capture immediate URL/prompt or fast exit.
+        if da_drain_pty_ticket(mut t, 300i32) is .Some(exit_code) {
+            if t.master_fd >= 0i32 { let _ = PtyFfi.close_fd(t.master_fd) }
+            if exit_code == 0i32 {
+                let evs = da_post_auth_change(db, mut rt, machine_id, runtime, profile_id_opt, "logged_in", now_ms)
+                return .Ok { result_json: "{\"kind\":\"done\",\"status\":\"logged_in\"}", events: move evs }
+            }
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"login_failed\"}", events: [] }
+        }
+        if da_admin_save_ticket(rt.subs.data_dir, t) is .Err(_) {
+            da_admin_cleanup_ticket_process(t)
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"ticket_storage_failed\"}", events: [] }
+        }
+        return .Ok { result_json: da_encode_pending_ticket(t), events: [] }
+    }
+
+    .Err { message: "unknown runtimeAdmin action '$req_action'", problem_code: .Some("invalid_args") }
+}
+
+priv fn da_handle_admin_ticket_op(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    machine_id: str,
+    runtime: str,
+    profile_id_opt: Option<str>,
+    lock_key: str,
+    req_action: str,
+    req_ticket: Option<str>,
+    req_prompt_id: Option<str>,
+    req_answer: Option<str>,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let ticket_opt: Option<DaAdminTicket> = match req_ticket {
+        .Some(tid) if !tid.trim().is_empty() => {
+            match da_admin_ticket_path(rt.subs.data_dir, tid.trim()) {
+                .Some(path) => da_admin_load_ticket_from_path(path),
+                .None => .None,
+            }
+        },
+        _ => if req_action == "cancel" {
+            da_admin_find_active_for_lock(rt.subs.data_dir, lock_key, now_ms)
+        } else {
+            .None
+        },
+    }
+    let .Some(t) = ticket_opt else {
+        if req_action == "cancel" {
+            return .Ok { result_json: "{\"kind\":\"done\",\"status\":\"cancelled\"}", events: [] }
+        }
+        return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"expired\"}", events: [] }
+    }
+    // Reject cross-runtime / cross-profile ticket access WITHOUT killing or deleting the owner's ticket!
+    if t.lock_key != lock_key {
+        if req_action == "cancel" {
+            return .Ok { result_json: "{\"kind\":\"done\",\"status\":\"cancelled\"}", events: [] }
+        }
+        return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"expired\"}", events: [] }
+    }
+    let cur_pid = std.os.current_pid().to_i64()
+    if t.owner_pid != cur_pid || now_ms >= t.expires_at {
+        da_admin_cleanup_ticket_process(t)
+        da_admin_delete_ticket_file(rt.subs.data_dir, t.ticket)
+        if req_action == "cancel" {
+            return .Ok { result_json: "{\"kind\":\"done\",\"status\":\"cancelled\"}", events: [] }
+        }
+        return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"expired\"}", events: [] }
+    }
+
+    // Cancel flow.
+    if req_action == "cancel" {
+        if t.job_id is .Some(jid) {
+            let _ = mcli_flight_cancel(db, jid, "", true, now_ms)
+        }
+        da_admin_cleanup_ticket_process(t)
+        da_admin_delete_ticket_file(rt.subs.data_dir, t.ticket)
+        return .Ok { result_json: "{\"kind\":\"done\",\"status\":\"cancelled\"}", events: [] }
+    }
+
+    // Managed CLI install/upgrade job ticket polling.
+    if t.job_id is .Some(jid) {
+        if req_action == "answer" {
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"stale_prompt\"}", events: [] }
+        }
+        return match mcli_flight_poll(db, rt.subs.data_dir, jid, .None, now_ms) {
+            .Ok((job, _)) => {
+                if job.state == "ready" {
+                    da_admin_delete_ticket_file(rt.subs.data_dir, t.ticket)
+                    let st = if t.action == "upgrade" { "upgraded" } else { "installed" }
+                    .Ok { result_json: "{\"kind\":\"done\",\"status\":\"$st\"}", events: [] }
+                } else if job.state == "failed" || job.state == "cancelled" {
+                    da_admin_delete_ticket_file(rt.subs.data_dir, t.ticket)
+                    let rsn = job.error_code ?? "install_failed"
+                    let w = std.json.Writer.with_capacity(96)
+                    w.begin_object(); w.field_str("kind", "failed"); w.field_str("reason", rsn); w.end_object()
+                    .Ok { result_json: w.finish(), events: [] }
+                } else {
+                    .Ok { result_json: da_encode_pending_ticket(t), events: [] }
+                }
+            },
+            .Err((code, _)) => {
+                da_admin_delete_ticket_file(rt.subs.data_dir, t.ticket)
+                let w = std.json.Writer.with_capacity(96)
+                w.begin_object(); w.field_str("kind", "failed"); w.field_str("reason", code); w.end_object()
+                .Ok { result_json: w.finish(), events: [] }
+            },
+        }
+    }
+
+    // Answer interactive PTY prompt.
+    if req_action == "answer" {
+        let .Some(pid) = req_prompt_id else {
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"stale_prompt\"}", events: [] }
+        }
+        let .Some(ans) = req_answer else {
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"stale_prompt\"}", events: [] }
+        }
+        if t.prompt_id != .Some(pid.clone()) || t.master_fd < 0i32 {
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"stale_prompt\"}", events: [] }
+        }
+        let line_bytes = host_str_bytes("$ans\n")
+        if PtyFfi.write(t.master_fd, line_bytes.view_of()) < 0i32 {
+            da_admin_cleanup_ticket_process(t)
+            da_admin_delete_ticket_file(rt.subs.data_dir, t.ticket)
+            return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"login_failed\"}", events: [] }
+        }
+        t.prompt_id = .None
+        t.prompt_kind = .None
+        t.prompt_message = .None
+    }
+
+    // Poll PTY for new output / completion.
+    let wait_ms = if req_action == "answer" { 500i32 } else { 60i32 }
+    if da_drain_pty_ticket(mut t, wait_ms) is .Some(exit_code) {
+        if t.master_fd >= 0i32 { let _ = PtyFfi.close_fd(t.master_fd) }
+        da_admin_delete_ticket_file(rt.subs.data_dir, t.ticket)
+        if exit_code == 0i32 {
+            let evs = da_post_auth_change(db, mut rt, machine_id, runtime, profile_id_opt, "logged_in", now_ms)
+            return .Ok { result_json: "{\"kind\":\"done\",\"status\":\"logged_in\"}", events: move evs }
+        }
+        return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"login_failed\"}", events: [] }
+    }
+    let _ = da_admin_save_ticket(rt.subs.data_dir, t)
+    .Ok { result_json: da_encode_pending_ticket(t), events: [] }
+}
