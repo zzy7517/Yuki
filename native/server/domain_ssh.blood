@@ -1,0 +1,2964 @@
+namespace yuki_server
+
+// ============================================================================
+// D05: SSH Hosts (`sshHosts.*` — 11/11 P1 Canonical Ops + `sshHosts` State Target)
+//
+// Implements ALL 11 P1 canonical ops (omitting dead 0-ref `sessions`/`stopSession`):
+//   add, update, remove, connect, disconnect, submit, details, test,
+//   configHosts, resolveConfigHost, importConfig
+// Backed by `yuki.sqlite:ssh_host`, `ssh_connection`, `machine` (in the same
+// transaction when adding/removing remote hosts), plus bounded `setting('ssh.log.<id>')`
+// and `setting('ssh.prompt')`. Reuses `ssh_policy.blood` (`ssh_parse_config`,
+// `ssh_parse_g_output`, `ssh_parse_include_directive`, `ssh_classify_failure`,
+// `ssh_status_flags`, `ssh_attempt_failure`, `ssh_default_ladder_ms`).
+// Strictly aligned with `packages/client-contracts/src/machine-requests.ts`,
+// `packages/client-contracts/src/operations.ts`, and `state-targets.ts`.
+// ============================================================================
+
+priv const DSSH_DEFAULT_PORT: u16 = 22u16
+priv const DSSH_MAX_LABEL_BYTES: u64 = 200u64
+priv const DSSH_MAX_LOG_LINES: u64 = 300u64
+priv const DSSH_MAX_LOG_BYTES: u64 = 65_536u64
+priv const DSSH_TEST_TIMEOUT_MS: u64 = 8_000u64
+priv const DSSH_CONFIG_G_TIMEOUT_MS: u64 = 5_000u64
+priv const DSSH_MAX_INCLUDE_DEPTH: u64 = 8u64
+priv const DSSH_PROMPT_SETTING_KEY: str = "ssh.prompt"
+
+/// Returns the 11 canonical P1 `sshHosts.*` Wire operation descriptors.
+pub fn domain_ssh_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(11)
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.add",
+        target: "sshHosts",
+        action: "add",
+        description: "Register an SSH host and its backing remote machine row",
+    })
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.update",
+        target: "sshHosts",
+        action: "update",
+        description: "Update an SSH host's label, address, credentials path, or proxy settings",
+    })
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.remove",
+        target: "sshHosts",
+        action: "remove",
+        description: "Remove an unused SSH host after verifying no active project, agent, or remote schedule references it",
+    })
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.connect",
+        target: "sshHosts",
+        action: "connect",
+        description: "Initiate or resume a standing SSH connection to a registered host",
+    })
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.disconnect",
+        target: "sshHosts",
+        action: "disconnect",
+        description: "Disconnect a standing SSH link without cancelling running remote tasks or sessions",
+    })
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.submit",
+        target: "sshHosts",
+        action: "submit",
+        description: "Answer or decline an active SSH passphrase, password, or verification prompt",
+    })
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.details",
+        target: "sshHosts",
+        action: "details",
+        description: "Return an SSH host's current view and bounded connection log",
+    })
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.test",
+        target: "sshHosts",
+        action: "test",
+        description: "Run a non-interactive SSH connectivity test and persist the classified outcome",
+    })
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.configHosts",
+        target: "sshHosts",
+        action: "configHosts",
+        description: "List concrete host aliases from the local OpenSSH config with import status",
+    })
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.resolveConfigHost",
+        target: "sshHosts",
+        action: "resolveConfigHost",
+        description: "Resolve effective OpenSSH settings for a config alias via ssh -G",
+    })
+    ops.push(HostWireOpDesc {
+        name: "sshHosts.importConfig",
+        target: "sshHosts",
+        action: "importConfig",
+        description: "Atomically validate and import selected OpenSSH config aliases",
+    })
+    ops
+}
+
+// ============================================================================
+// Internal Data Structures
+// ============================================================================
+
+priv struct DsshFailure {
+    kind: str
+    text: str
+    next: str
+}
+
+priv struct DsshHostTest {
+    at: i64
+    ok: bool
+    failure: Option<DsshFailure>
+}
+
+priv struct DsshHostRow {
+    id: str
+    machine_id: str
+    label: str
+    host: str
+    port: u16
+    username: str
+    identity_file: str
+    proxy_command: str
+    jump_host: str
+    config_host: Option<str>
+    source: str
+    created_at: i64
+    updated_at: i64
+    last_test: Option<DsshHostTest>
+    removed_at: Option<i64>
+    machine_home: Option<str>
+    machine_os: Option<str>
+}
+
+priv struct DsshRemoteInfo {
+    version: str
+    node_version: str
+    platform: str
+    arch: str
+    libc: Option<str>
+}
+
+priv struct DsshConnectionRow {
+    status: str
+    stage: Option<str>
+    failure: Option<DsshFailure>
+    remote: Option<DsshRemoteInfo>
+    attempts: i64
+    at: i64
+    kept: bool
+}
+
+priv struct DsshPrompt {
+    id: str
+    host_id: str
+    kind: str
+    detail: str
+    expires_at: i64
+}
+
+priv struct DsshParsedInput {
+    host: str
+    username: Option<str>
+    port: Option<u16>
+    invalid_port: bool
+}
+
+priv struct DsshValidatedFields {
+    host: str
+    port: u16
+    username: str
+    identity_file: str
+    proxy_command: str
+    jump_host: str
+}
+
+priv enum DsshNullableStr {
+    Absent
+    Null
+    Val { value: str }
+    Invalid
+}
+
+@derive(Copy)
+priv enum DsshNullableI64 {
+    Absent
+    Null
+    Val { value: i64 }
+    Invalid
+}
+
+// ============================================================================
+// String, Parsing & Validation Helpers (Zero Float / Zero libm)
+// ============================================================================
+
+priv fn dssh_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let cap = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(cap - start)
+    for i in start..cap {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn dssh_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+priv fn dssh_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dssh_has_ctrl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dssh_has_ws(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dssh_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = max_bytes
+    while end > 0u64 && (s.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    dssh_slice(s, 0u64, end)
+}
+
+priv fn dssh_norm_alias(alias: str) -> str {
+    dssh_ascii_lower(alias.trim())
+}
+
+priv fn dssh_new_id(prefix: str, now_ms: i64) -> str needs { std.sys.Random } {
+    match try std.sys.Random.bytes(8) {
+        .Ok(raw) => {
+            let out = std.bytes.Bytes.with_capacity(prefix.len() + 17)
+            out.push_str(prefix)
+            out.push_byte('-')
+            for i in 0..raw.len() {
+                let b = raw[i]
+                let hi = (b >> 4) & 15u8
+                let lo = b & 15u8
+                out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+                out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+            }
+            out.into_str_lossy()
+        },
+        .Err(_) => "$prefix-$now_ms",
+    }
+}
+
+priv fn dssh_str_bytes(raw: str) -> std.bytes.Bytes {
+    let src = if raw.is_empty() { "{}" } else { raw }
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_str(src)
+    b
+}
+
+priv fn dssh_opt_str(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(s)),
+                .Err(_) => .Err("'$key' must be a string"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn dssh_opt_i64(doc: std.json.Cursor, key: str) -> Result<Option<i64>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_i64() {
+                .Ok(n) => .Ok(.Some(n)),
+                .Err(_) => .Err("'$key' must be an integer"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn dssh_nullable_str(doc: std.json.Cursor, key: str) -> DsshNullableStr {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Absent }
+        let .Some(entry) = entry_opt else { return .Absent }
+        if (entry.key_str() ?? "") == key {
+            let kind = match try entry.value.kind() {
+                .Ok(k) => k,
+                .Err(_) => return .Invalid,
+            }
+            if kind == .Null {
+                return .Null
+            }
+            return match try entry.value.as_str() {
+                .Ok(s) => .Val { value: s },
+                .Err(_) => .Invalid,
+            }
+        }
+        continue
+    }
+}
+
+priv fn dssh_nullable_i64(doc: std.json.Cursor, key: str) -> DsshNullableI64 {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Absent }
+        let .Some(entry) = entry_opt else { return .Absent }
+        if (entry.key_str() ?? "") == key {
+            let kind = match try entry.value.kind() {
+                .Ok(k) => k,
+                .Err(_) => return .Invalid,
+            }
+            if kind == .Null {
+                return .Null
+            }
+            return match try entry.value.as_i64() {
+                .Ok(n) => .Val { value: n },
+                .Err(_) => .Invalid,
+            }
+        }
+        continue
+    }
+}
+
+priv fn dssh_str_array_required(doc: std.json.Cursor, key: str) -> Result<Option<Vec<str>>, str> {
+    let out: Vec<str> = []
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") != key {
+            continue
+        }
+        let kind = match try entry.value.kind() {
+            .Ok(k) => k,
+            .Err(_) => return .Err("invalid JSON value for '$key'"),
+        }
+        if kind != .Array {
+            return .Err("'$key' must be an array of strings")
+        }
+        let arr = entry.value
+        loop {
+            let .Some(elem) = acp_json_next_elem(mut arr) else { break }
+            match try elem.as_str() {
+                .Ok(s) => out.push(s),
+                .Err(_) => return .Err("'$key' must contain only strings"),
+            }
+            continue
+        }
+        return .Ok(.Some(out))
+    }
+}
+
+priv fn dssh_parse_port_str(raw: str) -> Option<u16> {
+    if raw.is_empty() {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    let parsed = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if parsed >= 1u64 && parsed <= 65_535u64 {
+        .Some(parsed.to_u16())
+    } else {
+        .None
+    }
+}
+
+priv fn dssh_parse_host_and_port(input: str) -> DsshParsedInput {
+    // Bracketed IPv6: `[::1]` or `[::1]:2222`
+    if !input.is_empty() && input.byte(0) == '[' {
+        let close_opt: Option<u64> = .None
+        for i in 1..input.len() {
+            if input.byte(i) == ']' {
+                close_opt = .Some(i)
+                break
+            }
+        }
+        if close_opt is .Some(ci) && ci > 1u64 {
+            let h = dssh_slice(input, 1u64, ci)
+            let suffix = dssh_slice(input, ci + 1u64, input.len())
+            if !suffix.is_empty() && suffix.byte(0) == ':' {
+                let p_raw = dssh_slice(suffix, 1u64, suffix.len())
+                return match dssh_parse_port_str(p_raw) {
+                    .Some(p) => DsshParsedInput { host: h, username: .None, port: .Some(p), invalid_port: false },
+                    .None => DsshParsedInput { host: h, username: .None, port: .None, invalid_port: true },
+                }
+            }
+            return DsshParsedInput { host: h, username: .None, port: .None, invalid_port: false }
+        }
+    }
+    // Single colon `host:port` (bare IPv6 has >=2 colons so stays untouched).
+    let first_colon: Option<u64> = .None
+    let last_colon: Option<u64> = .None
+    for i in 0..input.len() {
+        if input.byte(i) == ':' {
+            if first_colon.is_none() {
+                first_colon = .Some(i)
+            }
+            last_colon = .Some(i)
+        }
+    }
+    if first_colon is .Some(fc) && last_colon is .Some(lc) && fc == lc && fc > 0u64 {
+        let h = dssh_slice(input, 0u64, fc)
+        let p_raw = dssh_slice(input, fc + 1u64, input.len())
+        return match dssh_parse_port_str(p_raw) {
+            .Some(p) => DsshParsedInput { host: h, username: .None, port: .Some(p), invalid_port: false },
+            .None => DsshParsedInput { host: h, username: .None, port: .None, invalid_port: true },
+        }
+    }
+    DsshParsedInput { host: input.clone(), username: .None, port: .None, invalid_port: false }
+}
+
+/// Parses `host`, `user@host`, `user@host:2222`, `ssh://user@host:2222/`, or `[::1]:2222`.
+priv fn dssh_parse_host_input(raw_input: str) -> Option<DsshParsedInput> {
+    let input = raw_input.trim()
+    if input.is_empty() {
+        return .None
+    }
+    let body = if dssh_starts_with(dssh_ascii_lower(input), "ssh://") {
+        let rest = dssh_slice(input, 6u64, input.len())
+        // Strip path/query/fragment after authority.
+        let auth_end = rest.len()
+        for i in 0..rest.len() {
+            let b = rest.byte(i)
+            if b == '/' || b == '?' || b == '#' {
+                auth_end = i
+                break
+            }
+        }
+        dssh_slice(rest, 0u64, auth_end)
+    } else {
+        input.clone()
+    }
+    if body.is_empty() {
+        return .None
+    }
+    let last_at: Option<u64> = .None
+    for i in 0..body.len() {
+        if body.byte(i) == '@' {
+            last_at = .Some(i)
+        }
+    }
+    let (username, host_port): (Option<str>, str) = match last_at {
+        .Some(at) if at > 0u64 => {
+            let u = dssh_slice(body, 0u64, at).trim()
+            let hp = dssh_slice(body, at + 1u64, body.len()).trim()
+            (if u.is_empty() { .None } else { .Some(u) }, hp)
+        },
+        _ => (.None, body),
+    }
+    let parsed = dssh_parse_host_and_port(host_port)
+    if parsed.host.trim().is_empty() {
+        return .None
+    }
+    .Some(DsshParsedInput {
+        host: parsed.host.trim(),
+        username,
+        port: parsed.port,
+        invalid_port: parsed.invalid_port,
+    })
+}
+
+priv fn dssh_valid_host_token(host: str) -> bool {
+    if host.is_empty() || host.byte(0) == '-' {
+        return false
+    }
+    !dssh_has_ws(host) && !dssh_has_ctrl(host)
+}
+
+priv struct DsshFieldInput {
+    raw_host: str
+    port_opt: Option<i64>
+    raw_username: str
+    raw_identity: str
+    raw_proxy_cmd: str
+    raw_jump_host: str
+    home: str
+    look_for_identity: bool
+    enforce_one_way_in: bool
+}
+
+priv fn dssh_validate_fields(inp: DsshFieldInput) -> Result<DsshValidatedFields, HostApiCallResult> needs { std.sys.Fs } {
+    let .Some(parsed) = dssh_parse_host_input(inp.raw_host) else {
+        return .Err(.Err {
+            message: "an SSH host needs a host",
+            problem_code: .Some("host_required"),
+        })
+    }
+    if parsed.invalid_port {
+        return .Err(.Err {
+            message: "the port is a number from 1 to 65535",
+            problem_code: .Some("port_invalid"),
+        })
+    }
+    if !dssh_valid_host_token(parsed.host) {
+        return .Err(.Err {
+            message: "the host is one name, address or ssh config alias, with no space in it",
+            problem_code: .Some("host_invalid"),
+        })
+    }
+    let port: u16 = match inp.port_opt {
+        .Some(p) => {
+            if p < 1i64 || p > 65_535i64 {
+                return .Err(.Err {
+                    message: "the port is a number from 1 to 65535",
+                    problem_code: .Some("port_invalid"),
+                })
+            }
+            p.to_u16()
+        },
+        .None => parsed.port ?? DSSH_DEFAULT_PORT,
+    }
+    let u_trimmed = inp.raw_username.trim()
+    let username = if !u_trimmed.is_empty() { u_trimmed } else { parsed.username ?? "" }
+    if dssh_has_ws(username) || dssh_has_ctrl(username) {
+        return .Err(.Err {
+            message: "the user name has no space or control character in it",
+            problem_code: .Some("host_invalid"),
+        })
+    }
+    let typed_id = inp.raw_identity.trim()
+    let identity_file = if typed_id.is_empty() {
+        ""
+    } else {
+        let expanded = match places_resolve_posix_path(typed_id, inp.home) {
+            .Ok(p) => p,
+            .Err(_) => return .Err(.Err {
+                message: "the identity file is an absolute path",
+                problem_code: .Some("identity_invalid"),
+            }),
+        }
+        if inp.look_for_identity {
+            let exists = match try std.sys.Fs.stat(expanded) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            if !exists {
+                return .Err(.Err {
+                    message: "there is no file at that path",
+                    problem_code: .Some("identity_missing"),
+                })
+            }
+        }
+        expanded
+    }
+    let proxy_command = inp.raw_proxy_cmd.trim()
+    let jump_host = inp.raw_jump_host.trim()
+    if dssh_has_ctrl(proxy_command) {
+        return .Err(.Err {
+            message: "the proxy command has no control character in it",
+            problem_code: .Some("host_invalid"),
+        })
+    }
+    if dssh_has_ws(jump_host) || dssh_has_ctrl(jump_host) {
+        return .Err(.Err {
+            message: "the jump host has no space or control character in it",
+            problem_code: .Some("host_invalid"),
+        })
+    }
+    if inp.enforce_one_way_in && !proxy_command.is_empty() && !jump_host.is_empty() {
+        return .Err(.Err {
+            message: "a host is reached through a jump host or through a proxy command, not both",
+            problem_code: .Some("host_invalid"),
+        })
+    }
+    .Ok(DsshValidatedFields {
+        host: parsed.host,
+        port,
+        username,
+        identity_file,
+        proxy_command,
+        jump_host,
+    })
+}
+
+priv fn dssh_display_name(label: str, username: str, host: str) -> str {
+    let l = label.trim()
+    if !l.is_empty() {
+        return l
+    }
+    if !username.is_empty() {
+        return "$username@$host"
+    }
+    host.clone()
+}
+
+priv fn dssh_same_route(a: DsshHostRow, b: DsshValidatedFields) -> bool {
+    a.host == b.host
+        && a.port == b.port
+        && a.username == b.username
+        && a.identity_file == b.identity_file
+        && a.proxy_command == b.proxy_command
+        && a.jump_host == b.jump_host
+}
+
+// ============================================================================
+// Failure Classification Mapping (Reuses `ssh_policy.blood`)
+// ============================================================================
+
+priv fn dssh_failure_kind_str(kind: SshFailureKind) -> str {
+    match kind {
+        .HostKey => "host-key",
+        .Auth => "auth",
+        .Refused => "refused",
+        .HostName => "host-name",
+        .Unreachable => "unreachable",
+        .Timeout => "timeout",
+        .Other => "other",
+    }
+}
+
+priv fn dssh_failure_for_kind(kind: SshFailureKind) -> DsshFailure {
+    match kind {
+        .HostKey => DsshFailure {
+            kind: "host-key",
+            text: "The host's key has changed or is not trusted, so the connection was stopped before signing in.",
+            next: "Run ssh to this host once in a terminal, check the key it shows, and try again.",
+        },
+        .Auth => DsshFailure {
+            kind: "auth",
+            text: "The host did not accept the sign-in: the user name may be wrong, or the key or the password may not be allowed there.",
+            next: "Check the user name, the key and the password, then try again.",
+        },
+        .Refused => DsshFailure {
+            kind: "refused",
+            text: "Nothing answered at that address: the host name or the port may be wrong, or no SSH server is running there.",
+            next: "Check the host name and the port, and that the SSH server is running on the host.",
+        },
+        .HostName => DsshFailure {
+            kind: "host-name",
+            text: "The host name could not be looked up.",
+            next: "Check the name and this computer's network connection, then try again.",
+        },
+        .Unreachable => DsshFailure {
+            kind: "unreachable",
+            text: "There is no network route to the host.",
+            next: "Check the network or the VPN, then try again.",
+        },
+        .Timeout => DsshFailure {
+            kind: "timeout",
+            text: "The connection did not finish in time.",
+            next: "Check that the host is reachable from this computer (network, VPN, firewall), then try again.",
+        },
+        .Other => DsshFailure {
+            kind: "other",
+            text: "The SSH connection failed.",
+            next: "Run ssh to this host in a terminal to see what it says, then try again.",
+        },
+    }
+}
+
+priv fn dssh_no_ssh_failure() -> DsshFailure {
+    DsshFailure {
+        kind: "other",
+        text: "The ssh program is not on this machine, so no SSH host can be reached.",
+        next: "Install the OpenSSH client tools, then try again.",
+    }
+}
+
+priv fn dssh_declined_failure() -> DsshFailure {
+    DsshFailure {
+        kind: "auth",
+        text: "The word ssh asked for was declined, so the sign-in was not made.",
+        next: "Connect again to be asked once more.",
+    }
+}
+
+priv fn dssh_status_from_str(s: str) -> SshConnectionStatus {
+    if s == "connecting" { return .Connecting }
+    if s == "deploying" { return .Deploying }
+    if s == "connected" { return .Connected }
+    if s == "reconnecting" { return .Reconnecting }
+    if s == "reconnection-failed" { return .ReconnectionFailed }
+    if s == "auth-failed" { return .AuthFailed }
+    if s == "error" { return .Error }
+    .Disconnected
+}
+
+priv fn dssh_status_str(s: SshConnectionStatus) -> str {
+    match s {
+        .Disconnected => "disconnected",
+        .Connecting => "connecting",
+        .Deploying => "deploying",
+        .Connected => "connected",
+        .Reconnecting => "reconnecting",
+        .ReconnectionFailed => "reconnection-failed",
+        .AuthFailed => "auth-failed",
+        .Error => "error",
+    }
+}
+
+// ============================================================================
+// SQLite Queries (`ssh_host`, `ssh_connection`, `machine`, `setting`)
+// ============================================================================
+
+priv fn dssh_row_from_stmt(stmt: SqliteStmt) -> DsshHostRow needs { SqliteFfi } fails { ServerError } {
+    let last_test: Option<DsshHostTest> = if stmt.column_is_null(13)? {
+        .None
+    } else {
+        let at = stmt.column_i64(13)
+        let ok = stmt.column_i64(14) == 1i64
+        let failure: Option<DsshFailure> = if !ok && !(stmt.column_is_null(15)?) {
+            .Some(DsshFailure {
+                kind: stmt.column_text(15)?,
+                text: stmt.column_text_opt(16)? ?? "",
+                next: stmt.column_text_opt(17)? ?? "",
+            })
+        } else {
+            .None
+        }
+        .Some(DsshHostTest { at, ok, failure })
+    }
+    let raw_port = stmt.column_i64(4)
+    let port: u16 = if raw_port >= 1i64 && raw_port <= 65_535i64 { raw_port.to_u16() } else { DSSH_DEFAULT_PORT }
+    DsshHostRow {
+        id: stmt.column_text(0)?,
+        machine_id: stmt.column_text(1)?,
+        label: stmt.column_text_opt(2)? ?? "",
+        host: stmt.column_text(3)?,
+        port,
+        username: stmt.column_text_opt(5)? ?? "",
+        identity_file: stmt.column_text_opt(6)? ?? "",
+        proxy_command: stmt.column_text_opt(7)? ?? "",
+        jump_host: stmt.column_text_opt(8)? ?? "",
+        config_host: stmt.column_text_opt(9)?,
+        source: stmt.column_text(10)?,
+        created_at: stmt.column_i64(11),
+        updated_at: stmt.column_i64(12),
+        last_test,
+        removed_at: stmt.column_i64_opt(18)?,
+        machine_home: stmt.column_text_opt(19)?,
+        machine_os: stmt.column_text_opt(20)?,
+    }
+}
+
+priv fn dssh_list_hosts(db: SqliteDb) -> Vec<DsshHostRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT h.id, h.machine_id, h.label, h.host, h.port, h.username, h.identity_file,
+                h.proxy_command, h.jump_host, h.config_host, h.source, h.created_at, h.updated_at,
+                h.last_test_at, h.last_test_ok, h.last_test_kind, h.last_test_text, h.last_test_next,
+                h.removed_at, m.home, m.os
+         FROM ssh_host h
+         LEFT JOIN machine m ON m.id = h.machine_id
+         WHERE h.removed_at IS NULL
+         ORDER BY h.created_at ASC, h.id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<DsshHostRow> = []
+    while stmt.step()? is .Row {
+        out.push(dssh_row_from_stmt(stmt)?)
+    }
+    out
+}
+
+priv fn dssh_get_host(db: SqliteDb, host_id: str) -> Option<DsshHostRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT h.id, h.machine_id, h.label, h.host, h.port, h.username, h.identity_file,
+                h.proxy_command, h.jump_host, h.config_host, h.source, h.created_at, h.updated_at,
+                h.last_test_at, h.last_test_ok, h.last_test_kind, h.last_test_text, h.last_test_next,
+                h.removed_at, m.home, m.os
+         FROM ssh_host h
+         LEFT JOIN machine m ON m.id = h.machine_id
+         WHERE h.id = ?1 AND h.removed_at IS NULL
+         LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, host_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(dssh_row_from_stmt(stmt)?),
+    }
+}
+
+priv fn dssh_find_endpoint(
+    db: SqliteDb,
+    host: str,
+    port: u16,
+    username: str,
+    forgotten: bool,
+) -> Option<DsshHostRow> needs { SqliteFfi } fails { ServerError } {
+    let sql = if forgotten {
+        "SELECT h.id, h.machine_id, h.label, h.host, h.port, h.username, h.identity_file,
+                h.proxy_command, h.jump_host, h.config_host, h.source, h.created_at, h.updated_at,
+                h.last_test_at, h.last_test_ok, h.last_test_kind, h.last_test_text, h.last_test_next,
+                h.removed_at, m.home, m.os
+         FROM ssh_host h
+         LEFT JOIN machine m ON m.id = h.machine_id
+         WHERE h.host = ?1 COLLATE NOCASE AND h.port = ?2 AND h.username = ?3 COLLATE NOCASE
+           AND h.removed_at IS NOT NULL
+         ORDER BY h.removed_at DESC LIMIT 1;"
+    } else {
+        "SELECT h.id, h.machine_id, h.label, h.host, h.port, h.username, h.identity_file,
+                h.proxy_command, h.jump_host, h.config_host, h.source, h.created_at, h.updated_at,
+                h.last_test_at, h.last_test_ok, h.last_test_kind, h.last_test_text, h.last_test_next,
+                h.removed_at, m.home, m.os
+         FROM ssh_host h
+         LEFT JOIN machine m ON m.id = h.machine_id
+         WHERE h.host = ?1 COLLATE NOCASE AND h.port = ?2 AND h.username = ?3 COLLATE NOCASE
+           AND h.removed_at IS NULL
+         LIMIT 1;"
+    }
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, host)?
+    stmt.bind_i64(2, port.to_i64())?
+    stmt.bind_text(3, username)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(dssh_row_from_stmt(stmt)?),
+    }
+}
+
+priv fn dssh_get_connection(
+    db: SqliteDb,
+    host_id: str,
+    fallback_at: i64,
+) -> DsshConnectionRow needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT status, stage, failure_kind, failure_text, failure_next, attempts, at,
+                remote_version, remote_node_version, remote_platform, remote_arch, remote_libc, kept
+         FROM ssh_connection WHERE host_id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, host_id)?
+    match stmt.step()? {
+        .Done => DsshConnectionRow {
+            status: "disconnected",
+            stage: .None,
+            failure: .None,
+            remote: .None,
+            attempts: 0i64,
+            at: fallback_at,
+            kept: false,
+        },
+        .Row => {
+            let status = stmt.column_text(0)?
+            let stage = stmt.column_text_opt(1)?
+            let failure: Option<DsshFailure> = match stmt.column_text_opt(2)? {
+                .Some(kind) => .Some(DsshFailure {
+                    kind,
+                    text: stmt.column_text_opt(3)? ?? "",
+                    next: stmt.column_text_opt(4)? ?? "",
+                }),
+                .None => .None,
+            }
+            let remote: Option<DsshRemoteInfo> = match stmt.column_text_opt(7)? {
+                .Some(ver) => .Some(DsshRemoteInfo {
+                    version: ver,
+                    node_version: stmt.column_text_opt(8)? ?? "",
+                    platform: stmt.column_text_opt(9)? ?? "",
+                    arch: stmt.column_text_opt(10)? ?? "",
+                    libc: stmt.column_text_opt(11)?,
+                }),
+                .None => .None,
+            }
+            DsshConnectionRow {
+                status,
+                stage,
+                failure,
+                remote,
+                attempts: stmt.column_i64(5),
+                at: stmt.column_i64(6),
+                kept: stmt.column_i64(12) != 0i64,
+            }
+        },
+    }
+}
+
+priv fn dssh_upsert_connection_tx(
+    db: SqliteDb,
+    host_id: str,
+    status: str,
+    stage: Option<str>,
+    failure: Option<DsshFailure>,
+    attempts: i64,
+    at: i64,
+    kept: bool,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO ssh_connection (
+            host_id, status, stage, failure_kind, failure_text, failure_next,
+            attempts, at, kept
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(host_id) DO UPDATE SET
+            status = excluded.status,
+            stage = excluded.stage,
+            failure_kind = excluded.failure_kind,
+            failure_text = excluded.failure_text,
+            failure_next = excluded.failure_next,
+            attempts = excluded.attempts,
+            at = excluded.at,
+            kept = excluded.kept;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, host_id)?
+    stmt.bind_text(2, status)?
+    match stage {
+        .Some(st) => stmt.bind_text(3, st)?,
+        .None => stmt.bind_null(3)?,
+    }
+    match failure {
+        .Some(f) => {
+            stmt.bind_text(4, f.kind)?
+            stmt.bind_text(5, f.text)?
+            stmt.bind_text(6, f.next)?
+        },
+        .None => {
+            stmt.bind_null(4)?
+            stmt.bind_null(5)?
+            stmt.bind_null(6)?
+        },
+    }
+    stmt.bind_i64(7, attempts)?
+    stmt.bind_i64(8, at)?
+    stmt.bind_i64(9, if kept { 1i64 } else { 0i64 })?
+    let _ = stmt.step()?
+}
+
+priv fn dssh_forgotten_aliases(db: SqliteDb) -> Map<str, bool> needs { SqliteFfi } fails { ServerError } {
+    let out: Map<str, bool> = Map.new()
+    let stmt = db.prepare(
+        "SELECT config_host FROM ssh_host WHERE removed_at IS NOT NULL AND config_host IS NOT NULL;",
+    )?
+    defer stmt.finalize_quiet()
+    while stmt.step()? is .Row {
+        let alias = dssh_norm_alias(stmt.column_text(0)?)
+        if !alias.is_empty() {
+            out.insert(alias, true)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Bounded Host Details Log & Credential Prompt Storage (`setting`)
+// ============================================================================
+
+priv fn dssh_log_key(host_id: str) -> str {
+    "ssh.log.$host_id"
+}
+
+priv fn dssh_read_log(db: SqliteDb, host_id: str) -> str needs { SqliteFfi } fails { ServerError } {
+    match host_db_get_setting(db, dssh_log_key(host_id))? {
+        .Some(row) => row.value,
+        .None => "",
+    }
+}
+
+priv fn dssh_append_log(db: SqliteDb, host_id: str, line: str, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    let existing = dssh_read_log(db, host_id)?
+    let lines: Vec<str> = []
+    if !existing.is_empty() {
+        let start: u64 = 0u64
+        for i in 0..existing.len() {
+            if existing.byte(i) == '\n' {
+                lines.push(dssh_slice(existing, start, i))
+                start = i + 1u64
+            }
+        }
+        if start <= existing.len() {
+            let tail = dssh_slice(existing, start, existing.len())
+            if !tail.is_empty() {
+                lines.push(tail)
+            }
+        }
+    }
+    lines.push("$now_ms $line")
+    // Enforce line count and total byte bounds, dropping oldest lines first.
+    let total_bytes: u64 = 0u64
+    for i in 0..lines.len() {
+        total_bytes += lines[i].len() + 1u64
+    }
+    let drop_n: u64 = 0u64
+    while lines.len() - drop_n > 1u64
+        && (lines.len() - drop_n > DSSH_MAX_LOG_LINES || total_bytes > DSSH_MAX_LOG_BYTES)
+    {
+        total_bytes -= lines[drop_n].len() + 1u64
+        drop_n += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(if total_bytes > 0u64 { total_bytes } else { 64u64 })
+    for i in drop_n..lines.len() {
+        if i > drop_n {
+            out.push_byte('\n')
+        }
+        out.push_str(lines[i])
+    }
+    let _ = host_db_set_setting(db, dssh_log_key(host_id), out.into_str_lossy(), now_ms)?
+}
+
+priv fn dssh_load_prompt(db: SqliteDb, now_ms: i64) -> Option<DsshPrompt> needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = host_db_get_setting(db, DSSH_PROMPT_SETTING_KEY)? else { return .None }
+    let bytes = dssh_str_bytes(row.value)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let .Some(id) = acp_json_opt_str(doc, "id") else { return .None }
+    let .Some(host_id) = acp_json_opt_str(doc, "hostId") else { return .None }
+    let .Some(kind) = acp_json_opt_str(doc, "kind") else { return .None }
+    let detail = acp_json_opt_str(doc, "detail") ?? ""
+    let expires_at = acp_json_opt_i64(doc, "expiresAt") ?? 0i64
+    if expires_at <= now_ms {
+        return .None
+    }
+    .Some(DsshPrompt { id, host_id, kind, detail, expires_at })
+}
+
+priv fn dssh_clear_prompt_for_host_tx(db: SqliteDb, host_id: str, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    if dssh_load_prompt(db, now_ms)? is .Some(p) {
+        if p.host_id == host_id {
+            let _ = host_db_delete_setting(db, DSSH_PROMPT_SETTING_KEY)?
+        }
+    }
+}
+
+// ============================================================================
+// Exact Contract JSON Encoding (`SshHostView`, `SshCredentialPrompt`)
+// ============================================================================
+
+priv fn dssh_write_failure(mut w: std.json.Writer, f: DsshFailure) {
+    w.begin_object()
+    w.field_str("kind", f.kind)
+    w.field_str("text", f.text)
+    w.field_str("next", f.next)
+    w.end_object()
+}
+
+priv fn dssh_encode_prompt(p: DsshPrompt) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("id", p.id)
+    w.field_str("hostId", p.host_id)
+    w.field_str("kind", p.kind)
+    w.field_str("detail", p.detail)
+    w.field_i64("expiresAt", p.expires_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn dssh_encode_host_view(
+    db: SqliteDb,
+    h: DsshHostRow,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let conn = dssh_get_connection(db, h.id, h.created_at)?
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("id", h.id)
+    w.field_str("machineId", h.machine_id)
+    w.field_str("name", dssh_display_name(h.label, h.username, h.host))
+    w.field_str("host", h.host)
+    w.field_u64("port", h.port.to_u64())
+    w.field_str("username", h.username)
+    w.field_str("identityFile", h.identity_file)
+    w.field_str("proxyCommand", h.proxy_command)
+    w.field_str("jumpHost", h.jump_host)
+    match h.config_host {
+        .Some(ch) => w.field_str("configHost", ch),
+        .None => w.field_null("configHost"),
+    }
+    w.field_str("source", h.source)
+    match h.machine_home {
+        .Some(v) => w.field_str("home", v),
+        .None => w.field_null("home"),
+    }
+    match h.machine_os {
+        .Some(v) => w.field_str("os", v),
+        .None => w.field_null("os"),
+    }
+    match h.last_test {
+        .Some(lt) => {
+            w.key("lastTest")
+            w.begin_object()
+            w.field_i64("at", lt.at)
+            w.field_bool("ok", lt.ok)
+            match lt.failure {
+                .Some(f) => {
+                    w.key("failure")
+                    dssh_write_failure(mut w, f)
+                },
+                .None => w.field_null("failure"),
+            }
+            w.end_object()
+        },
+        .None => w.field_null("lastTest"),
+    }
+    w.key("connection")
+    w.begin_object()
+    w.field_str("status", conn.status)
+    match conn.stage {
+        .Some(st) => w.field_str("stage", st),
+        .None => w.field_null("stage"),
+    }
+    match conn.failure {
+        .Some(f) => {
+            w.key("failure")
+            dssh_write_failure(mut w, f)
+        },
+        .None => w.field_null("failure"),
+    }
+    match conn.remote {
+        .Some(r) => {
+            w.key("remote")
+            w.begin_object()
+            w.field_str("version", r.version)
+            w.field_str("nodeVersion", r.node_version)
+            w.field_str("platform", r.platform)
+            w.field_str("arch", r.arch)
+            match r.libc {
+                .Some(l) => w.field_str("libc", l),
+                .None => w.field_null("libc"),
+            }
+            w.end_object()
+        },
+        .None => w.field_null("remote"),
+    }
+    w.field_i64("attempts", conn.attempts)
+    w.field_i64("at", conn.at)
+    w.end_object()
+    w.field_i64("createdAt", h.created_at)
+    w.field_i64("updatedAt", h.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// OpenSSH Config Loading (Reuses `ssh_policy.blood` + Safe `Include` Support)
+// ============================================================================
+
+priv fn dssh_config_dir(rt: HostRuntimeState) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("YUKI_SSH_CONFIG_DIR") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() && trimmed.byte(0) == '/' {
+            return places_normalize_posix_abs(trimmed)
+        }
+    }
+    std.path.join(places_primary_home(rt.default_cwd), ".ssh")
+}
+
+priv fn dssh_match_glob_star(pattern: str, text: str) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0u64
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern.byte(pi) == '?' || pattern.byte(pi) == text.byte(ti)) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pattern.len() && pattern.byte(pi) == '*' {
+            star_p = .Some(pi)
+            star_t = ti
+            pi += 1u64
+        } else if star_p is .Some(sp) {
+            pi = sp + 1u64
+            star_t += 1u64
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pattern.len() && pattern.byte(pi) == '*' {
+        pi += 1u64
+    }
+    pi == pattern.len()
+}
+
+priv fn dssh_expand_include_paths(
+    raw_pat: str,
+    config_dir: str,
+    home: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let expanded = if raw_pat == "~" {
+        home.clone()
+    } else if dssh_starts_with(raw_pat, "~/") {
+        std.path.join(home, dssh_slice(raw_pat, 2u64, raw_pat.len()))
+    } else if !raw_pat.is_empty() && raw_pat.byte(0) == '/' {
+        raw_pat.clone()
+    } else {
+        std.path.join(config_dir, raw_pat)
+    }
+    let has_glob = for i in 0..expanded.len() {
+        let b = expanded.byte(i)
+        if b == '*' || b == '?' { break true }
+    } else { false }
+    if !has_glob {
+        return [places_normalize_posix_abs(expanded)]
+    }
+    // Single-level glob in parent directory (e.g. `conf.d/*` or `conf.d/*.conf`).
+    let norm = places_normalize_posix_abs(expanded)
+    let .Some(parent) = places_parent_path(norm) else { return [] }
+    let pat_base = places_basename(norm)
+    let entries = match try std.sys.Fs.list(parent) {
+        .Ok(list) => list,
+        .Err(_) => return [],
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let nm = entries[i].name
+        if !nm.is_empty() && nm != "." && nm != ".." && dssh_match_glob_star(pat_base, nm) {
+            names.push(nm.clone())
+        }
+    }
+    names.sort_by { a, b => a.cmp(b) }
+    let out: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        out.push(std.path.join(parent, names[i]))
+    }
+    out
+}
+
+priv fn dssh_load_config_rec(
+    file_path: str,
+    config_dir: str,
+    home: str,
+    depth: u64,
+    mut visited: Map<str, bool>,
+    mut out: Vec<SshConfigHost>,
+) needs { std.sys.Fs } {
+    if depth > DSSH_MAX_INCLUDE_DEPTH {
+        return
+    }
+    let real_path = match try std.sys.Fs.resolve(file_path) {
+        .Ok(r) => r,
+        .Err(_) => file_path.clone(),
+    }
+    if visited.lookup(real_path).is_some() {
+        return
+    }
+    let st = match try std.sys.Fs.stat(real_path) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    if st.kind != .File {
+        return
+    }
+    let content_opt: Option<str> = try { std.sys.Fs.read_text(real_path)? }
+    let .Some(content) = content_opt else { return }
+    visited.insert(real_path, true)
+
+    // First scan lines for `Include` directives using `ssh_parse_include_directive` from `ssh_policy.blood`.
+    let include_paths: Vec<str> = []
+    let pos: u64 = 0u64
+    let n = content.len()
+    while pos <= n {
+        let line_end = pos
+        while line_end < n && content.byte(line_end) != '\n' {
+            line_end += 1u64
+        }
+        let line = dssh_slice(content, pos, line_end)
+        pos = line_end + 1u64
+        if ssh_parse_include_directive(line) is .Some(pats) {
+            for p_idx in 0..pats.len() {
+                let matched = dssh_expand_include_paths(pats[p_idx], config_dir, home)
+                for m_idx in 0..matched.len() {
+                    include_paths.push(matched[m_idx].clone())
+                }
+            }
+        }
+    }
+    let parsed = ssh_parse_config(content, home)
+    for i in 0..parsed.len() {
+        let h = parsed[i]
+        out.push(SshConfigHost {
+            host: h.host.clone(),
+            hostname: h.hostname.clone(),
+            port: h.port,
+            user: h.user.clone(),
+            identity_file: h.identity_file.clone(),
+            proxy_command: h.proxy_command.clone(),
+            proxy_jump: h.proxy_jump.clone(),
+        })
+    }
+    for i in 0..include_paths.len() {
+        dssh_load_config_rec(include_paths[i], config_dir, home, depth + 1u64, mut visited, mut out)
+    }
+}
+
+priv fn dssh_load_config_hosts(config_dir: str, home: str) -> (Vec<SshConfigHost>, Option<str>) needs { std.sys.Fs } {
+    let config_path = std.path.join(config_dir, "config")
+    let exists = match try std.sys.Fs.stat(config_path) {
+        .Ok(s) => s.kind == .File,
+        .Err(_) => false,
+    }
+    if !exists {
+        return ([], .None)
+    }
+    let visited: Map<str, bool> = Map.new()
+    let all: Vec<SshConfigHost> = []
+    dssh_load_config_rec(config_path, config_dir, home, 0u64, mut visited, mut all)
+    // Deduplicate aliases case-insensitively (first wins, matching OpenSSH).
+    let seen: Map<str, bool> = Map.new()
+    let dedup: Vec<SshConfigHost> = []
+    for i in 0..all.len() {
+        let k = dssh_norm_alias(all[i].host)
+        if !k.is_empty() && seen.lookup(k).is_none() {
+            seen.insert(k, true)
+            let h = all[i]
+            dedup.push(SshConfigHost {
+                host: h.host.clone(),
+                hostname: h.hostname.clone(),
+                port: h.port,
+                user: h.user.clone(),
+                identity_file: h.identity_file.clone(),
+                proxy_command: h.proxy_command.clone(),
+                proxy_jump: h.proxy_jump.clone(),
+            })
+        }
+    }
+    (dedup, .Some(config_path))
+}
+
+priv fn dssh_alias_in_config(host: str, config: Vec<SshConfigHost>) -> bool {
+    let key = dssh_norm_alias(host)
+    if key.is_empty() {
+        return false
+    }
+    for i in 0..config.len() {
+        if dssh_norm_alias(config[i].host) == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dssh_route_key(
+    host: str,
+    port: u16,
+    username: str,
+    proxy_command: str,
+    jump_host: str,
+) -> str {
+    let h = dssh_ascii_lower(host.trim())
+    if h.is_empty() {
+        return ""
+    }
+    if !proxy_command.is_empty() && !jump_host.is_empty() {
+        return ""
+    }
+    let proxy = if !proxy_command.is_empty() {
+        "proxy-command:${proxy_command.trim()}"
+    } else if !jump_host.is_empty() {
+        "jump-host:${jump_host.trim()}"
+    } else {
+        ""
+    }
+    "$h|${port.to_u64()}|${username.trim()}|$proxy"
+}
+
+// ============================================================================
+// Core Mutations (Atomic SQLite Tx across `machine`, `ssh_host`, `ssh_connection`)
+// ============================================================================
+
+priv fn dssh_add_host_tx(
+    db: SqliteDb,
+    label_raw: str,
+    fields: DsshValidatedFields,
+    config_host_opt: Option<str>,
+    source: str,
+    now_ms: i64,
+) -> (DsshHostRow, bool) needs { SqliteFfi, std.sys.Random } fails { ServerError } {
+    if dssh_find_endpoint(db, fields.host, fields.port, fields.username, false)? is .Some(existing) {
+        return (existing, true)
+    }
+    let label = dssh_truncate_utf8(label_raw.trim(), DSSH_MAX_LABEL_BYTES)
+    let display = dssh_display_name(label, fields.username, fields.host)
+    if dssh_find_endpoint(db, fields.host, fields.port, fields.username, true)? is .Some(forgotten) {
+        {
+            let upd = db.prepare(
+                "UPDATE ssh_host
+                 SET label = ?1, host = ?2, port = ?3, username = ?4, identity_file = ?5,
+                     proxy_command = ?6, jump_host = ?7, config_host = ?8, source = ?9,
+                     updated_at = ?10, last_test_at = NULL, last_test_ok = NULL,
+                     last_test_kind = NULL, last_test_text = NULL, last_test_next = NULL,
+                     removed_at = NULL
+                 WHERE id = ?11;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_text(1, label)?
+            upd.bind_text(2, fields.host)?
+            upd.bind_i64(3, fields.port.to_i64())?
+            upd.bind_text(4, fields.username)?
+            upd.bind_text(5, fields.identity_file)?
+            upd.bind_text(6, fields.proxy_command)?
+            upd.bind_text(7, fields.jump_host)?
+            match config_host_opt {
+                .Some(ch) => upd.bind_text(8, ch)?,
+                .None => upd.bind_null(8)?,
+            }
+            upd.bind_text(9, source)?
+            upd.bind_i64(10, now_ms)?
+            upd.bind_text(11, forgotten.id)?
+            let _ = upd.step()?
+        }
+        {
+            let del_conn = db.prepare("DELETE FROM ssh_connection WHERE host_id = ?1;")?
+            defer del_conn.finalize_quiet()
+            del_conn.bind_text(1, forgotten.id)?
+            let _ = del_conn.step()?
+        }
+        {
+            let upd_m = db.prepare("UPDATE machine SET name = ?1, status = 'offline', home = NULL, os = NULL WHERE id = ?2;")?
+            defer upd_m.finalize_quiet()
+            upd_m.bind_text(1, display)?
+            upd_m.bind_text(2, forgotten.machine_id)?
+            let _ = upd_m.step()?
+        }
+        let .Some(restored) = dssh_get_host(db, forgotten.id)? else {
+            fail ServerError.Assertion { detail: "restored ssh_host '${forgotten.id}' missing" }
+        }
+        return (restored, false)
+    }
+
+    let machine_id = dssh_new_id("mach-ssh", now_ms)
+    let host_id = dssh_new_id("ssh", now_ms)
+    {
+        let ins_m = db.prepare(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, os, created_at, last_seen_at)
+             VALUES (?1, 'ssh', ?2, 'offline', NULL, NULL, NULL, ?3, NULL);",
+        )?
+        defer ins_m.finalize_quiet()
+        ins_m.bind_text(1, machine_id)?
+        ins_m.bind_text(2, display)?
+        ins_m.bind_i64(3, now_ms)?
+        let _ = ins_m.step()?
+    }
+    {
+        let ins_h = db.prepare(
+            "INSERT INTO ssh_host (
+                id, machine_id, label, host, port, username, identity_file,
+                proxy_command, jump_host, config_host, source, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12);",
+        )?
+        defer ins_h.finalize_quiet()
+        ins_h.bind_text(1, host_id)?
+        ins_h.bind_text(2, machine_id)?
+        ins_h.bind_text(3, label)?
+        ins_h.bind_text(4, fields.host)?
+        ins_h.bind_i64(5, fields.port.to_i64())?
+        ins_h.bind_text(6, fields.username)?
+        ins_h.bind_text(7, fields.identity_file)?
+        ins_h.bind_text(8, fields.proxy_command)?
+        ins_h.bind_text(9, fields.jump_host)?
+        match config_host_opt {
+            .Some(ch) => ins_h.bind_text(10, ch)?,
+            .None => ins_h.bind_null(10)?,
+        }
+        ins_h.bind_text(11, source)?
+        ins_h.bind_i64(12, now_ms)?
+        let _ = ins_h.step()?
+    }
+    let .Some(created) = dssh_get_host(db, host_id)? else {
+        fail ServerError.Assertion { detail: "newly created ssh_host '$host_id' missing" }
+    }
+    (created, false)
+}
+
+// ============================================================================
+// P1 Op Handlers (`sshHosts.*` — 11/11)
+// ============================================================================
+
+priv fn dssh_handle_add(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    config_dir: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let label = match dssh_opt_str(doc, "name") {
+        .Ok(v) => v ?? "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let raw_host = match dssh_opt_str(doc, "host") {
+        .Ok(v) => v ?? "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let port_opt = match dssh_opt_i64(doc, "port") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let username = match dssh_opt_str(doc, "username") {
+        .Ok(v) => v ?? "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let identity_file = match dssh_opt_str(doc, "identityFile") {
+        .Ok(v) => v ?? "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let proxy_command = match dssh_opt_str(doc, "proxyCommand") {
+        .Ok(v) => v ?? "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let jump_host = match dssh_opt_str(doc, "jumpHost") {
+        .Ok(v) => v ?? "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let home = places_primary_home(rt.default_cwd)
+    let fields = match dssh_validate_fields(DsshFieldInput {
+        raw_host,
+        port_opt,
+        raw_username: username,
+        raw_identity: identity_file,
+        raw_proxy_cmd: proxy_command,
+        raw_jump_host: jump_host,
+        home: home.clone(),
+        look_for_identity: true,
+        enforce_one_way_in: true,
+    }) {
+        .Ok(f) => f,
+        .Err(e) => return e,
+    }
+    let (cfg_hosts, _) = dssh_load_config_hosts(config_dir, home)
+    let config_host_opt: Option<str> = if dssh_alias_in_config(fields.host, cfg_hosts) {
+        .Some(fields.host.clone())
+    } else {
+        .None
+    }
+    let (rec, existed) = match (try db.with_transaction() {
+        dssh_add_host_tx(db, label, fields, config_host_opt, "manual", now_ms)?
+    }) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view = match try dssh_encode_host_view(db, rec) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let existed_s = if existed { "true" } else { "false" }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "sshHosts", name: "sshHost:added", data_json: view.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"host\":$view,\"existed\":$existed_s}", events: move evs }
+}
+
+priv fn dssh_handle_update(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    config_dir: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let host_id = match dssh_opt_str(doc, "hostId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.update requires hostId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let current = match try dssh_get_host(db, host_id) {
+        .Ok(.Some(h)) => h,
+        .Ok(.None) => return .Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let label_opt = match dssh_opt_str(doc, "name") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let host_opt = match dssh_opt_str(doc, "host") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let port_field = dssh_nullable_i64(doc, "port")
+    if port_field is .Invalid {
+        return .Err { message: "'port' must be an integer or null", problem_code: .Some("invalid_args") }
+    }
+    let user_field = dssh_nullable_str(doc, "username")
+    if user_field is .Invalid {
+        return .Err { message: "'username' must be a string or null", problem_code: .Some("invalid_args") }
+    }
+    let id_field = dssh_nullable_str(doc, "identityFile")
+    if id_field is .Invalid {
+        return .Err { message: "'identityFile' must be a string or null", problem_code: .Some("invalid_args") }
+    }
+    let proxy_field = dssh_nullable_str(doc, "proxyCommand")
+    if proxy_field is .Invalid {
+        return .Err { message: "'proxyCommand' must be a string or null", problem_code: .Some("invalid_args") }
+    }
+    let jump_field = dssh_nullable_str(doc, "jumpHost")
+    if jump_field is .Invalid {
+        return .Err { message: "'jumpHost' must be a string or null", problem_code: .Some("invalid_args") }
+    }
+
+    let parsed_host: Option<DsshParsedInput> = match host_opt {
+        .Some(ref_h) => dssh_parse_host_input(ref_h),
+        .None => .None,
+    }
+    let next_host_raw = host_opt ?? current.host.clone()
+    let next_port_opt: Option<i64> = match port_field {
+        .Val { value } => .Some(value),
+        .Null => .Some(DSSH_DEFAULT_PORT.to_i64()),
+        .Absent => match parsed_host {
+            .Some(ph) if ph.port.is_some() => .Some((ph.port ?? DSSH_DEFAULT_PORT).to_i64()),
+            _ => .Some(current.port.to_i64()),
+        },
+        .Invalid => .None,
+    }
+    let next_username = match user_field {
+        .Val { value } => value,
+        .Null => "",
+        .Absent => match parsed_host {
+            .Some(ph) if ph.username.is_some() => ph.username ?? "",
+            _ => current.username.clone(),
+        },
+        .Invalid => "",
+    }
+    let (next_identity, check_identity): (str, bool) = match id_field {
+        .Val { value } => (value.clone(), value.trim() != current.identity_file),
+        .Null => ("", false),
+        .Absent => (current.identity_file.clone(), false),
+        .Invalid => ("", false),
+    }
+    let next_proxy = match proxy_field {
+        .Val { value } => value,
+        .Null => "",
+        .Absent => current.proxy_command.clone(),
+        .Invalid => "",
+    }
+    let next_jump = match jump_field {
+        .Val { value } => value,
+        .Null => "",
+        .Absent => current.jump_host.clone(),
+        .Invalid => "",
+    }
+    let home = places_primary_home(rt.default_cwd)
+    let fields = match dssh_validate_fields(DsshFieldInput {
+        raw_host: next_host_raw,
+        port_opt: next_port_opt,
+        raw_username: next_username,
+        raw_identity: next_identity,
+        raw_proxy_cmd: next_proxy,
+        raw_jump_host: next_jump,
+        home: home.clone(),
+        look_for_identity: check_identity,
+        enforce_one_way_in: false,
+    }) {
+        .Ok(f) => f,
+        .Err(e) => return e,
+    }
+    let moved = !dssh_same_route(current, fields)
+    if (moved || current.source != "ssh-config") && !fields.proxy_command.is_empty() && !fields.jump_host.is_empty() {
+        return .Err {
+            message: "a host is reached through a jump host or through a proxy command, not both",
+            problem_code: .Some("host_invalid"),
+        }
+    }
+    let next_label = match label_opt {
+        .Some(l) => dssh_truncate_utf8(l.trim(), DSSH_MAX_LABEL_BYTES),
+        .None => current.label.clone(),
+    }
+    let (cfg_hosts, _) = dssh_load_config_hosts(config_dir, home)
+    let next_config_host: Option<str> = if moved {
+        if dssh_alias_in_config(fields.host, cfg_hosts) { .Some(fields.host.clone()) } else { .None }
+    } else {
+        current.config_host.clone()
+    }
+    let next_source = if moved && current.source == "ssh-config" { "manual" } else { current.source.clone() }
+    let changed = moved || next_label != current.label
+    let next_updated = if changed { now_ms } else { current.updated_at }
+
+    let res = match (try db.with_transaction() {
+        if dssh_find_endpoint(db, fields.host, fields.port, fields.username, false)? is .Some(other) {
+            if other.id != host_id {
+                return HostApiCallResult.Err {
+                    message: "another SSH host reaches that computer, port and user already",
+                    problem_code: .Some("host_exists"),
+                }
+            }
+        }
+        let sql = if moved {
+            "UPDATE ssh_host
+             SET label = ?1, host = ?2, port = ?3, username = ?4, identity_file = ?5,
+                 proxy_command = ?6, jump_host = ?7, config_host = ?8, source = ?9,
+                 updated_at = ?10, last_test_at = NULL, last_test_ok = NULL,
+                 last_test_kind = NULL, last_test_text = NULL, last_test_next = NULL
+             WHERE id = ?11;"
+        } else {
+            "UPDATE ssh_host
+             SET label = ?1, host = ?2, port = ?3, username = ?4, identity_file = ?5,
+                 proxy_command = ?6, jump_host = ?7, config_host = ?8, source = ?9,
+                 updated_at = ?10
+             WHERE id = ?11;"
+        }
+        {
+            let upd = db.prepare(sql)?
+            defer upd.finalize_quiet()
+            upd.bind_text(1, next_label)?
+            upd.bind_text(2, fields.host)?
+            upd.bind_i64(3, fields.port.to_i64())?
+            upd.bind_text(4, fields.username)?
+            upd.bind_text(5, fields.identity_file)?
+            upd.bind_text(6, fields.proxy_command)?
+            upd.bind_text(7, fields.jump_host)?
+            match next_config_host {
+                .Some(ch) => upd.bind_text(8, ch)?,
+                .None => upd.bind_null(8)?,
+            }
+            upd.bind_text(9, next_source)?
+            upd.bind_i64(10, next_updated)?
+            upd.bind_text(11, host_id)?
+            let _ = upd.step()?
+        }
+        let display = dssh_display_name(next_label, fields.username, fields.host)
+        if moved {
+            let del_c = db.prepare("DELETE FROM ssh_connection WHERE host_id = ?1;")?
+            defer del_c.finalize_quiet()
+            del_c.bind_text(1, host_id)?
+            let _ = del_c.step()?
+            let upd_m = db.prepare("UPDATE machine SET name = ?1, status = 'offline', home = NULL, os = NULL WHERE id = ?2;")?
+            defer upd_m.finalize_quiet()
+            upd_m.bind_text(1, display)?
+            upd_m.bind_text(2, current.machine_id)?
+            let _ = upd_m.step()?
+        } else {
+            let upd_m = db.prepare("UPDATE machine SET name = ?1 WHERE id = ?2;")?
+            defer upd_m.finalize_quiet()
+            upd_m.bind_text(1, display)?
+            upd_m.bind_text(2, current.machine_id)?
+            let _ = upd_m.step()?
+        }
+        let .Some(updated) = dssh_get_host(db, host_id)? else {
+            fail ServerError.Assertion { detail: "updated ssh_host '$host_id' missing" }
+        }
+        let view = dssh_encode_host_view(db, updated)?
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+        ]
+        HostApiCallResult.Ok { result_json: "{\"host\":$view}", events: move evs }
+    }) {
+        .Ok(r) => r,
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    res
+}
+
+priv fn dssh_count_refs_tx(
+    db: SqliteDb,
+    machine_id: str,
+) -> (i64, i64, i64) needs { SqliteFfi } fails { ServerError } {
+    let active_local_projects = {
+        let s = db.prepare(
+            "SELECT COUNT(*) FROM project
+             WHERE machine_id = ?1 AND deleted_at IS NULL AND archived = 0;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, machine_id)?
+        match s.step()? { .Row => s.column_i64(0), .Done => 0i64 }
+    }
+    let active_git_checkouts = {
+        let s = db.prepare(
+            "SELECT COUNT(DISTINCT c.project_id) FROM project_repo_checkout c
+             JOIN project p ON p.id = c.project_id
+             WHERE c.machine_id = ?1 AND p.deleted_at IS NULL AND p.archived = 0;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, machine_id)?
+        match s.step()? { .Row => s.column_i64(0), .Done => 0i64 }
+    }
+    let active_agents = {
+        let s = db.prepare(
+            "SELECT COUNT(*) FROM agent
+             WHERE machine_id = ?1 AND deleted_at IS NULL;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, machine_id)?
+        match s.step()? { .Row => s.column_i64(0), .Done => 0i64 }
+    }
+    let active_schedules = {
+        let s = db.prepare(
+            "SELECT COUNT(*) FROM schedule
+             WHERE machine_id = ?1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, machine_id)?
+        match s.step()? { .Row => s.column_i64(0), .Done => 0i64 }
+    }
+    (active_local_projects + active_git_checkouts, active_agents, active_schedules)
+}
+
+priv fn dssh_handle_remove(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let host_id = match dssh_opt_str(doc, "hostId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.remove requires hostId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    match (try db.with_transaction() {
+        let .Some(rec) = dssh_get_host(db, host_id)? else {
+            return HostApiCallResult.Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") }
+        }
+        // D05 delete-refusal guard: refuse if referenced by any active project, agent, or remote schedule!
+        let (proj_refs, agent_refs, sched_refs) = dssh_count_refs_tx(db, rec.machine_id)?
+        if proj_refs > 0i64 || agent_refs > 0i64 || sched_refs > 0i64 {
+            return HostApiCallResult.Err {
+                message: "Cannot remove SSH host while referenced by $proj_refs active project(s), $agent_refs active agent(s), and $sched_refs remote schedule(s).",
+                problem_code: .Some("host_in_use"),
+            }
+        }
+        {
+            let upd = db.prepare("UPDATE ssh_host SET removed_at = ?1, updated_at = ?1 WHERE id = ?2;")?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, now_ms)?
+            upd.bind_text(2, host_id)?
+            let _ = upd.step()?
+        }
+        {
+            let del_c = db.prepare("DELETE FROM ssh_connection WHERE host_id = ?1;")?
+            defer del_c.finalize_quiet()
+            del_c.bind_text(1, host_id)?
+            let _ = del_c.step()?
+        }
+        {
+            let upd_m = db.prepare("UPDATE machine SET status = 'offline' WHERE id = ?1;")?
+            defer upd_m.finalize_quiet()
+            upd_m.bind_text(1, rec.machine_id)?
+            let _ = upd_m.step()?
+        }
+        dssh_clear_prompt_for_host_tx(db, host_id, now_ms)?
+        let _ = host_db_delete_setting(db, dssh_log_key(host_id))?
+        let w = std.json.Writer.with_capacity(160)
+        w.begin_object()
+        w.field_str("hostId", host_id)
+        w.field_str("machineId", rec.machine_id)
+        w.field_i64("projects", 0i64)
+        w.end_object()
+        let body = w.finish()
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:removed", data_json: body.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+        ]
+        HostApiCallResult.Ok { result_json: body, events: move evs }
+    }) {
+        .Ok(r) => r,
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn dssh_handle_connect(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let host_id = match dssh_opt_str(doc, "hostId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.connect requires hostId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    match (try db.with_transaction() {
+        let .Some(rec) = dssh_get_host(db, host_id)? else {
+            return HostApiCallResult.Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") }
+        }
+        let cur = dssh_get_connection(db, host_id, rec.created_at)?
+        let flags = ssh_status_flags(dssh_status_from_str(cur.status))
+        if cur.status != "connected" && !flags.being_made {
+            dssh_upsert_connection_tx(db, host_id, "connecting", .Some("connecting"), .None, 0i64, now_ms, true)?
+            dssh_append_log(db, host_id, "connecting to ${rec.host}:${rec.port.to_u64()}", now_ms)?
+        }
+        let view = dssh_encode_host_view(db, rec)?
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
+        ]
+        HostApiCallResult.Ok { result_json: "{\"host\":$view}", events: move evs }
+    }) {
+        .Ok(r) => r,
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn dssh_handle_disconnect(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let host_id = match dssh_opt_str(doc, "hostId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.disconnect requires hostId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    match (try db.with_transaction() {
+        let .Some(rec) = dssh_get_host(db, host_id)? else {
+            return HostApiCallResult.Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") }
+        }
+        // Postmortem 083: disconnecting an SSH link NEVER cancels remote daemon tasks/sessions.
+        dssh_upsert_connection_tx(db, host_id, "disconnected", .None, .None, 0i64, now_ms, false)?
+        {
+            let upd_m = db.prepare("UPDATE machine SET status = 'offline' WHERE id = ?1;")?
+            defer upd_m.finalize_quiet()
+            upd_m.bind_text(1, rec.machine_id)?
+            let _ = upd_m.step()?
+        }
+        dssh_clear_prompt_for_host_tx(db, host_id, now_ms)?
+        dssh_append_log(db, host_id, "disconnected (remote tasks left untouched)", now_ms)?
+        let view = dssh_encode_host_view(db, rec)?
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+        ]
+        HostApiCallResult.Ok { result_json: "{\"host\":$view}", events: move evs }
+    }) {
+        .Ok(r) => r,
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn dssh_handle_submit(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let prompt_id = match dssh_opt_str(doc, "promptId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.submit requires promptId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let val_field = dssh_nullable_str(doc, "value")
+    if val_field is .Invalid {
+        return .Err { message: "'value' must be a string or null", problem_code: .Some("invalid_args") }
+    }
+    let declined = match val_field {
+        .Val { value } => value.is_empty(),
+        .Null | .Absent | .Invalid => true,
+    }
+    match (try db.with_transaction() {
+        let .Some(prompt) = dssh_load_prompt(db, now_ms)? else {
+            return HostApiCallResult.Err {
+                message: "that word is not being waited for: it was answered, or its time ran out",
+                problem_code: .Some("unknown_prompt"),
+            }
+        }
+        if prompt.id != prompt_id {
+            return HostApiCallResult.Err {
+                message: "that word is not being waited for: it was answered, or its time ran out",
+                problem_code: .Some("unknown_prompt"),
+            }
+        }
+        let _ = host_db_delete_setting(db, DSSH_PROMPT_SETTING_KEY)?
+        if declined {
+            let fail_info = dssh_declined_failure()
+            let ladder = ssh_default_ladder_ms()
+            let outcome = ssh_attempt_failure(0u32, 0u32, false, .Auth, ladder.slice(0, ladder.len()))
+            let next_status = match outcome {
+                .Stop { next_status, .. } => dssh_status_str(next_status),
+                .Exhausted { next_status, .. } => dssh_status_str(next_status),
+                .Retry { next_status, .. } => dssh_status_str(next_status),
+            }
+            if dssh_get_host(db, prompt.host_id)?.is_some() {
+                dssh_upsert_connection_tx(db, prompt.host_id, next_status, .None, .Some(fail_info), 1i64, now_ms, false)?
+                dssh_append_log(db, prompt.host_id, "credential prompt declined", now_ms)?
+            }
+        } else {
+            // Never log the credential value itself!
+            if dssh_get_host(db, prompt.host_id)?.is_some() {
+                dssh_append_log(db, prompt.host_id, "credential prompt answered", now_ms)?
+            }
+        }
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:prompt_settled", data_json: "{}", at_ms: now_ms },
+        ]
+        HostApiCallResult.Ok { result_json: "{}", events: move evs }
+    }) {
+        .Ok(r) => r,
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn dssh_handle_details(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let host_id = match dssh_opt_str(doc, "hostId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.details requires hostId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let rec = match try dssh_get_host(db, host_id) {
+        .Ok(.Some(h)) => h,
+        .Ok(.None) => return .Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view = match try dssh_encode_host_view(db, rec) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let log_str = match try dssh_read_log(db, host_id) {
+        .Ok(l) => l,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok {
+        result_json: "{\"host\":$view,\"log\":${std.json.encode<str>(log_str)}}",
+        events: [],
+    }
+}
+
+priv fn dssh_run_captured(
+    cmd: std.sys.Command,
+    timeout_ms: u64,
+) -> Result<(i32, str, str, bool), str> needs { std.sys.Process, std.sys.Clock } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(io_err("ssh.spawn", err).format()),
+    }
+    let stdout_buf = std.bytes.Bytes.with_capacity(1024)
+    let stderr_buf = BoundedStderr.new(8192)
+    let scratch = std.bytes.Bytes.with_capacity(1024)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let timed_out = false
+    let out_eof = false
+    let err_eof = false
+    while !out_eof || !err_eof {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline {
+            timed_out = true
+            break
+        }
+        let rem = deadline - now_ns
+        let slice = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
+        if !out_eof {
+            scratch.clear()
+            let got: i64 = try {
+                child.read_stdout_within(mut scratch, slice)?.to_i64()
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                std.sys.IoError { .. } => 0i64,
+            }
+            if got == 0i64 {
+                out_eof = true
+            } else if got > 0i64 && stdout_buf.len() < 262_144u64 {
+                stdout_buf.push_bytes(scratch.view_of())
+            }
+        }
+        if !err_eof {
+            scratch.clear()
+            let got: i64 = try {
+                child.read_stderr_within(mut scratch, if out_eof { slice } else { 10_000_000u64 })?.to_i64()
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                std.sys.IoError { .. } => 0i64,
+            }
+            if got == 0i64 {
+                err_eof = true
+            } else if got > 0i64 {
+                stderr_buf.push(scratch.view_of())
+            }
+        }
+    }
+    let code: i32 = if timed_out {
+        child.abort()
+        -1
+    } else {
+        match try child.wait() {
+            .Ok(.Code { code }) => code.to_i32(),
+            .Ok(.Signal { number }) => -(number.to_i32()),
+            _ => -1,
+        }
+    }
+    .Ok((code, stdout_buf.into_str_lossy(), stderr_buf.retained.into_str_lossy(), timed_out))
+}
+
+priv fn dssh_parse_test_probe_stdout(stdout: str) -> Option<(str, Option<str>)> {
+    let pos: u64 = 0u64
+    let n = stdout.len()
+    while pos <= n {
+        let line_end = pos
+        while line_end < n && stdout.byte(line_end) != '\n' {
+            line_end += 1u64
+        }
+        let line = dssh_slice(stdout, pos, line_end).trim()
+        pos = line_end + 1u64
+        if dssh_starts_with(line, "YUKI_OK\t") {
+            let rest = dssh_slice(line, 8u64, line.len())
+            let tab_pos: Option<u64> = .None
+            for i in 0..rest.len() {
+                if rest.byte(i) == '\t' {
+                    tab_pos = .Some(i)
+                    break
+                }
+            }
+            let (home_raw, os_raw) = match tab_pos {
+                .Some(tp) => (dssh_slice(rest, 0u64, tp), dssh_slice(rest, tp + 1u64, rest.len())),
+                .None => (rest, ""),
+            }
+            if !home_raw.is_empty() && home_raw.byte(0) == '/' {
+                let os_norm: Option<str> = match dssh_ascii_lower(os_raw.trim()) {
+                    "linux" => .Some("linux"),
+                    "darwin" => .Some("darwin"),
+                    "" => .None,
+                    other => .Some(other),
+                }
+                return .Some((places_normalize_posix_abs(home_raw), os_norm))
+            }
+        }
+    }
+    .None
+}
+
+priv fn dssh_handle_test(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    config_dir: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host_id = match dssh_opt_str(doc, "hostId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.test requires hostId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let rec = match try dssh_get_host(db, host_id) {
+        .Ok(.Some(h)) => h,
+        .Ok(.None) => return .Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let (probe_ok, failure_opt, probed_home, probed_os): (bool, Option<DsshFailure>, Option<str>, Option<str>) =
+        match places_find_in_path("ssh") {
+            .None => (false, Option.Some(dssh_no_ssh_failure()), Option.None, Option.None),
+            .Some(ssh_bin) => {
+                let cmd = std.sys.command(ssh_bin)
+                let cfg_file = std.path.join(config_dir, "config")
+                if std.sys.Fs.exists(cfg_file) ?? false {
+                    std.sys.arg(mut cmd, "-F")
+                    std.sys.arg(mut cmd, cfg_file)
+                }
+                std.sys.arg(mut cmd, "-o")
+                std.sys.arg(mut cmd, "BatchMode=yes")
+                std.sys.arg(mut cmd, "-o")
+                std.sys.arg(mut cmd, "ConnectTimeout=5")
+                std.sys.arg(mut cmd, "-o")
+                std.sys.arg(mut cmd, "StrictHostKeyChecking=accept-new")
+                std.sys.arg(mut cmd, "-o")
+                std.sys.arg(mut cmd, "ControlMaster=no")
+                let by_alias = rec.source == "ssh-config" && rec.config_host.is_some()
+                if !by_alias {
+                    std.sys.arg(mut cmd, "-p")
+                    std.sys.arg(mut cmd, "${rec.port.to_u64()}")
+                    if !rec.username.is_empty() {
+                        std.sys.arg(mut cmd, "-l")
+                        std.sys.arg(mut cmd, rec.username)
+                    }
+                    if !rec.identity_file.is_empty() {
+                        std.sys.arg(mut cmd, "-i")
+                        std.sys.arg(mut cmd, rec.identity_file)
+                    }
+                    if !rec.proxy_command.is_empty() {
+                        std.sys.arg(mut cmd, "-o")
+                        std.sys.arg(mut cmd, "ProxyCommand=${rec.proxy_command}")
+                    }
+                    if !rec.jump_host.is_empty() {
+                        std.sys.arg(mut cmd, "-J")
+                        std.sys.arg(mut cmd, rec.jump_host)
+                    }
+                }
+                std.sys.arg(mut cmd, "--")
+                std.sys.arg(mut cmd, rec.host)
+                std.sys.arg(mut cmd, "printf 'YUKI_OK\\t%s\\t%s\\n' \"$$HOME\" \"$$(uname -s)\"")
+                match dssh_run_captured(cmd, DSSH_TEST_TIMEOUT_MS) {
+                    .Err(_) => (false, Option.Some(dssh_no_ssh_failure()), Option.None, Option.None),
+                    .Ok((code, stdout, stderr, timed_out)) => {
+                        if timed_out {
+                            (false, Option.Some(dssh_failure_for_kind(.Timeout)), Option.None, Option.None)
+                        } else if code == 0 {
+                            match dssh_parse_test_probe_stdout(stdout) {
+                                .Some((h, os_opt)) => (true, Option.None, Option.Some(h), os_opt),
+                                .None => (true, Option.None, Option.None, Option.None),
+                            }
+                        } else {
+                            let kind = ssh_classify_failure(stderr)
+                            (false, Option.Some(dssh_failure_for_kind(kind)), Option.None, Option.None)
+                        }
+                    },
+                }
+            },
+        }
+
+    match (try db.with_transaction() {
+        let .Some(now_rec) = dssh_get_host(db, host_id)? else {
+            return HostApiCallResult.Err {
+                message: "that SSH host was forgotten while it was being tested",
+                problem_code: .Some("unknown_host"),
+            }
+        }
+        {
+            let upd = db.prepare(
+                "UPDATE ssh_host
+                 SET last_test_at = ?1, last_test_ok = ?2,
+                     last_test_kind = ?3, last_test_text = ?4, last_test_next = ?5,
+                     updated_at = ?1
+                 WHERE id = ?6;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, now_ms)?
+            upd.bind_i64(2, if probe_ok { 1i64 } else { 0i64 })?
+            match failure_opt {
+                .Some(f) => {
+                    upd.bind_text(3, f.kind)?
+                    upd.bind_text(4, f.text)?
+                    upd.bind_text(5, f.next)?
+                },
+                .None => {
+                    upd.bind_null(3)?
+                    upd.bind_null(4)?
+                    upd.bind_null(5)?
+                },
+            }
+            upd.bind_text(6, host_id)?
+            let _ = upd.step()?
+        }
+        if probe_ok {
+            if probed_home is .Some(ph) {
+                let upd_m = db.prepare("UPDATE machine SET home = ?1, os = COALESCE(?2, os), last_seen_at = ?3 WHERE id = ?4;")?
+                defer upd_m.finalize_quiet()
+                upd_m.bind_text(1, ph)?
+                match probed_os {
+                    .Some(osv) => upd_m.bind_text(2, osv)?,
+                    .None => upd_m.bind_null(2)?,
+                }
+                upd_m.bind_i64(3, now_ms)?
+                upd_m.bind_text(4, now_rec.machine_id)?
+                let _ = upd_m.step()?
+            }
+            dssh_append_log(db, host_id, "connection test succeeded", now_ms)?
+        } else {
+            let k = match failure_opt { .Some(f) => f.kind, .None => "other" }
+            dssh_append_log(db, host_id, "connection test failed ($k)", now_ms)?
+        }
+        let .Some(refreshed) = dssh_get_host(db, host_id)? else {
+            fail ServerError.Assertion { detail: "tested ssh_host '$host_id' missing" }
+        }
+        let view = dssh_encode_host_view(db, refreshed)?
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:tested", data_json: view.clone(), at_ms: now_ms },
+        ]
+        HostApiCallResult.Ok { result_json: "{\"host\":$view}", events: move evs }
+    }) {
+        .Ok(r) => r,
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn dssh_handle_config_hosts(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    config_dir: str,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let home = places_primary_home(rt.default_cwd)
+    let (entries, config_path) = dssh_load_config_hosts(config_dir, home)
+    let existing = match try dssh_list_hosts(db) {
+        .Ok(l) => l,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let forgotten = match try dssh_forgotten_aliases(db) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let existing_aliases: Map<str, bool> = Map.new()
+    let existing_routes: Map<str, bool> = Map.new()
+    for i in 0..existing.len() {
+        let e = existing[i]
+        existing_aliases.insert(dssh_norm_alias(e.host), true)
+        if e.config_host is .Some(ch) {
+            existing_aliases.insert(dssh_norm_alias(ch), true)
+        }
+        let rk = dssh_route_key(e.host, e.port, e.username, e.proxy_command, e.jump_host)
+        if !rk.is_empty() {
+            existing_routes.insert(rk, true)
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.key("hosts")
+    w.begin_array()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let key = dssh_norm_alias(e.host)
+        let hostname = match e.hostname {
+            .Some(hn) if !hn.is_empty() => hn,
+            _ => e.host.clone(),
+        }
+        let port = e.port ?? DSSH_DEFAULT_PORT
+        let username = e.user ?? ""
+        let proxy_cmd = e.proxy_command ?? ""
+        let jump = e.proxy_jump ?? ""
+        let rk = dssh_route_key(hostname, port, username, proxy_cmd, jump)
+        let already = existing_aliases.lookup(key).is_some()
+            || (!rk.is_empty() && existing_routes.lookup(rk).is_some())
+        w.begin_object()
+        w.field_str("alias", e.host)
+        w.field_str("hostname", hostname)
+        w.field_u64("port", port.to_u64())
+        w.field_str("username", username)
+        if e.identity_file is .Some(id_f) {
+            w.field_str("identityFile", id_f)
+        }
+        if e.proxy_command is .Some(pc) {
+            w.field_str("proxyCommand", pc)
+        }
+        if e.proxy_jump is .Some(pj) {
+            w.field_str("jumpHost", pj)
+        }
+        w.field_bool("alreadyAdded", already)
+        if !already && forgotten.lookup(key).is_some() {
+            w.field_bool("previouslyRemoved", true)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    match config_path {
+        .Some(cp) => w.field_str("configPath", cp),
+        .None => w.field_null("configPath"),
+    }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn dssh_handle_resolve_config_host(
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    config_dir: str,
+) -> HostApiCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw_alias = match dssh_opt_str(doc, "alias") {
+        .Ok(.Some(a)) if !a.trim().is_empty() => a.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.resolveConfigHost requires alias", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let home = places_primary_home(rt.default_cwd)
+    let (entries, config_path_opt) = dssh_load_config_hosts(config_dir, home)
+    let key = dssh_norm_alias(raw_alias)
+    let found_opt: Option<SshConfigHost> = .None
+    for i in 0..entries.len() {
+        if dssh_norm_alias(entries[i].host) == key {
+            let e = entries[i]
+            found_opt = .Some(SshConfigHost {
+                host: e.host.clone(),
+                hostname: e.hostname.clone(),
+                port: e.port,
+                user: e.user.clone(),
+                identity_file: e.identity_file.clone(),
+                proxy_command: e.proxy_command.clone(),
+                proxy_jump: e.proxy_jump.clone(),
+            })
+            break
+        }
+    }
+    let .Some(entry) = found_opt else {
+        return .Err {
+            message: "~/.ssh/config has no host $raw_alias",
+            problem_code: .Some("unknown_alias"),
+        }
+    }
+
+    // Attempt real `ssh -G` using `-F <configPath>`, falling back to parsed block if ssh is absent.
+    let resolved_opt: Option<SshResolvedConfig> = match places_find_in_path("ssh") {
+        .Some(ssh_bin) => {
+            let cmd = std.sys.command(ssh_bin)
+            if config_path_opt is .Some(cp) {
+                std.sys.arg(mut cmd, "-F")
+                std.sys.arg(mut cmd, cp)
+            }
+            std.sys.arg(mut cmd, "-G")
+            std.sys.arg(mut cmd, "--")
+            std.sys.arg(mut cmd, entry.host)
+            match dssh_run_captured(cmd, DSSH_CONFIG_G_TIMEOUT_MS) {
+                .Ok((code, stdout, _, timed_out)) if !timed_out && code == 0 => {
+                    let parsed = ssh_parse_g_output(stdout, home)
+                    if !parsed.hostname.is_empty() {
+                        .Some(parsed)
+                    } else {
+                        .None
+                    }
+                },
+                _ => .None,
+            }
+        },
+        .None => .None,
+    }
+
+    let (hostname, port, username, id_files, proxy_cmd, jump_host) = match resolved_opt {
+        .Some(r) => (r.hostname, r.port, r.user, r.identity_files, r.proxy_command, r.proxy_jump),
+        .None => {
+            let hn = match entry.hostname {
+                .Some(v) if !v.is_empty() => v,
+                _ => entry.host.clone(),
+            }
+            let ids: Vec<str> = match entry.identity_file {
+                .Some(f) if !f.is_empty() => [f],
+                _ => [],
+            }
+            (hn, entry.port ?? DSSH_DEFAULT_PORT, entry.user ?? "", ids, entry.proxy_command ?? "", entry.proxy_jump ?? "")
+        },
+    }
+
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_str("alias", entry.host)
+    w.field_str("hostname", hostname)
+    w.field_u64("port", port.to_u64())
+    w.field_str("username", username)
+    w.key("identityFiles")
+    w.begin_array()
+    for i in 0..id_files.len() {
+        w.str(id_files[i])
+    }
+    w.end_array()
+    w.field_str("proxyCommand", proxy_cmd)
+    w.field_str("jumpHost", jump_host)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn dssh_handle_import_config(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    config_dir: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let aliases = match dssh_str_array_required(doc, "aliases") {
+        .Ok(.Some(arr)) => arr,
+        .Ok(.None) => return .Err { message: "sshHosts.importConfig requires aliases", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let home = places_primary_home(rt.default_cwd)
+    let (cfg_entries, _) = dssh_load_config_hosts(config_dir, home)
+    // Validate ALL aliases exist in config first (all-or-none).
+    let selected: Vec<SshConfigHost> = Vec.with_capacity(aliases.len())
+    for i in 0..aliases.len() {
+        let want = dssh_norm_alias(aliases[i])
+        let matched: Option<SshConfigHost> = .None
+        for j in 0..cfg_entries.len() {
+            if dssh_norm_alias(cfg_entries[j].host) == want {
+                let e = cfg_entries[j]
+                matched = .Some(SshConfigHost {
+                    host: e.host.clone(),
+                    hostname: e.hostname.clone(),
+                    port: e.port,
+                    user: e.user.clone(),
+                    identity_file: e.identity_file.clone(),
+                    proxy_command: e.proxy_command.clone(),
+                    proxy_jump: e.proxy_jump.clone(),
+                })
+                break
+            }
+        }
+        let .Some(ent) = matched else {
+            return .Err {
+                message: "~/.ssh/config has no host ${aliases[i]}",
+                problem_code: .Some("unknown_alias"),
+            }
+        }
+        selected.push(ent)
+    }
+
+    match (try db.with_transaction() {
+        let forgotten = dssh_forgotten_aliases(db)?
+        let existing = dssh_list_hosts(db)?
+        let done_aliases: Map<str, str> = Map.new()
+        for i in 0..existing.len() {
+            done_aliases.insert(dssh_norm_alias(existing[i].host), existing[i].id.clone())
+        }
+        let views: Vec<str> = []
+        let added: i64 = 0i64
+        let existed: i64 = 0i64
+        for i in 0..selected.len() {
+            let ent = selected[i]
+            let key = dssh_norm_alias(ent.host)
+            // Skip previously removed aliases during bulk import.
+            if forgotten.lookup(key).is_some() {
+                continue
+            }
+            if done_aliases.lookup(key) is .Some(eid) {
+                if dssh_get_host(db, eid)? is .Some(rec) {
+                    views.push(dssh_encode_host_view(db, rec)?)
+                    existed += 1i64
+                }
+                continue
+            }
+            let fields = match dssh_validate_fields(DsshFieldInput {
+                raw_host: ent.host.clone(),
+                port_opt: .Some((ent.port ?? DSSH_DEFAULT_PORT).to_i64()),
+                raw_username: (ent.user ?? "").clone(),
+                raw_identity: (ent.identity_file ?? "").clone(),
+                raw_proxy_cmd: (ent.proxy_command ?? "").clone(),
+                raw_jump_host: (ent.proxy_jump ?? "").clone(),
+                home: home.clone(),
+                look_for_identity: false,
+                enforce_one_way_in: false,
+            }) {
+                .Ok(f) => f,
+                .Err(e) => return e,
+            }
+            let (rec, was_existing) = dssh_add_host_tx(
+                db,
+                "",
+                fields,
+                .Some(ent.host.clone()),
+                "ssh-config",
+                now_ms,
+            )?
+            done_aliases.insert(key, rec.id.clone())
+            views.push(dssh_encode_host_view(db, rec)?)
+            if was_existing {
+                existed += 1i64
+            } else {
+                added += 1i64
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"hosts\":[")
+        for i in 0..views.len() {
+            if i > 0u64 { out.push_byte(',') }
+            out.push_str(views[i])
+        }
+        out.push_str("],\"added\":")
+        out.push_i64(added)
+        out.push_str(",\"existed\":")
+        out.push_i64(existed)
+        out.push_byte('}')
+        let result_json = out.into_str_lossy()
+        let evs: Vec<HostWireOutboundEvent> = if added > 0i64 {
+            [
+                HostWireOutboundEvent { target: "sshHosts", name: "sshHost:imported", data_json: "{}", at_ms: now_ms },
+                HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+            ]
+        } else {
+            []
+        }
+        HostApiCallResult.Ok { result_json, events: move evs }
+    }) {
+        .Ok(r) => r,
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+// ============================================================================
+// Standard Module Exports (`dispatch`, `project_state`)
+// ============================================================================
+
+priv fn dssh_dispatch_with_config_dir(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    config_dir: str,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if target != "sshHosts" {
+        return .None
+    }
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "insufficient_scope: $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let bytes = dssh_str_bytes(args_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => {
+            return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") })
+        },
+    }
+    let .Some(doc) = doc_opt else {
+        return .Some(.Err { message: "expected JSON object arguments", problem_code: .Some("invalid_args") })
+    }
+    let kind = match try doc.kind() {
+        .Ok(k) => k,
+        .Err(_) => return .Some(.Err { message: "expected JSON object arguments", problem_code: .Some("invalid_args") }),
+    }
+    if kind != .Object {
+        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") })
+    }
+
+    if action == "add" { return .Some(dssh_handle_add(db, rt, doc, config_dir, now_ms)) }
+    if action == "update" { return .Some(dssh_handle_update(db, rt, doc, config_dir, now_ms)) }
+    if action == "remove" { return .Some(dssh_handle_remove(db, doc, now_ms)) }
+    if action == "connect" { return .Some(dssh_handle_connect(db, doc, now_ms)) }
+    if action == "disconnect" { return .Some(dssh_handle_disconnect(db, doc, now_ms)) }
+    if action == "submit" { return .Some(dssh_handle_submit(db, doc, now_ms)) }
+    if action == "details" { return .Some(dssh_handle_details(db, doc)) }
+    if action == "test" { return .Some(dssh_handle_test(db, doc, config_dir, now_ms)) }
+    if action == "configHosts" { return .Some(dssh_handle_config_hosts(db, rt, config_dir)) }
+    if action == "resolveConfigHost" { return .Some(dssh_handle_resolve_config_host(rt, doc, config_dir)) }
+    if action == "importConfig" { return .Some(dssh_handle_import_config(db, rt, doc, config_dir, now_ms)) }
+    .None
+}
+
+/// Standard Wave 12 domain dispatch entrypoint for `sshHosts.*` (11 P1 canonical ops).
+pub fn domain_ssh_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if target != "sshHosts" {
+        return .None
+    }
+    let cfg_dir = dssh_config_dir(rt)
+    dssh_dispatch_with_config_dir(db, rt, target, action, args_raw, caller, cfg_dir, now_ms)
+}
+
+/// Standard Wave 12 state target projector for `sshHosts` (`sections: { list, prompt }`).
+pub fn domain_ssh_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if target != "sshHosts" {
+        return .None
+    }
+    let _ = rt.auth_required
+    let _ = compact
+    let rows = match try dssh_list_hosts(db) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let list_buf = std.bytes.Bytes.with_capacity(256)
+    list_buf.push_byte('[')
+    for i in 0..rows.len() {
+        if i > 0u64 { list_buf.push_byte(',') }
+        let encoded = match try dssh_encode_host_view(db, rows[i]) {
+            .Ok(s) => s,
+            .Err(_) => return .None,
+        }
+        list_buf.push_str(encoded)
+    }
+    list_buf.push_byte(']')
+
+    let prompt_json = match try dssh_load_prompt(db, now_ms) {
+        .Ok(.Some(p)) => dssh_encode_prompt(p),
+        .Ok(.None) => "null",
+        .Err(_) => return .None,
+    }
+
+    .Some(WireTargetSnapshot.from_pairs([
+        ("list", list_buf.into_str_lossy()),
+        ("prompt", prompt_json),
+    ]))
+}
+
+// ============================================================================
+// Unit Tests (`D05 SSH` — all 11 P1 ops, `sshHosts` target, delete-refusal guards)
+// ============================================================================
+
+test "D05 domain_ssh_ops exports exact 11 canonical P1 ops (omitting dead sessions/stopSession)" {
+    let ops = domain_ssh_ops()
+    assert ops.len() == 11u64
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..ops.len() {
+        assert ops[i].target == "sshHosts"
+        assert ops[i].name == "sshHosts.${ops[i].action}"
+        assert seen.lookup(ops[i].name).is_none()
+        seen.insert(ops[i].name.clone(), true)
+    }
+    assert seen.lookup("sshHosts.add").is_some()
+    assert seen.lookup("sshHosts.update").is_some()
+    assert seen.lookup("sshHosts.remove").is_some()
+    assert seen.lookup("sshHosts.connect").is_some()
+    assert seen.lookup("sshHosts.disconnect").is_some()
+    assert seen.lookup("sshHosts.submit").is_some()
+    assert seen.lookup("sshHosts.details").is_some()
+    assert seen.lookup("sshHosts.test").is_some()
+    assert seen.lookup("sshHosts.configHosts").is_some()
+    assert seen.lookup("sshHosts.resolveConfigHost").is_some()
+    assert seen.lookup("sshHosts.importConfig").is_some()
+    assert seen.lookup("sshHosts.sessions").is_none()
+    assert seen.lookup("sshHosts.stopSession").is_none()
+}
+
+test "D05 domain_ssh: all 11 P1 ops, sshHosts state target, delete-refusal guards, and config import" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d05-ssh")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        // Empty DB state projection: exact sections { list, prompt }.
+        let .Some(empty_snap) = domain_ssh_project_state(db, rt, "sshHosts", false, now) else {
+            assert false
+            return
+        }
+        assert empty_snap.sections.len() == 2u64
+        assert empty_snap.sections[0].name == "list"
+        assert empty_snap.sections[0].json == "[]"
+        assert empty_snap.sections[1].name == "prompt"
+        assert empty_snap.sections[1].json == "null"
+
+        // Synthetic local ssh config dir (never touches ~/.ssh or ~/.yuki).
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        std.sys.Fs.create_dir(cfg_dir)?
+        let key_file = std.path.join(tmp.path(), "dummy_id")
+        std.sys.write_text(key_file, "NOT-A-REAL-KEY")?
+        let cfg_text = "Host buildbox\n  HostName 10.20.30.40\n  Port 2222\n  User builder\n  IdentityFile $key_file\nHost *.wildcard\n  User ignored\nHost staging\n  HostName 10.20.30.41\n  User deploy\n"
+        std.sys.write_text(std.path.join(cfg_dir, "config"), cfg_text)?
+
+        // 1. Validation rejections on add: blank host, option-like host, invalid port, both proxy+jump, missing identity.
+        let bad_blank = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"\"}", caller, cfg_dir, now)
+        assert bad_blank is .Some(.Err { problem_code: .Some("host_required"), .. })
+        let bad_opt = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"-oProxyCommand=id\"}", caller, cfg_dir, now)
+        assert bad_opt is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let bad_port = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"port\":70000}", caller, cfg_dir, now)
+        assert bad_port is .Some(.Err { problem_code: .Some("port_invalid"), .. })
+        let bad_way = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"proxyCommand\":\"nc %h %p\",\"jumpHost\":\"bastion\"}", caller, cfg_dir, now)
+        assert bad_way is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let bad_id = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"identityFile\":\"${tmp.path()}/nope_key\"}", caller, cfg_dir, now)
+        assert bad_id is .Some(.Err { problem_code: .Some("identity_missing"), .. })
+
+        // 2. sshHosts.add (parses user@host:port, creates backing machine row in same tx).
+        let add_res = dssh_dispatch_with_config_dir(
+            db,
+            rt,
+            "sshHosts",
+            "add",
+            "{\"name\":\"Dev GPU\",\"host\":\"alice@gpu.internal:2200\",\"identityFile\":${std.json.encode<str>(key_file)}}",
+            caller,
+            cfg_dir,
+            now,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else {
+            assert false
+            return
+        }
+        assert add_json.contains("\"existed\":false")
+        assert add_json.contains("\"name\":\"Dev GPU\"")
+        assert add_json.contains("\"host\":\"gpu.internal\"")
+        assert add_json.contains("\"port\":2200")
+        assert add_json.contains("\"username\":\"alice\"")
+        let add_b = dssh_str_bytes(add_json)
+        let add_c = std.json.Cursor.new(add_b.view_of())
+        let .Some(add_doc) = add_c.next_doc()? else { assert false; return }
+        let .Some(host_obj) = acp_json_opt_field(add_doc, "host") else { assert false; return }
+        let .Some(host_id) = acp_json_opt_str(host_obj, "id") else { assert false; return }
+        let .Some(machine_id) = acp_json_opt_str(host_obj, "machineId") else { assert false; return }
+
+        // Duplicate endpoint add returns existed: true.
+        let dup_res = dssh_dispatch_with_config_dir(
+            db,
+            rt,
+            "sshHosts",
+            "add",
+            "{\"host\":\"GPU.INTERNAL\",\"port\":2200,\"username\":\"ALICE\"}",
+            caller,
+            cfg_dir,
+            now + 10i64,
+        )
+        let .Some(.Ok { result_json: dup_json, .. }) = dup_res else { assert false; return }
+        assert dup_json.contains("\"existed\":true")
+
+        // 3. sshHosts.update (label & port change).
+        let upd_res = dssh_dispatch_with_config_dir(
+            db,
+            rt,
+            "sshHosts",
+            "update",
+            "{\"hostId\":${std.json.encode<str>(host_id)},\"name\":\"GPU Box 2\",\"port\":2202}",
+            caller,
+            cfg_dir,
+            now + 20i64,
+        )
+        let .Some(.Ok { result_json: upd_json, .. }) = upd_res else { assert false; return }
+        assert upd_json.contains("\"name\":\"GPU Box 2\"")
+        assert upd_json.contains("\"port\":2202")
+
+        // 4. sshHosts.connect & sshHosts.details.
+        let conn_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "connect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 30i64)
+        let .Some(.Ok { result_json: conn_json, .. }) = conn_res else { assert false; return }
+        assert conn_json.contains("\"status\":\"connecting\"")
+
+        let det_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "details", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 35i64)
+        let .Some(.Ok { result_json: det_json, .. }) = det_res else { assert false; return }
+        assert det_json.contains("connecting to gpu.internal:2202")
+
+        // 5. sshHosts.submit (unknown prompt rejected; seeded prompt declined -> auth-failed & cleared).
+        let bad_sub = domain_ssh_dispatch(db, mut rt, "sshHosts", "submit", "{\"promptId\":\"nope\",\"value\":null}", caller, now + 40i64)
+        assert bad_sub is .Some(.Err { problem_code: .Some("unknown_prompt"), .. })
+        let prompt_payload = "{\"id\":\"pr-1\",\"hostId\":${std.json.encode<str>(host_id)},\"kind\":\"passphrase\",\"detail\":\"id_ed25519\",\"expiresAt\":${now + 60_000i64}}"
+        let _ = host_db_set_setting(db, DSSH_PROMPT_SETTING_KEY, prompt_payload, now + 41i64)?
+        let .Some(prompt_snap) = domain_ssh_project_state(db, rt, "sshHosts", false, now + 42i64) else { assert false; return }
+        assert prompt_snap.sections[1].json.contains("\"id\":\"pr-1\"")
+        let sub_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "submit", "{\"promptId\":\"pr-1\",\"value\":null}", caller, now + 43i64)
+        assert sub_res is .Some(.Ok { result_json: "{}", .. })
+        let .Some(after_sub_snap) = domain_ssh_project_state(db, rt, "sshHosts", false, now + 44i64) else { assert false; return }
+        assert after_sub_snap.sections[1].json == "null"
+        assert after_sub_snap.sections[0].json.contains("\"status\":\"auth-failed\"")
+
+        // 6. sshHosts.disconnect (leaves remote tasks untouched).
+        let disc_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "disconnect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 50i64)
+        let .Some(.Ok { result_json: disc_json, .. }) = disc_res else { assert false; return }
+        assert disc_json.contains("\"status\":\"disconnected\"")
+
+        // 7. sshHosts.test (against loopback port 1 -> fast local refusal, zero external network).
+        let loc_add = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"127.0.0.1\",\"port\":1}", caller, cfg_dir, now + 55i64)
+        let .Some(.Ok { result_json: loc_json, .. }) = loc_add else { assert false; return }
+        let loc_b = dssh_str_bytes(loc_json)
+        let loc_c = std.json.Cursor.new(loc_b.view_of())
+        let .Some(loc_doc) = loc_c.next_doc()? else { assert false; return }
+        let .Some(loc_host_obj) = acp_json_opt_field(loc_doc, "host") else { assert false; return }
+        let .Some(loc_host_id) = acp_json_opt_str(loc_host_obj, "id") else { assert false; return }
+        let test_res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "test", "{\"hostId\":${std.json.encode<str>(loc_host_id)}}", caller, cfg_dir, now + 60i64)
+        let .Some(.Ok { result_json: test_json, .. }) = test_res else { assert false; return }
+        assert test_json.contains("\"lastTest\":{")
+        assert test_json.contains("\"ok\":false")
+
+        // 8. Delete-refusal guards: active project, active agent, remote schedule MUST refuse `remove`!
+        {
+            let ins_p = db.prepare(
+                "INSERT INTO project (id, project_mode, machine_id, name, kind, archived, description, created_at, updated_at)
+                 VALUES ('p-ref', 'local', ?1, 'RemoteProj', 'project', 0, '', ?2, ?2);",
+            )?
+            defer ins_p.finalize_quiet()
+            ins_p.bind_text(1, machine_id)?
+            ins_p.bind_i64(2, now)?
+            let _ = ins_p.step()?
+        }
+        let ref_proj = domain_ssh_dispatch(db, mut rt, "sshHosts", "remove", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 70i64)
+        assert ref_proj is .Some(.Err { problem_code: .Some("host_in_use"), .. })
+        // Archive project, add active agent -> still refused!
+        {
+            let s = db.prepare("UPDATE project SET archived = 1 WHERE id = 'p-ref';")?
+            defer s.finalize_quiet()
+            let _ = s.step()?
+            let ins_a = db.prepare(
+                "INSERT INTO agent (id, name, instructions, persona, runtime, machine_id, created_at, updated_at)
+                 VALUES ('a-ref', 'RemoteAgent', '', '', 'codex', ?1, ?2, ?2);",
+            )?
+            defer ins_a.finalize_quiet()
+            ins_a.bind_text(1, machine_id)?
+            ins_a.bind_i64(2, now)?
+            let _ = ins_a.step()?
+        }
+        let ref_agent = domain_ssh_dispatch(db, mut rt, "sshHosts", "remove", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 75i64)
+        assert ref_agent is .Some(.Err { problem_code: .Some("host_in_use"), .. })
+        // Soft-delete agent, add remote schedule -> still refused!
+        {
+            let s = db.prepare("UPDATE agent SET deleted_at = ?1 WHERE id = 'a-ref';")?
+            defer s.finalize_quiet()
+            s.bind_i64(1, now)?
+            let _ = s.step()?
+            let ins_sc = db.prepare(
+                "INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, cron, timezone, status, created_at, updated_at)
+                 VALUES ('sc-ref', 'Nightly', 'hi', 'p-ref', 'd-1', ?1, '0 0 * * *', 'UTC', 'active', ?2, ?2);",
+            )?
+            defer ins_sc.finalize_quiet()
+            ins_sc.bind_text(1, machine_id)?
+            ins_sc.bind_i64(2, now)?
+            let _ = ins_sc.step()?
+        }
+        let ref_sched = domain_ssh_dispatch(db, mut rt, "sshHosts", "remove", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 80i64)
+        assert ref_sched is .Some(.Err { problem_code: .Some("host_in_use"), .. })
+        // Clear schedule -> remove now succeeds!
+        {
+            let s = db.prepare("DELETE FROM schedule WHERE id = 'sc-ref';")?
+            defer s.finalize_quiet()
+            let _ = s.step()?
+        }
+        let rem_ok = domain_ssh_dispatch(db, mut rt, "sshHosts", "remove", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 85i64)
+        let .Some(.Ok { result_json: rem_json, .. }) = rem_ok else { assert false; return }
+        assert rem_json.contains("\"hostId\":${std.json.encode<str>(host_id)}")
+        assert rem_json.contains("\"machineId\":${std.json.encode<str>(machine_id)}")
+
+        // 9. sshHosts.configHosts, resolveConfigHost, importConfig (all-or-none + dedup).
+        let cfg_res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "configHosts", "{}", caller, cfg_dir, now + 90i64)
+        let .Some(.Ok { result_json: cfg_json, .. }) = cfg_res else { assert false; return }
+        assert cfg_json.contains("\"alias\":\"buildbox\"")
+        assert cfg_json.contains("\"alias\":\"staging\"")
+        assert !cfg_json.contains("wildcard")
+
+        let rsv_res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "resolveConfigHost", "{\"alias\":\"buildbox\"}", caller, cfg_dir, now + 95i64)
+        let .Some(.Ok { result_json: rsv_json, .. }) = rsv_res else { assert false; return }
+        assert rsv_json.contains("\"alias\":\"buildbox\"")
+        assert rsv_json.contains("\"hostname\":\"10.20.30.40\"")
+        assert rsv_json.contains("\"port\":2222")
+        assert rsv_json.contains("\"username\":\"builder\"")
+
+        // All-or-none refusal on unknown alias.
+        let bad_imp = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "importConfig", "{\"aliases\":[\"buildbox\",\"missing-alias\"]}", caller, cfg_dir, now + 100i64)
+        assert bad_imp is .Some(.Err { problem_code: .Some("unknown_alias"), .. })
+
+        let imp_res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "importConfig", "{\"aliases\":[\"buildbox\",\"staging\"]}", caller, cfg_dir, now + 105i64)
+        let .Some(.Ok { result_json: imp_json, .. }) = imp_res else { assert false; return }
+        assert imp_json.contains("\"added\":2")
+        assert imp_json.contains("\"existed\":0")
+
+        // Second import reports existed: 2, added: 0.
+        let imp2 = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "importConfig", "{\"aliases\":[\"buildbox\",\"staging\"]}", caller, cfg_dir, now + 110i64)
+        let .Some(.Ok { result_json: imp2_json, .. }) = imp2 else { assert false; return }
+        assert imp2_json.contains("\"added\":0")
+        assert imp2_json.contains("\"existed\":2")
+
+        // State projection reflects imported hosts with 16-hex revisions.
+        let .Some(final_snap) = domain_ssh_project_state(db, rt, "sshHosts", false, now + 115i64) else { assert false; return }
+        assert final_snap.sections[0].json.contains("\"host\":\"buildbox\"")
+        assert final_snap.sections[0].json.contains("\"host\":\"staging\"")
+        assert final_snap.sections[0].revision.len() == 16u64
+        assert final_snap.sections[1].revision.len() == 16u64
+    }
+}
