@@ -18,6 +18,7 @@ pub const PROJECT_MAX_DESCRIPTION_LEN: u64 = 10_000
 pub struct ProjectDirRecord {
     pub id: str
     pub machine_id: str
+    pub remote_home: Option<str>
     pub path: str
     pub git: Option<bool>
     pub default_branch: Option<str>
@@ -196,9 +197,11 @@ pub fn project_lifecycle_list_dirs(
 ) -> Vec<ProjectDirRecord> needs { SqliteFfi } fails { ServerError } {
     let out: Vec<ProjectDirRecord> = []
     let stmt = db.prepare(
-        "SELECT d.id, d.machine_id, d.path, d.git, pd.default_branch, pd.position, d.created_at, d.updated_at
+        "SELECT d.id, d.machine_id, d.path, d.git, pd.default_branch, pd.position, d.created_at, d.updated_at,
+                CASE WHEN m.kind <> 'primary' THEN COALESCE(m.home, '/') END
          FROM project_directory pd
          JOIN directory d ON d.id = pd.directory_id
+         JOIN machine m ON m.id = d.machine_id
          WHERE pd.project_id = ?1
          ORDER BY pd.position ASC, d.id ASC;",
     )?
@@ -208,6 +211,7 @@ pub fn project_lifecycle_list_dirs(
         out.push(ProjectDirRecord {
             id: stmt.column_text(0)?,
             machine_id: stmt.column_text(1)?,
+            remote_home: stmt.column_text_opt(8)?,
             path: stmt.column_text(2)?,
             git: if stmt.column_is_null(3)? { .None } else { .Some(stmt.column_i64(3) != 0) },
             default_branch: if stmt.column_is_null(4)? { .None } else { .Some(stmt.column_text(4)?) },
@@ -273,7 +277,7 @@ pub fn project_lifecycle_encode_directory_view(d: ProjectDirRecord, home: str) -
     w.field_str("id", d.id)
     w.field_str("machineId", d.machine_id)
     w.field_str("path", d.path)
-    w.field_str("display", places_display_path(d.path, home))
+    w.field_str("display", places_display_path(d.path, d.remote_home ?? home))
     w.field_str("name", places_basename(d.path))
     match d.git {
         .Some(g) => w.field_bool("git", g),
@@ -305,7 +309,7 @@ pub fn project_lifecycle_encode_view(
     } else if dirs.is_empty() {
         ""
     } else {
-        places_display_path(dirs[0].path, home)
+        places_display_path(dirs[0].path, dirs[0].remote_home ?? home)
     }
     let git_flag = if is_git {
         true

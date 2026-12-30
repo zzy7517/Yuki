@@ -83,6 +83,8 @@ Blood 优先选择 [SQLite](../../apps/host/src/mcp/idempotency.ts) 中 24 小�
 
 独立 [Blood Host](../../native/server/domain_ssh.blood) 的手动连接只尝试一次。失败后显示错误并允许重试。手动输入别名时，默认端口 22 交给 OpenSSH 配置解析，其他端口用 `-p` 指定。连接探测、批处理和 PTY 使用相同的目标参数。
 
+SSH 握手通过后，无需安装守护进程即可[浏览远端目录](../../native/server/ssh_places.blood)和打开已有项目。读取目录前在同一条 SSH 命令里复核机器指纹和主目录，失败时禁止回落到本机同名路径。远端暂不支持嵌套仓库扫描，客户端直接打开选中的目录。缺少远端资源采样时，机器仍可在线。见[目录与项目回归](../../apps/host/test/blood-w13-07-ssh.test.ts)。
+
 ## 交互式终端
 
 [主机 PTY](../../apps/host/src/terminal/pty.ts) 在 Linux x64 上默认优先用 [`yuki-server pty-serve`](../../native/server/pty_serve.blood)。启动请求被拒绝时，主机关闭控制管道。主进程退出后，后台输出不能延长收尾期限。见[终端回归测试](../../apps/host/test/blood-terminal-n5.test.ts)。

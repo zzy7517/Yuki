@@ -103,9 +103,8 @@ pub fn domain_machines_project_state(
     if target != "machines" {
         return .None
     }
-    let _ = rt.auth_required
     let _ = compact
-    let list_json = match try dmach_encode_machine_list(db, now_ms) {
+    let list_json = match try dmach_encode_machine_list(db, rt.writer_epoch, now_ms) {
         .Ok(j) => j,
         .Err(_) => return .None,
     }
@@ -184,11 +183,11 @@ priv fn dmach_write_resources_view(
 
 priv fn dmach_encode_machine_view(
     m: HostMachineRow,
+    online: bool,
     primary_resources: Option<SysmonMachineSnapshot>,
     now_ms: i64,
 ) -> str {
     let is_primary = m.kind == "primary"
-    let status = if is_primary { "online" } else { "offline" }
     let os_opt: Option<str> = if is_primary { .Some(server_platform()) } else { m.os }
     let platform_opt: Option<str> = if is_primary { .Some(dmach_primary_platform_tag()) } else { .None }
 
@@ -197,7 +196,7 @@ priv fn dmach_encode_machine_view(
     w.field_str("id", m.id)
     w.field_str("kind", m.kind)
     w.field_str("name", m.name)
-    w.field_str("status", status)
+    w.field_str("status", if online { "online" } else { "offline" })
     match m.fingerprint {
         .Some(v) => w.field_str("fingerprint", v),
         .None => w.field_null("fingerprint"),
@@ -241,6 +240,7 @@ priv fn dmach_encode_machine_view(
 
 priv fn dmach_encode_machine_list(
     db: SqliteDb,
+    host_epoch: i64,
     now_ms: i64,
 ) -> str needs { SqliteFfi, PtyFfi, std.sys.Fs } fails { ServerError } {
     let rows = host_db_list_machines(db)?
@@ -271,14 +271,16 @@ priv fn dmach_encode_machine_list(
             ssh_last_test_at: .None,
             ssh_last_test_ok: .None,
         }
-        out.push_str(dmach_encode_machine_view(synth, primary_snap, now_ms))
+        out.push_str(dmach_encode_machine_view(synth, true, primary_snap, now_ms))
         emitted += 1
     }
     for i in 0..rows.len() {
         if emitted > 0 { out.push_byte(',') }
         let m = rows[i]
         let snap_opt: Option<SysmonMachineSnapshot> = if m.kind == "primary" { primary_snap } else { .None }
-        out.push_str(dmach_encode_machine_view(m, snap_opt, now_ms))
+        let online = m.kind == "primary" || (m.status == "online" &&
+            execution_resolve_target(db, m.id, .None, host_epoch)? is .RemoteSsh { .. })
+        out.push_str(dmach_encode_machine_view(m, online, snap_opt, now_ms))
         emitted += 1
     }
     out.push_byte(']')
@@ -375,8 +377,12 @@ priv fn dmach_handle_resources(
         },
     }
 
-    // Remote / SSH machine offline graceful degradation (matches `machine-resources.ts`).
+    // An SSH shell can be reachable without a daemon offering resource samples.
     if !is_primary {
+        let target = match try execution_resolve_target(db, machine_id, .None, rt.writer_epoch) {
+            .Ok(t) => t,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
         let w = std.json.Writer.with_capacity(256)
         w.begin_object()
         w.field_str("machineId", machine_id)
@@ -391,7 +397,7 @@ priv fn dmach_handle_resources(
         w.field_u64("totalLiveSessions", 0u64)
         w.key("warnings")
         w.begin_array()
-        w.str("machine_offline")
+        w.str(if target is .RemoteSsh { .. } { "remote_unsupported" } else { "machine_offline" })
         w.end_array()
         w.end_object()
         return .Ok { result_json: w.finish(), events: [] }

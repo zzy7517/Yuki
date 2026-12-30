@@ -2749,6 +2749,21 @@ test "D01 domain_machines: machines.resources live sample, offline SSH degradati
         // Remote SSH machine starts offline (PM 144).
         assert list_json.contains("\"id\":\"ssh-1\"")
         assert list_json.contains("\"status\":\"offline\"")
+
+        // Only a verified SSH connection makes the persisted machine usable.
+        db.with_transaction() {
+            db.exec("UPDATE machine SET fingerprint='gpu-fingerprint' WHERE id='ssh-1';")?
+            let _ = dssh_bump_conn_gen_tx(db, "sh-1", now)?
+            dssh_upsert_connection_tx(db, "sh-1", "connected", .None, .None, 0, now, true)?
+        }?
+        let .Some(connected) = domain_machines_project_state(db, rt, "machines", false, now) else { assert false; return }
+        let remote = std.json.Value.parse(connected.sections[0].json)?.at(1)?
+        assert remote.get("id")?.as_str() == .Some("ssh-1")
+        assert remote.get("status")?.as_str() == .Some("online")
+        let .Some(.Ok { result_json, .. }) = domain_machines_dispatch(
+            db, mut rt, "machines", "resources", "{\"machineId\":\"ssh-1\"}", owner, now,
+        ) else { assert false; return }
+        assert result_json.contains("\"remote_unsupported\"")
     }
 }
 

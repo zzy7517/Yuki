@@ -1,0 +1,184 @@
+namespace yuki_server
+
+priv fn ssh_place_host(db: SqliteDb, machine_id: str) -> Result<DsshHostRow, HostApiCallResult> needs { SqliteFfi } {
+    let lookup: Result<Option<DsshHostRow>, ServerError> = try {
+        match dssh_find_host_by_machine(db, machine_id)? {
+            .Some(h) => {
+                let conn = dssh_get_connection(db, h.id, h.created_at)?
+                if conn.status == "connected" && (h.machine_home ?? "").starts_with("/") {
+                    Option.Some(move h)
+                } else { Option.None }
+            },
+            .None => Option.None,
+        }
+    }
+    match lookup {
+        .Ok(.Some(h)) => .Ok(move h),
+        .Ok(.None) => .Err(.Err { message: "Machine $machine_id is offline.", problem_code: .Some("offline") }),
+        .Err(err) => .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+}
+
+priv fn ssh_place_invalid() -> HostApiCallResult {
+    .Err { message: "Incomplete or invalid SSH directory response", problem_code: .Some("other") }
+}
+
+// The SSH handshake can succeed without installing a daemon. Reuse the pinned
+// route and recheck identity in the same shell before touching a requested path.
+priv fn ssh_place_read(
+    db: SqliteDb, rt: HostRuntimeState, host: DsshHostRow, path: str, script: str,
+) -> Result<Vec<str>, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let fingerprint = match try dssh_get_machine_fingerprint(db, host.machine_id) {
+        .Ok(.Some(fp)) if !fp.is_empty() => fp,
+        .Ok(_) => return .Err(.Err { message: "SSH identity is not pinned", problem_code: .Some("offline") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let .Some(ssh) = places_find_in_path("ssh") else {
+        return .Err(.Err { message: "ssh not found", problem_code: .Some("unsupported") })
+    }
+    let dir = dssh_config_dir(rt)
+    let cfg = std.path.join(dir, "config")
+    let conf: Option<str> = if dssh_is_confined_file_no_symlink(dir, cfg) { .Some(cfg) } else { .None }
+    let cmd = std.sys.command(ssh)
+    for arg in dssh_connect_args(host, dir, conf, true) {
+        std.sys.arg(mut cmd, arg)
+    }
+    let home = host.machine_home ?? ""
+    let body = "$DSSH_READ_IDENTITY
+        [ \"$$fp\" = ${ssh_shell_quote(fingerprint)} ] && [ \"$$HOME\" = ${ssh_shell_quote(home)} ] || exit 6
+        export LC_ALL=C
+        p=${ssh_shell_quote(path)}
+        has_git() { [ ! -L \"$$1/.git\" ] && { [ -d \"$$1/.git\" ] || [ -f \"$$1/.git\" ]; }; }
+        printf '\\000/places\\000'
+        $script
+        printf '/end\\000'"
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(body)}")
+    let (code, stdout, stderr, timed_out) = match dssh_run_captured(cmd, DSSH_TEST_TIMEOUT_MS) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(.Err { message: err, problem_code: .Some("other") }),
+    }
+    if timed_out {
+        return .Err(.Err { message: "SSH directory request timed out", problem_code: .Some("timeout") })
+    }
+    if code != 0 {
+        let (problem, message) = match code {
+            3 => ("not_found", "Directory not found"),
+            4 => ("not_directory", "Not a directory"),
+            5 => ("denied", "Directory access denied"),
+            6 => ("offline", "SSH machine identity changed"),
+            _ => {
+                let kind = ssh_classify_failure(stderr)
+                let problem = match kind {
+                    .Timeout => "timeout",
+                    .Auth | .HostKey => "auth",
+                    .Other => "other",
+                    _ => "network",
+                }
+                (problem, dssh_failure_for_kind(kind).text)
+            },
+        }
+        return .Err(.Err { message, problem_code: .Some(problem) })
+    }
+    // Ignore login banners. A filename cannot contain NUL or '/', so even
+    // newlines cannot forge fields or the mandatory completion marker.
+    let fields: Vec<str> = []
+    let start = 0u64
+    let fenced = false
+    for i in 0..stdout.len() {
+        if stdout.byte(i) != 0u8 { continue }
+        let field = dpl_slice(stdout, start, i)
+        if !fenced {
+            fenced = field == "/places"
+        } else if field == "/end" && i + 1 == stdout.len() {
+            return .Ok(move fields)
+        } else {
+            fields.push(move field)
+        }
+        start = i + 1
+    }
+    .Err(ssh_place_invalid())
+}
+
+priv struct SshPlaceInfo {
+    exists: bool
+    directory: bool
+    real_path: Option<str>
+    git_root: Option<str>
+}
+
+priv fn ssh_place_resolve(
+    db: SqliteDb, rt: HostRuntimeState, host: DsshHostRow, path: str,
+) -> Result<SshPlaceInfo, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let script = "if [ -d \"$$p\" ]; then
+        cd -P \"$$p\" >/dev/null 2>&1 || exit 5
+        r=$$PWD
+        while ! has_git \"$$r\"; do
+            if [ \"$$r\" = / ]; then r=''; break; fi
+            r=$${r%/*}; [ -n \"$$r\" ] || r=/
+        done
+        printf 'd\\000%s\\000%s\\000' \"$$PWD\" \"$$r\"
+    elif [ -e \"$$p\" ] || [ -L \"$$p\" ]; then printf 'f\\000'
+    else printf 'n\\000'; fi"
+    let fields = match ssh_place_read(db, rt, host, path, script) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if fields.len() == 1 && (fields[0] == "f" || fields[0] == "n") {
+        return .Ok(SshPlaceInfo { exists: fields[0] == "f", directory: false, real_path: .None, git_root: .None })
+    }
+    if fields.len() != 3 || fields[0] != "d" || !fields[1].starts_with("/") {
+        return .Err(ssh_place_invalid())
+    }
+    let root = fields[2]
+    if !root.is_empty() && root != "/" && root != fields[1] && !fields[1].starts_with("$root/") {
+        return .Err(ssh_place_invalid())
+    }
+    .Ok(SshPlaceInfo {
+        exists: true, directory: true, real_path: .Some(fields[1].clone()),
+        git_root: if root.is_empty() { .None } else { .Some(root.clone()) },
+    })
+}
+
+priv fn ssh_place_list(
+    db: SqliteDb, rt: HostRuntimeState, host: DsshHostRow, path: str, files: bool,
+) -> Result<(Vec<DplListedEntry>, bool), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Limit the scan and both kinds independently. Reserve space for the
+    // response fence under dssh_run_captured's 256 KiB limit.
+    let want = if files { "1" } else { "0" }
+    let script = "[ -e \"$$p\" ] || [ -L \"$$p\" ] || exit 3
+        [ -d \"$$p\" ] || exit 4
+        cd -P \"$$p\" >/dev/null 2>&1 && [ -r . ] || exit 5
+        command ls -A >/dev/null 2>&1 || exit 5
+        n=0; files=0; dirs=0; bytes=0; filebytes=0; more=0
+        for f in ./* ./.[!.]* ./..?*; do
+            n=$$((n+1)); if [ $$n -gt 20000 ]; then more=1; break; fi
+            if [ -d \"$$f\" ]; then
+                dirs=$$((dirs+1)); if [ $$dirs -gt 2001 ]; then more=1; continue; fi
+                k=d; if has_git \"$$f\"; then k=g; fi
+            elif [ $want = 1 ] && { [ -e \"$$f\" ] || [ -L \"$$f\" ]; }; then
+                files=$$((files+1)); filebytes=$$((filebytes+$${#f}))
+                if [ $$files -gt 2001 ] || [ $$filebytes -gt 120000 ]; then more=1; continue; fi
+                k=f
+            else continue; fi
+            bytes=$$((bytes+$${#f})); if [ $$bytes -gt 240000 ]; then more=1; break; fi
+            printf '%s%s\\000' \"$$k\" \"$${f#./}\"
+        done
+        if [ $$more = 1 ]; then printf '/more\\000'; fi"
+    let fields = match ssh_place_read(db, rt, host, path, script) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let entries: Vec<DplListedEntry> = []
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if field == "/more" && i + 1 == fields.len() { return .Ok((move entries, true)) }
+        let name = dpl_slice(field, 1, field.len())
+        if name.is_empty() || name == "." || name == ".." || name.contains("/") {
+            return .Err(ssh_place_invalid())
+        }
+        let kind = field.byte(0)
+        if kind != 'd' && kind != 'g' && !(files && kind == 'f') { return .Err(ssh_place_invalid()) }
+        entries.push(dpl_entry(std.path.join(path, name), name, kind == 'f', kind == 'g'))
+    }
+    .Ok((move entries, false))
+}

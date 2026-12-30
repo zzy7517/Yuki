@@ -353,7 +353,7 @@ priv fn dp_ensure_project_at(
     now_ms: i64,
 ) -> (FullProjectRecord, bool) needs { SqliteFfi, std.sys.Random } fails { ServerError } {
     db.with_transaction() {
-        domain_projects_ensure_primary_machine(db, now_ms)?
+        if machine_id == "primary" { domain_projects_ensure_primary_machine(db, now_ms)? }
         if dp_find_project_at_path(db, machine_id, path)? is .Some(existing) {
             if unarchive_if_existed && existing.archived {
                 let upd = db.prepare("UPDATE project SET archived = 0, updated_at = ?1 WHERE id = ?2;")?
@@ -426,29 +426,42 @@ priv fn dp_valid_branch_name(branch: str) -> bool {
 // P0 Op Handlers (`projects.*` — 13/13)
 // ============================================================================
 
-priv fn dp_handle_create(
+priv fn dp_resolve_project_dir(
     db: SqliteDb,
     rt: HostRuntimeState,
-    doc: std.json.Cursor,
-    now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
-    let machine_id = match dp_check_primary_machine(db, doc) {
-        .Ok(m) => m,
-        .Err(e) => return e,
+    remote: Option<DsshHostRow>,
+    raw_path: str,
+    home: str,
+    canonical: bool,
+) -> Result<(str, bool), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if remote is .Some(host) {
+        let norm = match places_resolve_posix_path(raw_path, home) {
+            .Ok(p) => p,
+            .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+        }
+        let info = match ssh_place_resolve(db, rt, host, norm) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if !info.exists {
+            return .Err(.Err { message: "there is nothing at $norm", problem_code: .Some("not_found") })
+        }
+        if !info.directory {
+            return .Err(.Err { message: "$norm is not a directory", problem_code: .Some("not_directory") })
+        }
+        if canonical && info.git_root is .Some(root) { return .Ok((root.clone(), true)) }
+        return .Ok((if canonical { info.real_path ?? norm } else { norm }, info.git_root.is_some()))
     }
-    let raw_path = match dp_opt_str(doc, "path") {
-        .Ok(.Some(p)) => p,
-        .Ok(.None) => return .Err { message: "projects.create requires path", problem_code: .Some("invalid_args") },
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    let name_opt = match dp_opt_str(doc, "name") {
-        .Ok(v) => v,
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    let home = places_primary_home(rt.default_cwd)
     let dir_path = match dp_resolve_existing_dir(raw_path, home) {
         .Ok(p) => p,
-        .Err(e) => return e,
+        .Err(e) => return .Err(e),
+    }
+    if canonical {
+        let real_dir = match try std.sys.Fs.resolve(dir_path) { .Ok(r) => r, .Err(_) => dir_path.clone() }
+        return match places_find_git_root(real_dir) {
+            .Some(root) => .Ok((dp_collapse_linked_worktree(move root), true)),
+            .None => .Ok((real_dir, false)),
+        }
     }
     // A parent may contain an empty .git mount (including isolated test roots).
     // Only inherit a worktree from a gitfile or an initialized parent repository.
@@ -464,7 +477,36 @@ priv fn dp_handle_create(
             }
         },
     }
-    let (rec, existed) = match try dp_ensure_project_at(db, machine_id, dir_path, name_opt, is_git, false, now_ms) {
+    .Ok((dir_path, is_git))
+}
+
+priv fn dp_open_project(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    action: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let (machine_id, remote) = match dpl_target(db, doc) {
+        .Ok(m) => m,
+        .Err(e) => return e,
+    }
+    let raw_path = match dp_opt_str(doc, "path") {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return .Err { message: "projects.$action requires path", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let name_opt = match dp_opt_str(doc, "name") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let add = action == "add"
+    let home = dpl_home(rt, remote)
+    let (dir_path, is_git) = match dp_resolve_project_dir(db, rt, remote, raw_path, home, add) {
+        .Ok(v) => v,
+        .Err(e) => return e,
+    }
+    let (rec, existed) = match try dp_ensure_project_at(db, machine_id, dir_path, name_opt, is_git, add, now_ms) {
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
@@ -474,7 +516,7 @@ priv fn dp_handle_create(
     }
     let existed_s = if existed { "true" } else { "false" }
     let evs: Vec<HostWireOutboundEvent> = [
-        HostWireOutboundEvent { target: "projects", name: "project:created", data_json: view.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "projects", name: if add { "project:added" } else { "project:created" }, data_json: view.clone(), at_ms: now_ms },
         HostWireOutboundEvent { target: "places", name: "place:updated", data_json: "{}", at_ms: now_ms },
     ]
     .Ok { result_json: "{\"project\":$view,\"existed\":$existed_s}", events: move evs }
@@ -533,52 +575,6 @@ priv fn dp_collapse_linked_worktree(move root: str) -> str needs { std.sys.Fs } 
         .Ok(ms) if ms.kind == .Dir => main_checkout,
         _ => root,
     }
-}
-
-priv fn dp_handle_add(
-    db: SqliteDb,
-    rt: HostRuntimeState,
-    doc: std.json.Cursor,
-    now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
-    let machine_id = match dp_check_primary_machine(db, doc) {
-        .Ok(m) => m,
-        .Err(e) => return e,
-    }
-    let raw_path = match dp_opt_str(doc, "path") {
-        .Ok(.Some(p)) => p,
-        .Ok(.None) => return .Err { message: "projects.add requires path", problem_code: .Some("invalid_args") },
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    let name_opt = match dp_opt_str(doc, "name") {
-        .Ok(v) => v,
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    let home = places_primary_home(rt.default_cwd)
-    let dir_path = match dp_resolve_existing_dir(raw_path, home) {
-        .Ok(p) => p,
-        .Err(e) => return e,
-    }
-    // Resolve symlinks when matching existing worktree/directory, and collapse to worktree root.
-    let real_dir = match try std.sys.Fs.resolve(dir_path) { .Ok(r) => r, .Err(_) => dir_path.clone() }
-    let (target_path, is_git) = match places_find_git_root(real_dir) {
-        .Some(root) => (dp_collapse_linked_worktree(move root), true),
-        .None => (real_dir, false),
-    }
-    let (rec, existed) = match try dp_ensure_project_at(db, machine_id, target_path, name_opt, is_git, true, now_ms) {
-        .Ok(r) => r,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    let view = match try project_lifecycle_encode_view(db, rec, home) {
-        .Ok(v) => v,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    let existed_s = if existed { "true" } else { "false" }
-    let evs: Vec<HostWireOutboundEvent> = [
-        HostWireOutboundEvent { target: "projects", name: "project:added", data_json: view.clone(), at_ms: now_ms },
-        HostWireOutboundEvent { target: "places", name: "place:updated", data_json: "{}", at_ms: now_ms },
-    ]
-    .Ok { result_json: "{\"project\":$view,\"existed\":$existed_s}", events: move evs }
 }
 
 priv fn dp_handle_create_fresh(
@@ -780,7 +776,7 @@ priv fn dp_handle_add_directory(
     rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let project_id = match dp_opt_str(doc, "projectId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "projects.addDirectory requires projectId", problem_code: .Some("invalid_args") },
@@ -814,23 +810,21 @@ priv fn dp_handle_add_directory(
             problem_code: .Some("directory_other_machine"),
         }
     }
-    if proj_mid != "primary" {
-        return .Err { message: "Machine $proj_mid is offline.", problem_code: .Some("machine_offline") }
+    let remote: Option<DsshHostRow> = if proj_mid == dpl_primary_machine_id(db) {
+        .None
+    } else {
+        match ssh_place_host(db, proj_mid) {
+            .Ok(h) => .Some(move h),
+            .Err(e) => return e,
+        }
     }
-
-    let home = places_primary_home(rt.default_cwd)
-    let dir_path = match dp_resolve_existing_dir(raw_path, home) {
-        .Ok(p) => p,
+    let home = dpl_home(rt, remote)
+    let (target_path, is_git) = match dp_resolve_project_dir(db, rt, remote, raw_path, home, true) {
+        .Ok(v) => v,
         .Err(e) => return e,
-    }
-    let real_dir = match try std.sys.Fs.resolve(dir_path) { .Ok(r) => r, .Err(_) => dir_path.clone() }
-    let (target_path, is_git) = match places_find_git_root(real_dir) {
-        .Some(root) => (dp_collapse_linked_worktree(move root), true),
-        .None => (real_dir, false),
     }
 
     let (updated_proj, dir_rec, existed) = match (try db.with_transaction() {
-        domain_projects_ensure_primary_machine(db, now_ms)?
         let dir_id = dp_ensure_directory_tx(db, proj_mid, target_path, .Some(is_git), now_ms)?
         let already = {
             let s = db.prepare("SELECT 1 FROM project_directory WHERE project_id = ?1 AND directory_id = ?2 LIMIT 1;")?
@@ -1404,7 +1398,8 @@ priv fn dp_handle_scan_nested(
     rt: HostRuntimeState,
     doc: std.json.Cursor,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
-    if dp_check_primary_machine(db, doc) is .Err(e) {
+    // The picker falls through to projects.add for unsupported remote scans.
+    if dpl_check_machine(db, doc) is .Err(e) {
         return e
     }
     let raw_path = match dp_opt_str(doc, "path") {
@@ -2069,9 +2064,11 @@ priv fn dp_list_checkouts(db: SqliteDb, project_id: str) -> Vec<DpCheckoutRecord
     let out: Vec<DpCheckoutRecord> = []
     let stmt = db.prepare(
         "SELECT c.repo_id, c.machine_id, c.remote_name, c.preferred_remote_url, c.created_at, c.updated_at,
-                d.id, d.machine_id, d.path, d.git, d.git_default_branch, d.created_at, d.updated_at
+                d.id, d.machine_id, d.path, d.git, d.git_default_branch, d.created_at, d.updated_at,
+                CASE WHEN m.kind <> 'primary' THEN COALESCE(m.home, '/') END
          FROM project_repo_checkout c
          JOIN directory d ON d.id = c.directory_id
+         JOIN machine m ON m.id = d.machine_id
          WHERE c.project_id = ?1
          ORDER BY c.created_at ASC, c.repo_id ASC, c.machine_id ASC;",
     )?
@@ -2081,6 +2078,7 @@ priv fn dp_list_checkouts(db: SqliteDb, project_id: str) -> Vec<DpCheckoutRecord
         let dir_rec = ProjectDirRecord {
             id: stmt.column_text(6)?,
             machine_id: stmt.column_text(7)?,
+            remote_home: stmt.column_text_opt(13)?,
             path: stmt.column_text(8)?,
             git: if stmt.column_is_null(9)? { .None } else { .Some(stmt.column_i64(9) != 0i64) },
             default_branch: stmt.column_text_opt(10)?,
@@ -4095,8 +4093,7 @@ pub fn domain_projects_dispatch(
         }
         return .Some(res)
     }
-    if action == "create" { return .Some(dp_handle_create(db, rt, doc, now_ms)) }
-    if action == "add" { return .Some(dp_handle_add(db, rt, doc, now_ms)) }
+    if action == "create" || action == "add" { return .Some(dp_open_project(db, rt, doc, action, now_ms)) }
     if action == "createFresh" { return .Some(dp_handle_create_fresh(db, rt, doc, now_ms)) }
     if action == "createEmpty" { return .Some(dp_handle_create_empty(db, rt, doc, now_ms)) }
     if action == "addDirectory" { return .Some(dp_handle_add_directory(db, rt, doc, now_ms)) }

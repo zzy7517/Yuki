@@ -233,7 +233,7 @@ pub fn places_resolve_posix_path(raw: str, home: str) -> Result<str, (str, str)>
     } else {
         typed.clone()
     }
-    if expanded.byte(0) == '/' {
+    if !expanded.is_empty() && expanded.byte(0) == '/' {
         return .Ok(places_normalize_posix_abs(expanded))
     }
     if dpl_looks_like_win32_abs(expanded) {
@@ -736,11 +736,11 @@ priv fn dpl_primary_machine_id(db: SqliteDb) -> str needs { SqliteFfi } {
     }
 }
 
-priv fn dpl_check_machine(db: SqliteDb, doc: std.json.Cursor) -> Result<str, HostApiCallResult> needs { SqliteFfi } {
+priv fn dpl_target(db: SqliteDb, doc: std.json.Cursor) -> Result<(str, Option<DsshHostRow>), HostApiCallResult> needs { SqliteFfi } {
     let primary_id = dpl_primary_machine_id(db)
     let machine_id = match dpl_opt_nullable_str(doc, "machineId") {
         .Ok(.Some(.Some(m))) if !m.trim().is_empty() => m.trim(),
-        .Ok(_) => return .Ok(primary_id),
+        .Ok(_) => return .Ok((primary_id, Option.None)),
         .Err(m) => return .Err(.Err { message: m, problem_code: .Some("invalid_args") }),
     }
     let kind_res: Result<Option<str>, ServerError> = try {
@@ -757,14 +757,14 @@ priv fn dpl_check_machine(db: SqliteDb, doc: std.json.Cursor) -> Result<str, Hos
         .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
     }
     match kind_opt {
-        .Some(kind) if kind == "primary" => .Ok(machine_id),
-        .Some(_) => .Err(.Err {
-            message: "Machine $machine_id is offline.",
-            problem_code: .Some("offline"),
-        }),
+        .Some(kind) if kind == "primary" => .Ok((machine_id, Option.None)),
+        .Some(_) => match ssh_place_host(db, machine_id) {
+            .Ok(h) => .Ok((machine_id, .Some(move h))),
+            .Err(e) => .Err(e),
+        },
         .None => {
             if machine_id == "primary" {
-                .Ok(primary_id)
+                .Ok((primary_id, Option.None))
             } else {
                 .Err(.Err {
                     message: "Unknown machine $machine_id",
@@ -772,6 +772,21 @@ priv fn dpl_check_machine(db: SqliteDb, doc: std.json.Cursor) -> Result<str, Hos
                 })
             }
         },
+    }
+}
+
+priv fn dpl_check_machine(db: SqliteDb, doc: std.json.Cursor) -> Result<str, HostApiCallResult> needs { SqliteFfi } {
+    match dpl_target(db, doc) {
+        .Ok((id, .None)) => .Ok(id),
+        .Ok(_) => .Err(.Err { message: "Unsupported SSH place operation", problem_code: .Some("unsupported") }),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn dpl_home(rt: HostRuntimeState, remote: Option<DsshHostRow>) -> str needs { std.sys.Env } {
+    match remote {
+        .Some(h) => (h.machine_home ?? "").clone(),
+        .None => places_primary_home(rt.default_cwd),
     }
 }
 
@@ -1132,12 +1147,13 @@ priv fn dpl_handle_capabilities(
     rt: HostRuntimeState,
     doc: std.json.Cursor,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
-    if dpl_check_machine(db, doc) is .Err(e) {
-        return e
+    let (_, remote) = match dpl_target(db, doc) {
+        .Ok(m) => m,
+        .Err(e) => return e,
     }
-    let home = places_primary_home(rt.default_cwd)
-    let has_git = places_find_in_path("git").is_some()
-    let has_gh = places_find_in_path("gh").is_some()
+    let home = dpl_home(rt, remote)
+    let has_git = remote.is_none() && places_find_in_path("git").is_some()
+    let has_gh = remote.is_none() && places_find_in_path("gh").is_some()
     let gh_state = if !has_gh {
         "missing"
     } else {
@@ -1150,7 +1166,7 @@ priv fn dpl_handle_capabilities(
     w.field_str("home", home)
     w.field_bool("git", has_git)
     w.field_str("gh", gh_state)
-    w.field_bool("mkdir", true)
+    w.field_bool("mkdir", remote.is_none())
     w.key("cloneParent")
     w.begin_object()
     w.field_str("path", home)
@@ -1171,25 +1187,8 @@ priv fn dpl_fs_error(err: std.sys.IoError) -> HostApiCallResult {
     .Err { message: "${err.kind.message()}: ${err.path}", problem_code: .Some(code) }
 }
 
-priv fn dpl_handle_resolve(
-    db: SqliteDb,
-    rt: HostRuntimeState,
-    doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
-    if dpl_check_machine(db, doc) is .Err(e) {
-        return e
-    }
-    let raw_path = match dpl_opt_str(doc, "path") {
-        .Ok(.Some(p)) => p,
-        .Ok(.None) => return .Err { message: "places.resolve requires path", problem_code: .Some("invalid_args") },
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    let home = places_primary_home(rt.default_cwd)
-    let norm = match places_resolve_posix_path(raw_path, home) {
-        .Ok(p) => p,
-        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
-    }
-    let (exists, is_dir, real_path): (bool, bool, Option<str>) = match try std.sys.Fs.stat(norm) {
+priv fn dpl_local_resolve(norm: str) -> Result<(bool, bool, Option<str>), std.sys.IoError> needs { std.sys.Fs } {
+    .Ok(match try std.sys.Fs.stat(norm) {
         .Ok(st) => {
             let dir = st.kind == .Dir
             let rp: Option<str> = if dir {
@@ -1203,7 +1202,38 @@ priv fn dpl_handle_resolve(
             (true, dir, rp)
         },
         .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => (false, false, Option.None),
-        .Err(err) => return dpl_fs_error(err),
+        .Err(err) => return .Err(err),
+    })
+}
+
+priv fn dpl_handle_resolve(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (_, remote) = match dpl_target(db, doc) {
+        .Ok(m) => m,
+        .Err(e) => return e,
+    }
+    let raw_path = match dpl_opt_str(doc, "path") {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return .Err { message: "places.resolve requires path", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let home = dpl_home(rt, remote)
+    let norm = match places_resolve_posix_path(raw_path, home) {
+        .Ok(p) => p,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let (exists, is_dir, real_path): (bool, bool, Option<str>) = match remote {
+        .Some(h) => match ssh_place_resolve(db, rt, h, norm) {
+            .Ok(info) => (info.exists, info.directory, info.real_path),
+            .Err(e) => return e,
+        },
+        .None => match dpl_local_resolve(norm) {
+            .Ok(v) => v,
+            .Err(e) => return dpl_fs_error(e),
+        },
     }
 
     let w = std.json.Writer.with_capacity(224)
@@ -1229,16 +1259,72 @@ priv struct DplListedEntry {
     project_id: Option<str>
 }
 
+priv fn dpl_entry(move path: str, name: str, is_file: bool, git: bool) -> DplListedEntry {
+    DplListedEntry {
+        name: name.clone(),
+        lower_name: dpl_ascii_lower(name),
+        path: move path,
+        is_file,
+        hidden: name.byte(0) == '.',
+        git,
+        project_id: .None,
+    }
+}
+
+priv fn dpl_local_entries(target_path: str, include_files: bool) -> Result<Vec<DplListedEntry>, HostApiCallResult> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(target_path) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                return .Err(.Err {
+                    message: "$target_path is not a directory",
+                    problem_code: .Some("not_directory"),
+                })
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            return .Err(.Err {
+                message: "directory not found: $target_path",
+                problem_code: .Some("not_found"),
+            })
+        },
+        .Err(err) => return .Err(dpl_fs_error(err)),
+    }
+
+    let raw_entries = match try std.sys.Fs.list(target_path) {
+        .Ok(list) => list,
+        .Err(err) => return .Err(dpl_fs_error(err)),
+    }
+
+    let candidates: Vec<DplListedEntry> = []
+    for i in 0..raw_entries.len() {
+        let name = raw_entries[i].name
+        if name.is_empty() || name == "." || name == ".." {
+            continue
+        }
+        let full = std.path.join(target_path, name)
+        let is_dir = match try std.sys.Fs.stat(full) {
+            .Ok(st) => st.kind == .Dir,
+            .Err(_) => false,
+        }
+        let is_file = !is_dir
+        if is_file && !include_files {
+            continue
+        }
+        candidates.push(dpl_entry(move full, name, is_file, false))
+    }
+    .Ok(move candidates)
+}
+
 priv fn dpl_handle_list(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
-    let machine_id = match dpl_check_machine(db, doc) {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (machine_id, remote) = match dpl_target(db, doc) {
         .Ok(m) => m,
         .Err(e) => return e,
     }
-    let home = places_primary_home(rt.default_cwd)
+    let home = dpl_home(rt, remote)
     let include_files = match dpl_opt_bool(doc, "files") {
         .Ok(v) => v ?? false,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1254,54 +1340,15 @@ priv fn dpl_handle_list(
         },
         _ => home.clone(),
     }
-    match try std.sys.Fs.stat(target_path) {
-        .Ok(st) => {
-            if st.kind != .Dir {
-                return .Err {
-                    message: "$target_path is not a directory",
-                    problem_code: .Some("not_directory"),
-                }
-            }
+    let (candidates, more) = match remote {
+        .Some(h) => match ssh_place_list(db, rt, h, target_path, include_files) {
+            .Ok(v) => v,
+            .Err(e) => return e,
         },
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
-            return .Err {
-                message: "directory not found: $target_path",
-                problem_code: .Some("not_found"),
-            }
+        .None => match dpl_local_entries(target_path, include_files) {
+            .Ok(entries) => (move entries, false),
+            .Err(e) => return e,
         },
-        .Err(err) => return dpl_fs_error(err),
-    }
-
-    let raw_entries = match try std.sys.Fs.list(target_path) {
-        .Ok(list) => list,
-        .Err(err) => return dpl_fs_error(err),
-    }
-
-    let candidates: Vec<DplListedEntry> = []
-    for i in 0..raw_entries.len() {
-        let name = raw_entries[i].name
-        if name.is_empty() || name == "." || name == ".." {
-            continue
-        }
-        let full = if target_path == "/" { "/$name" } else { "$target_path/$name" }
-        let is_dir = match try std.sys.Fs.stat(full) {
-            .Ok(st) => st.kind == .Dir,
-            .Err(_) => false,
-        }
-        let is_file = !is_dir
-        if is_file && !include_files {
-            continue
-        }
-        let hidden = name.byte(0) == '.'
-        candidates.push(DplListedEntry {
-            name: name.clone(),
-            lower_name: dpl_ascii_lower(name),
-            path: full,
-            is_file,
-            hidden,
-            git: false,
-            project_id: .None,
-        })
     }
 
     // Sort: directories before files, visible before hidden, case-insensitive alphabetical.
@@ -1322,7 +1369,7 @@ priv fn dpl_handle_list(
     let retained: Vec<DplListedEntry> = Vec.with_capacity(take_n)
     for i in 0..take_n {
         let c = candidates[i]
-        let git = if c.is_file { false } else { places_has_git_marker(c.path) }
+        let git = if remote.is_some() { c.git } else { !c.is_file && places_has_git_marker(c.path) }
         let pid: Option<str> = if c.is_file {
             .None
         } else {
@@ -1389,7 +1436,7 @@ priv fn dpl_handle_list(
         w.end_object()
     }
     w.end_array()
-    w.field_bool("truncated", truncated)
+    w.field_bool("truncated", truncated || more)
     w.key("drives")
     w.begin_array()
     w.end_array()
@@ -1772,15 +1819,20 @@ priv fn dpl_handle_remember(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
-    if dpl_check_machine(db, doc) is .Err(e) {
-        return e
+    let (_, remote) = match dpl_target(db, doc) {
+        .Ok(m) => m,
+        .Err(e) => return e,
+    }
+    // The primary machine's recent directories never include an SSH path.
+    if remote.is_some() {
+        return .Ok { result_json: "{}", events: [] }
     }
     let raw_path = match dpl_opt_str(doc, "path") {
         .Ok(.Some(p)) => p,
         .Ok(.None) => return .Err { message: "places.remember requires path", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let home = places_primary_home(rt.default_cwd)
+    let home = dpl_home(rt, remote)
     let norm = match places_resolve_posix_path(raw_path, home) {
         .Ok(p) => p,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },

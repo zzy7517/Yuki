@@ -21,7 +21,9 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -395,6 +397,10 @@ if [ "$MODE" = "auth" ]; then
   printf 'Permission denied (publickey).\\n' >&2
   exit 255
 fi
+if [ "$MODE" = "truncated" ]; then
+  printf 'banner\\000/places\\000dpartial\\000'
+  exit 0
+fi
 export HOME="${remoteHome}"
 export SHELL="/bin/sh"
 exec /bin/sh -c "$CMD"
@@ -449,6 +455,123 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  async function connectedSsh() {
+    const root = realpathSync(makeTempDir("ys-places-"));
+    const remoteHome = join(root, "remote");
+    mkdirSync(remoteHome);
+    writeFileSync(join(root, "identity"), "dev-machine\n");
+    writeMockSshHarness(root, root, remoteHome);
+    const host = await launchStandaloneBloodHost({
+      dataDir: join(root, "data"),
+      bloodServerBin,
+      sqliteLib: resolveTestSqliteLib(),
+      env: {
+        HOME: root,
+        PATH: `${root}:/usr/bin:/bin`,
+        YUKI_SSH_CONFIG_DIR: root,
+        YUKI_SSH_IDENTITY_FILE: join(root, "identity"),
+        YUKI_SSH_BLOOD_BIN: "",
+      },
+    });
+    hosts.push(host);
+    const client = connectRealWire(host.wsUrl);
+    clients.push(client);
+    await client.greeted;
+    const added = await client.wire.call("sshHosts", "add", { host: "dev" });
+    if (!isRecord(added) || !isRecord(added.host)) {
+      throw new Error("missing host");
+    }
+    const hostId = String(added.host.id);
+    const machineId = String(added.host.machineId);
+    expect(
+      await client.wire.call("sshHosts", "connect", { hostId }),
+    ).toMatchObject({
+      host: { connection: { status: "connected" } },
+    });
+    return { root, client, hostId, machineId, remoteHome };
+  }
+
+  it.skipIf(!hasBloodBin)(
+    "browses only the connected SSH machine without a remote daemon",
+    async () => {
+      const { root, client, hostId, machineId, remoteHome } =
+        await connectedSsh();
+      const name = "-a'b\n$(echo hi)";
+      const repo = join(remoteHome, name);
+      mkdirSync(join(repo, ".git"), { recursive: true });
+      symlinkSync(repo, join(remoteHome, "link"));
+      writeFileSync(join(remoteHome, ".file"), "");
+      const { wire } = client;
+      expect(
+        await wire.call("places", "capabilities", { machineId }),
+      ).toMatchObject({ home: remoteHome });
+      expect(
+        await wire.call("places", "list", { machineId, files: true }),
+      ).toMatchObject({
+        path: remoteHome,
+        entries: [
+          { name, git: true },
+          { name: "link", git: true },
+          { name: ".file", kind: "file" },
+        ],
+        truncated: false,
+      });
+      expect(
+        await wire.call("places", "list", { machineId, path: repo }),
+      ).toMatchObject({
+        path: repo,
+        entries: [{ name: ".git", hidden: true }],
+      });
+      expect(
+        await wire.call("places", "resolve", { machineId, path: "~/link" }),
+      ).toMatchObject({
+        directory: true,
+        realPath: repo,
+      });
+      await wire.call("places", "remember", { machineId, path: repo });
+      expect(readFileSync(join(root, "invocations.log"), "utf8")).toContain(
+        "dev\tStrictHostKeyChecking=yes\t0",
+      );
+      await expect(
+        wire.call("places", "list", { machineId, path: "~/.file" }),
+      ).rejects.toMatchObject({
+        problem: { code: "not_directory" },
+      });
+      writeFileSync(join(root, "identity"), "another-machine\n");
+      await expect(
+        wire.call("places", "list", { machineId }),
+      ).rejects.toMatchObject({
+        problem: { code: "offline" },
+      });
+      await wire.call("sshHosts", "disconnect", { hostId });
+      writeFileSync(join(root, "identity"), "dev-machine\n");
+      await expect(
+        wire.call("places", "list", { machineId }),
+      ).rejects.toMatchObject({
+        problem: { code: "offline" },
+      });
+    },
+  );
+
+  it.skipIf(!hasBloodBin)(
+    "bounds large SSH listings and refuses an incomplete response",
+    async () => {
+      const { root, client, machineId, remoteHome } = await connectedSsh();
+      for (let i = 0; i < 1001; i++) {
+        mkdirSync(join(remoteHome, String(i)));
+      }
+      const listing = await client.wire.call("places", "list", { machineId });
+      expect(listing).toMatchObject({ truncated: true });
+      expect(listing).toHaveProperty("entries.length", 1000);
+      writeFileSync(join(root, "mode"), "truncated");
+      await expect(
+        client.wire.call("places", "list", { machineId }),
+      ).rejects.toMatchObject({
+        problem: { code: "other" },
+      });
+    },
+  );
 
   it.skipIf(!hasBloodBin)(
     "preserves a manual SSH alias's configured port and settles failed connections",
@@ -1324,5 +1447,64 @@ exit 255
       expect(stop.result).toMatchObject({ stopping: true });
     },
     30_000,
+  );
+
+  it.skipIf(!hasBloodBin)(
+    "opens an SSH folder as a project without scanning the local filesystem",
+    async () => {
+      const { root, client, machineId, remoteHome } = await connectedSsh();
+      const { wire } = client;
+      const repo = join(remoteHome, "team repo");
+      mkdirSync(join(repo, ".git"), { recursive: true });
+      mkdirSync(join(repo, "src"));
+      const folder = { machineId, path: join(repo, "src") };
+      // The picker proceeds with projects.add only for an unsupported scan.
+      await expect(
+        wire.call("projects", "scanNested", folder),
+      ).rejects.toMatchObject({
+        problem: { code: "unsupported" },
+      });
+      const added = await wire.call("projects", "add", folder);
+      expect(added).toMatchObject({
+        existed: false,
+        project: { machineId, path: repo, display: "~/team repo", git: true },
+      });
+      if (!isRecord(added) || !isRecord(added.project)) {
+        throw new Error("missing SSH project");
+      }
+      const projectId = asStr(added.project.id);
+      expect(
+        await wire.call("projects", "add", { machineId, path: "~/team repo" }),
+      ).toMatchObject({
+        existed: true,
+        project: { id: projectId },
+      });
+      const extra = join(remoteHome, "extra");
+      mkdirSync(extra);
+      expect(
+        await wire.call("projects", "addDirectory", {
+          projectId,
+          path: "~/extra",
+        }),
+      ).toMatchObject({
+        directory: { machineId, path: extra, display: "~/extra" },
+      });
+      expect(await wire.call("projects", "add", { path: repo })).toMatchObject({
+        existed: false,
+        project: { machineId: "primary", path: repo },
+      });
+      const missing = join(remoteHome, "missing");
+      await expect(
+        wire.call("projects", "create", { machineId, path: missing }),
+      ).rejects.toMatchObject({
+        problem: { code: "not_found" },
+      });
+      expect(existsSync(missing)).toBe(false);
+      // Even an existing project with an accessible local namesake must pass the remote identity check.
+      writeFileSync(join(root, "identity"), "another-machine\n");
+      await expect(wire.call("projects", "add", folder)).rejects.toMatchObject({
+        problem: { code: "offline" },
+      });
+    },
   );
 });

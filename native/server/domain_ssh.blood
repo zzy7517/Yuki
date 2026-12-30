@@ -114,6 +114,8 @@ priv struct DsshHostTest {
     failure: Option<DsshFailure>
 }
 
+priv const DSSH_READ_IDENTITY: str = "fp=''; if [ -n \"$${YUKI_SSH_IDENTITY_FILE:-}\" ] && [ -r \"$$YUKI_SSH_IDENTITY_FILE\" ]; then fp=$$(head -n 1 \"$$YUKI_SSH_IDENTITY_FILE\" | tr -d '\\r\\n\\t'); elif [ -r \"$$HOME/.yuki-remote/machine-id\" ]; then fp=$$(head -n 1 \"$$HOME/.yuki-remote/machine-id\" | tr -d '\\r\\n\\t'); elif [ -r /etc/machine-id ]; then fp=$$(head -n 1 /etc/machine-id | tr -d '\\r\\n\\t'); else fp=$$(hostname 2>/dev/null | tr -d '\\r\\n\\t'); fi;"
+
 priv struct DsshHostRow {
     id: str
     machine_id: str
@@ -2903,7 +2905,7 @@ priv fn dssh_handle_connect(
     let require_known = pinned_fp.is_some() || dssh_has_nonempty_known_hosts(config_dir)
     let base_args = dssh_connect_args(rec, config_dir, cfg_opt, require_known)
 
-    let probe_script = "fp=''; if [ -n \"$${YUKI_SSH_IDENTITY_FILE:-}\" ] && [ -r \"$$YUKI_SSH_IDENTITY_FILE\" ]; then fp=$$(head -n 1 \"$$YUKI_SSH_IDENTITY_FILE\" | tr -d '\\r\\n\\t'); elif [ -r \"$$HOME/.yuki-remote/machine-id\" ]; then fp=$$(head -n 1 \"$$HOME/.yuki-remote/machine-id\" | tr -d '\\r\\n\\t'); elif [ -r /etc/machine-id ]; then fp=$$(head -n 1 /etc/machine-id | tr -d '\\r\\n\\t'); else fp=$$(hostname 2>/dev/null | tr -d '\\r\\n\\t'); fi; ldd_line=$$(ldd --version 2>&1 | head -n 1 | tr -d '\\r\\n\\t'); printf 'YUKI_HANDSHAKE\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$$HOME\" \"$$(uname -s)\" \"$$(uname -m)\" \"$$fp\" \"$$ldd_line\""
+    let probe_script = "$DSSH_READ_IDENTITY ldd_line=$$(ldd --version 2>&1 | head -n 1 | tr -d '\\r\\n\\t'); printf 'YUKI_HANDSHAKE\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$$HOME\" \"$$(uname -s)\" \"$$(uname -m)\" \"$$fp\" \"$$ldd_line\""
     let probe_cmd = std.sys.command(ssh_bin)
     for i in 0..base_args.len() {
         std.sys.arg(mut probe_cmd, base_args[i])
