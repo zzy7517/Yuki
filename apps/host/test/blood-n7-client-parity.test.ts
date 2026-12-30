@@ -1,6 +1,6 @@
 /*
  * Wave 11B Standalone Blood Host (`yuki-server host`) Client Ops Parity,
- * Live Reactive State Pushes, Fail-Closed Validation, & Eager 16-Target `hello.state` E2E Suite.
+ * Live Reactive State Pushes, Fail-Closed Validation, & Eager 19-Target `hello.state` E2E Suite.
  *
  * ZERO Node Host, ZERO `~/.yuki` access (fresh temp `dataDir` + loopback TCP only).
  * Verifies:
@@ -527,7 +527,7 @@ suite("Wave 11B Standalone Blood Host Client Ops Parity E2E", () => {
     expect(unchanged.revisions).toEqual(after.revisions);
   });
 
-  it("exposes exact 16 canonical Eager targets and rejects legacy non-canonical settings/runtimes ops", async () => {
+  it("exposes exact 19 canonical Eager targets and rejects legacy non-canonical settings/runtimes ops", async () => {
     const { connect } = await fixture();
     const client = await connect();
     const initial = recordField(await client.hello(), "state");
