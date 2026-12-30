@@ -177,6 +177,26 @@ async function waitUntil(
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+async function waitForSshHostConnected(
+  client: RealWireClient,
+  hostId: string,
+): Promise<void> {
+  await waitUntil(() => {
+    const list: unknown = client.state().targets.sshHosts?.sections.list;
+    if (!Array.isArray(list)) {
+      return false;
+    }
+    const row: unknown = list.find(
+      (item: unknown) => isRecord(item) && item.id === hostId,
+    );
+    return (
+      isRecord(row) &&
+      isRecord(row.connection) &&
+      row.connection.status === "connected"
+    );
+  }, `ssh host ${hostId} connected`);
+}
+
 /** Writes an executable fake ACP adapter script returning distinct percentages per default/profile account. */
 function writeAcpAdapter(
   path: string,
@@ -493,12 +513,14 @@ process.exit(1);
       }
       const hostId = added.host.id;
       const remoteMachineId = added.host.machineId;
+      client.wire.subscribe("sshHosts");
       const connected = await client.wire.call("sshHosts", "connect", {
         hostId,
       });
       expect(connected).toMatchObject({
-        host: { connection: { status: "connected" } },
+        host: { connection: { status: "connecting", stage: "connecting" } },
       });
+      await waitForSshHostConnected(client, hostId);
 
       // Seed 3 remote isolated profiles in host SQLite (`ok`, `unreadable`, `missing`).
       const db = openDatabase(join(localData, "yuki.sqlite"));
@@ -841,7 +863,13 @@ child.on("exit", (code) => process.exit(code ?? 1));
       }
       const hostId = added.host.id;
       const machineId = added.host.machineId;
-      await client.wire.call("sshHosts", "connect", { hostId });
+      client.wire.subscribe("sshHosts");
+      expect(
+        await client.wire.call("sshHosts", "connect", { hostId }),
+      ).toMatchObject({
+        host: { connection: { status: "connecting", stage: "connecting" } },
+      });
+      await waitForSshHostConnected(client, hostId);
 
       const db = openDatabase(join(localData, "yuki.sqlite"));
       try {
