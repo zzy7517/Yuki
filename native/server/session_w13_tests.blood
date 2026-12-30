@@ -656,7 +656,7 @@ test "W13-04 PM180 5-tuple approval matching, pending approval across restart, a
             assert db.query_text("SELECT status FROM message WHERE id = 'msg-appr-1';")? == "waiting_for_input"
         }
 
-        // Reopen DB (restart): both unconsumed requests are STILL waiting_for_input; matching 5-tuple succeeds ONCE!
+        // Restart keeps the ask pending until its driver is available.
         {
             let db2 = SqliteDb.open(db_path, 5000)?
             defer db2.close_quiet()
@@ -664,28 +664,14 @@ test "W13-04 PM180 5-tuple approval matching, pending approval across restart, a
             defer { let _ = host_api_shutdown_all(db2, move rt2) }
             let caller = CallerContext.local(1u64, 2000i64)
 
-            // Pure pre-COMMIT check preserves pending_approvals if DB UPDATE rolls back!
-            db2.exec(
-                "CREATE TRIGGER w1304_fail_ask_upd BEFORE UPDATE ON message
-                 WHEN OLD.id = 'msg-ask-1'
-                 BEGIN SELECT RAISE(ABORT, 'injected_ask_rollback'); END;",
-            )?
-            let r_rb = domain_conversations_dispatch(
-                db2, mut rt2, "conversations", "answerAsk",
-                "{\"conversationId\":\"conv-1\",\"messageId\":\"msg-ask-1\",\"requestId\":\"req-180\",\"requestKind\":\"input_form\",\"connGen\":7,\"sessionId\":\"sess-1\",\"turnId\":\"msg-ask-1\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"yes\"}}}}",
-                caller, 2005i64,
-            )
-            assert r_rb is .Some(.Err { problem_code: .Some("db_error"), .. })
-            assert db2.query_text("SELECT status FROM message WHERE id = 'msg-ask-1';")? == "waiting_for_input"
-            db2.exec("DROP TRIGGER w1304_fail_ask_upd;")?
-
-            assert db2.query_text("SELECT status FROM message WHERE id = 'msg-ask-1';")? == "waiting_for_input"
+            // A persisted ask alone cannot acknowledge delivery to an absent driver.
             let r_ok = domain_conversations_dispatch(
                 db2, mut rt2, "conversations", "answerAsk",
                 "{\"conversationId\":\"conv-1\",\"messageId\":\"msg-ask-1\",\"requestId\":\"req-180\",\"requestKind\":\"input_form\",\"connGen\":7,\"sessionId\":\"sess-1\",\"turnId\":\"msg-ask-1\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"yes\"}}}}",
                 caller, 2010i64,
             )
-            assert r_ok is .Some(.Ok { result_json: "{\"answered\":true}", .. })
+            assert r_ok is .Some(.Ok { result_json: "{\"answered\":false}", .. })
+            assert db2.query_text("SELECT status FROM message WHERE id = 'msg-ask-1';")? == "waiting_for_input"
             // Duplicate reply returns answered:false!
             let r_dup = domain_conversations_dispatch(
                 db2, mut rt2, "conversations", "answerAsk",

@@ -13,15 +13,18 @@
  * 4. Channel inbound/outbound deduplication (`channel_rejection` replay block even after
  *    sender allowed, `clientId` dedup, outbound mirror dedup) + collaboration inbound/outbound
  *    deduplication (`agent_request` dedup & single `brought_at` delivery on cancel).
- * 5. Post-disconnect W13-00 4-state `DispatchQueryResult` (`unknown` holds `core.running: true`
- *    with zero auto-resend; `running`/`finished`/`not_accepted` via `sessions.resync`),
- *    PM 180 5-tuple `(conn_gen, session_id, turn_id, req_id, request_kind)` `answerAsk`
- *    preserving unconsumed asks across SIGTERM restart, and commit-succeeded-ack-lost idempotency.
+ * 5. Client resync cannot replace host dispatch facts or acknowledge a detached request.
  *
  * Uses isolated temp HOME & dataDir only. NEVER touches `~/.yuki`.
  */
 import { Wire, initialWireState, type WireState } from "@yuki/client-transport";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
@@ -248,7 +251,15 @@ describe.skipIf(!hasBloodBin)(
       const repoDir = makeTempDir("yuki-w1304-repo-");
       writeFileSync(join(repoDir, "README.md"), "# W13-04\n", "utf8");
 
-      const leaderEnv = { ...isolatedEnv(homeDir), ...mockLeaderEnv(dataDir) };
+      const leaderEnv = {
+        ...isolatedEnv(homeDir),
+        ...mockLeaderEnv(dataDir, undefined, [
+          "--images",
+          "true",
+          "--prompt-file",
+          join(homeDir, "prompt.json"),
+        ]),
+      };
       const host1 = await launchStandaloneBloodHost({
         dataDir,
         port: 0,
@@ -321,6 +332,12 @@ describe.skipIf(!hasBloodBin)(
               .get(convId)?.status === "done",
           "multimodal turn completes",
         );
+        const prompt = readFileSync(join(homeDir, "prompt.json"), "utf8");
+        expect(JSON.parse(prompt)).toContainEqual({
+          type: "image",
+          mimeType: "image/png",
+          data: pngBytes.toString("base64"),
+        });
         const pRow = db1
           .prepare(
             "SELECT session_id FROM participant WHERE conversation_id=? AND agent_id=?",
@@ -920,14 +937,13 @@ describe.skipIf(!hasBloodBin)(
 
         const resyncUnk = await wireCall(client1, "sessions", "resync", {
           session: "sess-remote-pm180",
-          dispatchQuery: { status: "unknown", reason: "network partition" },
         });
         expect(resyncUnk).toEqual({ session: "sess-remote-pm180" });
       } finally {
         db1.close();
       }
 
-      // 5. Real SIGTERM restart! Unconsumed PM 180 ask MUST still be waiting & answerable ONCE!
+      // 5. Real SIGTERM restart! Unconsumed PM 180 ask MUST still be waiting for the actual driver to reattach!
       client1.close();
       const stop1 = await host1.stop();
       expect(stop1.code).toBe(0);
@@ -957,82 +973,36 @@ describe.skipIf(!hasBloodBin)(
             ?.status,
         ).toBe("waiting_for_input");
 
-        // Mismatched Running identity on `sessions.resync` MUST fail closed (`stale_owner`)!
-        await expect(
-          client2.wire.call("sessions", "resync", {
-            session: activeSessId,
-            connGen: 6,
-            dispatchQuery: {
-              status: "running",
-              sessionId: activeSessId,
-              nativeId: "nat-wrong-identity",
-              runtime: "claude",
-              connGen: 5,
-              instanceId: 1,
-              replayFromSeq: 1,
-              lastSeq: 3,
-            },
-          }),
-        ).rejects.toThrow(/identity mismatch|stale_owner/iu);
-
-        // Matching Running reattach advances `connGen` 5 -> 6 on both ledger and `$.ask.connGen`!
+        // Only the execution owner can advance the generation or settle a dispatch.
+        for (const status of ["running", "not_accepted", "finished"]) {
+          await expect(
+            client2.wire.call("sessions", "resync", {
+              session: activeSessId,
+              connGen: 6,
+              dispatchQuery: {
+                status,
+                sessionId: activeSessId,
+                runStatus: "completed",
+                lastSeq: 4,
+              },
+            }),
+          ).rejects.toThrow();
+        }
         await wireCall(client2, "sessions", "resync", {
           session: activeSessId,
-          connGen: 6,
-          dispatchQuery: {
-            status: "running",
-            sessionId: activeSessId,
-            nativeId: "nat-remote-1",
-            runtime: "claude",
-            connGen: 5,
-            instanceId: 1,
-            replayFromSeq: 1,
-            lastSeq: 3,
-          },
         });
-
-        // Stale connGen=5 is now rejected, while reattached connGen=6 succeeds ONCE!
-        const staleAfterReattach = await wireCall(
-          client2,
-          "conversations",
-          "answerAsk",
-          {
+        expect(
+          await wireCall(client2, "conversations", "answerAsk", {
             conversationId: "conv-remote-pm180",
             messageId: "reply-pm180",
             requestId: "req-pm180",
-            requestKind: "input_form",
-            connGen: 5,
-            sessionId: activeSessId,
-            turnId: "reply-pm180",
-            answer: { kind: "answered", answers: { q1: { text: "stale" } } },
-          },
-        );
-        expect(staleAfterReattach).toEqual({ answered: false });
-
-        // Matching 5-tuple reply on reattached connGen=6 succeeds ONCE; duplicate returns `{ answered: false }`!
-        const goodAns = await wireCall(client2, "conversations", "answerAsk", {
-          conversationId: "conv-remote-pm180",
-          messageId: "reply-pm180",
-          requestId: "req-pm180",
-          requestKind: "input_form",
-          connGen: 6,
-          sessionId: activeSessId,
-          turnId: "reply-pm180",
-          answer: { kind: "answered", answers: { q1: { text: "proceed" } } },
-        });
-        expect(goodAns).toEqual({ answered: true });
-
-        const dupAns = await wireCall(client2, "conversations", "answerAsk", {
-          conversationId: "conv-remote-pm180",
-          messageId: "reply-pm180",
-          requestId: "req-pm180",
-          requestKind: "input_form",
-          connGen: 6,
-          sessionId: activeSessId,
-          turnId: "reply-pm180",
-          answer: { kind: "answered", answers: { q1: { text: "proceed" } } },
-        });
-        expect(dupAns).toEqual({ answered: false });
+            answer: { kind: "answered", answers: { q1: { text: "proceed" } } },
+          }),
+        ).toEqual({ answered: false });
+        expect(
+          db2.prepare("SELECT status FROM message WHERE id='reply-pm180'").get()
+            ?.status,
+        ).toBe("waiting_for_input");
 
         // `Delivered` remote dispatch still holds `sessions.<id>.core.running == true` until reconciled!
         const unsubSess2 = client2.wire.subscribe(`sessions.${activeSessId}`);
@@ -1056,27 +1026,8 @@ describe.skipIf(!hasBloodBin)(
         );
         expect(isRecord(dispObj) && dispObj.deliveryAttempts).toBe(1);
 
-        // Reconciling via `Finished` settles the Delivered dispatch so `core.running` drops cleanly!
-        db2
-          .prepare("UPDATE message SET status='done' WHERE id='reply-pm180'")
-          .run();
-        await wireCall(client2, "sessions", "resync", {
-          session: activeSessId,
-          dispatchQuery: {
-            status: "finished",
-            runStatus: "completed",
-            lastSeq: 4,
-          },
-        });
-        const settledRow = db2
-          .prepare(
-            "SELECT value FROM setting WHERE key='execution.dispatch.w1304-unknown-1'",
-          )
-          .get();
-        const settledObj: unknown = JSON.parse(
-          typeof settledRow?.value === "string" ? settledRow.value : "{}",
-        );
-        expect(isRecord(settledObj) && settledObj.phase).toBe("committed");
+        expect(isRecord(dispObj) && dispObj.phase).toBe("delivered");
+        expect(isRecord(dispObj) && dispObj.connGen).toBe(5);
         unsubSess2();
       } finally {
         db2.close();

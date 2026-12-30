@@ -36,11 +36,12 @@ export function stageManagedCodex(dataDir: string) {
 export function mockLeaderEnv(
   dataDir: string,
   contextFile?: string,
+  extraArgs: readonly string[] = [],
 ): NodeJS.ProcessEnv {
   stageManagedCodex(dataDir);
   const bridge = join(dataDir, "leader.mjs");
   const mock = new URL("mock-acp-agent.mjs", import.meta.url);
-  const args = ["--load-session"];
+  const args = ["--load-session", ...extraArgs];
   if (contextFile !== undefined) {
     args.push("--context-file", contextFile);
   }

@@ -218,7 +218,7 @@ pub fn domain_conversations_dispatch(
     if action == "editQueuedLock" { return .Some(domain_conv_handle_edit_queued_lock(db, doc, now_ms)) }
     if action == "editQueuedUnlock" { return .Some(domain_conv_handle_edit_queued_unlock(db, doc)) }
     if action == "editQueuedSave" { return .Some(domain_conv_handle_edit_queued_save(db, doc, now_ms)) }
-    if action == "deliverNow" { return .Some(domain_conv_handle_deliver_now(db, doc, now_ms)) }
+    if action == "deliverNow" { return .Some(domain_conv_handle_deliver_now(db, mut rt, doc, now_ms)) }
     if action == "read" { return .Some(domain_conv_handle_read(db, doc, now_ms)) }
     if action == "history" { return .Some(domain_conv_handle_history(db, doc)) }
     if action == "resetContext" { return .Some(domain_conv_handle_reset_context(db, mut rt, doc, now_ms)) }
@@ -3428,6 +3428,99 @@ priv fn domain_conv_active_reply_for_agent(
     }
 }
 
+priv fn domain_conv_insert_reply(
+    db: SqliteDb, cid: str, aid: str, user_msg_id: str, last_seq: i64, reply_status: str, now_ms: i64,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let reply_id = domain_conv_next_id(db, "reply", now_ms)?
+
+    let ins_r = db.prepare(
+        "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'message', 'agent', ?4, '', '', ?5, 1, '[]', ?6, ?6, '{}', ?7, ?7);",
+    )?
+    defer ins_r.finalize_quiet()
+    ins_r.bind_text(1, reply_id)?
+    ins_r.bind_text(2, cid)?
+    ins_r.bind_i64(3, last_seq)?
+    ins_r.bind_text(4, aid)?
+    ins_r.bind_text(5, reply_status)?
+    ins_r.bind_text(6, user_msg_id)?
+    ins_r.bind_i64(7, now_ms)?
+    let _ = ins_r.step()?
+
+    if reply_status == "queued" {
+        let ins_q = db.prepare(
+            "INSERT INTO conversation_input (conversation_id, message_id, reply_id, reviewer_id, note, fresh)
+             VALUES (?1, ?2, ?3, ?4, NULL, 0);",
+        )?
+        defer ins_q.finalize_quiet()
+        ins_q.bind_text(1, cid)?
+        ins_q.bind_text(2, user_msg_id)?
+        ins_q.bind_text(3, reply_id)?
+        ins_q.bind_text(4, aid)?
+        let _ = ins_q.step()?
+    }
+
+    reply_id
+}
+
+priv fn domain_conv_steer_session(rt: HostRuntimeState, cid: str, aid: str, rid: str) -> Option<u64> {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.agent_id == aid && s.conversation_id == .Some(cid.clone()) && s.active_turn_id == .Some(rid.clone())
+            && !s.client.exited && s.client.machine.capabilities.steer {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Record the recipient before writing to ACP. A missing receipt never authorizes replay.
+priv fn domain_conv_send_steer(
+    db: SqliteDb, mut rt: HostRuntimeState, idx: u64, mid: str, rid: str, text: str, at: i64,
+) needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(64 + text.len())
+    w.begin_object()
+    w.field_str("turnId", rid)
+    w.field_str("input", text)
+    w.end_object()
+    let (ack, _) = rt.sessions[idx].client.control("steer", std.json.Cursor.new(w.finish()))?
+    let token = ext_str(std.json.Cursor.new(ack), "requestId")
+    let update = db.prepare("UPDATE steer_intent SET input_id=?1, seen=?2 WHERE message_id=?3 AND reply_id=?4 AND input_id IS NULL;")?
+    defer update.finalize_quiet()
+    update.bind_text(1, token)?
+    update.bind_i64(2, at)?
+    update.bind_text(3, mid)?
+    update.bind_text(4, rid)?
+    let _ = update.step()?
+}
+
+priv fn domain_conv_steer_receipt(
+    db: SqliteDb, rid: str, token: str, accepted: bool, at: i64,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let queued: Option<str> = .None
+    db.with_transaction() {
+        let ack = db.prepare("UPDATE steer_intent SET request_id=?1, outcome=?2
+            WHERE input_id=?1 AND reply_id=?3 AND outcome IS NULL RETURNING message_id, agent_id;")?
+        defer ack.finalize_quiet()
+        ack.bind_text(1, token)?
+        ack.bind_text(2, if accepted { "accepted" } else { "rejected" })?
+        ack.bind_text(3, rid)?
+        if ack.step()? is .Row && !accepted {
+            let mid = ack.column_text(0)?
+            let aid = ack.column_text(1)?
+            let next = db.prepare("UPDATE conversation SET last_seq=last_seq+1, updated_at=?1
+                WHERE id=(SELECT conversation_id FROM message WHERE id=?2) RETURNING id,last_seq;")?
+            defer next.finalize_quiet()
+            next.bind_i64(1, at)?
+            next.bind_text(2, mid)?
+            if next.step()? is .Row {
+                queued = .Some(domain_conv_insert_reply(db, next.column_text(0)?, aid, mid, next.column_i64(1), "queued", at)?)
+            }
+        }
+    }?
+    queued
+}
+
 priv fn domain_conv_handle_send(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -3435,7 +3528,7 @@ priv fn domain_conv_handle_send(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     if cid.is_empty() {
         return .Err { message: "conversations.send requires conversationId", problem_code: .Some("invalid_args") }
@@ -3657,7 +3750,7 @@ priv fn domain_conv_handle_send(
         // When `into` is supplied, steer ONLY agents actively answering that target message/reply;
         // if nobody is answering `into`, fall back to queued delivery without recording `data.into`.
         let joined: Vec<str> = []
-        let steer_reply_ids: Vec<(str, str)> = []
+        let steer_reply_ids: Vec<(str, str, u64)> = []
         let woke: Vec<str> = []
         let effective_mode = delivery_mode
         let bind_into = false
@@ -3675,15 +3768,19 @@ priv fn domain_conv_handle_send(
             while into_stmt.step()? is .Row {
                 let rid = into_stmt.column_text(0)?
                 let aid = into_stmt.column_text(1)?
-                joined.push(aid.clone())
-                steer_reply_ids.push((aid, rid))
+                if claimed_views.is_empty() && domain_conv_steer_session(rt, cid, aid, rid) is .Some(idx) {
+                    joined.push(aid.clone())
+                    steer_reply_ids.push((aid, rid, idx))
+                } else {
+                    woke.push(aid.clone())
+                }
             }
             if !joined.is_empty() {
                 bind_into = true
                 effective_mode = "steer"
             } else {
                 effective_mode = "queue"
-                for i in 0..targets.len() { woke.push(targets[i].clone()) }
+                if woke.is_empty() { for i in 0..targets.len() { woke.push(targets[i].clone()) } }
             }
         } else {
             let force_steer = delivery_mode == "steer"
@@ -3691,9 +3788,12 @@ priv fn domain_conv_handle_send(
                 let aid = targets[i]
                 if force_steer {
                     if domain_conv_active_reply_for_agent(db, cid, aid)? is .Some(active_rid) {
-                        joined.push(aid.clone())
-                        steer_reply_ids.push((aid.clone(), active_rid))
-                        continue
+                        if claimed_views.is_empty() && domain_conv_steer_session(rt, cid, aid, active_rid) is .Some(idx) {
+                            joined.push(aid.clone())
+                            steer_reply_ids.push((aid.clone(), active_rid, idx))
+                            continue
+                        }
+                        effective_mode = "queue"
                     }
                 }
                 woke.push(aid.clone())
@@ -3767,7 +3867,7 @@ priv fn domain_conv_handle_send(
 
         // Record `steer_intent` rows for every steered target (ADR-0001).
         for i in 0..steer_reply_ids.len() {
-            let (aid, rid) = steer_reply_ids[i]
+            let (aid, rid, _) = steer_reply_ids[i]
             let ins_st = db.prepare(
                 "INSERT INTO steer_intent (message_id, agent_id, reply_id) VALUES (?1, ?2, ?3);",
             )?
@@ -3784,35 +3884,8 @@ priv fn domain_conv_handle_send(
         for i in 0..woke.len() {
             let aid = woke[i]
             last_seq += 1i64
-            let reply_id = domain_conv_next_id(db, "reply", now_ms)?
             let reply_status = if effective_mode == "queue" { "queued" } else { "working" }
-            let ins_r = db.prepare(
-                "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 'message', 'agent', ?4, '', '', ?5, 1, '[]', ?6, ?6, '{}', ?7, ?7);",
-            )?
-            defer ins_r.finalize_quiet()
-            ins_r.bind_text(1, reply_id)?
-            ins_r.bind_text(2, cid)?
-            ins_r.bind_i64(3, last_seq)?
-            ins_r.bind_text(4, aid)?
-            ins_r.bind_text(5, reply_status)?
-            ins_r.bind_text(6, user_msg_id)?
-            ins_r.bind_i64(7, now_ms)?
-            let _ = ins_r.step()?
-
-            if reply_status == "queued" {
-                let ins_q = db.prepare(
-                    "INSERT INTO conversation_input (conversation_id, message_id, reply_id, reviewer_id, note, fresh)
-                     VALUES (?1, ?2, ?3, ?4, NULL, 0);",
-                )?
-                defer ins_q.finalize_quiet()
-                ins_q.bind_text(1, cid)?
-                ins_q.bind_text(2, user_msg_id)?
-                ins_q.bind_text(3, reply_id)?
-                ins_q.bind_text(4, aid)?
-                let _ = ins_q.step()?
-            }
-
+            let reply_id = domain_conv_insert_reply(db, cid, aid, user_msg_id, last_seq, reply_status, now_ms)?
             replies.push(DomainMessageRow {
                 id: reply_id,
                 conversation_id: cid.clone(),
@@ -3900,6 +3973,9 @@ priv fn domain_conv_handle_send(
 
         db.exec("COMMIT")?
         for reply in replies { rt.pending_replies.push(reply.id.clone()) }
+        for (_, rid, idx) in steer_reply_ids {
+            domain_conv_send_steer(db, mut rt, idx, user_row.id, rid, user_row.text, now_ms)?
+        }
         let evs: Vec<HostWireOutboundEvent> = [
             HostWireOutboundEvent { target: "conversations.$cid", name: "message:created", data_json: result_json.clone(), at_ms: now_ms },
         ]
@@ -4016,26 +4092,45 @@ priv fn domain_conv_handle_stop(
     }
 }
 
-priv fn domain_conv_extract_approval_decision(ans_kind: str, ans_cur: std.json.Cursor) -> str {
-    if ans_kind == "declined" {
-        return "reject_once"
-    }
-    let .Some(ans_map) = acp_json_opt_field(ans_cur, "answers") else {
-        return "reject_once"
-    }
-    let .Some(dec_obj) = acp_json_opt_field(ans_map, "decision") else {
-        return "reject_once"
-    }
-    let picked = domain_conv_json_str_array(dec_obj, "selected")
-    if picked.len() == 0 {
-        return "reject_once"
-    }
-    let v = picked[0].trim()
-    if v == "allow_once" || v == "allow" || v == "approve"
-        || v == "reject_once" || v == "reject" || v == "deny" || v == "cancel" {
-        return v
-    }
-    "reject_once"
+priv fn domain_conv_approval_choice(answer: std.json.Cursor) -> Option<str> {
+    if ext_str(answer, "kind") == "declined" { return .Some("reject_once") }
+    let .Some(answers) = acp_json_opt_field(answer, "answers") else { return .None }
+    let .Some(choice) = acp_json_opt_field(answers, "decision") else { return .None }
+    let selected = domain_conv_json_str_array(choice, "selected")
+    if selected.len() != 1 { return .None }
+    let v = selected[0]
+    if v == "allow_once" || v == "reject_once" { .Some(v.clone()) } else { .None }
+}
+
+priv fn domain_conv_form_args(ask: std.json.Cursor, answer: std.json.Cursor) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("requestId", ext_str(ask, "requestId"))
+    w.field_str("turnId", ext_str(ask, "turnId"))
+    if acp_json_opt_field(answer, "answers") is .Some(answers) && ext_str(answer,"kind") == "answered" {
+        w.field_str("action", "accept")
+        w.key("content")
+        w.begin_object()
+        if acp_json_opt_field(ask, "questions") is .Some(items) {
+            let qs = items
+            loop {
+                let .Some(q) = acp_json_next_elem(mut qs) else { break }
+                let id = ext_str(q, "id")
+                let .Some(a) = acp_json_opt_field(answers, id) else { continue }
+                let picks = domain_conv_json_str_array(a, "selected")
+                if acp_json_opt_bool(q,"multiSelect") == .Some(true) {
+                    w.field_raw(id, domain_conv_encode_str_array(picks)) ?? ()
+                } else if picks.len() == 1 {
+                    w.field_str(id, picks[0])
+                } else if acp_json_opt_str(a, "text") is .Some(text) && !text.is_empty() {
+                    w.field_str(id, text)
+                }
+            }
+        }
+        w.end_object()
+    } else { w.field_str("action","decline") }
+    w.end_object()
+    w.finish()
 }
 
 priv fn domain_conv_handle_answer_ask(
@@ -4072,16 +4167,11 @@ priv fn domain_conv_handle_answer_ask(
     if acp_json_opt_field(ans_cur, "decision").is_some() {
         return .Err { message: "approval decision cannot answer an input form", problem_code: .Some("bad_answer") }
     }
-    let approval_decision = domain_conv_extract_approval_decision(ans_kind, ans_cur)
 
     // Optional 5-tuple fencing arguments `(connGen, sessionId, turnId, requestId, requestKind)`.
     let opt_conn_gen = acp_json_opt_u64(doc, "connGen")
     let opt_session_id = acp_json_opt_str(doc, "sessionId")
     let opt_turn_id = acp_json_opt_str(doc, "turnId")
-    let incoming_kind = acp_json_opt_str(doc, "requestKind")
-        ?? acp_json_opt_str(doc, "kind")
-        ?? "input_form"
-
     let answered = match try {
         db.exec("BEGIN IMMEDIATE;")?
         errdefer { db.exec("ROLLBACK;") ?? () }
@@ -4112,158 +4202,77 @@ priv fn domain_conv_handle_answer_ask(
         let pending_turn_id = acp_json_opt_str(ask_obj, "turnId") ?? mid.clone()
         let pending_conn_gen = acp_json_opt_u64(ask_obj, "connGen")
 
-        // 1) `req_id` + 2) `request_kind` (PM 180: wrong kind NEVER closes active request!)
-        if pending_req_id != req_id || !session_approval_kind_matches(pending_kind, incoming_kind) {
-            db.exec("ROLLBACK;") ?? ()
+        // The chat contract omits the driver kind. Only the persisted ask can select
+        // a reply channel. An explicit stale or contradictory fence still fails.
+        if pending_req_id != req_id || pending_turn_id != mid
+            || !session_approval_kind_matches(pending_kind, acp_json_opt_str(doc, "requestKind") ?? acp_json_opt_str(doc, "kind") ?? pending_kind.clone())
+            || (opt_turn_id is .Some(tid) && tid != pending_turn_id)
+            || (opt_session_id is .Some(sid) && pending_session_id != .Some(sid.clone())) {
+            db.exec("ROLLBACK;")?
             return .Ok { result_json: "{\"answered\":false}", events: [] }
         }
-        // 3) `turn_id` fencing
-        if opt_turn_id is .Some(tid) && !tid.is_empty() && tid != pending_turn_id {
-            db.exec("ROLLBACK;") ?? ()
-            return .Ok { result_json: "{\"answered\":false}", events: [] }
-        }
-
-        // Resolve expected `session_id` from ask metadata or bound participant row.
-        let part_session_id: Option<str> = match msg.agent_id {
-            .Some(aid) => {
-                let ps = db.prepare(
-                    "SELECT session_id FROM participant WHERE conversation_id = ?1 AND agent_id = ?2 LIMIT 1;",
-                )?
-                defer ps.finalize_quiet()
-                ps.bind_text(1, cid)?
-                ps.bind_text(2, aid)?
-                match ps.step()? {
-                    .Row => ps.column_text_opt(0)?,
-                    .Done => .None,
-                }
-            },
-            .None => .None,
-        }
-        let expected_session_id = match pending_session_id {
-            .Some(s) if !s.is_empty() => s,
-            _ => part_session_id ?? "",
-        }
-        // 4) `session_id` fencing
-        if opt_session_id is .Some(sid) && !sid.is_empty() {
-            if expected_session_id.is_empty() || sid != expected_session_id {
-                db.exec("ROLLBACK;") ?? ()
-                return .Ok { result_json: "{\"answered\":false}", events: [] }
-            }
-        }
-
-        // 5) `conn_gen` fencing + pure pre-COMMIT live `SessionEngine` validation (PM 180).
-        //    When a live session exists in `rt.sessions`, its `live_gen` is authoritative so a
-        //    reattached owner (`live_gen >= pending_conn_gen`) can answer while stale `connGen < live_gen`
-        //    is rejected. In-memory `pending_approvals` is consumed ONLY AFTER SQLite `COMMIT` succeeds!
-        let live_match_idx: Option<u64> = for i in 0..rt.sessions.len() {
-            let matches_sess = (!expected_session_id.is_empty() && rt.sessions[i].session_id == expected_session_id)
-                || (rt.sessions[i].conversation_id is .Some(scid) && scid == cid)
-            if matches_sess {
+        let live_idx: Option<u64> = for i in 0..rt.sessions.len() {
+            let s = rt.sessions[i]
+            if s.conversation_id == .Some(cid.clone()) && s.active_turn_id == .Some(mid.clone())
+                && pending_session_id == .Some(s.session_id.clone()) && !s.client.exited {
                 break .Some(i)
             }
-        } else {
-            .None
+        } else { .None }
+        let .Some(idx) = live_idx else {
+            db.exec("ROLLBACK;")?
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
         }
-
-        let live_consume_fence: Option<(u64, SessionApprovalReplyFence)> = .None
-        if live_match_idx is .Some(idx) {
-            let live_gen = rt.sessions[idx].conn_gen
-            if live_gen > 0u64 {
-                if opt_conn_gen is .Some(icg) && icg != live_gen {
-                    db.exec("ROLLBACK;") ?? ()
-                    return .Ok { result_json: "{\"answered\":false}", events: [] }
-                }
-                if pending_conn_gen is .Some(pcg) && pcg > live_gen {
-                    db.exec("ROLLBACK;") ?? ()
-                    return .Ok { result_json: "{\"answered\":false}", events: [] }
-                }
-            } else if pending_conn_gen is .Some(pcg) && pcg > 0u64 {
-                if opt_conn_gen is .Some(icg) && icg != pcg {
-                    db.exec("ROLLBACK;") ?? ()
-                    return .Ok { result_json: "{\"answered\":false}", events: [] }
-                }
-            }
-            if rt.sessions[idx].engine.pending_approvals.contains(req_id) {
-                let eff_gen = opt_conn_gen ?? live_gen
-                let eff_sid = rt.sessions[idx].session_id.clone()
-                let eff_tid = opt_turn_id ?? (rt.sessions[idx].active_turn_id.clone() ?? pending_turn_id.clone())
-                let fence = SessionApprovalReplyFence {
-                    conn_gen: eff_gen,
-                    session_id: eff_sid,
-                    turn_id: eff_tid,
-                    request_id: req_id.clone(),
-                    request_kind: incoming_kind.clone(),
-                }
-                // Pure read-only check BEFORE SQLite UPDATE/COMMIT!
-                let verdict = rt.sessions[idx].engine.check_approval_fenced(fence)
-                if !(verdict is .Accepted { .. }) {
-                    db.exec("ROLLBACK;") ?? ()
-                    return .Ok { result_json: "{\"answered\":false}", events: [] }
-                }
-                live_consume_fence = .Some((idx, move fence))
-            }
-        } else if pending_conn_gen is .Some(pcg) && pcg > 0u64 {
-            if opt_conn_gen is .Some(icg) && icg != pcg {
-                db.exec("ROLLBACK;") ?? ()
-                return .Ok { result_json: "{\"answered\":false}", events: [] }
-            }
+        let gen = rt.sessions[idx].conn_gen
+        let fence = SessionApprovalReplyFence {
+            conn_gen: gen, session_id: rt.sessions[idx].session_id.clone(),
+            turn_id: mid.clone(), request_id: req_id.clone(), request_kind: pending_kind.clone(),
         }
+        let tool = session_approval_kind_matches(pending_kind, "tool_approval")
+        let decision = domain_conv_approval_choice(ans_cur)
+        if (opt_conn_gen ?? gen) != gen || pending_conn_gen != .Some(gen)
+            || !(rt.sessions[idx].engine.check_approval_fenced(fence) is .Accepted { .. })
+            || (tool && decision.is_none()) {
+            db.exec("ROLLBACK;")?
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
+        }
+        let form_args = if tool { "" } else { domain_conv_form_args(ask_obj, ans_cur) }
 
-        // Atomic guarded consumption so duplicate concurrent replies cannot both succeed.
-        let u = db.prepare(
-            "UPDATE message
-             SET status = 'working',
-                 data = json_remove(data, '$.ask'),
-                 revision = revision + 1,
-                 updated_at = ?1
-             WHERE id = ?2
-               AND conversation_id = ?3
-               AND status = 'waiting_for_input'
-               AND json_extract(data, '$.ask.requestId') = ?4;",
-        )?
+        // Claim before writing to ACP. A failed transaction must never send a reply.
+        let u = db.prepare("UPDATE message SET status='working', revision=revision+1, updated_at=?2 WHERE id=?1;")?
         defer u.finalize_quiet()
-        u.bind_i64(1, now_ms)?
-        u.bind_text(2, mid)?
-        u.bind_text(3, cid)?
-        u.bind_text(4, req_id)?
+        u.bind_text(1, mid)?
+        u.bind_i64(2, now_ms)?
         let _ = u.step()?
-        let changed = db.query_i64("SELECT changes();")?
-        if changed != 1i64 {
-            db.exec("ROLLBACK;") ?? ()
+        db.exec("COMMIT;")?
+        let outcome = if tool {
+            match try rt.sessions[idx].client.answer_approval_fenced(gen, DriverApprovalReply {
+                session_id: fence.session_id.clone(), turn_id: mid.clone(),
+                request_id: req_id.clone(), decision: decision ?? "",
+            }) {
+                .Ok((.Accepted { .. }, _)) => "answered",
+                .Ok((.Unknown { .. }, _)) => "unknown",
+                _ => "rejected",
+            }
+        } else {
+            match try rt.sessions[idx].client.control_fenced(gen, "answerInput", std.json.Cursor.new(form_args)) {
+                .Ok((reply, _)) => ext_str(std.json.Cursor.new(reply), "kind"),
+                .Err(_) => "rejected",
+            }
+        }
+        if outcome == "rejected" {
+            let restore = db.prepare("UPDATE message SET status='waiting_for_input',revision=revision+1 WHERE id=?1;")?
+            defer restore.finalize_quiet()
+            restore.bind_text(1, mid)?
+            let _ = restore.step()?
             false
         } else {
-            db.exec("COMMIT;")?
-            // Consume in-memory pending approval and forward live ACP permission reply
-            // ONLY AFTER durable SQLite COMMIT succeeded!
-            if live_consume_fence is .Some((idx, fence)) {
-                let fwd_sid = fence.session_id.clone()
-                let fwd_tid = fence.turn_id.clone()
-                let _ = rt.sessions[idx].engine.resolve_approval_fenced(fence)
-                if session_approval_kind_matches(pending_kind, "tool_approval")
-                    && rt.sessions[idx].client.machine.approval_gate.has_seen(req_id) {
-                    if (try rt.sessions[idx].client.answer_approval_fenced(
-                        rt.sessions[idx].client.machine.approval_gate.conn_gen,
-                        DriverApprovalReply {
-                            session_id: fwd_sid,
-                            turn_id: fwd_tid,
-                            request_id: req_id.clone(),
-                            decision: approval_decision.clone(),
-                        },
-                    )) is .Err(err) {
-                        let ew = std.json.Writer.with_capacity(160)
-                        ew.begin_object()
-                        ew.field_str("sessionId", rt.sessions[idx].session_id)
-                        ew.field_str("requestId", req_id)
-                        ew.field_str("detail", "forward approval reply failed: ${err.format()}")
-                        ew.end_object()
-                        rt.recovered_events.push(HostWireOutboundEvent {
-                            target: "conversations.$cid",
-                            name: "chat:protocol_error",
-                            data_json: ew.finish(),
-                            at_ms: now_ms,
-                        })
-                    }
-                }
+            let _ = rt.sessions[idx].engine.resolve_approval_fenced(fence)
+            let clear = db.prepare("UPDATE message SET data=json_remove(data,'$.ask'),revision=revision+1 WHERE id=?1;")?
+            defer clear.finalize_quiet()
+            clear.bind_text(1, mid)?
+            let _ = clear.step()?
+            if outcome != "answered" {
+                return .Err { message: "ACP reply delivery is unknown", problem_code: .Some("unknown_outcome") }
             }
             true
         }
@@ -4924,14 +4933,16 @@ priv fn domain_conv_handle_edit_queued_save(
 
 priv fn domain_conv_handle_deliver_now(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     let mid = acp_json_opt_str(doc, "messageId") ?? ""
     if cid.is_empty() || mid.is_empty() {
         return .Err { message: "conversations.deliverNow requires conversationId and messageId", problem_code: .Some("invalid_args") }
     }
+    let steer: Option<(u64, str, str)> = .None
     let landed = match try {
         db.exec("BEGIN IMMEDIATE")?
         errdefer { db.exec("ROLLBACK") ?? () }
@@ -4957,7 +4968,13 @@ priv fn domain_conv_handle_deliver_now(
         let aid = if !parts.is_empty() { parts[0].agent_id.clone() } else { conv.steward_id ?? "" }
         let active_rid: Option<str> = if !aid.is_empty() { domain_conv_active_reply_for_agent(db, cid, aid)? } else { .None }
         let out_landed = if active_rid is .Some(arid) {
-            // Promote queued message into steering the currently running reply!
+            let .Some(msg) = domain_conv_load_message(db, mid)? else { fail ServerError.InvalidArg { detail: "missing queued message" } }
+            let idx = domain_conv_steer_session(rt, cid, aid, arid)
+            if idx.is_none() || acp_json_opt_field(std.json.Cursor.new(msg.data_json), "attachments").is_some() {
+                db.exec("ROLLBACK")?
+                return .Ok { result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"delivered\":false,\"landed\":\"rejected\"}", events: [] }
+            }
+            if idx is .Some(i) { steer = .Some((i, arid.clone(), msg.text)) }
             let dq = db.prepare("DELETE FROM message WHERE conversation_id = ?1 AND reply_to_id = ?2 AND status = 'queued';")?
             defer dq.finalize_quiet()
             dq.bind_text(1, cid)?
@@ -5012,6 +5029,9 @@ priv fn domain_conv_handle_deliver_now(
             "prompted"
         }
         db.exec("COMMIT")?
+        if steer is .Some((idx, rid, text)) {
+            domain_conv_send_steer(db, mut rt, idx, mid, rid, text, now_ms)?
+        }
         out_landed
     } {
         .Ok(l) => l,

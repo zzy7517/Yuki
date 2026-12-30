@@ -571,6 +571,10 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/prompt") {
+    const promptFile = flagValue("--prompt-file");
+    if (promptFile) {
+      writeFileSync(promptFile, JSON.stringify(msg.params.prompt));
+    }
     if (extractPromptText(msg.params).includes("ask-for-selection")) {
       formPrompt = msg.id;
       sendFrame({

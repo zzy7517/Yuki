@@ -1555,15 +1555,15 @@ test "D19 PM 144 draft promote dedup, ADR-0001 default steer vs queue, busy-turn
         )
         assert arch_busy is .Some(.Err { problem_code: .Some("conversation_busy"), .. })
 
-        // 4. ADR-0001: While `reply1_id` is `working`, omitted `mode` DEFAULTS to `"steer"` (`joined: ["ag-a"]`)!
+        // A working row without a live ACP turn must fall back to the durable queue.
         let steer_res = domain_conversations_dispatch(
             db, mut rt, "conversations", "send",
             "{\"conversationId\":\"$cid\",\"text\":\"steer mid-turn\"}",
             caller, 2015i64,
         )
         let .Some(.Ok { result_json: steer_j, .. }) = steer_res else { fail ServerError.Assertion { detail: "ADR-0001 default steer failed" } }
-        assert domain_conv_test_contains(steer_j, "\"joined\":[\"ag-a\"]")
-        assert domain_conv_test_contains(steer_j, "\"replies\":[]")
+        assert domain_conv_test_contains(steer_j, "\"status\":\"queued\"")
+        assert !domain_conv_test_contains(steer_j, "\"joined\":[\"ag-a\"]")
 
         // 5. ADR-0001: Explicit `mode: "queue"` queues a held message -> `editQueuedLock`, `editQueuedSave`, `editQueuedUnlock`, `deliverNow`, `recall`!
         let q1 = domain_conversations_dispatch(
@@ -1606,8 +1606,8 @@ test "D19 PM 144 draft promote dedup, ADR-0001 default steer vs queue, busy-turn
             caller, 2020i64,
         )
         let .Some(.Ok { result_json: dn_j, .. }) = dn_res else { fail ServerError.Assertion { detail: "deliverNow failed" } }
-        assert domain_conv_test_contains(dn_j, "\"delivered\":true")
-        assert domain_conv_test_contains(dn_j, "\"landed\":\"steered\"")
+        assert domain_conv_test_contains(dn_j, "\"delivered\":false")
+        assert domain_conv_test_contains(dn_j, "\"landed\":\"rejected\"")
 
         // Second queued message -> `recall` takes it back cleanly.
         let q2 = domain_conversations_dispatch(
@@ -1632,7 +1632,7 @@ test "D19 PM 144 draft promote dedup, ADR-0001 default steer vs queue, busy-turn
             "{\"conversationId\":\"$cid\",\"messageId\":\"$reply1_id\",\"requestId\":\"ask-1\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"yes\"}}}}",
             caller, 2023i64,
         )
-        assert ans is .Some(.Ok { result_json: "{\"answered\":true}", .. })
+        assert ans is .Some(.Ok { result_json: "{\"answered\":false}", .. })
 
         let stp = domain_conversations_dispatch(
             db, mut rt, "conversations", "stop",
@@ -2001,15 +2001,15 @@ test "D19 verifier #688 P1/P2 regressions: UTF-8 preview/unread, held queue guar
         }
         assert domain_conv_test_contains(q1_data_after_edit, "\"blocks\":[[0,6]]")
 
-        // deliverNow on q1 while r0 is working -> `"steered"` branch deletes queued reply, updates last_seq, sets `joined`!
+        // Without a live driver, deliverNow preserves the queued reply and sequence.
         let dn_res = domain_conversations_dispatch(
             db, mut rt, "conversations", "deliverNow",
             "{\"conversationId\":\"$cid2\",\"messageId\":\"$q1_id\"}",
             caller, 3018i64,
         )
         let .Some(.Ok { result_json: dn_j, .. }) = dn_res else { fail ServerError.Assertion { detail: "deliverNow steered failed" } }
-        assert domain_conv_test_contains(dn_j, "\"landed\":\"steered\"")
-        let (c2_last_seq, max_msg_seq, q1_data_steered) = {
+        assert domain_conv_test_contains(dn_j, "\"landed\":\"rejected\"")
+        let (c2_last_seq, max_msg_seq, queued_data) = {
             let s1 = db.prepare("SELECT last_seq FROM conversation WHERE id = ?1;")?
             defer s1.finalize_quiet()
             s1.bind_text(1, cid2)?
@@ -2028,8 +2028,8 @@ test "D19 verifier #688 P1/P2 regressions: UTF-8 preview/unread, held queue guar
             (ls, ms, d)
         }
         assert c2_last_seq == max_msg_seq
-        assert domain_conv_test_contains(q1_data_steered, "\"delivery\":\"steer\"")
-        assert domain_conv_test_contains(q1_data_steered, "\"joined\":[\"ag-a\"]")
+        assert domain_conv_test_contains(queued_data, "\"delivery\":\"queue\"")
+        assert !domain_conv_test_contains(queued_data, "\"joined\":[\"ag-a\"]")
 
         // --- #8 [P2] occupied projection: cid2 has r0 working -> must appear in `conversations` `occupied` section! ---
         let occ_snap_opt = domain_conversations_project_state(db, rt, "conversations", false, 3019i64)
@@ -2066,8 +2066,8 @@ test "D19 verifier #688 P1/P2 regressions: UTF-8 preview/unread, held queue guar
         assert domain_conv_test_contains(rich_data, "\"artifactId\":\"art-1\"")
         assert domain_conv_test_contains(rich_data, "\"title\":\"Spec Doc\"")
         assert domain_conv_test_contains(rich_data, "\"version\":3")
-        assert domain_conv_test_contains(rich_data, "\"delivery\":\"steer\"")
-        assert domain_conv_test_contains(rich_data, "\"into\":\"$r0_id\"")
+        assert domain_conv_test_contains(rich_data, "\"delivery\":\"queue\"")
+        assert !domain_conv_test_contains(rich_data, "\"into\":\"$r0_id\"")
 
         // `into` pointing to a non-active message MUST fall back to queue without `data.into`!
         let send_stale_into = domain_conversations_dispatch(

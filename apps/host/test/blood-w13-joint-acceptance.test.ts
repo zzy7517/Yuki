@@ -1,7 +1,7 @@
 /**
  * Wave 13 First Joint Acceptance E2E Suite (`docs/blood-server-migration.md#wave-13`).
  *
- * Exercises the FULL standalone Blood Host vertical path end-to-end WITHOUT
+ * Exercises the standalone Blood Host with fixture Adapters and vendor CLIs WITHOUT
  * `YUKI_ACP_COMMAND` or `--acp-cmd`, in a strictly isolated temp HOME & dataDir
  * (ZERO global `node`/`npm`/Adapters on PATH, NEVER touches `~/.yuki`, ZERO network):
  *
@@ -16,20 +16,19 @@
  *   4. Verify bundled adapter / unified launch config (`agents.runtimeAdmin` `check`
  *      & `plan` -> `bundled-lody-adapter`, zero leaked ambient credentials).
  *   5. Create Global Leader (`agents.resolveRuntime` `codex` +
- *      `conversations.ensureGlobalLeader`) & complete first real reply via bundled
+ *      `conversations.ensureGlobalLeader`) & complete first reply via the fixture
  *      Codex adapter (receiving managed `CODEX_PATH` and zero leaked host secrets).
  *   6. Open regular chat (`projects.add` + `conversations.create`) -> agent requests
  *      tool file write in temp dir (`session/request_permission`):
- *      - PM 180 guard: default form reply without `requestKind: "permission"` is
- *        rejected (`answered: false`) and leaves ask untouched.
+ *      - The host selects the request kind from the live ask and rejects unrelated answers.
  *      - Deny first -> verify turn completes cleanly with **0 writes to disk**.
  *      - Approve second -> verify turn completes cleanly with **exact 1 write to disk**.
  *   7. Clean `SIGTERM` restart of standalone `yuki-server host` -> reconnect fresh
  *      `@yuki/client-transport` `Wire` client -> verify `hello.ops` (`292` canonical,
  *      `0` non-canonical) AND full Global Leader + regular chat history persisted.
  *   8. Switch Global Leader runtime from Codex to Claude (`agents.resolveRuntime`
- *      `claude` + `conversations.switchGlobalLeader`) -> complete a real reply via
- *      bundled Claude adapter while preserving prior Codex history.
+ *      `claude` + `conversations.switchGlobalLeader`) -> complete a reply via
+ *      the Claude fixture while preserving prior Codex history.
  */
 import { OPERATION_ACTIONS } from "@yuki/client-contracts";
 import { Wire, initialWireState, type WireState } from "@yuki/client-transport";
@@ -216,6 +215,22 @@ async function handlePrompt(id, params) {
   const blocks = Array.isArray(params?.prompt) ? params.prompt : [];
   const text = blocks.map((b) => (b && typeof b.text === "string" ? b.text : "")).join("\\n").trim();
 
+  if (text === "ask-input") {
+    const result = await new Promise(resolve => {
+      pendingPerms.set("form",resolve);
+      send({jsonrpc:"2.0",id:"form",method:"elicitation/create",params:{
+        sessionId,message:"Deployment",requestedSchema:{
+          type:"object",required:["project","region"],properties:{
+            project:{type:"string",title:"Project",description:"Name?"},
+            region:{type:"string",enum:["east","west"]}
+          }
+        }
+      }});
+    });
+    sendUpdate({sessionUpdate:"agent_message_chunk",content:{type:"text",text:JSON.stringify(result)}});
+    send({jsonrpc:"2.0",id,result:{stopReason:"end_turn"}});
+    return;
+  }
   if (text.startsWith("create-file:")) {
     const filename = text.slice("create-file:".length).trim();
     const callId = "tc-" + String(nextPermId++);
@@ -281,7 +296,7 @@ rl.on("line", (line) => {
     const waiter = pendingPerms.get(String(msg.id));
     if (waiter !== undefined) {
       pendingPerms.delete(String(msg.id));
-      waiter(msg.result?.outcome ?? { outcome: "cancelled" });
+      waiter(msg.id === "form" ? msg.result : msg.result?.outcome ?? { outcome: "cancelled" });
     }
     return;
   }
@@ -291,7 +306,7 @@ rl.on("line", (line) => {
       id: msg.id,
       result: {
         protocolVersion: 1,
-        agentCapabilities: { loadSession: true, promptCapabilities: { image: false } },
+        agentCapabilities: { loadSession: true, promptCapabilities: { image: false, steer: true } },
         agentInfo: { name: tag, version: "1.0.0" },
       },
     });
@@ -308,6 +323,10 @@ rl.on("line", (line) => {
       sessionId = msg.params.sessionId;
     }
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/steer") {
+    const text = msg.params.prompt[0].text;
+    appendFileSync(writeLogPath + ".steers", text + "\\n");
+    send({jsonrpc:"2.0", id:msg.id, result: {outcome: text === "retry later" ? "rejected" : "applied"}});
   } else if (msg.method === "session/prompt") {
     void handlePrompt(msg.id, msg.params);
   }
@@ -1019,7 +1038,7 @@ rl.on("line", (line) => {
       }, "deny tool approval ask card");
       expect(denyReqId).not.toBe("");
 
-      // PM 180 guard: default form answer (omitting requestKind) MUST NOT resolve a tool approval!
+      // PM 180 guard: unrelated form answer MUST NOT resolve a tool approval!
       const pm180WrongKind = await client1.callObj(
         "conversations",
         "answerAsk",
@@ -1037,7 +1056,6 @@ rl.on("line", (line) => {
         conversationId: chatConvId,
         messageId: denyReplyId,
         requestId: denyReqId,
-        requestKind: "permission",
         answer: { kind: "declined" },
       });
       expect(denyAnswer).toEqual({ answered: true });
@@ -1088,6 +1106,26 @@ rl.on("line", (line) => {
       }, "approve tool approval ask card");
       expect(approveReqId).not.toBe("");
 
+      const steer = {
+        conversationId: chatConvId,
+        text: "apply once",
+        clientMutationId: "steer-1",
+      };
+      await client1.callObj("conversations", "send", steer);
+      await client1.callObj("conversations", "send", steer);
+      await client1.callObj("conversations", "send", {
+        conversationId: chatConvId,
+        text: "retry later",
+      });
+      const steerLog = `${writeLogPath}.steers`;
+      await waitUntil(
+        async () =>
+          existsSync(steerLog) &&
+          readFileSync(steerLog, "utf8").includes("retry later"),
+        "ACP steer frames",
+      );
+      expect(readFileSync(steerLog, "utf8")).toBe("apply once\nretry later\n");
+
       const approveAnswer = await client1.callObj(
         "conversations",
         "answerAsk",
@@ -1095,7 +1133,6 @@ rl.on("line", (line) => {
           conversationId: chatConvId,
           messageId: approveReplyId,
           requestId: approveReqId,
-          requestKind: "permission",
           answer: {
             kind: "answered",
             answers: { decision: { selected: ["allow_once"] } },
@@ -1109,6 +1146,15 @@ rl.on("line", (line) => {
         const row = msgs.find((m) => m.id === approveReplyId);
         return row !== undefined && row.status === "done";
       }, "approve turn completes");
+      await waitUntil(async () => {
+        const history = await loadHistoryMessages(client1, chatConvId);
+        return history.some(
+          (m) =>
+            m.status === "done" &&
+            typeof m.text === "string" &&
+            m.text.includes('"prompt":"retry later"'),
+        );
+      }, "explicitly rejected steer runs as a new turn");
       const afterApproveMsgs = await loadHistoryMessages(client1, chatConvId);
       const approveRow = expectRecord(
         afterApproveMsgs.find((m) => m.id === approveReplyId),
@@ -1123,6 +1169,60 @@ rl.on("line", (line) => {
         .split("\n")
         .filter((l) => l.length > 0);
       expect(diskWrites).toEqual(["w13-approved.txt"]);
+
+      const form = await client1.callObj("conversations", "send", {
+        conversationId: chatConvId,
+        text: "ask-input",
+      });
+      const formMid = expectString(
+        expectRecord(
+          Array.isArray(form.replies) ? form.replies[0] : undefined,
+          "form reply",
+        ),
+        "id",
+      );
+      let requestId = "";
+      await waitUntil(async () => {
+        const history = await loadHistoryMessages(client1, chatConvId);
+        const msg = history.find((m) => m.id === formMid);
+        if (!isRecord(msg?.data) || !isRecord(msg.data.ask)) {
+          return false;
+        }
+        expect(msg.data.ask.questions).toMatchObject([
+          { id: "project", question: "Name?" },
+          { id: "region", options: [{ label: "east" }, { label: "west" }] },
+        ]);
+        requestId = expectString(msg.data.ask, "requestId");
+        return true;
+      }, "active ACP form");
+      const submit = async (region: string) =>
+        client1.callObj("conversations", "answerAsk", {
+          conversationId: chatConvId,
+          messageId: formMid,
+          requestId,
+          answer: {
+            kind: "answered",
+            answers: {
+              project: { text: "Yuki" },
+              region: { selected: [region] },
+            },
+          },
+        });
+      expect(await submit("invalid")).toEqual({ answered: false });
+      expect(await submit("west")).toEqual({ answered: true });
+      expect(await submit("west")).toEqual({ answered: false });
+      await waitUntil(async () => {
+        const history = await loadHistoryMessages(client1, chatConvId);
+        const msg = history.find((m) => m.id === formMid);
+        if (msg?.status !== "done") {
+          return false;
+        }
+        expect(JSON.parse(expectString(msg, "text"))).toEqual({
+          action: "accept",
+          content: { project: "Yuki", region: "west" },
+        });
+        return true;
+      }, "adapter received form exactly once");
 
       // 7. Clean SIGTERM restart of standalone `yuki-server host` -> reconnect & verify
       //    full history persisted + strictly 292 canonical `hello.ops`!

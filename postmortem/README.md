@@ -272,3 +272,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 221  | 2026-12-30 | [蜂群协调者收不到消息，停止后还有待执行工作](221-swarm-wake-stop.md)                                                                   | #460              |
 | 222  | 2026-12-30 | [暂停的计划点立即运行后没有结果](222-paused-schedule-manual-run.md)                                                                    | #460              |
 | 223  | 2026-12-30 | [客户端刷新可以改写会话执行结果](223-session-resync-trust.md)                                                                          | #460              |
+| 224  | 2026-12-30 | [聊天中显示的输入没有送达 Agent](224-chat-acp-delivery.md)                                                                             | #460              |

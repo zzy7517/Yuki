@@ -80,6 +80,54 @@ pub fn AcpSessionMachine.input_request(mut m: AcpSessionMachine, rpc: str, raw: 
     },now))
 }
 
+// Preserve the schema keys as answer ids. Values sent back to the adapter
+// must be the enum constants, even when the schema supplies display titles.
+pub fn acp_write_chat_questions(mut w: std.json.Writer, raw: str, message: str) {
+    let .Some(schema) = acp_json_opt_field(std.json.Cursor.new(raw), "requestedSchema") else { return }
+    let .Some(props) = acp_json_opt_field(schema, "properties") else { return }
+    loop {
+        let .Some(field) = props.next_field() ?? .None else { break }
+        let id = field.key_str() ?? ""
+        let prop = field.value
+        let multi = ext_str(prop, "type") == "array"
+        let choices = if multi { acp_json_opt_field(prop, "items") ?? prop } else { prop }
+        let secret = match acp_json_opt_field(prop,"elicitation") {
+            .Some(meta) => acp_json_opt_bool(meta,"secret") ?? false,
+            .None => false,
+        }
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_str("header", acp_json_opt_str(prop, "title") ?? id.clone())
+        match acp_json_opt_str(prop, "description") {
+            .Some(description) => w.field_str("question", description),
+            .None => w.field_str("question", message),
+        }
+        w.field_bool("optional", !ext_in_list(schema, "required", id))
+        w.field_bool("multiSelect", multi)
+        w.field_bool("secret", secret || ext_str(prop, "format") == "password")
+        w.key("options")
+        w.begin_array()
+        let selectable = false
+        for key in ["enum","oneOf","anyOf"] {
+            let .Some(opts) = acp_json_opt_field(choices, key) else { continue }
+            loop {
+                let .Some(opt) = acp_json_next_elem(mut opts) else { break }
+                let value = acp_json_as_str_opt(opt) ?? ext_str(opt,"const")
+                if value.is_empty() { continue }
+                w.begin_object()
+                w.field_str("label", value)
+                w.field_str("description", ext_str(opt,"title"))
+                w.end_object()
+                selectable = true
+            }
+            break
+        }
+        w.end_array()
+        w.field_bool("allowOther", !selectable)
+        w.end_object()
+    }
+}
+
 priv fn input_choice(prop: std.json.Cursor, value: std.json.Cursor) -> bool {
     if ext_field(prop,"enum").is_some() {
         let .Some(text) = acp_json_as_str_opt(value) else { return false }

@@ -920,6 +920,7 @@ priv fn api_process_driver_events(
     move events: Vec<DriverEvent>,
     now_ms: i64,
     mut out: Vec<HostWireOutboundEvent>,
+    mut pending: Vec<str>,
 ) needs { SqliteFfi } {
     let turn_fence_ok = match incoming_fence {
         .Some(inc) => host_api_accept_turn_callback(sess.active_fence, sess.conn_gen, inc, current_host_epoch),
@@ -1004,7 +1005,7 @@ priv fn api_process_driver_events(
                 w.end_object()
                 api_emit_for_session(sess, "chat:context", w.finish(), at, mut out)
             },
-            .AppRequest { turn_id, request_id, kind, call_id, title, .. } => {
+            .AppRequest { turn_id, request_id, kind, call_id, title, raw_payload } => {
                 // Unattended jobs cannot wait for an interactive answer. Terminate the
                 // turn through the normal accounting path and reap its isolated child.
                 if sess.schedule_run_id.is_some() {
@@ -1013,7 +1014,7 @@ priv fn api_process_driver_events(
                         status: "failed",
                         error: .Some("scheduled run requires interaction"),
                     }, at.to_u64())
-                    api_process_driver_events(db, mut sess, incoming_fence, current_host_epoch, [move failed], at, mut out)
+                    api_process_driver_events(db, mut sess, incoming_fence, current_host_epoch, [move failed], at, mut out, mut pending)
                     return
                 }
                 let _ = sess.engine.register_approval(request_id, kind, title, at)
@@ -1027,25 +1028,29 @@ priv fn api_process_driver_events(
                     ask_w.field_u64("connGen", sess.conn_gen)
                     ask_w.key("questions")
                     ask_w.begin_array()
-                    ask_w.begin_object()
-                    ask_w.field_str("id", "decision")
-                    ask_w.field_str("header", "Tool approval")
-                    ask_w.field_str("question", title)
-                    ask_w.key("options")
-                    ask_w.begin_array()
-                    ask_w.begin_object()
-                    ask_w.field_str("label", "allow_once")
-                    ask_w.field_str("description", "Allow once")
-                    ask_w.end_object()
-                    ask_w.begin_object()
-                    ask_w.field_str("label", "reject_once")
-                    ask_w.field_str("description", "Reject once")
-                    ask_w.end_object()
-                    ask_w.end_array()
-                    ask_w.field_bool("multiSelect", false)
-                    ask_w.field_bool("allowOther", false)
-                    ask_w.field_bool("secret", false)
-                    ask_w.end_object()
+                    if kind == "input" {
+                        acp_write_chat_questions(mut ask_w, raw_payload, title)
+                    } else {
+                        ask_w.begin_object()
+                        ask_w.field_str("id", "decision")
+                        ask_w.field_str("header", "Tool approval")
+                        ask_w.field_str("question", title)
+                        ask_w.key("options")
+                        ask_w.begin_array()
+                        ask_w.begin_object()
+                        ask_w.field_str("label", "allow_once")
+                        ask_w.field_str("description", "Allow once")
+                        ask_w.end_object()
+                        ask_w.begin_object()
+                        ask_w.field_str("label", "reject_once")
+                        ask_w.field_str("description", "Reject once")
+                        ask_w.end_object()
+                        ask_w.end_array()
+                        ask_w.field_bool("multiSelect", false)
+                        ask_w.field_bool("allowOther", false)
+                        ask_w.field_bool("secret", false)
+                        ask_w.end_object()
+                    }
                     ask_w.end_array()
                     ask_w.end_object()
                     let ask_json = ask_w.finish()
@@ -1101,6 +1106,23 @@ priv fn api_process_driver_events(
                 w.field_str("outcome", outcome)
                 w.end_object()
                 api_emit_for_session(sess, "permission:answered", w.finish(), at, mut out)
+            },
+            .SteerApplied { turn_id, steer_id, .. } => {
+                if (try domain_conv_steer_receipt(db, turn_id, steer_id, true, at)) is .Err(_) {
+                    api_emit_for_session(sess, "chat:protocol_error", "{\"detail\":\"Cannot record steer receipt\"}", at, mut out)
+                }
+            },
+            .Signal { name, data } if name == "steer_receipt" => {
+                let receipt = std.json.Cursor.new(data)
+                if ext_str(receipt, "outcome") == "rejected" {
+                    let retry = try domain_conv_steer_receipt(db, ext_str(receipt, "turnId"), ext_str(receipt, "steerId"), false, at)
+                    match retry {
+                        .Ok(.Some(id)) => pending.push(id),
+                        .Ok(.None) => (),
+                        .Err(_) => api_emit_for_session(sess, "chat:protocol_error", "{\"detail\":\"Cannot queue rejected steer\"}", at, mut out),
+                    }
+                }
+                api_emit_for_session(sess, "chat:steer_receipt", data, at, mut out)
             },
             .TurnEnded { turn_id, status, error } => {
                 if !(sess.active_turn_id is .Some(active) && active == turn_id) { continue }
@@ -1204,7 +1226,7 @@ pub fn host_api_poll_live_sessions(
                     .Some(f) => .Some(f.clone_fence()),
                     .None => .None,
                 }
-                api_process_driver_events(db, mut sess, inc_fence, rt.writer_epoch, move evs, now_ms, mut out)
+                api_process_driver_events(db, mut sess, inc_fence, rt.writer_epoch, move evs, now_ms, mut out, mut rt.pending_replies)
             }
             if (sess.client.exited || ((sess.schedule_id.is_some() || sess.task_id.is_some()) && sess.active_turn_id.is_none())) && sess.pending_commit.is_none() {
                 let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "exited", 10u64)
@@ -1279,6 +1301,7 @@ priv fn api_start_acp_turn(
     fence: ExecutionFence,
     turn_id: str,
     prompt_text: str,
+    images: Vec<AcpImageBlock>,
     purpose: SessionPurpose,
     task_run_id: Option<str>,
     schedule_id: Option<str>,
@@ -1362,7 +1385,7 @@ priv fn api_start_acp_turn(
     sess.turn_input_tokens = 0
     sess.turn_output_tokens = 0
 
-    let start_evs = match try sess.client.start_prompt(turn_id.clone(), prompt_text) {
+    let start_evs = match try sess.client.start_prompt_with_images(turn_id.clone(), prompt_text, images, std.json.Cursor.new("{}")) {
         .Ok(evs) => move evs,
         .Err(err) => {
             sess.active_turn_id = .None
@@ -1389,7 +1412,7 @@ priv fn api_start_acp_turn(
         w.end_object()
         api_emit_for_session(sess, "chat:protocol_error", w.finish(), now_ms, mut rt.recovered_events)
     }
-    api_process_driver_events(db, mut sess, .Some(fence.clone_fence()), rt.writer_epoch, move start_evs, now_ms, mut rt.recovered_events)
+    api_process_driver_events(db, mut sess, .Some(fence.clone_fence()), rt.writer_epoch, move start_evs, now_ms, mut rt.recovered_events, mut rt.pending_replies)
     rt_put_session(mut rt, move sess)
     .Ok { result_json: "{}", events: [] }
 }
@@ -1407,6 +1430,7 @@ priv fn api_dispatch_acp_turn(
     run_ref: RunRef,
     config_ref: RuntimeConfigRef,
     prompt_text: str,
+    images: Vec<AcpImageBlock>,
     purpose: SessionPurpose,
     task_run_id: Option<str>,
     schedule_id: Option<str>,
@@ -1577,6 +1601,7 @@ priv fn api_dispatch_acp_turn(
                 fence,
                 io_run.turn_id,
                 prompt_text,
+                images,
                 purpose,
                 task_run_id,
                 schedule_id,
@@ -1664,6 +1689,7 @@ priv fn api_run_schedule(
         run_ref,
         config_ref,
         row.prompt,
+        [],
         .Chat,
         .None,
         .Some(id.clone()),
@@ -1905,6 +1931,32 @@ pub fn host_api_tick_schedules(
 
 // Read the committed prompt again at admission: a queued input can be edited,
 // withdrawn or stopped between the acknowledgement and the previous turn ending.
+priv fn api_reply_images(
+    db: SqliteDb, data_dir: str, cid: str, data: str,
+) -> Vec<AcpImageBlock> needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let images: Vec<AcpImageBlock> = []
+    let .Some(items) = acp_json_opt_field(std.json.Cursor.new(data), "attachments") else { return images }
+    loop {
+        let .Some(item) = acp_json_next_elem(mut items) else { break }
+        let id = ext_str(item, "id")
+        let .Some(row) = host_db_get_attachment(db, id)? else {
+            fail ServerError.InvalidArg { detail: "missing reply attachment" }
+        }
+        if row.conversation_id != .Some(cid.clone()) || !row.sent {
+            fail ServerError.InvalidArg { detail: "attachment does not belong to this conversation" }
+        }
+        if !domain_attachments_is_picture_type(row.content_type) { continue }
+        match move domain_attachments_read_all(db, data_dir, id) {
+            .Ok((_, bytes)) => images.push(AcpImageBlock {
+                mime_type: domain_attachments_mime_essence(row.content_type),
+                data: host_base64_encode(bytes.view_of()),
+            }),
+            .Err((msg, _)) => fail ServerError.InvalidArg { detail: msg },
+        }
+    }
+    images
+}
+
 priv fn api_run_reply(
     db: SqliteDb, mut rt: HostRuntimeState, id: str, at: i64,
 ) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
@@ -1921,7 +1973,7 @@ priv fn api_run_reply(
                 (SELECT d.path FROM effective_conversation_directory e JOIN directory d ON d.id=e.directory_id
                  WHERE e.conversation_id=c.id AND d.machine_id IN ('primary', ?3) ORDER BY e.position LIMIT 1),
                 EXISTS(SELECT 1 FROM _conv_queued_edit_leases WHERE message_id=u.id AND expires_at>?2),
-                a.profile_id, a.system_role, a.updated_at
+                a.profile_id, a.system_role, a.updated_at, u.data
          FROM message m JOIN message u ON u.id=m.reply_to_id AND u.conversation_id=m.conversation_id
          JOIN conversation c ON c.id=m.conversation_id
          LEFT JOIN participant p ON p.conversation_id=c.id AND p.agent_id=m.agent_id
@@ -1952,6 +2004,7 @@ priv fn api_run_reply(
         fail ServerError.InvalidArg { detail: "chat owner unavailable on this host" }
     }
     let prompt = q.column_text(2)?
+    let images = api_reply_images(db, rt.subs.data_dir, cid, q.column_text_opt(17)? ?? "{}")?
     let runtime = q.column_text(5)?
     let model = q.column_text_opt(6)? ?? "acp-default"
     let profile_id = q.column_text_opt(14)?
@@ -2003,7 +2056,7 @@ priv fn api_run_reply(
         let _ = work.step()?
         let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
     }?
-    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, prompt, .Chat, .None, .None, .None, at)?
+    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, prompt, images, .Chat, .None, .None, .None, at)?
 }
 
 priv fn api_run_task(
@@ -2107,7 +2160,7 @@ priv fn api_run_task(
         let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
         row
     }?
-    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, q.column_text(0)?, .Task, .Some(run.clone()), .None, .None, at)?
+    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, prompt, [], .Task, .Some(run.clone()), .None, .None, at)?
 }
 
 priv fn api_start_error(
