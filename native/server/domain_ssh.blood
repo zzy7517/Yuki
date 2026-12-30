@@ -22,6 +22,8 @@ priv const DSSH_MAX_LOG_BYTES: u64 = 65_536u64
 priv const DSSH_TEST_TIMEOUT_MS: u64 = 8_000u64
 priv const DSSH_CONFIG_G_TIMEOUT_MS: u64 = 5_000u64
 priv const DSSH_MAX_INCLUDE_DEPTH: u64 = 8u64
+priv const DSSH_MAX_INCLUDE_GLOB_MATCHES: u64 = 256u64
+priv const DSSH_MAX_CONFIG_BYTES: u64 = 1_048_576u64
 priv const DSSH_PROMPT_SETTING_KEY: str = "ssh.prompt"
 
 /// Returns the 11 canonical P1 `sshHosts.*` Wire operation descriptors.
@@ -526,6 +528,46 @@ priv struct DsshFieldInput {
     enforce_one_way_in: bool
 }
 
+priv fn dssh_valid_jump_hop(hop: str) -> bool {
+    if hop.is_empty() || hop.byte(0) == '-' {
+        return false
+    }
+    let at_opt: Option<u64> = .None
+    for i in 0..hop.len() {
+        if hop.byte(i) == '@' {
+            at_opt = .Some(i)
+        }
+    }
+    if at_opt is .Some(at) {
+        let user = dssh_slice(hop, 0u64, at)
+        let host = dssh_slice(hop, at + 1u64, hop.len())
+        if user.is_empty() || user.byte(0) == '-' || host.is_empty() || host.byte(0) == '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dssh_valid_jump_host(jump_host: str) -> bool {
+    if jump_host.is_empty() {
+        return true
+    }
+    if dssh_has_ws(jump_host) || dssh_has_ctrl(jump_host) {
+        return false
+    }
+    let start: u64 = 0u64
+    let n = jump_host.len()
+    for i in 0..n {
+        if jump_host.byte(i) == ',' {
+            if !dssh_valid_jump_hop(dssh_slice(jump_host, start, i)) {
+                return false
+            }
+            start = i + 1u64
+        }
+    }
+    dssh_valid_jump_hop(dssh_slice(jump_host, start, n))
+}
+
 priv fn dssh_validate_fields(inp: DsshFieldInput) -> Result<DsshValidatedFields, HostApiCallResult> needs { std.sys.Fs } {
     let .Some(parsed) = dssh_parse_host_input(inp.raw_host) else {
         return .Err(.Err {
@@ -559,13 +601,19 @@ priv fn dssh_validate_fields(inp: DsshFieldInput) -> Result<DsshValidatedFields,
     }
     let u_trimmed = inp.raw_username.trim()
     let username = if !u_trimmed.is_empty() { u_trimmed } else { parsed.username ?? "" }
-    if dssh_has_ws(username) || dssh_has_ctrl(username) {
+    if dssh_has_ws(username) || dssh_has_ctrl(username) || (!username.is_empty() && username.byte(0) == '-') {
         return .Err(.Err {
-            message: "the user name has no space or control character in it",
+            message: "the user name cannot contain spaces, control characters, or start with '-'",
             problem_code: .Some("host_invalid"),
         })
     }
     let typed_id = inp.raw_identity.trim()
+    if dssh_has_ctrl(typed_id) {
+        return .Err(.Err {
+            message: "the identity file path has no control character in it",
+            problem_code: .Some("identity_invalid"),
+        })
+    }
     let identity_file = if typed_id.is_empty() {
         ""
     } else {
@@ -575,6 +623,12 @@ priv fn dssh_validate_fields(inp: DsshFieldInput) -> Result<DsshValidatedFields,
                 message: "the identity file is an absolute path",
                 problem_code: .Some("identity_invalid"),
             }),
+        }
+        if dssh_has_ctrl(expanded) {
+            return .Err(.Err {
+                message: "the identity file path has no control character in it",
+                problem_code: .Some("identity_invalid"),
+            })
         }
         if inp.look_for_identity {
             let exists = match try std.sys.Fs.stat(expanded) {
@@ -598,9 +652,9 @@ priv fn dssh_validate_fields(inp: DsshFieldInput) -> Result<DsshValidatedFields,
             problem_code: .Some("host_invalid"),
         })
     }
-    if dssh_has_ws(jump_host) || dssh_has_ctrl(jump_host) {
+    if !dssh_valid_jump_host(jump_host) {
         return .Err(.Err {
-            message: "the jump host has no space or control character in it",
+            message: "the jump host cannot contain spaces, control characters, empty hops, or hops starting with '-'",
             problem_code: .Some("host_invalid"),
         })
     }
@@ -1209,31 +1263,151 @@ priv fn dssh_match_glob_star(pattern: str, text: str) -> bool {
     pi == pattern.len()
 }
 
+priv fn dssh_has_dotdot_or_ctrl(raw: str) -> bool {
+    let n = raw.len()
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 || b == '\\' {
+            return true
+        }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && raw.byte(i) == '/' {
+            i += 1u64
+        }
+        let start = i
+        while i < n && raw.byte(i) != '/' {
+            i += 1u64
+        }
+        if i > start && dssh_slice(raw, start, i) == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dssh_is_confined_dir_no_symlink(base_dir: str, dir_path: str) -> bool needs { std.sys.Fs } {
+    let base = places_normalize_posix_abs(base_dir)
+    let cand = places_normalize_posix_abs(dir_path)
+    if cand != base && !dssh_starts_with(cand, "$base/") {
+        return false
+    }
+    let base_st = match try std.sys.Fs.lstat(base) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    if base_st.kind != .Dir {
+        return false
+    }
+    if cand != base {
+        let rel = dssh_slice(cand, base.len() + 1u64, cand.len())
+        let cur = base.clone()
+        let pos: u64 = 0u64
+        while pos < rel.len() {
+            let end = pos
+            while end < rel.len() && rel.byte(end) != '/' {
+                end += 1u64
+            }
+            let seg = dssh_slice(rel, pos, end)
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return false
+            }
+            cur = std.path.join(cur, seg)
+            let st = match try std.sys.Fs.lstat(cur) {
+                .Ok(s) => s,
+                .Err(_) => return false,
+            }
+            if st.kind != .Dir {
+                return false
+            }
+            pos = end + 1u64
+        }
+    }
+    let real_base = match try std.sys.Fs.resolve(base) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    let real_cand = match try std.sys.Fs.resolve(cand) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    real_cand == real_base || dssh_starts_with(real_cand, "$real_base/")
+}
+
+priv fn dssh_is_confined_file_no_symlink(base_dir: str, file_path: str) -> bool needs { std.sys.Fs } {
+    let base = places_normalize_posix_abs(base_dir)
+    let cand = places_normalize_posix_abs(file_path)
+    if !dssh_starts_with(cand, "$base/") {
+        return false
+    }
+    let .Some(parent) = places_parent_path(cand) else { return false }
+    if !dssh_is_confined_dir_no_symlink(base, parent) {
+        return false
+    }
+    let st = match try std.sys.Fs.lstat(cand) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    if st.kind != .File {
+        return false
+    }
+    let real_base = match try std.sys.Fs.resolve(base) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    let real_cand = match try std.sys.Fs.resolve(cand) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    dssh_starts_with(real_cand, "$real_base/")
+}
+
 priv fn dssh_expand_include_paths(
     raw_pat: str,
     config_dir: str,
-    home: str,
 ) -> Vec<str> needs { std.sys.Fs } {
-    let expanded = if raw_pat == "~" {
-        home.clone()
-    } else if dssh_starts_with(raw_pat, "~/") {
-        std.path.join(home, dssh_slice(raw_pat, 2u64, raw_pat.len()))
-    } else if !raw_pat.is_empty() && raw_pat.byte(0) == '/' {
-        raw_pat.clone()
+    if raw_pat.is_empty()
+        || raw_pat == "~"
+        || dssh_starts_with(raw_pat, "~/")
+        || dssh_has_dotdot_or_ctrl(raw_pat)
+    {
+        return []
+    }
+    let base = places_normalize_posix_abs(config_dir)
+    let expanded = if raw_pat.byte(0) == '/' {
+        let norm_abs = places_normalize_posix_abs(raw_pat)
+        if !dssh_starts_with(norm_abs, "$base/") {
+            return []
+        }
+        norm_abs
     } else {
-        std.path.join(config_dir, raw_pat)
+        let joined = places_normalize_posix_abs(std.path.join(base, raw_pat))
+        if !dssh_starts_with(joined, "$base/") {
+            return []
+        }
+        joined
     }
     let has_glob = for i in 0..expanded.len() {
         let b = expanded.byte(i)
         if b == '*' || b == '?' { break true }
     } else { false }
     if !has_glob {
-        return [places_normalize_posix_abs(expanded)]
+        if dssh_is_confined_file_no_symlink(base, expanded) {
+            return [expanded]
+        }
+        return []
     }
-    // Single-level glob in parent directory (e.g. `conf.d/*` or `conf.d/*.conf`).
-    let norm = places_normalize_posix_abs(expanded)
-    let .Some(parent) = places_parent_path(norm) else { return [] }
-    let pat_base = places_basename(norm)
+    // Single-level glob in a confined, symlink-free parent directory (e.g. `conf.d/*.conf`).
+    let .Some(parent) = places_parent_path(expanded) else { return [] }
+    let parent_has_glob = for i in 0..parent.len() {
+        let b = parent.byte(i)
+        if b == '*' || b == '?' { break true }
+    } else { false }
+    if parent_has_glob || !dssh_is_confined_dir_no_symlink(base, parent) {
+        return []
+    }
+    let pat_base = places_basename(expanded)
     let entries = match try std.sys.Fs.list(parent) {
         .Ok(list) => list,
         .Err(_) => return [],
@@ -1246,9 +1420,15 @@ priv fn dssh_expand_include_paths(
         }
     }
     names.sort_by { a, b => a.cmp(b) }
-    let out: Vec<str> = Vec.with_capacity(names.len())
+    let out: Vec<str> = Vec.with_capacity(if names.len() < DSSH_MAX_INCLUDE_GLOB_MATCHES { names.len() } else { DSSH_MAX_INCLUDE_GLOB_MATCHES })
     for i in 0..names.len() {
-        out.push(std.path.join(parent, names[i]))
+        if out.len() >= DSSH_MAX_INCLUDE_GLOB_MATCHES {
+            break
+        }
+        let full = std.path.join(parent, names[i])
+        if dssh_is_confined_file_no_symlink(base, full) {
+            out.push(full)
+        }
     }
     out
 }
@@ -1264,21 +1444,24 @@ priv fn dssh_load_config_rec(
     if depth > DSSH_MAX_INCLUDE_DEPTH {
         return
     }
+    if !dssh_is_confined_file_no_symlink(config_dir, file_path) {
+        return
+    }
+    let st = match try std.sys.Fs.lstat(file_path) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    if st.kind != .File || st.len > DSSH_MAX_CONFIG_BYTES {
+        return
+    }
     let real_path = match try std.sys.Fs.resolve(file_path) {
         .Ok(r) => r,
-        .Err(_) => file_path.clone(),
+        .Err(_) => return,
     }
     if visited.lookup(real_path).is_some() {
         return
     }
-    let st = match try std.sys.Fs.stat(real_path) {
-        .Ok(s) => s,
-        .Err(_) => return,
-    }
-    if st.kind != .File {
-        return
-    }
-    let content_opt: Option<str> = try { std.sys.Fs.read_text(real_path)? }
+    let content_opt: Option<str> = try { std.sys.Fs.read_text(file_path)? }
     let .Some(content) = content_opt else { return }
     visited.insert(real_path, true)
 
@@ -1295,7 +1478,7 @@ priv fn dssh_load_config_rec(
         pos = line_end + 1u64
         if ssh_parse_include_directive(line) is .Some(pats) {
             for p_idx in 0..pats.len() {
-                let matched = dssh_expand_include_paths(pats[p_idx], config_dir, home)
+                let matched = dssh_expand_include_paths(pats[p_idx], config_dir)
                 for m_idx in 0..matched.len() {
                     include_paths.push(matched[m_idx].clone())
                 }
@@ -1322,8 +1505,11 @@ priv fn dssh_load_config_rec(
 
 priv fn dssh_load_config_hosts(config_dir: str, home: str) -> (Vec<SshConfigHost>, Option<str>) needs { std.sys.Fs } {
     let config_path = std.path.join(config_dir, "config")
-    let exists = match try std.sys.Fs.stat(config_path) {
-        .Ok(s) => s.kind == .File,
+    if !dssh_is_confined_file_no_symlink(config_dir, config_path) {
+        return ([], .None)
+    }
+    let exists = match try std.sys.Fs.lstat(config_path) {
+        .Ok(s) => s.kind == .File && s.len <= DSSH_MAX_CONFIG_BYTES,
         .Err(_) => false,
     }
     if !exists {
@@ -2147,6 +2333,60 @@ priv fn dssh_parse_test_probe_stdout(stdout: str) -> Option<(str, Option<str>)> 
     .None
 }
 
+priv fn dssh_build_test_args(rec: DsshHostRow, cfg_file_opt: Option<str>) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity(32)
+    if cfg_file_opt is .Some(cfg_file) {
+        args.push("-F")
+        args.push(cfg_file.clone())
+    }
+    args.push("-T")
+    args.push("-S")
+    args.push("none")
+    args.push("-o")
+    args.push("ClearAllForwardings=yes")
+    args.push("-o")
+    args.push("ForwardAgent=no")
+    args.push("-o")
+    args.push("ForwardX11=no")
+    args.push("-o")
+    args.push("PermitLocalCommand=no")
+    args.push("-o")
+    args.push("UpdateHostKeys=no")
+    args.push("-o")
+    args.push("BatchMode=yes")
+    args.push("-o")
+    args.push("ConnectTimeout=5")
+    args.push("-o")
+    args.push("StrictHostKeyChecking=accept-new")
+    args.push("-o")
+    args.push("ControlMaster=no")
+    let by_alias = rec.source == "ssh-config" && rec.config_host.is_some()
+    if !by_alias {
+        args.push("-p")
+        args.push("${rec.port.to_u64()}")
+        if !rec.username.is_empty() {
+            args.push("-l")
+            args.push(rec.username.clone())
+        }
+        if !rec.identity_file.is_empty() {
+            args.push("-i")
+            args.push(rec.identity_file.clone())
+        }
+        if !rec.proxy_command.is_empty() {
+            args.push("-o")
+            args.push("ProxyCommand=${rec.proxy_command}")
+        }
+        if !rec.jump_host.is_empty() {
+            args.push("-J")
+            args.push(rec.jump_host.clone())
+        }
+    }
+    args.push("--")
+    args.push(rec.host.clone())
+    args.push("printf 'YUKI_OK\\t%s\\t%s\\n' \"$$HOME\" \"$$(uname -s)\"")
+    args
+}
+
 priv fn dssh_handle_test(
     db: SqliteDb,
     doc: std.json.Cursor,
@@ -2168,44 +2408,17 @@ priv fn dssh_handle_test(
         match places_find_in_path("ssh") {
             .None => (false, Option.Some(dssh_no_ssh_failure()), Option.None, Option.None),
             .Some(ssh_bin) => {
-                let cmd = std.sys.command(ssh_bin)
                 let cfg_file = std.path.join(config_dir, "config")
-                if std.sys.Fs.exists(cfg_file) ?? false {
-                    std.sys.arg(mut cmd, "-F")
-                    std.sys.arg(mut cmd, cfg_file)
+                let cfg_opt: Option<str> = if dssh_is_confined_file_no_symlink(config_dir, cfg_file) {
+                    .Some(cfg_file)
+                } else {
+                    .None
                 }
-                std.sys.arg(mut cmd, "-o")
-                std.sys.arg(mut cmd, "BatchMode=yes")
-                std.sys.arg(mut cmd, "-o")
-                std.sys.arg(mut cmd, "ConnectTimeout=5")
-                std.sys.arg(mut cmd, "-o")
-                std.sys.arg(mut cmd, "StrictHostKeyChecking=accept-new")
-                std.sys.arg(mut cmd, "-o")
-                std.sys.arg(mut cmd, "ControlMaster=no")
-                let by_alias = rec.source == "ssh-config" && rec.config_host.is_some()
-                if !by_alias {
-                    std.sys.arg(mut cmd, "-p")
-                    std.sys.arg(mut cmd, "${rec.port.to_u64()}")
-                    if !rec.username.is_empty() {
-                        std.sys.arg(mut cmd, "-l")
-                        std.sys.arg(mut cmd, rec.username)
-                    }
-                    if !rec.identity_file.is_empty() {
-                        std.sys.arg(mut cmd, "-i")
-                        std.sys.arg(mut cmd, rec.identity_file)
-                    }
-                    if !rec.proxy_command.is_empty() {
-                        std.sys.arg(mut cmd, "-o")
-                        std.sys.arg(mut cmd, "ProxyCommand=${rec.proxy_command}")
-                    }
-                    if !rec.jump_host.is_empty() {
-                        std.sys.arg(mut cmd, "-J")
-                        std.sys.arg(mut cmd, rec.jump_host)
-                    }
+                let args = dssh_build_test_args(rec, cfg_opt)
+                let cmd = std.sys.command(ssh_bin)
+                for i in 0..args.len() {
+                    std.sys.arg(mut cmd, args[i])
                 }
-                std.sys.arg(mut cmd, "--")
-                std.sys.arg(mut cmd, rec.host)
-                std.sys.arg(mut cmd, "printf 'YUKI_OK\\t%s\\t%s\\n' \"$$HOME\" \"$$(uname -s)\"")
                 match dssh_run_captured(cmd, DSSH_TEST_TIMEOUT_MS) {
                     .Err(_) => (false, Option.Some(dssh_no_ssh_failure()), Option.None, Option.None),
                     .Ok((code, stdout, stderr, timed_out)) => {
@@ -2504,6 +2717,39 @@ priv fn dssh_handle_import_config(
         selected.push(ent)
     }
 
+    // Pre-validate ALL selected entries BEFORE opening the SQLite transaction so a
+    // mid-batch validation error can never leave earlier loop rows committed.
+    let validated: Vec<(SshConfigHost, DsshValidatedFields)> = Vec.with_capacity(selected.len())
+    for i in 0..selected.len() {
+        let ent = selected[i]
+        let fields = match dssh_validate_fields(DsshFieldInput {
+            raw_host: ent.host.clone(),
+            port_opt: .Some((ent.port ?? DSSH_DEFAULT_PORT).to_i64()),
+            raw_username: (ent.user ?? "").clone(),
+            raw_identity: (ent.identity_file ?? "").clone(),
+            raw_proxy_cmd: (ent.proxy_command ?? "").clone(),
+            raw_jump_host: (ent.proxy_jump ?? "").clone(),
+            home: home.clone(),
+            look_for_identity: false,
+            enforce_one_way_in: false,
+        }) {
+            .Ok(f) => f,
+            .Err(e) => return e,
+        }
+        validated.push((
+            SshConfigHost {
+                host: ent.host.clone(),
+                hostname: ent.hostname.clone(),
+                port: ent.port,
+                user: ent.user.clone(),
+                identity_file: ent.identity_file.clone(),
+                proxy_command: ent.proxy_command.clone(),
+                proxy_jump: ent.proxy_jump.clone(),
+            },
+            fields,
+        ))
+    }
+
     match (try db.with_transaction() {
         let forgotten = dssh_forgotten_aliases(db)?
         let existing = dssh_list_hosts(db)?
@@ -2514,8 +2760,8 @@ priv fn dssh_handle_import_config(
         let views: Vec<str> = []
         let added: i64 = 0i64
         let existed: i64 = 0i64
-        for i in 0..selected.len() {
-            let ent = selected[i]
+        for i in 0..validated.len() {
+            let (ent, fields) = validated[i]
             let key = dssh_norm_alias(ent.host)
             // Skip previously removed aliases during bulk import.
             if forgotten.lookup(key).is_some() {
@@ -2527,20 +2773,6 @@ priv fn dssh_handle_import_config(
                     existed += 1i64
                 }
                 continue
-            }
-            let fields = match dssh_validate_fields(DsshFieldInput {
-                raw_host: ent.host.clone(),
-                port_opt: .Some((ent.port ?? DSSH_DEFAULT_PORT).to_i64()),
-                raw_username: (ent.user ?? "").clone(),
-                raw_identity: (ent.identity_file ?? "").clone(),
-                raw_proxy_cmd: (ent.proxy_command ?? "").clone(),
-                raw_jump_host: (ent.proxy_jump ?? "").clone(),
-                home: home.clone(),
-                look_for_identity: false,
-                enforce_one_way_in: false,
-            }) {
-                .Ok(f) => f,
-                .Err(e) => return e,
             }
             let (rec, was_existing) = dssh_add_host_tx(
                 db,
@@ -2960,5 +3192,119 @@ test "D05 domain_ssh: all 11 P1 ops, sshHosts state target, delete-refusal guard
         assert final_snap.sections[0].json.contains("\"host\":\"staging\"")
         assert final_snap.sections[0].revision.len() == 16u64
         assert final_snap.sections[1].revision.len() == 16u64
+    }
+}
+
+test "D05 domain_ssh security & atomicity: importConfig all-or-none, confined Include, option-injection, test args" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d05-sec")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        let conf_d = std.path.join(cfg_dir, "conf.d")
+        std.sys.Fs.create_dir(cfg_dir)?
+        std.sys.Fs.create_dir(conf_d)?
+
+        // Outside files that MUST NOT be readable via Include traversal, absolute path, or symlink.
+        let outside_conf = std.path.join(tmp.path(), "outside.conf")
+        std.sys.write_text(outside_conf, "Host leaked-outside\n  HostName 1.2.3.4\n")?
+        let sym_target = std.path.join(tmp.path(), "sym-secret.conf")
+        std.sys.write_text(sym_target, "Host leaked-symlink\n  HostName 1.2.3.5\n")?
+        std.sys.Fs.symlink(sym_target, std.path.join(conf_d, "00-sym.conf"))?
+
+        // Valid included file inside conf.d/.
+        std.sys.write_text(std.path.join(conf_d, "10-valid.conf"), "Host included-ok\n  HostName 10.0.0.5\n  User okuser\n")?
+
+        // Oversized (> 1 MiB) included file MUST be ignored before reading.
+        let huge = std.bytes.Bytes.with_capacity(1_050_000)
+        huge.push_str("Host leaked-huge\n  HostName 1.2.3.6\n# ")
+        for _ in 0..1_049_000 {
+            huge.push_byte('x')
+        }
+        std.sys.write_text(std.path.join(conf_d, "99-huge.conf"), huge.into_str_lossy())?
+
+        let cfg_text = "Include /etc/passwd\nInclude ../outside.conf\nInclude ~/outside.conf\nInclude conf.d/*.conf\nHost good1\n  HostName 10.0.0.1\n  User alice\nHost bad-jump\n  HostName 10.0.0.2\n  ProxyJump bastion,-oProxyCommand=id\n"
+        std.sys.write_text(std.path.join(cfg_dir, "config"), cfg_text)?
+
+        // 1. Confined Include: valid conf.d/10-valid.conf loaded; traversal, absolute, symlink, and >1 MiB ignored.
+        let cfg_res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "configHosts", "{}", caller, cfg_dir, now)
+        let .Some(.Ok { result_json: cfg_json, .. }) = cfg_res else { assert false; return }
+        assert cfg_json.contains("\"alias\":\"included-ok\"")
+        assert cfg_json.contains("\"alias\":\"good1\"")
+        assert !cfg_json.contains("leaked-outside")
+        assert !cfg_json.contains("leaked-symlink")
+        assert !cfg_json.contains("leaked-huge")
+
+        // 2. importConfig atomicity: mid-batch validation error (`bad-jump`) MUST commit 0 rows (`good1` absent!).
+        let bad_batch = dssh_dispatch_with_config_dir(
+            db,
+            rt,
+            "sshHosts",
+            "importConfig",
+            "{\"aliases\":[\"good1\",\"bad-jump\"]}",
+            caller,
+            cfg_dir,
+            now + 5i64,
+        )
+        assert bad_batch is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let .Some(after_fail_snap) = domain_ssh_project_state(db, rt, "sshHosts", false, now + 6i64) else {
+            assert false
+            return
+        }
+        assert after_fail_snap.sections[0].json == "[]"
+
+        // 3. Option injection & control-char validation on add.
+        let bad_user = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"username\":\"-oProxyCommand=id\"}", caller, cfg_dir, now + 10i64)
+        assert bad_user is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let bad_jump1 = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"jumpHost\":\"-oProxyCommand=id\"}", caller, cfg_dir, now + 11i64)
+        assert bad_jump1 is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let bad_jump2 = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"jumpHost\":\"bastion,-oProxyCommand=id\"}", caller, cfg_dir, now + 12i64)
+        assert bad_jump2 is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let bad_jump3 = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"jumpHost\":\"alice@-evil\"}", caller, cfg_dir, now + 13i64)
+        assert bad_jump3 is .Some(.Err { problem_code: .Some("host_invalid"), .. })
+        let bad_id_ctrl = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "add", "{\"host\":\"box.local\",\"identityFile\":\"/tmp/key\\nevil\"}", caller, cfg_dir, now + 14i64)
+        assert bad_id_ctrl is .Some(.Err { problem_code: .Some("identity_invalid"), .. })
+
+        // 4. OpenSSH test hardening args include -T, -S none, and all forwarding/local-command/host-key protections.
+        let dummy_row = DsshHostRow {
+            id: "sh_1",
+            machine_id: "m_1",
+            label: "box",
+            host: "box.local",
+            port: 22u16,
+            username: "alice",
+            identity_file: "",
+            proxy_command: "",
+            jump_host: "",
+            config_host: .None,
+            source: "manual",
+            created_at: now,
+            updated_at: now,
+            last_test: .None,
+            removed_at: .None,
+            machine_home: .None,
+            machine_os: .None,
+        }
+        let test_args = dssh_build_test_args(dummy_row, .None)
+        let joined = std.bytes.Bytes.with_capacity(256)
+        for i in 0..test_args.len() {
+            if i > 0u64 { joined.push_byte('|') }
+            joined.push_str(test_args[i])
+        }
+        let args_str = joined.into_str_lossy()
+        assert args_str.contains("-T|-S|none")
+        assert args_str.contains("ClearAllForwardings=yes")
+        assert args_str.contains("ForwardAgent=no")
+        assert args_str.contains("ForwardX11=no")
+        assert args_str.contains("PermitLocalCommand=no")
+        assert args_str.contains("UpdateHostKeys=no")
+        assert args_str.contains("|--|box.local|")
     }
 }

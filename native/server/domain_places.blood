@@ -1852,6 +1852,28 @@ priv fn dpl_has_dotdot_segment(raw: str) -> bool {
     false
 }
 
+priv fn dpl_has_symlink_component(abs_path: str) -> bool needs { std.sys.Fs } {
+    let norm = places_normalize_posix_abs(abs_path)
+    if norm == "/" {
+        return false
+    }
+    let n = norm.len()
+    let i: u64 = 1u64
+    while i <= n {
+        while i < n && norm.byte(i) != '/' {
+            i += 1u64
+        }
+        let prefix = dpl_slice(norm, 0u64, i)
+        if (try std.sys.Fs.lstat(prefix)) is .Ok(st) {
+            if st.kind == .Symlink {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn dpl_handle_mkdir(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -1866,7 +1888,7 @@ priv fn dpl_handle_mkdir(
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
     let name_raw = match dpl_opt_str(doc, "name") {
-        .Ok(.Some(n)) => n.trim(),
+        .Ok(.Some(n)) => n,
         .Ok(.None) => return .Err { message: "places.mkdir requires name", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
@@ -1876,7 +1898,7 @@ priv fn dpl_handle_mkdir(
             problem_code: .Some("invalid"),
         }
     }
-    if !places_valid_folder_name(name_raw) {
+    if !places_valid_folder_name(name_raw) || name_raw.byte(0) == ' ' {
         return .Err {
             message: "invalid folder name '$name_raw'",
             problem_code: .Some("invalid"),
@@ -1886,6 +1908,13 @@ priv fn dpl_handle_mkdir(
     let parent_path = match places_resolve_posix_path(parent_raw, home) {
         .Ok(p) => p,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    // Reject any symlink component anywhere in `parent_path` (blocks `base/sym/sub` escapes).
+    if dpl_has_symlink_component(parent_path) {
+        return .Err {
+            message: "parent directory path cannot traverse a symbolic link",
+            problem_code: .Some("invalid"),
+        }
     }
     // Reject symlink parent directories to prevent symlink escape attacks.
     match try std.sys.Fs.lstat(parent_path) {
@@ -2707,6 +2736,45 @@ test "D07 domain_places P1: mkdir path/symlink safety, bounded search, repos, an
             now,
         )
         assert bad_sym is .Some(.Err { problem_code: .Some("invalid"), .. })
+
+        // Ancestor symlink escape (`base/sym-escape/sub`) MUST be rejected and NOT create `outside/sub/pwned`.
+        let outside_sub = std.path.join(outside_dir, "sub")
+        std.sys.Fs.create_dir(outside_sub)?
+        let ancestor_sym_parent = std.path.join(sym_parent, "sub")
+        let bad_ancestor_sym = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "mkdir",
+            "{\"parent\":${std.json.encode<str>(ancestor_sym_parent)},\"name\":\"pwned\"}",
+            caller,
+            now,
+        )
+        assert bad_ancestor_sym is .Some(.Err { problem_code: .Some("invalid"), .. })
+        assert !(std.sys.Fs.exists(std.path.join(outside_sub, "pwned")) ?? false)
+
+        // Trailing and leading spaces in folder names MUST be rejected (not silently trimmed).
+        let bad_trailing_ws = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "mkdir",
+            "{\"parent\":${std.json.encode<str>(base_dir)},\"name\":\"trailing \"}",
+            caller,
+            now,
+        )
+        assert bad_trailing_ws is .Some(.Err { problem_code: .Some("invalid"), .. })
+
+        let bad_leading_ws = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "mkdir",
+            "{\"parent\":${std.json.encode<str>(base_dir)},\"name\":\" leading\"}",
+            caller,
+            now,
+        )
+        assert bad_leading_ws is .Some(.Err { problem_code: .Some("invalid"), .. })
 
         // Valid mkdir creates directory and returns PlaceRef; second call refuses `exists`.
         let mk_ok = domain_places_dispatch(

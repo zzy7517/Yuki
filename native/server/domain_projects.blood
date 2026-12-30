@@ -1701,6 +1701,65 @@ priv fn dp_is_safe_gh_seg(s: str) -> bool {
     true
 }
 
+priv fn dp_is_safe_ssh_user(u: str) -> bool {
+    if u.is_empty() || u.byte(0) == '-' {
+        return false
+    }
+    for i in 0..u.len() {
+        let b = u.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dp_has_dotdot_segment(raw: str) -> bool {
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (raw.byte(i) == '/' || raw.byte(i) == '\\') {
+            i += 1u64
+        }
+        let start = i
+        while i < n && raw.byte(i) != '/' && raw.byte(i) != '\\' {
+            i += 1u64
+        }
+        if i > start && dp_slice(raw, start, i) == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dp_has_symlink_component(abs_path: str) -> bool needs { std.sys.Fs } {
+    let norm = places_normalize_posix_abs(abs_path)
+    if norm == "/" {
+        return false
+    }
+    let n = norm.len()
+    let i: u64 = 1u64
+    while i <= n {
+        while i < n && norm.byte(i) != '/' {
+            i += 1u64
+        }
+        let prefix = dp_slice(norm, 0u64, i)
+        if (try std.sys.Fs.lstat(prefix)) is .Ok(st) {
+            if st.kind == .Symlink {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn dp_default_port_for_scheme(scheme: str) -> str {
     if scheme == "https" { return "443" }
     if scheme == "http" { return "80" }
@@ -1786,13 +1845,13 @@ priv fn dp_sanitize_git_remote(raw: str) -> Result<DpSanitizedRemote, (str, str)
         let host_port = match at_opt {
             .Some(at) => {
                 let userinfo = dp_slice(authority, 0u64, at)
-                if scheme == "http" || scheme == "https" {
+                if scheme == "http" || scheme == "https" || scheme == "git" {
                     return .Err((
                         "remote_has_credentials",
                         "Remove tokens or passwords from the repository URL; each machine uses its own Git credentials.",
                     ))
                 }
-                // SSH/git: reject embedded password (`user:pass@`).
+                // SSH: reject embedded password (`user:pass@`) and unsafe/option-like usernames.
                 for j in 0..userinfo.len() {
                     if userinfo.byte(j) == ':' {
                         return .Err((
@@ -1800,6 +1859,9 @@ priv fn dp_sanitize_git_remote(raw: str) -> Result<DpSanitizedRemote, (str, str)
                             "Remove passwords from the SSH URL; each machine uses its own SSH keys.",
                         ))
                     }
+                }
+                if !dp_is_safe_ssh_user(userinfo) {
+                    return .Err(("invalid_remote", "Enter a valid Git repository URL or GitHub owner/repo."))
                 }
                 dp_slice(authority, at + 1u64, authority.len())
             },
@@ -1929,7 +1991,7 @@ priv fn dp_sanitize_git_remote(raw: str) -> Result<DpSanitizedRemote, (str, str)
         let host_raw = match at_opt {
             .Some(ap) if ap < cpos => {
                 let user = dp_slice(lhs, 0u64, ap)
-                if user.is_empty() || user.byte(0) == '-' {
+                if !dp_is_safe_ssh_user(user) {
                     return .Err(("invalid_remote", "Enter a valid Git repository URL or GitHub owner/repo."))
                 }
                 dp_slice(lhs, ap + 1u64, lhs.len())
@@ -2998,6 +3060,23 @@ priv fn dp_handle_remove_repo(
     }
 }
 
+priv fn dp_build_ls_remote_args(target: str) -> Vec<str> {
+    [
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.fd.allow=never",
+        "-c",
+        "protocol.file.allow=never",
+        "ls-remote",
+        "--symref",
+        "--",
+        target.clone(),
+        "HEAD",
+        "refs/heads/*",
+    ]
+}
+
 priv fn dp_handle_list_remote_branches(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -3053,13 +3132,23 @@ priv fn dp_handle_list_remote_branches(
         return .Err { message: "Git is not installed on the target machine.", problem_code: .Some("no_git") }
     }
 
-    // Prefer bound checkout remote on `machine_id`, then fallback to sanitized `repo.remote_url`.
+    // Prefer bound checkout remote on `machine_id` (ONLY after re-validating its live
+    // `git remote get-url` against `dp_sanitize_git_remote` to block tampered `.git/config`),
+    // then fallback to sanitized `repo.remote_url`.
     let checkouts = match try dp_list_checkouts(db, project_id) { .Ok(c) => c, .Err(_) => [] }
     let attempts: Vec<(str, str)> = []
     for i in 0..checkouts.len() {
         let c = checkouts[i]
         if c.repo_id == repo_id && c.machine_id == machine_id && !c.remote_name.is_empty() && c.remote_name.byte(0) != '-' {
-            attempts.push((c.directory.path.clone(), c.remote_name.clone()))
+            match dp_run_git_captured(git_bin, ["remote", "get-url", "--", c.remote_name.clone()], c.directory.path, 5_000u64) {
+                .Ok((0, raw_url, _, false)) => {
+                    match dp_sanitize_git_remote(raw_url.trim()) {
+                        .Ok(_) => attempts.push((c.directory.path.clone(), c.remote_name.clone())),
+                        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+                    }
+                },
+                _ => (),
+            }
             if c.preferred_remote_url is .Some(pu) && dp_sanitize_git_remote(pu).is_ok() {
                 attempts.push((rt.default_cwd.clone(), pu.clone()))
             }
@@ -3077,16 +3166,7 @@ priv fn dp_handle_list_remote_branches(
         if target.is_empty() || target.byte(0) == '-' {
             continue
         }
-        let args: Vec<str> = [
-            "-c",
-            "protocol.ext.allow=never",
-            "ls-remote",
-            "--symref",
-            "--",
-            target.clone(),
-            "HEAD",
-            "refs/heads/*",
-        ]
+        let args = dp_build_ls_remote_args(target)
         match dp_run_git_captured(git_bin, args, cwd, DP_GIT_REMOTE_TIMEOUT_MS) {
             .Ok((0, stdout, _, false)) => {
                 let (branches, default_br) = dp_parse_ls_remote_heads(stdout)
@@ -3336,6 +3416,22 @@ priv fn dp_handle_bind_checkout(
     }
 
     let home = places_primary_home(rt.default_cwd)
+    if dp_has_dotdot_segment(raw_path) {
+        return .Err {
+            message: "checkout path cannot contain '..' traversal segments",
+            problem_code: .Some("invalid"),
+        }
+    }
+    let norm_path = match places_resolve_posix_path(raw_path, home) {
+        .Ok(p) => p,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if dp_has_symlink_component(norm_path) {
+        return .Err {
+            message: "checkout path cannot traverse a symbolic link",
+            problem_code: .Some("invalid"),
+        }
+    }
     let dir_path = match dp_resolve_existing_dir(raw_path, home) {
         .Ok(p) => p,
         .Err(e) => return e,
@@ -3379,6 +3475,31 @@ priv fn dp_handle_bind_checkout(
     }
 
     match (try db.with_transaction() {
+        // Guard: refuse rebinding to a different directory if active tasks/schedules use the currently bound directory.
+        let existing_binding: Option<(str, str)> = {
+            let s = db.prepare(
+                "SELECT c.directory_id, d.path FROM project_repo_checkout c
+                 JOIN directory d ON d.id = c.directory_id
+                 WHERE c.project_id = ?1 AND c.repo_id = ?2 AND c.machine_id = ?3
+                 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, project_id)?
+            s.bind_text(2, repo_id)?
+            s.bind_text(3, machine_id)?
+            match s.step()? {
+                .Row => .Some((s.column_text(0)?, s.column_text(1)?)),
+                .Done => .None,
+            }
+        }
+        if existing_binding is .Some((old_dir_id, old_path)) && old_path != inspected.path {
+            if dp_active_uses_in_dir(db, project_id, old_dir_id)? > 0i64 {
+                return HostApiCallResult.Err {
+                    message: "Cannot rebind checkout while active tasks or schedules use the currently bound directory.",
+                    problem_code: .Some("directory_in_use"),
+                }
+            }
+        }
         domain_projects_ensure_primary_machine(db, now_ms)?
         let dir_id = dp_ensure_directory_tx(db, machine_id, inspected.path, .Some(true), now_ms)?
         {
@@ -3927,6 +4048,38 @@ pub fn domain_projects_dispatch(
         return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") })
     }
     if project_lifecycle_archive_or_delete(db, mut rt, action, doc, now_ms) is .Some(res) {
+        if action == "update" {
+            if res is .Ok { events, .. } {
+                if dp_opt_str(doc, "projectId") is .Ok(.Some(pid)) {
+                    let home = places_primary_home(rt.default_cwd)
+                    if (try project_lifecycle_get_full(db, pid.trim())) is .Ok(.Some(updated)) {
+                        if updated.mode == "git" {
+                            if (try dp_encode_project_view(db, updated, home)) is .Ok(view) {
+                                let new_events: Vec<HostWireOutboundEvent> = Vec.with_capacity(events.len())
+                                for i in 0..events.len() {
+                                    let ev = events[i]
+                                    let data_json = if ev.name == "project:updated" {
+                                        view.clone()
+                                    } else {
+                                        ev.data_json.clone()
+                                    }
+                                    new_events.push(HostWireOutboundEvent {
+                                        target: ev.target.clone(),
+                                        name: ev.name.clone(),
+                                        data_json,
+                                        at_ms: ev.at_ms,
+                                    })
+                                }
+                                return .Some(.Ok {
+                                    result_json: "{\"project\":$view}",
+                                    events: move new_events,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return .Some(res)
     }
     if action == "create" { return .Some(dp_handle_create(db, rt, doc, now_ms)) }
@@ -4036,14 +4189,40 @@ test "D11 domain_projects P1: Git URL security sanitizer rejects ext::, fd::, fi
     assert dp_sanitize_git_remote("https://ghp_secret@github.com/acme/app.git") is .Err(("remote_has_credentials", _))
     assert dp_sanitize_git_remote("https://github.com/acme/app.git?token=abc") is .Err(("remote_has_credentials", _))
     assert dp_sanitize_git_remote("git:pass@github.com:acme/app.git") is .Err(("remote_has_credentials", _))
+    assert dp_sanitize_git_remote("ssh://-oProxyCommand=id@github.com/acme/demo.git") is .Err(("invalid_remote", _))
+    assert dp_sanitize_git_remote("git://secret_token@github.com/acme/demo.git") is .Err(("remote_has_credentials", _))
+    assert dp_sanitize_git_remote("git;id@github.com:acme/demo.git") is .Err(("invalid_remote", _))
 
     let .Ok(s1) = dp_sanitize_git_remote("Acme/Demo") else { assert false; return }
     let .Ok(s2) = dp_sanitize_git_remote("https://GitHub.com/ACME/demo.git/") else { assert false; return }
     let .Ok(s3) = dp_sanitize_git_remote("git@github.com:Acme/Demo.git") else { assert false; return }
+    let .Ok(s4) = dp_sanitize_git_remote("ssh://git_user.1@github.com/Acme/Demo.git") else { assert false; return }
     assert s1.canonical_key == "github.com/acme/demo"
     assert s2.canonical_key == "github.com/acme/demo"
     assert s3.canonical_key == "github.com/acme/demo"
+    assert s4.canonical_key == "github.com/acme/demo"
     assert s1.repo_name == "Demo"
+
+    // Verify ls-remote args block ext, fd, and file protocols and include `--`.
+    let ls_args = dp_build_ls_remote_args("https://github.com/acme/demo.git")
+    let ls_buf = std.bytes.Bytes.with_capacity(192)
+    for i in 0..ls_args.len() {
+        if i > 0u64 { ls_buf.push_byte('|') }
+        ls_buf.push_str(ls_args[i])
+    }
+    let ls_str = ls_buf.into_str_lossy()
+    assert ls_str.contains("protocol.ext.allow=never")
+    assert ls_str.contains("protocol.fd.allow=never")
+    assert ls_str.contains("protocol.file.allow=never")
+    assert ls_str.contains("|--symref|--|https://github.com/acme/demo.git|")
+
+    let (parsed_branches, parsed_def) = dp_parse_ls_remote_heads(
+        "ref: refs/heads/main\tHEAD\n1111111111111111111111111111111111111111\trefs/heads/main\n2222222222222222222222222222222222222222\trefs/heads/feat/x\n",
+    )
+    assert parsed_def == .Some("main")
+    assert parsed_branches.len() == 2u64
+    assert parsed_branches[0] == "main"
+    assert parsed_branches[1] == "feat/x"
 }
 
 test "D11 domain_projects P1: all 10 Git project ops end-to-end with local Git repos (zero network, zero ~/.yuki)" {
@@ -4175,6 +4354,31 @@ test "D11 domain_projects P1: all 10 Git project ops end-to-end with local Git r
         // Point origin at `https://github.com/acme/demo.git` for bindCheckout & discoverCheckouts matching.
         let _ = dp_run_git_captured(git_bin, ["remote", "set-url", "origin", "https://github.com/acme/demo.git"], work_dir, 5_000u64)
 
+        // bindCheckout rejects `..` traversal and symlink checkout paths.
+        let bad_bc_dotdot = domain_projects_dispatch(
+            db,
+            mut rt,
+            "projects",
+            "bindCheckout",
+            "{\"projectId\":${std.json.encode<str>(proj_id)},\"repoId\":${std.json.encode<str>(repo1_id)},\"path\":\"${work_dir}/../work-demo\"}",
+            caller,
+            now + 48i64,
+        )
+        assert bad_bc_dotdot is .Some(.Err { problem_code: .Some("invalid"), .. })
+
+        let sym_work = std.path.join(tmp.path(), "sym-work")
+        std.sys.Fs.symlink(work_dir, sym_work)?
+        let bad_bc_sym = domain_projects_dispatch(
+            db,
+            mut rt,
+            "projects",
+            "bindCheckout",
+            "{\"projectId\":${std.json.encode<str>(proj_id)},\"repoId\":${std.json.encode<str>(repo1_id)},\"path\":${std.json.encode<str>(sym_work)}}",
+            caller,
+            now + 49i64,
+        )
+        assert bad_bc_sym is .Some(.Err { problem_code: .Some("invalid"), .. })
+
         // bindCheckout succeeds when canonicalKey matches.
         let bc_res = domain_projects_dispatch(
             db,
@@ -4188,6 +4392,46 @@ test "D11 domain_projects P1: all 10 Git project ops end-to-end with local Git r
         let .Some(.Ok { result_json: bc_json, .. }) = bc_res else { assert false; return }
         assert bc_json.contains("\"checkout\":{")
         assert bc_json.contains("\"remoteName\":\"origin\"")
+
+        // Rebinding checkout to a second directory while an active schedule uses the bound dir MUST fail with `directory_in_use`.
+        let work_dir2 = std.path.join(tmp.path(), "work-demo-2")
+        std.sys.Fs.create_dir(work_dir2)?
+        let _ = dp_run_git_captured(git_bin, ["init", "-b", "main"], work_dir2, 5_000u64)
+        let _ = dp_run_git_captured(git_bin, ["remote", "add", "origin", "https://github.com/acme/demo.git"], work_dir2, 5_000u64)
+        let bound_dir_id = {
+            let s = db.prepare("SELECT directory_id FROM project_repo_checkout WHERE project_id = ?1 AND repo_id = ?2 LIMIT 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, proj_id)?
+            s.bind_text(2, repo1_id)?
+            match s.step()? { .Row => s.column_text(0)?, .Done => "" }
+        }
+        assert !bound_dir_id.is_empty()
+        {
+            let ins_sc = db.prepare(
+                "INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, cron, timezone, status, created_at, updated_at)
+                 VALUES ('sc-bind-guard', 'Guard', 'hi', ?1, ?2, 'primary', '0 0 * * *', 'UTC', 'active', ?3, ?3);",
+            )?
+            defer ins_sc.finalize_quiet()
+            ins_sc.bind_text(1, proj_id)?
+            ins_sc.bind_text(2, bound_dir_id)?
+            ins_sc.bind_i64(3, now)?
+            let _ = ins_sc.step()?
+        }
+        let rebind_blocked = domain_projects_dispatch(
+            db,
+            mut rt,
+            "projects",
+            "bindCheckout",
+            "{\"projectId\":${std.json.encode<str>(proj_id)},\"repoId\":${std.json.encode<str>(repo1_id)},\"path\":${std.json.encode<str>(work_dir2)}}",
+            caller,
+            now + 52i64,
+        )
+        assert rebind_blocked is .Some(.Err { problem_code: .Some("directory_in_use"), .. })
+        {
+            let del_sc = db.prepare("DELETE FROM schedule WHERE id = 'sc-bind-guard';")?
+            defer del_sc.finalize_quiet()
+            let _ = del_sc.step()?
+        }
 
         // discoverCheckouts finds the registered checkout via `directory`.
         let dc_res = domain_projects_dispatch(
@@ -4203,9 +4447,10 @@ test "D11 domain_projects P1: all 10 Git project ops end-to-end with local Git r
         assert dc_json.contains("\"canonicalKey\":\"github.com/acme/demo\"")
         assert dc_json.contains("\"branch\":\"main\"")
 
-        // listRemoteBranches runs offline against the bound checkout's `origin` remote pointing at `bare_dir`!
-        let _ = dp_run_git_captured(git_bin, ["remote", "set-url", "origin", bare_dir], work_dir, 5_000u64)
-        let lb_res = domain_projects_dispatch(
+        // listRemoteBranches MUST re-validate the bound checkout's live `git remote get-url`
+        // and refuse tampered local/file/ext remotes instead of invoking ls-remote on them!
+        let _ = dp_run_git_captured(git_bin, ["remote", "set-url", "origin", "file://$bare_dir"], work_dir, 5_000u64)
+        let lb_tampered = domain_projects_dispatch(
             db,
             mut rt,
             "projects",
@@ -4214,9 +4459,8 @@ test "D11 domain_projects P1: all 10 Git project ops end-to-end with local Git r
             caller,
             now + 60i64,
         )
-        let .Some(.Ok { result_json: lb_json, .. }) = lb_res else { assert false; return }
-        assert lb_json.contains("\"defaultBranch\":\"main\"")
-        assert lb_json.contains("\"branches\":[\"main\",\"feat/x\"]")
+        assert lb_tampered is .Some(.Err { problem_code: .Some("unsupported_protocol"), .. })
+        let _ = dp_run_git_captured(git_bin, ["remote", "set-url", "origin", "https://github.com/acme/demo.git"], work_dir, 5_000u64)
 
         // setMachineConfig updates rustAcceleration & projects into state target.
         let mc_res = domain_projects_dispatch(
@@ -4230,6 +4474,24 @@ test "D11 domain_projects P1: all 10 Git project ops end-to-end with local Git r
         )
         let .Some(.Ok { result_json: mc_json, .. }) = mc_res else { assert false; return }
         assert mc_json.contains("\"rustAcceleration\":\"enabled\"")
+
+        // projects.update on a Git project MUST return populated repos, checkouts, and machineConfigs.
+        let upd_git_res = domain_projects_dispatch(
+            db,
+            mut rt,
+            "projects",
+            "update",
+            "{\"projectId\":${std.json.encode<str>(proj_id)},\"description\":\"Updated Git Desc\"}",
+            caller,
+            now + 68i64,
+        )
+        let .Some(.Ok { result_json: upd_git_json, events: upd_git_evs }) = upd_git_res else { assert false; return }
+        assert upd_git_json.contains("\"description\":\"Updated Git Desc\"")
+        assert upd_git_json.contains("\"canonicalKey\":\"github.com/acme/demo\"")
+        assert upd_git_json.contains("\"remoteName\":\"origin\"")
+        assert upd_git_json.contains("\"rustAcceleration\":\"enabled\"")
+        assert upd_git_evs.len() >= 1u64
+        assert upd_git_evs[0].data_json.contains("\"canonicalKey\":\"github.com/acme/demo\"")
 
         let .Some(proj_snap) = domain_projects_project_state(db, rt, "projects", false, now + 70i64) else {
             assert false
