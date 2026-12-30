@@ -22,7 +22,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
-import { join, resolve } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
@@ -110,6 +110,29 @@ const EXPECTED_HONEST_OPS: readonly string[] = [
   "pairing.redeem",
   "pairing.revoke",
   "pairing.status",
+  "agents.update",
+  "agents.delete",
+  "agents.setDefault",
+  "projects.update",
+  "projects.delete",
+  "conversations.update",
+  "conversations.delete",
+  "conversations.archive",
+  "conversations.unarchive",
+  "tasks.update",
+  "tasks.delete",
+  "tasks.cancel",
+  "tasks.dependencies.add",
+  "tasks.dependencies.remove",
+  "sessions.delete",
+  "sessions.cancel",
+  "usage.summary",
+  "usage.requests",
+  "machines.list",
+  "machines.status",
+  "runtimes.list",
+  "settings.list",
+  "settings.delete",
 ];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -301,13 +324,13 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
         );
       const launched = run("--host", "127.0.0.1");
       expect(launched.status, launched.stderr.toString()).toBe(42);
-      const clientDistRoot = resolve(repoRoot, "apps/client/dist");
-      let detectedWebDir: string | undefined;
+      const clientDistRoot = resolvePath(repoRoot, "apps/client/dist");
+      let detectedWebDir: string | undefined = undefined;
       if (existsSync(clientDistRoot)) {
         const found: { name: string; dir: string }[] = [];
         for (const name of [".", ...readdirSync(clientDistRoot)]) {
-          const candidate = resolve(clientDistRoot, name);
-          if (existsSync(resolve(candidate, "index.html"))) {
+          const candidate = resolvePath(clientDistRoot, name);
+          if (existsSync(resolvePath(candidate, "index.html"))) {
             found.push({ name, dir: candidate });
           }
         }
@@ -586,7 +609,7 @@ liveDescribe(
       expect(await health("null")).toBe(403);
     });
 
-    it("boots standalone yuki-server host, serves /up + 60 honest WS hello.ops, and shuts down cleanly with 0 orphans", async () => {
+    it("boots standalone yuki-server host, serves /up + 83 honest WS hello.ops, and shuts down cleanly with 0 orphans", async () => {
       if (!hasBloodBin) {
         throw new Error(
           `YUKI_REQUIRE_BLOOD_BIN=1 but binary missing at ${bloodServerBin}`,
@@ -640,7 +663,7 @@ liveDescribe(
         }),
       ).rejects.toThrow(/401/u);
 
-      // 3. Authenticated `/ws` `hello` advertises exact 60 honest ops.
+      // 3. Authenticated `/ws` `hello` advertises exact 83 honest ops.
       const helloFrame = await new Promise<Record<string, unknown>>(
         (resolve, reject) => {
           const ws = new WebSocket(host.wsUrl, {
@@ -687,7 +710,7 @@ liveDescribe(
         isRecord(entry) && typeof entry.name === "string" ? entry.name : "",
       );
       expect(opNames).toEqual(EXPECTED_HONEST_OPS);
-      expect(opNames.length).toBe(60);
+      expect(opNames.length).toBe(83);
 
       // 4. Clean `SIGTERM` shutdown with 0 orphans & listener cleanup.
       const exit = await host.stop();

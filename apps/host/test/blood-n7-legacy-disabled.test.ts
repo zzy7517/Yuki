@@ -5,7 +5,7 @@
  *  1. On Linux x64 default production `startHost()`, `resolveBrokerBackend()`,
  *     `resolveRuntimeAdapterMode()`, and all Blood subsystem resolvers run on Blood
  *     with ZERO silent fallback to legacy Node/TS engines when Blood is requested.
- *  2. Legacy `@botiverse/oar` has 0 imports, requires, manifest dependencies, lockfile
+ *  2. Legacy OAR package has 0 imports, requires, manifest dependencies, lockfile
  *     entries, or patch references across the entire workspace.
  *  3. `YUKI_HOST_BACKEND=blood` fails closed on invalid binary / invalid SQLite lib /
  *     win32, replaces the CLI process before loading Node Host runtime modules, and
@@ -441,7 +441,7 @@ describe("N7 Legacy-Disabled Production Verification", () => {
     );
   });
 
-  describe("2. Zero @botiverse/oar workspace regression guard", () => {
+  describe("2. Zero legacy OAR package workspace regression guard", () => {
     it("contains 0 references to the retired OAR package across code, manifests, lockfiles, scripts, native sources, and patches", () => {
       // Construct dynamically so this guard itself never matches its own file.
       const forbiddenPackage = ["@botiverse", "oar"].join("/");
@@ -574,6 +574,20 @@ registerHooks({
         expect(res.stderr.toString()).not.toContain(
           "FORBIDDEN_NODE_HOST_IMPORT",
         );
+        const clientDistRoot = resolvePath(repoRoot, "apps/client/dist");
+        let detectedWebDir: string | undefined = undefined;
+        if (existsSync(clientDistRoot)) {
+          const found: { name: string; dir: string }[] = [];
+          for (const name of [".", ...readdirSync(clientDistRoot)]) {
+            const candidate = resolvePath(clientDistRoot, name);
+            if (existsSync(resolvePath(candidate, "index.html"))) {
+              found.push({ name, dir: candidate });
+            }
+          }
+          detectedWebDir = (
+            found.find((one) => one.name === "Yuki") ?? found[0]
+          )?.dir;
+        }
         expect(res.stdout.toString().trim().split("\n")).toEqual([
           "host",
           "--data-dir",
@@ -582,6 +596,9 @@ registerHooks({
           migrationsDir,
           "--port",
           "0",
+          ...(detectedWebDir === undefined
+            ? []
+            : ["--web-dir", detectedWebDir]),
         ]);
       },
     );

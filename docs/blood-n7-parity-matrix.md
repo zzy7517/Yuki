@@ -1,7 +1,15 @@
 # N7 Standalone Blood Host Parity & Legacy-Retirement Matrix
 
-**Baseline Commit:** `248bec73` (`blood-migration-guide`, Wave 10)\
+**Baseline Commit:** `248bec73` (`blood-migration-guide`, Wave 10 baseline; see Wave 10 Integration Addendum below for post-`248bec73` Wave 10 additions)\
 **Extraction Method:** TypeScript Compiler AST scan over `apps/host/src/**/*.ts` and `packages/machine-library/src/**/*.ts` (identical to [`state-targets.test.ts`](../packages/client-contracts/test/state-targets.test.ts)), cross-referenced against [`OPERATION_ACTIONS`](../packages/client-contracts/src/operation-catalog.ts), [`STATE_TARGET_SECTIONS` / `DYNAMIC_STATE_TARGET_SECTIONS`](../packages/client-contracts/src/state-targets.ts), `apps/client/src/**`, and [`host_api_ops()`](../native/server/host_api.blood).
+
+> **Wave 10 Integration Addendum (landed on top of `248bec73`):**
+>
+> - **Honest `hello.ops` expanded from `60` → `83` (+23 client CRUD & inspection ops):** Added [`native/server/host_client_ops.blood`](../native/server/host_client_ops.blood) (`agents.{update,delete,setDefault}`, `projects.{update,delete}`, `conversations.{update,delete,archive,unarchive}`, `tasks.{update,delete,cancel,dependencies.add,dependencies.remove}`, `sessions.{delete,cancel}`, `usage.{summary,requests}`, `machines.{list,status}`, `runtimes.list`, `settings.{list,delete}`), plus eager ADR-0012 `hello.state` snapshots across **8** targets (`agents`, `projects`, `conversations`, `tasks`, `machines`, `runtimes`, `usage`, `settings`), verified in [`blood-n7-client-parity.test.ts`](../apps/host/test/blood-n7-client-parity.test.ts).
+> - **Host CLI / HTTP / Web / Auth Launch Parity:** Standalone `yuki-server host` and `apps/host/src/main.ts` (`YUKI_HOST_BACKEND=blood`) now support `--host`, `--web-dir` (static web client serving + SPA fallback), `--token-file`, `--allow-origin`, and `--worktrees-dir`, with browser cookie/origin-port auth hardening verified in [`blood-n7-web-auth.test.ts`](../apps/host/test/blood-n7-web-auth.test.ts).
+> - **Native Relay Bridge & Devbox Subcommands:** Added [`native/server/host_relay.blood`](../native/server/host_relay.blood) (`yuki-server relay-bridge`) and [`native/server/host_devbox.blood`](../native/server/host_devbox.blood) (`yuki-server devbox-serve`), verified in [`blood-n7-relay-devbox.test.ts`](../apps/host/test/blood-n7-relay-devbox.test.ts).
+> - **macOS Smoke & Legacy-Disabled Proof:** Added [`scripts/blood-macos-smoke.mjs`](../scripts/blood-macos-smoke.mjs) and [`blood-n7-legacy-disabled.test.ts`](../apps/host/test/blood-n7-legacy-disabled.test.ts).
+> - **Honest Remaining Boundaries (unchanged):** Default `YUKI_HOST_BACKEND` remains `node` until full reactive state targets and remaining `apps/client` ops reach parity; `--relay`, `--relay-join-secret`, `--devbox`, and `--checkout` CLI flags on `yuki-server host` itself still fail closed until in-process wiring; macOS Apple Silicon, Intel Mac, Linux `arm64`, Windows, and real online vendor adapters remain unverified on real machines.
 
 ---
 
