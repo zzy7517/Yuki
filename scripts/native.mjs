@@ -33,6 +33,7 @@ const validModes = new Set([
   "server:test",
   "server:build",
   "server:probe",
+  "server:relay",
 ]);
 
 function parseMigrationId(dir, filename) {
@@ -361,6 +362,7 @@ function runServerCommand(mode, env) {
             join(root, "node_modules/vitest/vitest.mjs"),
             "run",
             "apps/host/test/blood-",
+            "packages/relay-contract/test/blood-relay-server.test.ts",
           ],
           {
             cwd: root,
@@ -388,6 +390,22 @@ function runServerCommand(mode, env) {
       : join(cwd, "dist", exeName);
     mkdirSync(dirname(out), { recursive: true });
     run("build", "--release", "--emit", "exe", "-o", out);
+    return;
+  }
+  if (mode === "server:relay") {
+    const exeName =
+      process.platform === "win32" ? "yuki-server.exe" : "yuki-server";
+    const bin = process.env.YUKI_BLOOD_SERVER_BIN || join(cwd, "dist", exeName);
+    if (!existsSync(bin)) {
+      checkEmbeddedMigrations();
+      mkdirSync(dirname(bin), { recursive: true });
+      run("build", "--release", "--emit", "exe", "-o", bin);
+    }
+    execFileSync(bin, ["relay", ...process.argv.slice(3)], {
+      cwd: process.cwd(),
+      env: process.env,
+      stdio: "inherit",
+    });
     return;
   }
   if (mode === "server:probe") {
@@ -473,6 +491,23 @@ function main() {
     );
     return;
   }
+  if (mode === "server:relay") {
+    const exeName =
+      process.platform === "win32" ? "yuki-server.exe" : "yuki-server";
+    const bin =
+      process.env.YUKI_BLOOD_SERVER_BIN ||
+      join(root, "native", "server", "dist", exeName);
+    if (existsSync(bin)) {
+      execFileSync(bin, ["relay", ...process.argv.slice(3)], {
+        cwd: process.cwd(),
+        env: process.env,
+        stdio: "inherit",
+      });
+      return;
+    }
+    runServerCommand(mode, makeBloodEnv(true));
+    return;
+  }
   const isServer = mode.startsWith("server:");
   const env = makeBloodEnv(isServer);
   if (isServer) {
@@ -540,8 +575,8 @@ function main() {
         "apps/host/test/p6-ssh-disconnect-replay.test.ts",
         "apps/remote/test/workspace-ops.test.ts",
         "packages/native/test",
+        "packages/relay-contract/test",
         "packages/relay-core/test",
-        "apps/relay/test",
         "apps/relay-cloudflare/test",
       ],
       { cwd: root, env, stdio: "inherit" },

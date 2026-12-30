@@ -385,25 +385,19 @@ priv fn relay_srv_authorize_client(
     e2ee_hello: HostRelayE2eeHello,
     now_ms: i64,
 ) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
-    if srv.draining {
-        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_DRAINING.to_u16(), "draining")
+    let host_id = conn.relay_host_id.clone()
+    if relay_srv_check_client_admit(srv, host_id) is .Some((code, reason)) {
+        host_ws_encode_close(mut conn.outbox, code, reason)
         conn.closing = true
         return true
     }
-    let host_id = conn.relay_host_id.clone()
-    let (host_fd, host_gen, host_epoch, active_count) = match srv.hosts.get_view(host_id) {
-        .Some(h) if h.control_fd >= 0 && h.detached_at_ms.is_none() => (h.control_fd, h.generation, h.relay_epoch, h.active_conn_ids.len()),
+    let (host_fd, host_gen, host_epoch) = match srv.hosts.get_view(host_id) {
+        .Some(h) if h.control_fd >= 0 && h.detached_at_ms.is_none() => (h.control_fd, h.generation, h.relay_epoch),
         _ => {
             host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_HOST_OFFLINE.to_u16(), "host_offline")
             conn.closing = true
             return true
         },
-    }
-    let pend_count = relay_srv_count_pending_for_host(srv.pending_attaches, host_id)
-    if active_count + pend_count >= srv.config.max_conns_per_host {
-        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_OVERLOADED_OR_WEDGED.to_u16(), "host_conn_limit")
-        conn.closing = true
-        return true
     }
 
     let cred_b = host_str_bytes(credential)
@@ -436,7 +430,7 @@ priv fn relay_srv_authorize_client(
             cred_kind = "resume"
             accepted_as = .Some("grace")
             dev_id_opt = .Some(device_id.clone())
-            resume_exp = match try relay_get_device_expiry(srv.db, host_id, device_id) {
+            resume_exp = match try relay_get_device_grace_expiry(srv.db, host_id, device_id) {
                 .Ok(e) => e,
                 .Err(_) => .None,
             }
@@ -1003,14 +997,7 @@ priv fn relay_srv_handle_control_frame(
         match auth_res {
             .Ok(.Committed { expires_at }) => {
                 // Tag the active splice with `device_id` so subsequent `device-revoke` evicts it.
-                if opt_conn_id is .Some(cid) {
-                    if srv.splices.remove(cid) is .Some(sp) {
-                        if sp.device_id.is_none() {
-                            sp.device_id = .Some(device_id.clone())
-                        }
-                        srv.splices.insert(sp.conn_id.clone(), move sp)
-                    }
-                }
+                relay_srv_tag_splice_device(mut srv.splices, conn.relay_host_id, opt_conn_id, device_id)
                 w.field_bool("committed", true)
                 w.field_i64("expiresAt", expires_at)
             },
@@ -1121,12 +1108,21 @@ priv fn relay_srv_forward_splice_frame(
         tb.push_bytes(data)
         relay_srv_queue_ws_text(mut peer.outbox, tb.into_str_lossy())
     }
-    let ok = queued && relay_flush_outbox(peer.fd, mut peer.outbox) && relay_srv_watch_conn(mut poll, peer)
+    let before_flush = peer.outbox.len()
+    let flushed = queued && relay_flush_outbox(peer.fd, mut peer.outbox)
+    let after_flush = peer.outbox.len()
+    let ok = flushed && relay_srv_watch_conn(mut poll, peer)
     if !ok {
         std.sys.Poll.deregister(mut poll, peer.fd) ?? ()
         host_fd_close(peer.fd)
         relay_srv_remove_conn_from_host(mut srv.hosts, sp.relay_host_id, sp.conn_id)
         return false
+    }
+    let drained = if before_flush > after_flush { before_flush - after_flush } else { 0u64 }
+    if from_host {
+        relay_splice_on_drain(mut sp.h2c_state, drained, after_flush)
+    } else {
+        relay_splice_on_drain(mut sp.c2h_state, drained, after_flush)
     }
     srv.conns.insert(peer.fd, move peer)
     srv.splices.insert(sp.conn_id.clone(), move sp)
@@ -1367,7 +1363,12 @@ priv fn relay_srv_try_handle_http(
             conn.inbox.consume(body_start)
             host_ws_write_upgrade_response(mut conn.outbox, accept_key)
             conn.role = .ClientWaitAuth
-            conn.relay_host_id = host_id
+            conn.relay_host_id = host_id.clone()
+            if relay_srv_check_client_admit(srv, host_id) is .Some((code, reason)) {
+                host_ws_encode_close(mut conn.outbox, code, reason)
+                conn.closing = true
+                return true
+            }
             // Fast path: `Authorization: Bearer <cred>` + `X-Yuki-E2ee-Hello` headers.
             if host_header_get(headers_text, "authorization") is .Some(auth_hdr) {
                 if host_header_get(headers_text, "x-yuki-e2ee-hello") is .Some(hello_hdr) {
@@ -1470,6 +1471,11 @@ priv fn relay_srv_try_handle_http(
         vw.field_i64("protocol", HOST_RELAY_PROTOCOL_VERSION)
         vw.end_object()
         relay_srv_write_http(mut conn.outbox, 200u16, "OK", "application/json; charset=utf-8", vw.finish())
+        conn.handled = true
+        return true
+    }
+    if path == "/stats" && host_relay_is_loopback_host(srv.config.hostname) {
+        relay_srv_write_stats(srv, mut conn.outbox)
         conn.handled = true
         return true
     }
@@ -1605,7 +1611,20 @@ pub fn HostRelayServer.handle_event(
         }
     }
     if keep && conn.outbox.len() > 0u64 {
+        let before_flush = conn.outbox.len()
         keep = relay_flush_outbox(conn.fd, mut conn.outbox)
+        if keep && (conn.role == .SplicedClient || conn.role == .SplicedHost) {
+            let after_flush = conn.outbox.len()
+            let drained = if before_flush > after_flush { before_flush - after_flush } else { 0u64 }
+            if srv.splices.remove(conn.conn_id) is .Some(sp) {
+                if conn.role == .SplicedClient {
+                    relay_splice_on_drain(mut sp.h2c_state, drained, after_flush)
+                } else {
+                    relay_splice_on_drain(mut sp.c2h_state, drained, after_flush)
+                }
+                srv.splices.insert(sp.conn_id.clone(), move sp)
+            }
+        }
     }
     if keep && ((conn.role == .Http && conn.handled) || conn.closing) && conn.outbox.len() == 0u64 {
         keep = false
@@ -1756,29 +1775,4 @@ pub fn HostRelayServer.tick(
             }
         }
     }
-}
-
-/// Stops the Relay server cleanly, closing all sockets & freeing the bound TCP port (PM 100).
-pub fn HostRelayServer.stop(
-    move srv: HostRelayServer,
-    mut poll: std.sys.Poller,
-) needs { SqliteFfi, std.sys.Net, std.sys.Poll } {
-    srv.draining = true
-    let ckeys = srv.conns.keys()
-    for i in 0..ckeys.len() {
-        if srv.conns.remove(ckeys[i]) is .Some(conn) {
-            if conn.role != .Http && !conn.closing {
-                host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_DRAINING.to_u16(), "shutdown")
-                let _ = relay_flush_outbox(conn.fd, mut conn.outbox)
-            }
-            std.sys.Poll.deregister(mut poll, conn.fd) ?? ()
-            host_fd_close(conn.fd)
-        }
-    }
-    srv.pending_attaches.clear()
-    srv.splices.clear()
-    srv.hosts.clear()
-    std.sys.Poll.deregister(mut poll, srv.listener_fd) ?? ()
-    host_fd_close(srv.listener_fd)
-    srv.db.close_quiet()
 }
