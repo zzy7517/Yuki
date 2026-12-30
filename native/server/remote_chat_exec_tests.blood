@@ -215,7 +215,30 @@ test "P0 remote chat/task/schedule fail closed on offline & identity-mismatch wi
         assert api_schedule_directory_for_machine(db, "proj-off", "dir-off", "mach-ssh-off")? == .Some("/home/dev/repo-off")
 
         // 8. ZERO dispatch ledger entries were created on any of the failed offline/mismatch attempts!
+        assert db.query_i64("SELECT COUNT(*) FROM execution_dispatch;")? == 0i64
         assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'execution.dispatch.%';")? == 0i64
+
+        // 9. `api_ssh_read_remote_meta` prefers `ssh_host_runtime.remote_meta_json` over legacy `setting('ssh.remote.*')`
+        //    and falls back to `setting` when no `ssh_host_runtime` row exists.
+        let _ = host_db_set_setting(db, "ssh.remote.ssh-off", "{\"remoteRoot\":\"/legacy/root\"}", now)?
+        assert api_ssh_read_remote_meta(db, "ssh-off") == .Some("{\"remoteRoot\":\"/legacy/root\"}")
+        db.exec(
+            "INSERT INTO ssh_host_runtime (host_id, remote_meta_json, updated_at)
+             VALUES ('ssh-off', '{\"remoteRoot\":\"/norm/root\"}', 2000);",
+        )?
+        assert api_ssh_read_remote_meta(db, "ssh-off") == .Some("{\"remoteRoot\":\"/norm/root\"}")
+        api_ssh_set_pending_dispatch(db, "ssh-off", "{\"dispatchKey\":\"dk-1\"}", now + 1i64)?
+        assert host_sql_query_opt_text_1(
+            db,
+            "SELECT pending_dispatch_json FROM ssh_host_runtime WHERE host_id = ?1;",
+            "ssh-off",
+        )? == .Some("{\"dispatchKey\":\"dk-1\"}")
+        api_ssh_clear_pending_dispatch(db, "ssh-off", now + 2i64)
+        assert host_sql_query_opt_text_1(
+            db,
+            "SELECT pending_dispatch_json FROM ssh_host_runtime WHERE host_id = ?1;",
+            "ssh-off",
+        )?.is_none()
     }
 }
 
@@ -246,6 +269,9 @@ test "P0 remote DriverEvent decode & queued reply restoration for UUID primary a
              INSERT INTO ssh_connection (host_id, status, attempts, at, kept) VALUES
                ('ssh-on', 'connected', 0, 1000, 1),
                ('ssh-off', 'disconnected', 0, 1000, 0);
+             INSERT INTO ssh_host_runtime (host_id, conn_gen, updated_at) VALUES
+               ('ssh-on', 2, 1000);
+             -- TODO(w2-integrator): remove setting fallback once w2-6 merges
              INSERT INTO setting (key, value, updated_at) VALUES
                ('ssh.gen.ssh-on', '2', 1000);
              INSERT INTO project (id, project_mode, machine_id, name, kind, archived, created_at, updated_at) VALUES
@@ -294,7 +320,7 @@ test "P0 remote DriverEvent decode & queued reply restoration for UUID primary a
         ]
         for i in 0..sample_evs.len() {
             let encoded = sample_evs[i].to_json()
-            let eb = api_str_bytes(encoded)
+            let eb = host_str_bytes(encoded)
             let cur = std.json.Cursor.new(eb.view_of())
             let .Some(doc) = cur.next_doc()? else { assert false; return }
             let .Some(parsed) = api_remote_parse_driver_event_json(doc, "s1", "n1") else { assert false; return }
@@ -430,7 +456,7 @@ test "P0 remote launch resolution (zero local data_dir leak), answerInput connGe
         let ev1 = DriverEvent { session_id: "s-live", native_id: "rem-native-1", seq: 1u64, received_at_ms: 100u64, payload: .TextDelta { text: "interleaved chunk" } }
         let ev2 = DriverEvent { session_id: "s-live", native_id: "rem-native-1", seq: 2u64, received_at_ms: 101u64, payload: .TurnEnded { turn_id: "t-1", status: "completed", error: .None } }
         let rec_params = "{\"sessionId\":\"rem-native-1\",\"seq\":5,\"record\":{\"kind\":\"frame\",\"body\":{\"type\":\"blood/driver_event\",\"events\":[${ev1.to_json()},${ev2.to_json()}]}}}"
-        let rb = api_str_bytes(rec_params)
+        let rb = host_str_bytes(rec_params)
         let rcur = std.json.Cursor.new(rb.view_of())
         let .Ok(.Some(rdoc)) = (try rcur.next_doc()) else {
             let _ = api_remote_bridge_reap(move bridge, "s-live", .None, "host_shutdown")

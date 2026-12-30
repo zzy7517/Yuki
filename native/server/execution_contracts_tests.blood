@@ -13,8 +13,7 @@ priv fn ec_test_dispatch_frame(
     mut client: BrokerClient,
     json: str,
 ) -> Vec<WireFrame> needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { ServerError } {
-    let b = std.bytes.Bytes.with_capacity(json.len())
-    b.push_str(json)
+    let b = host_str_bytes(json)
     let drivers = BrokerDrivers.new()
     broker_dispatch_json_frame(mut state, mut drivers, mut client, b.view_of())
     drivers.shutdown_all(mut state.driver_registry)
@@ -121,24 +120,23 @@ test "W13-00 #1: clientMutationId replay returns original result, conflict rejec
         let rec = db.with_transaction() {
             host_db_dispatch_put_pending_tx(db, run_ref, cfg_ref, 1i64, 2000i64)?
         }?
-        let stored_row = host_db_get_setting(db, execution_dispatch_setting_key(dk))?
-        let .Some(srow) = stored_row else {
-            assert false
-            return
-        }
-        assert !srow.value.contains("argv")
-        assert !srow.value.contains("envPairs")
-        assert !srow.value.contains("launchJson")
+        // Normalized 0085 `execution_dispatch` table stores the row; ZERO rows written to `setting`!
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'execution.dispatch.%';")? == 0i64
+        assert db.query_i64("SELECT COUNT(*) FROM execution_dispatch;")? == 1i64
         assert rec.phase == .Pending
-        let .Some(decoded) = dispatch_ledger_from_json(srow.value) else {
+        let .Some(decoded) = host_db_dispatch_get(db, dk)? else {
             assert false
             return
         }
+        let encoded = decoded.to_json()
+        assert !encoded.contains("argv")
+        assert !encoded.contains("envPairs")
+        assert !encoded.contains("launchJson")
         assert decoded.run_ref == run_ref
         assert decoded.config_ref == cfg_ref
         assert decoded.delivery_attempts == 0u64
 
-        // Writing setting('execution.dispatch.*') preserves 0084 downgradeSafe with ZERO DDL drift!
+        // Writing `execution_dispatch` rows preserves 0085 downgradeSafe with ZERO DDL drift!
         let snap_path = std.path.join(tmp.path(), "pre.snap.json")
         let db_path = std.path.join(tmp.path(), "yuki.sqlite")
         let pre_report = host_verify_downgrade_compatibility(db_path, "", .None)?
@@ -340,8 +338,7 @@ test "W13-00 #4: broker session.queryDispatch advertises V1 cap, open alone NEVE
             return
         }
         assert q2_raw.contains("\"status\":\"running\"")
-        let q2_bytes = std.bytes.Bytes.with_capacity(q2_raw.len())
-        q2_bytes.push_str(q2_raw)
+        let q2_bytes = host_str_bytes(q2_raw)
         let q2_cur = std.json.Cursor.new(q2_bytes.view_of())
         let .Some(q2_doc) = q2_cur.next_doc()? else {
             assert false
@@ -917,6 +914,15 @@ test "W13-00 #791-2/#3/#4: primary-UUID sweep/dispatch, missing-ledger fail-clos
         let .Some(rem_after) = host_db_dispatch_get(db, rem_dk)? else { assert false; return }
         assert uuid_after.phase == .Failed
         assert rem_after.phase == .Delivered
+
+        // Rebinding a surviving remote Delivered dispatch updates host_epoch/conn_gen/native_id in `execution_dispatch` (ZERO `setting` rows).
+        host_db_dispatch_rebind(db, rem_dk, 2i64, 9u64, "nat-r-rebound", 2050i64)?
+        let .Some(rem_rebound) = host_db_dispatch_get(db, rem_dk)? else { assert false; return }
+        assert rem_rebound.host_epoch == 2i64
+        assert rem_rebound.conn_gen == 9u64
+        assert rem_rebound.native_id == .Some("nat-r-rebound")
+        assert rem_rebound.phase == .Delivered
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'execution.dispatch.%';")? == 0i64
 
         // 2. Fail-closed commit when dispatch_key is missing or unknown (ZERO writes!) + cleared active_fence rejects callbacks.
         let agent_id = host_db_ensure_default_agent(db, "ag-v3", "V3", "acp", 1000i64)?

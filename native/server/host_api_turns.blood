@@ -1,0 +1,1570 @@
+namespace yuki_server
+
+// ============================================================================
+// Live ACP Turn Commit, Driver Event Processing, Polling & Dispatch Pipelines
+// Split out of `host_api.blood`.
+// ============================================================================
+
+// Only the SQLite transaction is retried. Never resubmit the prompt or replay a tool.
+priv fn api_flush_commit(
+    db: SqliteDb,
+    mut sess: HostLiveSession,
+    writer_epoch: i64,
+    at: i64,
+    retry: bool,
+    mut out: Vec<HostWireOutboundEvent>,
+) -> Option<str> needs { SqliteFfi, std.sys.Process } {
+    let .Some(c) = sess.pending_commit else { return .None }
+    let .Some(dk) = sess.pending_dispatch_key else {
+        sess.pending_commit = .None
+        sess.pending_fence = .None
+        return .None
+    }
+    let .Some(fence) = sess.pending_fence else {
+        sess.pending_commit = .None
+        sess.pending_dispatch_key = .None
+        return .None
+    }
+    if !fence.turn.is_epoch_current(writer_epoch) {
+        sess.pending_commit = .None
+        sess.pending_dispatch_key = .None
+        sess.pending_fence = .None
+        return .None
+    }
+    let outcome = try host_db_dispatch_commit_and_ack(db, dk, fence.clone_fence(), c, sess.schedule_run_id)
+    if retry && outcome is .Err(err) { return .Some(err.format()) }
+    let committed_ok = false
+    let entry_seq: i64 = 0
+    let remote_seq: i64 = sess.remote_seq
+    let usage_seq: i64 = sess.usage_seq
+    let commit_err_opt: Option<str> = .None
+    match outcome {
+        .Ok(.StaleFence { .. }) => {
+            sess.pending_commit = .None
+            sess.pending_dispatch_key = .None
+            sess.pending_fence = .None
+            return .None
+        },
+        .Ok(.Committed { result: cr, ack_json }) => {
+            sess.remote_seq = cr.remote_seq
+            sess.usage_seq = cr.usage_seq
+            sess.engine.cursors.committed_seq = .Some(cr.remote_seq)
+            sess.cumulative_input_tokens = c.charged_input
+            sess.cumulative_output_tokens = c.charged_output
+            sess.last_commit_ack_json = .Some(ack_json.clone())
+            committed_ok = true
+            entry_seq = cr.entry_seq
+            remote_seq = cr.remote_seq
+            usage_seq = cr.usage_seq
+            let b_ack = std.mem.replace(mut sess.backend, .Closed)
+            match move b_ack {
+                .Remote { bridge } => {
+                    if bridge.pending_final_batch_seq is .Some(bseq) {
+                        let ack_tid = bridge.pending_final_turn_id ?? c.turn_id.clone()
+                        let ack_rseq = if bridge.pending_final_to_seq >= 0i64 { bridge.pending_final_to_seq } else { cr.remote_seq }
+                        api_remote_send_commit_ack_now(mut bridge, sess.session_id, ack_tid, bseq, ack_rseq, cr.entry_seq)
+                        bridge.pending_final_batch_seq = .None
+                        bridge.pending_final_turn_id = .None
+                    }
+                    api_ssh_clear_pending_dispatch(db, bridge.ssh_host_id, at)
+                    api_restore_backend(mut sess, .Remote { bridge: move bridge })
+                },
+                other => { api_restore_backend(mut sess, move other) },
+            }
+        },
+        .Ok(.IdempotentReplay { result: cr, ack_json }) => {
+            sess.remote_seq = cr.remote_seq
+            sess.usage_seq = cr.usage_seq
+            sess.engine.cursors.committed_seq = .Some(cr.remote_seq)
+            sess.last_commit_ack_json = .Some(ack_json.clone())
+            committed_ok = true
+            entry_seq = cr.entry_seq
+            remote_seq = cr.remote_seq
+            usage_seq = cr.usage_seq
+            let b_ack2 = std.mem.replace(mut sess.backend, .Closed)
+            match move b_ack2 {
+                .Remote { bridge } => {
+                    if bridge.pending_final_batch_seq is .Some(bseq) {
+                        let ack_tid = bridge.pending_final_turn_id ?? c.turn_id.clone()
+                        let ack_rseq = if bridge.pending_final_to_seq >= 0i64 { bridge.pending_final_to_seq } else { cr.remote_seq }
+                        api_remote_send_commit_ack_now(mut bridge, sess.session_id, ack_tid, bseq, ack_rseq, cr.entry_seq)
+                        bridge.pending_final_batch_seq = .None
+                        bridge.pending_final_turn_id = .None
+                    }
+                    api_ssh_clear_pending_dispatch(db, bridge.ssh_host_id, at)
+                    api_restore_backend(mut sess, .Remote { bridge: move bridge })
+                },
+                other => { api_restore_backend(mut sess, move other) },
+            }
+        },
+        .Err(err) => {
+            commit_err_opt = .Some(err.format())
+        },
+    }
+    let w = std.json.Writer.with_capacity(256 + c.assistant_text.len())
+    w.begin_object()
+    w.field_str("sessionId", c.session_id)
+    w.field_str("turnId", c.turn_id)
+    w.field_str("status", c.status)
+    w.field_str("text", c.assistant_text)
+    w.field_i64("input", c.input)
+    w.field_i64("output", c.output)
+    if c.task_id is .Some(tid) { w.field_str("taskId", tid) }
+    if c.task_run_id is .Some(rid) { w.field_str("taskRunId", rid) }
+    if sess.schedule_id is .Some(sch_id) { w.field_str("scheduleId", sch_id) }
+    if sess.schedule_run_id is .Some(srun_id) { w.field_str("scheduleRunId", srun_id) }
+    if committed_ok {
+        w.field_bool("committed", true)
+        w.field_i64("entrySeq", entry_seq)
+        w.field_i64("remoteSeq", remote_seq)
+        w.field_i64("usageSeq", usage_seq)
+    } else {
+        w.field_bool("committed", false)
+        w.field_str("commitError", commit_err_opt ?? "commit failed")
+    }
+    w.field_i64("chargedInput", sess.cumulative_input_tokens)
+    w.field_i64("chargedOutput", sess.cumulative_output_tokens)
+    w.end_object()
+    let done_json = w.finish()
+    api_emit_for_session(sess, "chat:turn_ended", done_json, at, mut out)
+    if commit_err_opt is .Some(emsg) { return .Some(emsg) }
+    if c.task_id.is_some() {
+        out.push(HostWireOutboundEvent {
+            target: "tasks",
+            name: "task:completed",
+            data_json: done_json.clone(),
+            at_ms: at,
+        })
+    }
+    if sess.schedule_id is .Some(sch_id) {
+        if sess.schedule_run_id.is_some() {
+            out.push(HostWireOutboundEvent {
+                target: "schedules",
+                name: "schedule:run_completed",
+                data_json: done_json.clone(),
+                at_ms: at,
+            })
+            out.push(HostWireOutboundEvent {
+                target: "schedules.$sch_id",
+                name: "schedule:run_completed",
+                data_json: done_json,
+                at_ms: at,
+            })
+            sess.schedule_run_id = .None
+        }
+    }
+    sess.pending_commit = .None
+    sess.pending_dispatch_key = .None
+    sess.pending_fence = .None
+    .None
+}
+
+priv fn api_process_driver_events(
+    db: SqliteDb,
+    mut sess: HostLiveSession,
+    incoming_fence: Option<ExecutionFence>,
+    current_host_epoch: i64,
+    move events: Vec<DriverEvent>,
+    now_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+    mut pending: Vec<str>,
+) needs { SqliteFfi, std.sys.Process } {
+    let turn_fence_ok = match incoming_fence {
+        .Some(inc) => host_api_accept_turn_callback(sess.active_fence, sess.conn_gen, inc, current_host_epoch),
+        .None => false,
+    }
+    for ev in move events {
+        let at = if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
+        let is_session_level = match ev.payload {
+            .Exited { .. } | .ProtocolError { .. } => true,
+            _ => false,
+        }
+        if !is_session_level && !turn_fence_ok {
+            continue
+        }
+        match ev.payload {
+            .TurnStarted { turn_id } => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("turnId", turn_id)
+                w.end_object()
+                api_emit_for_session(sess, "chat:turn_started", w.finish(), at, mut out)
+            },
+            .TextDelta { text } => {
+                sess.active_assistant_text.push_str(text)
+                let w = std.json.Writer.with_capacity(128 + text.len())
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                host_json_write_opt_str(mut w, "turnId", sess.active_turn_id)
+                w.field_str("text", text)
+                w.end_object()
+                api_emit_for_session(sess, "chat:delta", w.finish(), at, mut out)
+            },
+            .ThinkingDelta { text } => {
+                let w = std.json.Writer.with_capacity(128 + text.len())
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("text", text)
+                w.end_object()
+                api_emit_for_session(sess, "chat:thinking", w.finish(), at, mut out)
+            },
+            .ToolCallStarted { call_id, name, raw_input } => {
+                let w = std.json.Writer.with_capacity(192 + raw_input.len())
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("callId", call_id)
+                w.field_str("name", name)
+                w.field_str("rawInput", raw_input)
+                w.end_object()
+                api_emit_for_session(sess, "tool:started", w.finish(), at, mut out)
+            },
+            .ToolCallFinished { call_id, result, is_error } => {
+                let w = std.json.Writer.with_capacity(192 + result.len())
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("callId", call_id)
+                w.field_str("result", result)
+                w.field_bool("isError", is_error)
+                w.end_object()
+                api_emit_for_session(sess, "tool:finished", w.finish(), at, mut out)
+            },
+            .UsageReported { input, output, .. } => {
+                sess.turn_input_tokens += input
+                sess.turn_output_tokens += output
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_i64("input", input)
+                w.field_i64("output", output)
+                w.end_object()
+                api_emit_for_session(sess, "chat:usage", w.finish(), at, mut out)
+            },
+            .ContextUsage { used, size } => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_u64("used", used)
+                w.field_u64("size", size)
+                w.end_object()
+                api_emit_for_session(sess, "chat:context", w.finish(), at, mut out)
+            },
+            .AppRequest { turn_id, request_id, kind, call_id, title, raw_payload } => {
+                // Unattended jobs cannot wait for an interactive answer. Terminate the
+                // turn through the normal accounting path and reap its isolated child.
+                if sess.schedule_run_id.is_some() {
+                    let failed = DriverEvent {
+                        session_id: sess.session_id.clone(),
+                        native_id: api_backend_native_id(sess.backend),
+                        seq: 0u64,
+                        received_at_ms: at.to_u64(),
+                        payload: .TurnEnded {
+                            turn_id: turn_id.clone(),
+                            status: "failed",
+                            error: .Some("scheduled run requires interaction"),
+                        },
+                    }
+                    api_process_driver_events(db, mut sess, incoming_fence, current_host_epoch, [move failed], at, mut out, mut pending)
+                    return
+                }
+                let _ = sess.engine.register_approval(request_id, kind, title, at)
+                if sess.conversation_id is .Some(cid) && !cid.is_empty() {
+                    let ask_w = std.json.Writer.with_capacity(384 + title.len())
+                    ask_w.begin_object()
+                    ask_w.field_str("requestId", request_id)
+                    ask_w.field_str("requestKind", kind)
+                    ask_w.field_str("sessionId", sess.session_id)
+                    ask_w.field_str("turnId", turn_id)
+                    ask_w.field_u64("connGen", sess.conn_gen)
+                    ask_w.key("questions")
+                    ask_w.begin_array()
+                    if kind == "input" {
+                        acp_write_chat_questions(mut ask_w, raw_payload, title)
+                    } else {
+                        ask_w.begin_object()
+                        ask_w.field_str("id", "decision")
+                        ask_w.field_str("header", "Tool approval")
+                        ask_w.field_str("question", title)
+                        ask_w.key("options")
+                        ask_w.begin_array()
+                        ask_w.begin_object()
+                        ask_w.field_str("label", "allow_once")
+                        ask_w.field_str("description", "Allow once")
+                        ask_w.end_object()
+                        ask_w.begin_object()
+                        ask_w.field_str("label", "reject_once")
+                        ask_w.field_str("description", "Reject once")
+                        ask_w.end_object()
+                        ask_w.end_array()
+                        ask_w.field_bool("multiSelect", false)
+                        ask_w.field_bool("allowOther", false)
+                        ask_w.field_bool("secret", false)
+                        ask_w.end_object()
+                    }
+                    ask_w.end_array()
+                    ask_w.end_object()
+                    let ask_json = ask_w.finish()
+                    if (try {
+                        let upd = db.prepare(
+                            "UPDATE message
+                             SET status = 'waiting_for_input',
+                                 data = json_set(COALESCE(NULLIF(data, ''), '{}'), '$.ask', json(?1)),
+                                 revision = revision + 1,
+                                 updated_at = ?2
+                             WHERE id = ?3 AND conversation_id = ?4 AND status = 'working';",
+                        )?
+                        defer upd.finalize_quiet()
+                        upd.bind_text(1, ask_json)?
+                        upd.bind_i64(2, at)?
+                        upd.bind_text(3, turn_id)?
+                        upd.bind_text(4, cid)?
+                        let _ = upd.step()?
+                        ()
+                    }) is .Err(err) {
+                        let ew = std.json.Writer.with_capacity(160)
+                        ew.begin_object()
+                        ew.field_str("sessionId", sess.session_id)
+                        ew.field_str("detail", "persist approval ask failed: ${err.format()}")
+                        ew.end_object()
+                        api_emit_for_session(sess, "chat:protocol_error", ew.finish(), at, mut out)
+                    }
+                }
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("turnId", turn_id)
+                w.field_str("requestId", request_id)
+                w.field_str("kind", kind)
+                w.field_str("callId", call_id)
+                w.field_str("title", title)
+                w.end_object()
+                api_emit_for_session(sess, "permission:request", w.finish(), at, mut out)
+            },
+            .AppRequestCancelled { request_id } => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("requestId", request_id)
+                w.end_object()
+                api_emit_for_session(sess, "permission:cancelled", w.finish(), at, mut out)
+            },
+            .AppAnswered { request_id, outcome } => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("requestId", request_id)
+                w.field_str("outcome", outcome)
+                w.end_object()
+                api_emit_for_session(sess, "permission:answered", w.finish(), at, mut out)
+            },
+            .SteerApplied { turn_id, steer_id, .. } => {
+                if (try domain_conv_steer_receipt(db, turn_id, steer_id, true, at)) is .Err(_) {
+                    api_emit_for_session(sess, "chat:protocol_error", "{\"detail\":\"Cannot record steer receipt\"}", at, mut out)
+                }
+            },
+            .Signal { name, data } if name == "steer_receipt" => {
+                let receipt = std.json.Cursor.new(data)
+                if ext_str(receipt, "outcome") == "rejected" {
+                    let retry = try domain_conv_steer_receipt(db, ext_str(receipt, "turnId"), ext_str(receipt, "steerId"), false, at)
+                    match retry {
+                        .Ok(.Some(id)) => pending.push(id),
+                        .Ok(.None) => (),
+                        .Err(_) => api_emit_for_session(sess, "chat:protocol_error", "{\"detail\":\"Cannot queue rejected steer\"}", at, mut out),
+                    }
+                }
+                api_emit_for_session(sess, "chat:steer_receipt", data, at, mut out)
+            },
+            .TurnEnded { turn_id, status, error } => {
+                if !(sess.active_turn_id is .Some(active) && active == turn_id) { continue }
+                let assistant_text = sess.active_assistant_text.into_str_lossy()
+                sess.active_assistant_text = std.bytes.Bytes.new()
+                let remote_ring_seq = match sess.backend {
+                    .Remote { bridge } => bridge.last_remote_seq,
+                    _ => -1i64,
+                }
+                let next_seq = if remote_ring_seq > sess.remote_seq { remote_ring_seq } else { sess.remote_seq + 1 }
+                let turn_in = sess.turn_input_tokens
+                let turn_out = sess.turn_output_tokens
+                let commit = HostLiveTurnCommit {
+                    session_id: sess.session_id.clone(),
+                    conversation_id: match sess.conversation_id { .Some(c) => .Some(c.clone()), .None => .None },
+                    task_id: match sess.task_id { .Some(t) => .Some(t.clone()), .None => .None },
+                    task_run_id: match sess.task_run_id { .Some(r) => .Some(r.clone()), .None => .None },
+                    agent_id: sess.agent_id.clone(),
+                    native_id: api_backend_native_id(sess.backend),
+                    turn_id: turn_id.clone(),
+                    user_entry_id: "u-$turn_id",
+                    user_text: sess.active_user_text.clone(),
+                    assistant_entry_id: "a-$turn_id",
+                    assistant_text: assistant_text.clone(),
+                    status: status.clone(),
+                    error: match error { .Some(e) => .Some(e.clone()), .None => .None },
+                    request_key: "$turn_id:$next_seq:0",
+                    provider: sess.provider.clone(),
+                    model: sess.model.clone(),
+                    input: turn_in,
+                    output: turn_out,
+                    remote_seq: next_seq,
+                    usage_seq: next_seq,
+                    charged_input: sess.cumulative_input_tokens + turn_in,
+                    charged_output: sess.cumulative_output_tokens + turn_out,
+                    at: now_ms,
+                }
+                sess.pending_commit = .Some(move commit)
+                sess.pending_dispatch_key = std.mem.replace(mut sess.active_dispatch_key, .None)
+                sess.pending_fence = std.mem.replace(mut sess.active_fence, .None)
+                sess.engine.phase = .Idle
+                sess.engine.active_turn_id = .None
+                sess.engine.stopping_turn_id = .None
+                sess.engine.pending_approvals.clear()
+                sess.active_turn_id = .None
+                sess.task_run_id = .None
+                let _ = api_flush_commit(db, mut sess, current_host_epoch, at, false, mut out)
+            },
+            .Exited { code, signal, reason } => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                match code {
+                    .Some(c) => w.field_u64("code", c.to_u64()),
+                    .None => w.field_null("code"),
+                }
+                match signal {
+                    .Some(s) => w.field_i64("signal", s.to_i64()),
+                    .None => w.field_null("signal"),
+                }
+                w.field_str("reason", reason)
+                w.end_object()
+                api_emit_for_session(sess, "session:exited", w.finish(), at, mut out)
+            },
+            .ProtocolError { detail } => {
+                let w = std.json.Writer.with_capacity(128 + detail.len())
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("detail", detail)
+                w.end_object()
+                api_emit_for_session(sess, "chat:protocol_error", w.finish(), at, mut out)
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Non-blocking poll of all live in-process Blood ACP and remote SSH daemon sessions.
+/// PTY terminals are polled separately via `domain_terminal_poll` so canonical
+/// `taskWorkspace.terminals.<id>` events and 64 KiB replay rings stay synchronized.
+pub fn host_api_poll_live_sessions(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out = std.mem.replace(mut rt.recovered_events, [])
+    if !rt.sessions.is_empty() {
+        let now_ms = host_now_ms()
+        let active = std.mem.replace(mut rt.sessions, [])
+        for sess in move active {
+            let b_poll = std.mem.replace(mut sess.backend, .Closed)
+            let evs: Vec<DriverEvent> = match move b_poll {
+                .Closed => [],
+                .Local { client } => {
+                    let got = client.poll_events(1u64)
+                    api_restore_backend(mut sess, .Local { client: move client })
+                    move got
+                },
+                .Remote { bridge } => {
+                    let got = api_remote_poll_events(mut bridge, sess.session_id, 1u64)
+                    api_restore_backend(mut sess, .Remote { bridge: move bridge })
+                    move got
+                },
+            }
+            if evs.len() > 0 {
+                let inc_fence: Option<ExecutionFence> = match sess.driver_turn_fence {
+                    .Some(f) => .Some(f.clone_fence()),
+                    .None => .None,
+                }
+                api_process_driver_events(db, mut sess, inc_fence, rt.writer_epoch, move evs, now_ms, mut out, mut rt.pending_replies)
+            }
+            // If `session.commitBatch(final: true)` arrived after local SQLite already committed
+            // `TurnEnded`, emit `session.commitAck` now so the remote daemon clears `pending_final_end`.
+            if sess.pending_commit.is_none() && sess.active_turn_id.is_none() {
+                let b_post = std.mem.replace(mut sess.backend, .Closed)
+                match move b_post {
+                    .Remote { bridge } => {
+                        if bridge.pending_final_batch_seq is .Some(bseq) {
+                            let ack_tid = bridge.pending_final_turn_id ?? ""
+                            let ack_rseq = if bridge.pending_final_to_seq >= 0i64 { bridge.pending_final_to_seq } else { sess.remote_seq }
+                            api_remote_send_commit_ack_now(mut bridge, sess.session_id, ack_tid, bseq, ack_rseq, sess.remote_seq)
+                            bridge.pending_final_batch_seq = .None
+                            bridge.pending_final_turn_id = .None
+                        }
+                        api_restore_backend(mut sess, .Remote { bridge: move bridge })
+                    },
+                    other => { api_restore_backend(mut sess, move other) },
+                }
+            }
+            if (api_backend_is_exited(sess.backend) || ((sess.schedule_id.is_some() || sess.task_id.is_some()) && sess.active_turn_id.is_none())) && sess.pending_commit.is_none() {
+                let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "exited", 10u64)
+            } else {
+                rt.sessions.push(move sess)
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Turn Preparation & Unified W13-00 Dispatch Pipeline (Replies, Tasks, Schedules)
+// ============================================================================
+
+// Validate ownership before retrying any write, and flush before allocating a task run.
+priv fn api_prepare_session(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    input: HostEnsureSessionInput,
+) -> Result<HostSessionRow, HostApiCallResult> needs { SqliteFfi, std.sys.Process } {
+    let row = match try host_db_ensure_session(db, input) {
+        .Ok(s) => s,
+        .Err(.InvalidArg { detail }) => return .Err(.Err { message: detail, problem_code: .Some("session_conflict") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let sid = row.id.clone()
+    for i in 0..rt.sessions.len() {
+        if rt.sessions[i].session_id != sid || rt.sessions[i].pending_commit.is_none() { continue }
+        if api_flush_commit(db, mut rt.sessions[i], rt.writer_epoch, input.at, true, mut rt.recovered_events) is .Some(message) {
+            return .Err(.Err { message, problem_code: .Some("commit_pending") })
+        }
+        // A dead ACP child may have to reopen with the just-committed baseline.
+        row = match try host_db_get_session(db, sid) {
+            .Ok(.Some(s)) => s,
+            _ => return .Err(.Err { message: "cannot reload session '$sid'", problem_code: .Some("db_error") }),
+        }
+        break
+    }
+    .Ok(row)
+}
+
+priv fn api_start_acp_turn(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    session_row: HostSessionRow,
+    remote_target: Option<HostRemoteTarget>,
+    dispatch_key: str,
+    fence: ExecutionFence,
+    turn_id: str,
+    prompt_text: str,
+    images: Vec<AcpImageBlock>,
+    purpose: SessionPurpose,
+    task_run_id: Option<str>,
+    schedule_id: Option<str>,
+    schedule_run_id: Option<str>,
+    now_ms: i64,
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let sid = session_row.id.clone()
+    let live_opt: Option<HostLiveSession> = match move rt_take_session(mut rt, sid) {
+        .Some(existing) => {
+            let backend_matches = match (existing.backend, remote_target) {
+                (.Local { .. }, .None) => true,
+                (.Remote { bridge }, .Some(rtgt)) => bridge.machine_id == rtgt.machine_id && bridge.ssh_conn_gen == rtgt.ssh_conn_gen,
+                _ => false,
+            }
+            if api_backend_is_exited(existing.backend) || !backend_matches {
+                let _ = api_reap_session(move existing, mut rt.driver_registry, rt.subs.data_dir, "reopen", 10u64)
+                .None
+            } else {
+                .Some(move existing)
+            }
+        },
+        .None => .None,
+    }
+    let open_side_evs: Vec<DriverEvent> = []
+    let sess = match move live_opt {
+        .Some(existing) => {
+            if existing.active_turn_id.is_some() {
+                rt_put_session(mut rt, move existing)
+                let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
+                    .Ok(_) => "",
+                    .Err(e) => " (ledger: ${e.format()})",
+                }
+                return .Err { message: "a turn is already active on session '$sid'$note", problem_code: .Some("session_busy") }
+            }
+            existing.task_run_id = match task_run_id { .Some(id) => .Some(id.clone()), .None => .None }
+            existing.schedule_id = match schedule_id { .Some(s) => .Some(s.clone()), .None => .None }
+            existing.schedule_run_id = match schedule_run_id { .Some(r) => .Some(r.clone()), .None => .None }
+            move existing
+        },
+        .None => {
+            match remote_target {
+                .Some(rtgt) => {
+                    match try api_open_remote_session(
+                        db,
+                        mut rt,
+                        session_row,
+                        rtgt,
+                        dispatch_key,
+                        fence.turn.run_token,
+                        purpose,
+                        task_run_id,
+                        schedule_id,
+                        schedule_run_id,
+                        now_ms,
+                    ) {
+                        .Ok((s, side)) => {
+                            open_side_evs = move side
+                            move s
+                        },
+                        .Err(err) => {
+                            let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
+                                .Ok(_) => "",
+                                .Err(e) => " (ledger: ${e.format()})",
+                            }
+                            let code = if session_row.native_id.is_some() || session_row.last_seq > 0 { "resume_failed" } else { "spawn_failed" }
+                            return .Err { message: "${err.format()}$note", problem_code: .Some(code) }
+                        },
+                    }
+                },
+                .None => {
+                    match try api_open_live_session(db, mut rt, session_row, purpose, task_run_id, schedule_id, schedule_run_id, now_ms) {
+                        .Ok(s) => move s,
+                        .Err(err) => {
+                            let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
+                                .Ok(_) => "",
+                                .Err(e) => " (ledger: ${e.format()})",
+                            }
+                            let code = if session_row.native_id.is_some() || session_row.last_seq > 0 { "resume_failed" } else { "spawn_failed" }
+                            return .Err { message: "${err.format()}$note", problem_code: .Some(code) }
+                        },
+                    }
+                },
+            }
+        },
+    }
+
+    // PM 179 `canStart` live revocation recheck: if this is a schedule run, re-verify the
+    // run is still authorized after opening ACP, before sending the prompt.
+    let live_sched_id: Option<str> = match sess.schedule_id {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    if live_sched_id is .Some(sch_id) {
+        if !(api_schedule_can_start(db, sch_id, sess.schedule_run_id) ?? false) {
+            sess.schedule_run_id = .None
+            rt_put_session(mut rt, move sess)
+            let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
+                .Ok(_) => "",
+                .Err(e) => " (ledger: ${e.format()})",
+            }
+            return .Err {
+                message: "schedule '$sch_id' was paused or deleted before prompt start$note",
+                problem_code: .Some("schedule_revoked"),
+            }
+        }
+    }
+
+    let _ = sess.engine.begin_turn(.Some(turn_id.clone()), .Some(prompt_text.clone()), now_ms)
+    sess.conn_gen = fence.conn_gen
+    sess.engine.identity.conn_gen = fence.conn_gen
+    api_backend_set_conn_gen(mut sess, fence.conn_gen)
+    sess.active_dispatch_key = .Some(dispatch_key.clone())
+    sess.active_fence = .Some(fence.clone_fence())
+    sess.driver_turn_fence = .Some(fence.clone_fence())
+    sess.active_turn_id = .Some(turn_id.clone())
+    sess.active_user_text = prompt_text.clone()
+    sess.active_assistant_text = std.bytes.Bytes.new()
+    sess.turn_input_tokens = 0
+    sess.turn_output_tokens = 0
+
+    let b_start = std.mem.replace(mut sess.backend, .Closed)
+    let start_res: Result<Vec<DriverEvent>, ServerError> = match move b_start {
+        .Closed => .Err(ServerError.Process { detail: "session backend closed" }),
+        .Local { client } => {
+            let r: Result<Vec<DriverEvent>, ServerError> = try {
+                .Ok(client.start_prompt_with_images(turn_id, prompt_text, images, std.json.Cursor.new("{}"))?)
+            } catch {
+                err => .Err(err),
+            }
+            api_restore_backend(mut sess, .Local { client: move client })
+            move r
+        },
+        .Remote { bridge } => {
+            let r: Result<Vec<DriverEvent>, ServerError> = if !images.is_empty() {
+                .Err(ServerError.InvalidArg { detail: "remote SSH sessions do not support inline image attachments yet" })
+            } else {
+                let side: Vec<DriverEvent> = move open_side_evs
+                let p1 = api_remote_build_prompt_params(bridge, RemotePromptBuildArgs {
+                    dispatch_key: dispatch_key.clone(),
+                    run_token: fence.turn.run_token.clone(),
+                    turn_id: turn_id.clone(),
+                    prompt_text: prompt_text.clone(),
+                })
+                let call_res: Result<str, (i64, str, Option<str>)> = match api_remote_rpc_call(mut bridge, "session.control", p1, sess.session_id, 15_000u64, mut side) {
+                    .Ok(res) if api_remote_is_stale_owner(res) => {
+                        // Another SSH bridge (task/schedule/probe) advanced `remote-daemon`'s global `connGen`.
+                        // `stale_owner` returned BEFORE touching the session, so refreshing `hello` + `session.attach`
+                        // and retrying `prompt` once is side-effect-free (zero duplicate delivery).
+                        match api_remote_refresh_conn_gen(mut bridge, sess.session_id, sess.provider, true, mut side) {
+                            .Ok(_) => {
+                                let p2 = api_remote_build_prompt_params(bridge, RemotePromptBuildArgs {
+                                    dispatch_key: dispatch_key.clone(),
+                                    run_token: fence.turn.run_token.clone(),
+                                    turn_id: turn_id.clone(),
+                                    prompt_text: prompt_text.clone(),
+                                })
+                                api_remote_rpc_call(mut bridge, "session.control", p2, sess.session_id, 15_000u64, mut side)
+                            },
+                            .Err(msg) => .Err((-1i64, msg, .None)),
+                        }
+                    },
+                    other => other,
+                }
+                match call_res {
+                    .Ok(res) if api_remote_is_rejected(res) => {
+                        .Err(ServerError.Process { detail: "remote prompt rejected: $res" })
+                    },
+                    .Ok(_) => .Ok(move side),
+                    .Err((_, msg, _)) => .Err(ServerError.Process { detail: "remote prompt failed: $msg" }),
+                }
+            }
+            api_restore_backend(mut sess, .Remote { bridge: move bridge })
+            move r
+        },
+    }
+    let start_evs = match move start_res {
+        .Ok(evs) => move evs,
+        .Err(err) => {
+            sess.active_turn_id = .None
+            sess.active_dispatch_key = .None
+            sess.active_fence = .None
+            sess.task_run_id = .None
+            sess.schedule_run_id = .None
+            sess.engine.phase = .Idle
+            sess.engine.active_turn_id = .None
+            rt_put_session(mut rt, move sess)
+            let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
+                .Ok(_) => "",
+                .Err(e) => " (ledger: ${e.format()})",
+            }
+            return .Err { message: "${err.format()}$note", problem_code: .Some("prompt_failed") }
+        },
+    }
+
+    let live_native_id = api_backend_native_id(sess.backend)
+    if (try host_db_dispatch_mark_delivered(db, dispatch_key, fence.clone_fence(), live_native_id, now_ms)) is .Err(err) {
+        let w = std.json.Writer.with_capacity(160)
+        w.begin_object()
+        w.field_str("sessionId", sess.session_id)
+        w.field_str("detail", "dispatch ledger mark_delivered failed: ${err.format()}")
+        w.end_object()
+        api_emit_for_session(sess, "chat:protocol_error", w.finish(), now_ms, mut rt.recovered_events)
+    }
+    if api_backend_ssh_host_id(sess.backend) is .Some(sh_id) {
+        if remote_target is .Some(rtgt) {
+            let pdw = std.json.Writer.with_capacity(256)
+            pdw.begin_object()
+            pdw.field_str("dispatchKey", dispatch_key)
+            pdw.field_str("runToken", fence.turn.run_token)
+            pdw.field_str("hostOwner", rtgt.owner_host_id)
+            pdw.field_str("sessionId", live_native_id)
+            pdw.field_str("hostId", sess.session_id)
+            pdw.end_object()
+            if (try api_ssh_set_pending_dispatch(db, sh_id, pdw.finish(), now_ms)) is .Err(err) {
+                let ew = std.json.Writer.with_capacity(160)
+                ew.begin_object()
+                ew.field_str("sessionId", sess.session_id)
+                ew.field_str("detail", "persist remote pending dispatch failed: ${err.format()}")
+                ew.end_object()
+                api_emit_for_session(sess, "chat:protocol_error", ew.finish(), now_ms, mut rt.recovered_events)
+            }
+        }
+    }
+    api_process_driver_events(db, mut sess, .Some(fence.clone_fence()), rt.writer_epoch, move start_evs, now_ms, mut rt.recovered_events, mut rt.pending_replies)
+    rt_put_session(mut rt, move sess)
+    .Ok { result_json: "{}", events: [] }
+}
+
+/// Unified W13-00 dispatch pipeline shared by `api_run_reply`, `api_run_task`, and `api_run_schedule`:
+/// 1. Resolves `ExecutionTarget` (forbidding fallback across machines on offline or identity mismatch).
+/// 2. Enforces cancel-before-claim (ZERO spawn, ZERO delivery).
+/// 3. Transactional `Pending -> CAS Claim` via `HostTxStager`, staging `PostCommitIoAction.SpawnOrSteerAcpTurn`
+///    carrying ONLY `RunRef` + `RuntimeConfigRef` (ZERO expanded argv/env!).
+/// 4. Post-commit Step 1 overlay apply + Step 3 local or remote SSH ACP delivery (`Claimed -> Delivered`).
+priv fn api_dispatch_acp_turn(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    session_row: HostSessionRow,
+    run_ref: RunRef,
+    config_ref: RuntimeConfigRef,
+    prompt_text: str,
+    images: Vec<AcpImageBlock>,
+    purpose: SessionPurpose,
+    task_run_id: Option<str>,
+    schedule_id: Option<str>,
+    schedule_run_id: Option<str>,
+    now_ms: i64,
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let target = execution_resolve_target(db, config_ref.machine_id, .None, rt.writer_epoch)?
+    if target.reject_code().is_some() {
+        let (code, message) = api_target_unavailable_msg(target)
+        return .Err { message, problem_code: .Some(code) }
+    }
+    let remote_target: Option<HostRemoteTarget> = if target.is_local_ready() {
+        .None
+    } else {
+        match target {
+            .RemoteSsh { machine_id, owner_host_id, ssh_conn_gen, .. } => .Some(HostRemoteTarget {
+                machine_id,
+                owner_host_id,
+                ssh_conn_gen,
+            }),
+            other => {
+                let (code, message) = api_target_unavailable_msg(other)
+                return .Err { message, problem_code: .Some(code) }
+            },
+        }
+    }
+
+    let dispatch_key = run_ref.dispatch_key("primary")
+    if rt.cancelled_turns.contains(run_ref.turn_id) {
+        let _ = rt.cancelled_turns.remove(run_ref.turn_id)
+        let _ = host_db_dispatch_cancel_before_claim(
+            db,
+            dispatch_key,
+            .Some(run_ref.clone_ref()),
+            .Some(config_ref.clone_ref()),
+            rt.writer_epoch,
+            now_ms,
+        )?
+        return .Ok { result_json: "{}", events: [] }
+    }
+
+    let turn_gen = rt.next_turn_gen
+    rt.next_turn_gen += 1u64
+    let conn_gen = rt.next_conn_gen
+    rt.next_conn_gen += 1u64
+    let run_token = "tok-${rt.writer_epoch}-$turn_gen-${run_ref.turn_id}"
+
+    let stager = HostTxStager.new()
+    stager.begin(db)?
+    let pending = match try host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, now_ms) {
+        .Ok(r) => r,
+        .Err(err) => {
+            stager.abort_scope(db, err.format())
+            fail err
+        },
+    }
+    // W13-00 §二.3 pre-claim DB re-check: verify agent was not deleted or updated mid-prep,
+    // and verify schedule is still active when `schedule_id` is set.
+    let live_config_version = config_ref.config_version
+    match try host_db_get_agent(db, config_ref.agent_id) {
+        .Ok(.Some(live_agent)) => {
+            live_config_version = if live_agent.updated_at > 0i64 { live_agent.updated_at.to_u64() } else { 1u64 }
+        },
+        .Ok(.None) => {
+            stager.abort_scope(db, "agent deleted before dispatch claim")
+            return .Err {
+                message: "agent '${config_ref.agent_id}' no longer exists before dispatch claim",
+                problem_code: .Some("agent_deleted"),
+            }
+        },
+        .Err(err) => {
+            stager.abort_scope(db, err.format())
+            fail err
+        },
+    }
+    if schedule_id is .Some(sch_id) {
+        let sched_active = match try api_schedule_can_start(db, sch_id, schedule_run_id) {
+            .Ok(ok) => ok,
+            .Err(err) => {
+                stager.abort_scope(db, err.format())
+                fail err
+            },
+        }
+        if !sched_active {
+            stager.abort_scope(db, "schedule revoked before dispatch claim")
+            return .Err {
+                message: "schedule '$sch_id' was paused or deleted before dispatch claim",
+                problem_code: .Some("schedule_revoked"),
+            }
+        }
+    }
+    if pending.config_ref.fingerprint() != config_ref.fingerprint() {
+        stager.abort_scope(db, "runtime config fingerprint mismatch before claim")
+        return .Err {
+            message: "runtime config changed before dispatch claim",
+            problem_code: .Some("config_mismatch"),
+        }
+    }
+    let claim = match try host_db_dispatch_cas_claim_tx(
+        db,
+        dispatch_key,
+        rt.writer_epoch,
+        live_config_version,
+        turn_gen,
+        run_token,
+        conn_gen,
+        now_ms,
+    ) {
+        .Ok(c) => c,
+        .Err(err) => {
+            stager.abort_scope(db, err.format())
+            fail err
+        },
+    }
+    match claim {
+        .AlreadyCancelled => {
+            stager.abort_scope(db, "dispatch cancelled before claim")
+            return .Ok { result_json: "{}", events: [] }
+        },
+        .AlreadyCommitted { ack_json } => {
+            stager.abort_scope(db, "dispatch already committed")
+            return .Ok { result_json: ack_json, events: [] }
+        },
+        .AlreadyClaimed { .. } => {
+            stager.abort_scope(db, "dispatch already claimed")
+            return .Err {
+                message: "dispatch '$dispatch_key' already claimed",
+                problem_code: .Some("dispatch_claimed"),
+            }
+        },
+        .AlreadyFailed | .Missing | .ConfigVersionMismatch { .. } => {
+            stager.abort_scope(db, "dispatch claim rejected")
+            return .Err {
+                message: "dispatch '$dispatch_key' could not be claimed",
+                problem_code: .Some("dispatch_rejected"),
+            }
+        },
+        .Claimed { .. } => {
+            stager.stage_overlay(.UpsertLiveSession {
+                session_id: run_ref.session_id.clone(),
+                status: "claimed",
+                turn_gen,
+                run_token: run_token.clone(),
+            })
+            stager.stage_io(.SpawnOrSteerAcpTurn {
+                run_ref: run_ref.clone_ref(),
+                config_ref: config_ref.clone_ref(),
+                turn_gen,
+                run_token: run_token.clone(),
+            })
+        },
+    }
+    let .Some(bundle) = stager.commit_scope(db)? else {
+        fail ServerError.Assertion { detail: "dispatch claim commit_scope must return bundle" }
+    }
+    host_tx_apply_overlay_effects(mut rt.overlay, move bundle.overlay_effects)
+
+    let out_res: HostApiCallResult = .Ok { result_json: "{}", events: [] }
+    for action in move bundle.io_actions {
+        if action is .SpawnOrSteerAcpTurn { run_ref: io_run, turn_gen: io_tg, run_token: io_tok, .. } {
+            let fence = ExecutionFence {
+                turn: TurnFence {
+                    host_epoch: rt.writer_epoch,
+                    session_id: io_run.session_id.clone(),
+                    turn_gen: io_tg,
+                    run_token: io_tok,
+                },
+                conn_gen,
+            }
+            out_res = api_start_acp_turn(
+                db,
+                mut rt,
+                session_row,
+                remote_target,
+                dispatch_key,
+                fence,
+                io_run.turn_id,
+                prompt_text,
+                images,
+                purpose,
+                task_run_id,
+                schedule_id,
+                schedule_run_id,
+                now_ms,
+            )
+            break
+        }
+    }
+    out_res
+}
+
+// Pause only revokes automatic triggers. All three dispatch checkpoints must
+// still see the same running claim, including after the ACP handshake.
+priv fn api_schedule_can_start(db: SqliteDb, id: str, run_id: Option<str>) -> bool needs { SqliteFfi } fails { ServerError } {
+    let .Some(rid) = run_id else { return false }
+    let q = db.prepare(
+        "SELECT 1 FROM schedule s JOIN schedule_run r ON r.schedule_id=s.id
+         WHERE s.id=?1 AND r.id=?2 AND r.status='running'
+           AND (s.status='active' OR (s.status='paused' AND r.trigger='manual'));",
+    )?
+    defer q.finalize_quiet()
+    q.bind_text(1, id)?
+    q.bind_text(2, rid)?
+    q.step()? is .Row
+}
+
+priv fn api_schedule_directory_for_machine(
+    db: SqliteDb,
+    project_id: str,
+    directory_id: str,
+    machine_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    {
+        let stmt = db.prepare(
+            "SELECT d.path FROM project_directory p
+             JOIN directory d ON d.id = p.directory_id
+             WHERE p.project_id = ?1 AND d.id = ?2 AND d.machine_id = ?3
+             LIMIT 1;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, project_id)?
+        stmt.bind_text(2, directory_id)?
+        stmt.bind_text(3, machine_id)?
+        if stmt.step()? is .Row {
+            return .Some(stmt.column_text(0)?)
+        }
+    }
+    let fallback = db.prepare("SELECT path FROM directory WHERE id = ?1 AND machine_id = ?2 LIMIT 1;")?
+    defer fallback.finalize_quiet()
+    fallback.bind_text(1, directory_id)?
+    fallback.bind_text(2, machine_id)?
+    if fallback.step()? is .Row { .Some(fallback.column_text(0)?) } else { .None }
+}
+
+// Both kinds of schedule have already claimed a run before opening an ACP process.
+priv fn api_run_schedule(
+    db: SqliteDb, mut rt: HostRuntimeState, id: str, run_id: str, at: i64,
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let .Some(row) = host_db_get_schedule(db, id)? else {
+        fail ServerError.InvalidArg { detail: "schedule no longer exists" }
+    }
+    if !api_schedule_can_start(db, id, .Some(run_id.clone()))? {
+        fail ServerError.InvalidArg { detail: "schedule is no longer active" }
+    }
+    let target = execution_resolve_target(db, row.machine_id, .None, rt.writer_epoch)?
+    let is_remote = match target {
+        .LocalBroker { .. } => false,
+        .RemoteSsh { .. } => true,
+        other => {
+            let (_, msg) = api_target_unavailable_msg(other)
+            fail ServerError.InvalidArg { detail: msg }
+        },
+    }
+    if host_schedule_project_error(db, row.project_id) is .Some(err) { return err }
+    let cwd = if !is_remote {
+        if row.directory_id == "dir-default" { rt.default_cwd.clone() } else {
+            let .Some(path) = host_db_schedule_directory(db, row.project_id, row.directory_id)? else {
+                fail ServerError.InvalidArg { detail: "schedule directory no longer local" }
+            }
+            path
+        }
+    } else {
+        match api_schedule_directory_for_machine(db, row.project_id, row.directory_id, row.machine_id)? {
+            .Some(path) if !path.is_empty() => path,
+            _ => match host_db_get_machine(db, row.machine_id)? {
+                .Some(m) => match m.home {
+                    .Some(h) if !h.is_empty() => h,
+                    _ => fail ServerError.InvalidArg { detail: "schedule directory not available on remote machine '${row.machine_id}'" },
+                },
+                .None => fail ServerError.InvalidArg { detail: "schedule directory not available on remote machine '${row.machine_id}'" },
+            },
+        }
+    }
+    let agent_id = match row.agent_id { .Some(a) => a.clone(), _ => "agent-blood-default" }
+    let agent = host_db_get_agent(db, agent_id)?
+    if row.agent_id.is_some() && agent.is_none() {
+        fail ServerError.InvalidArg { detail: "schedule agent no longer exists" }
+    }
+    let runtime = row.runtime_id ?? match agent { .Some(a) => a.runtime.clone(), _ => "acp" }
+    let model = row.model ?? "acp-default"
+    let sid = "sess-$run_id"
+    let run_ref = RunRef {
+        session_id: sid.clone(),
+        source: .Schedule { schedule_run_id: run_id.clone() },
+        turn_id: run_id.clone(),
+    }
+    let (session, config_ref) = db.with_transaction() {
+        let srow = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: sid.clone(), agent_id: .Some(agent_id.clone()), conversation_id: .None,
+            project_id: .Some(row.project_id.clone()), task_id: .None, runtime: runtime.clone(), cwd: cwd.clone(),
+            model: model.clone(), purpose: "chat", at,
+        })?
+        // The first unattended run creates its default agent along with the session.
+        let .Some(owner) = host_db_get_agent(db, agent_id)? else {
+            fail ServerError.InvalidArg { detail: "schedule agent no longer exists" }
+        }
+        let config = RuntimeConfigRef {
+            machine_id: row.machine_id.clone(),
+            agent_id: agent_id.clone(),
+            runtime_id: runtime.clone(),
+            profile_id: owner.profile_id,
+            model: model.clone(),
+            role: "schedule",
+            config_version: if owner.updated_at > 0 { owner.updated_at.to_u64() } else { 1u64 },
+        }
+        let _ = host_db_dispatch_put_pending_tx(db, run_ref, config, rt.writer_epoch, at)?
+        (srow, config)
+    }?
+    api_dispatch_acp_turn(
+        db,
+        mut rt,
+        session,
+        run_ref,
+        config_ref,
+        row.prompt,
+        [],
+        .Chat,
+        .None,
+        .Some(id.clone()),
+        .Some(run_id.clone()),
+        at,
+    )?
+}
+
+priv struct PendingScheduleFailure {
+    id: str
+    reason: str
+    at: i64
+}
+
+// A cancelled or failed-to-open child has no pending ACP turn to retry.
+priv fn api_fail_schedule(
+    db: SqliteDb, mut rt: HostRuntimeState, id: str, reason: str, at: i64,
+) -> Option<str> needs { SqliteFfi } {
+    if (try host_db_fail_schedule_run(db, id, reason, at)) is .Err(err) {
+        rt.failed_runs.push(PendingScheduleFailure { id: id.clone(), reason: reason.clone(), at })
+        return .Some(err.format())
+    }
+    .None
+}
+
+pub fn host_api_tick_schedules(
+    db: SqliteDb, mut rt: HostRuntimeState, now_ms: i64, startup: bool,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ServerError } {
+    let failed = std.mem.replace(mut rt.failed_runs, [])
+    for run in move failed {
+        if api_fail_schedule(db, mut rt, run.id, run.reason, run.at) is .Some(err) {
+            std.sys.Stdio.eprintln("schedule settlement: $err")
+        }
+    }
+    for i in 0..rt.sessions.len() {
+        if rt.sessions[i].pending_commit.is_some() {
+            if api_flush_commit(db, mut rt.sessions[i], rt.writer_epoch, now_ms, true, mut rt.recovered_events) is .Some(err) {
+                std.sys.Stdio.eprintln("turn commit: $err")
+            }
+        }
+    }
+
+    let due = host_db_due_schedules(db, now_ms, startup)?
+    if due.is_empty() { return }
+    let primary_mid = host_db_primary_machine_id(db)?
+    let running = host_sql_query_opt_i64_1(
+        db,
+        "SELECT COUNT(*) FROM schedule_run r JOIN schedule s ON s.id = r.schedule_id
+         WHERE r.status = 'running' AND s.machine_id IN ('primary', ?1);",
+        primary_mid,
+    )? ?? 0i64
+    for id in due {
+        if !startup && running >= SCHED_DEFAULT_MAX_CONCURRENT { break }
+        let .Some(row) = host_db_get_schedule(db, id)? else { continue }
+        if row.max_runs is .Some(limit) && host_db_count_completed_schedule_runs(db, id)? >= limit {
+            host_db_advance_schedule(db, id, .None)?
+            continue
+        }
+        if startup {
+            if row.next_run_at is .Some(t) && t > now_ms { continue }
+            host_db_advance_schedule(db, id, host_schedule_next(row.cron, row.timezone, now_ms)?)?
+            continue
+        }
+        let .Some(slot) = row.next_run_at else { continue }
+        if host_schedule_project_error(db, row.project_id).is_some() { continue }
+        if host_db_has_running_schedule_run(db, id)? || host_db_find_schedule_run_by_slot(db, id, slot)?.is_some() { continue }
+        let run_id = "srun-slot-${id.len()}-$id-$slot"
+        let cwd = host_db_schedule_directory(db, row.project_id, row.directory_id)?
+        let next = host_schedule_next(row.cron, row.timezone, now_ms)?
+        host_db_claim_schedule_run(db, HostCreateScheduleRunInput {
+            run_id: run_id.clone(), schedule_id: id.clone(), trigger: "schedule", scheduled_for: slot,
+            agent_id: row.agent_id, runtime_id: row.runtime_id, cwd, at: now_ms,
+        }, next)?
+        rt.pending_schedules.push((id.clone(), run_id))
+        running += 1
+    }
+}
+
+// Read the committed prompt again at admission: a queued input can be edited,
+// withdrawn or stopped between the acknowledgement and the previous turn ending.
+priv fn api_reply_images(
+    db: SqliteDb, data_dir: str, cid: str, data: str,
+) -> Vec<AcpImageBlock> needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let images: Vec<AcpImageBlock> = []
+    let .Some(items) = acp_json_opt_field(std.json.Cursor.new(data), "attachments") else { return images }
+    loop {
+        let .Some(item) = acp_json_next_elem(mut items) else { break }
+        let id = ext_str(item, "id")
+        let .Some(row) = host_db_get_attachment(db, id)? else {
+            fail ServerError.InvalidArg { detail: "missing reply attachment" }
+        }
+        if row.conversation_id != .Some(cid.clone()) || !row.sent {
+            fail ServerError.InvalidArg { detail: "attachment does not belong to this conversation" }
+        }
+        if !domain_attachments_is_picture_type(row.content_type) { continue }
+        match move domain_attachments_read_all(db, data_dir, id) {
+            .Ok((_, bytes)) => images.push(AcpImageBlock {
+                mime_type: domain_attachments_mime_essence(row.content_type),
+                data: host_base64_encode(bytes.view_of()),
+            }),
+            .Err((msg, _)) => fail ServerError.InvalidArg { detail: msg },
+        }
+    }
+    images
+}
+
+priv fn api_run_reply(
+    db: SqliteDb, mut rt: HostRuntimeState, id: str, at: i64,
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if rt.cancelled_turns.contains(id) {
+        let _ = rt.cancelled_turns.remove(id)
+        let _ = host_db_dispatch_cancel_pending_by_turn_id(db, id, at)?
+        return .Ok { result_json: "{}", events: [] }
+    }
+    let primary_mid = host_db_primary_machine_id(db)?
+    let q = db.prepare(
+        "SELECT m.conversation_id, m.agent_id, u.text, p.session_id, c.project_id,
+                a.runtime, a.model, a.deleted_at, COALESCE(a.machine_id,'primary'), COALESCE(pr.machine_id,'primary'),
+                COALESCE(pr.archived,0), c.archived,
+                (SELECT d.path FROM effective_conversation_directory e JOIN directory d ON d.id=e.directory_id
+                 WHERE e.conversation_id=c.id ORDER BY e.position LIMIT 1),
+                EXISTS(SELECT 1 FROM _conv_queued_edit_leases WHERE message_id=u.id AND expires_at>?2),
+                a.profile_id, a.system_role, a.updated_at, u.data,
+                COALESCE(pr.project_mode,'local')
+         FROM message m JOIN message u ON u.id=m.reply_to_id AND u.conversation_id=m.conversation_id
+         JOIN conversation c ON c.id=m.conversation_id
+         LEFT JOIN participant p ON p.conversation_id=c.id AND p.agent_id=m.agent_id
+         LEFT JOIN agent a ON a.id=m.agent_id LEFT JOIN project pr ON pr.id=c.project_id
+         WHERE m.id=?1 AND m.author='agent' AND m.status IN ('working','queued');",
+    )?
+    defer q.finalize_quiet()
+    q.bind_text(1, id)?
+    q.bind_i64(2, at)?
+    if q.step()? is .Done {
+        let _ = host_db_dispatch_cancel_pending_by_turn_id(db, id, at)?
+        return .Ok { result_json: "{}", events: [] }
+    }
+    let cid = q.column_text(0)?
+    let aid = q.column_text(1)?
+    let sid = q.column_text_opt(3)? ?? api_next_id(mut rt, "sess-chat", at)
+    if rt_session_is_busy(rt, sid) || q.column_bool(13) {
+        rt.pending_replies.push(id.clone())
+        return .Ok { result_json: "{}", events: [] }
+    }
+    if q.column_text_opt(5)?.is_none() || q.column_i64_opt(7)?.is_some()
+        || q.column_bool(10) || q.column_bool(11) {
+        fail ServerError.InvalidArg { detail: "chat owner is archived or deleted" }
+    }
+    let agent_machine = q.column_text(8)?
+    let proj_machine = q.column_text(9)?
+    let proj_mode = q.column_text(18)?
+    let has_project = q.column_text_opt(4)?.is_some()
+    let owner_machine = if has_project && proj_mode != "git" {
+        if !api_same_machine(agent_machine, proj_machine, primary_mid) {
+            fail ServerError.InvalidArg { detail: "chat agent ('$agent_machine') and project ('$proj_machine') belong to different machines" }
+        }
+        proj_machine.clone()
+    } else {
+        agent_machine.clone()
+    }
+    let owner_target = execution_resolve_target(db, owner_machine, .None, rt.writer_epoch)?
+    let is_remote = match owner_target {
+        .LocalBroker { .. } => false,
+        .RemoteSsh { .. } => true,
+        other => {
+            let (_, msg) = api_target_unavailable_msg(other)
+            fail ServerError.InvalidArg { detail: msg }
+        },
+    }
+    let prompt = q.column_text(2)?
+    let images = api_reply_images(db, rt.subs.data_dir, cid, q.column_text_opt(17)? ?? "{}")?
+    let runtime = q.column_text(5)?
+    let model = q.column_text_opt(6)? ?? "acp-default"
+    let profile_id = q.column_text_opt(14)?
+    let role = match q.column_text_opt(15)? {
+        .Some(sr) if !sr.is_empty() => sr,
+        _ => "chat",
+    }
+    let agent_updated = q.column_i64_opt(16)? ?? 1i64
+    let config_version = if agent_updated > 0i64 { agent_updated.to_u64() } else { 1u64 }
+    let resolved_cwd = match q.column_text_opt(12)? {
+        .Some(p) if !p.is_empty() => p,
+        _ => if is_remote {
+            match host_db_get_machine(db, owner_machine)? {
+                .Some(m) => match m.home {
+                    .Some(h) if !h.is_empty() => h,
+                    _ => ".",
+                },
+                .None => ".",
+            }
+        } else {
+            rt.default_cwd.clone()
+        },
+    }
+    let input = HostEnsureSessionInput {
+        session_id: sid.clone(), agent_id: .Some(aid.clone()), conversation_id: .Some(cid.clone()),
+        project_id: q.column_text_opt(4)?, task_id: .None, runtime: runtime.clone(),
+        cwd: resolved_cwd, model: model.clone(),
+        purpose: "chat", at,
+    }
+    let session = match api_prepare_session(db, mut rt, input) {
+        .Ok(row) => row,
+        .Err(err) => return err,
+    }
+    let run_ref = RunRef {
+        session_id: sid.clone(),
+        source: .Reply { reply_id: id.clone() },
+        turn_id: id.clone(),
+    }
+    let config_ref = RuntimeConfigRef {
+        machine_id: owner_machine,
+        agent_id: aid.clone(),
+        runtime_id: runtime,
+        profile_id,
+        model,
+        role,
+        config_version,
+    }
+    db.with_transaction() {
+        {
+            let bind = db.prepare("UPDATE participant SET session_id=?1 WHERE conversation_id=?2 AND agent_id=?3;")?
+            defer bind.finalize_quiet()
+            bind.bind_text(1, sid)?
+            bind.bind_text(2, cid)?
+            bind.bind_text(3, aid)?
+            let _ = bind.step()?
+        }
+        if db.query_i64("SELECT changes();")? != 1 {
+            fail ServerError.InvalidArg { detail: "agent left conversation" }
+        }
+        domain_conv_dequeue(db, id)?
+        {
+            let work = db.prepare("UPDATE message SET status='working',revision=revision+1,updated_at=?2 WHERE id=?1 AND status='queued';")?
+            defer work.finalize_quiet()
+            work.bind_text(1, id)?
+            work.bind_i64(2, at)?
+            let _ = work.step()?
+        }
+        let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
+    }?
+    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, prompt, images, .Chat, .None, .None, .None, at)?
+}
+
+priv fn api_run_task(
+    db: SqliteDb, mut rt: HostRuntimeState, run: str, tid: str, at: i64,
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let gate = host_task_gate(db, tid)?
+    if gate.code == TASK_GATE_WAITING { return .Ok { result_json: "{}", events: [] } }
+    if gate.code == TASK_GATE_BROKEN { fail ServerError.InvalidArg { detail: "dependency cancelled" } }
+    let primary_mid = host_db_primary_machine_id(db)?
+    let q = db.prepare(
+        "SELECT COALESCE(NULLIF(t.description,''),t.title), t.project_id, a.id, a.runtime,
+                COALESCE(t.model_override,a.model), COALESCE(a.machine_id,'primary'), t.workspace_mode,
+                t.execution_mode, d.path, d.machine_id, COALESCE(p.archived,0),
+                COALESCE(p.machine_id,'primary'), t.archived_at, t.status,
+                a.profile_id, a.updated_at, COALESCE(p.project_mode,'local')
+         FROM task t LEFT JOIN project p ON p.id=t.project_id
+         LEFT JOIN agent a ON a.id=COALESCE(t.assignee_agent,t.created_by_agent) AND a.deleted_at IS NULL
+         LEFT JOIN task_workspace w ON w.task_id=t.id AND w.position=0
+         LEFT JOIN directory d ON d.id=COALESCE(w.directory_id,
+            (SELECT directory_id FROM project_directory WHERE project_id=t.project_id ORDER BY position LIMIT 1))
+         WHERE t.id=?1;",
+    )?
+    defer q.finalize_quiet()
+    q.bind_text(1, tid)?
+    if q.step()? is .Done || q.column_text_opt(2)?.is_none() || q.column_bool(10)
+        || q.column_i64_opt(12)?.is_some() || q.column_text(13)? == "cancelled" {
+        fail ServerError.InvalidArg { detail: "task owner is archived, cancelled, or deleted" }
+    }
+    let agent_machine = q.column_text(5)?
+    let dir_machine_opt = q.column_text_opt(9)?
+    let proj_machine = q.column_text(11)?
+    let proj_mode = q.column_text(16)?
+    let owner_machine = match dir_machine_opt {
+        .Some(dm) if !dm.is_empty() => dm,
+        _ => if proj_mode != "git" { proj_machine.clone() } else { agent_machine.clone() },
+    }
+    if !api_same_machine(agent_machine, owner_machine, primary_mid)
+        || (proj_mode != "git" && !api_same_machine(proj_machine, owner_machine, primary_mid)) {
+        fail ServerError.InvalidArg { detail: "task agent, directory, and project belong to different machines" }
+    }
+    let owner_target = execution_resolve_target(db, owner_machine, .None, rt.writer_epoch)?
+    let is_remote = match owner_target {
+        .LocalBroker { .. } => false,
+        .RemoteSsh { .. } => true,
+        other => {
+            let (_, msg) = api_target_unavailable_msg(other)
+            fail ServerError.InvalidArg { detail: msg }
+        },
+    }
+    let swarm = q.column_text(7)? == "swarm"
+    let cwd = if is_remote {
+        match q.column_text_opt(8)? {
+            .Some(p) if !p.is_empty() => p,
+            _ => match host_db_get_machine(db, owner_machine)? {
+                .Some(m) => match m.home {
+                    .Some(h) if !h.is_empty() => h,
+                    _ => ".",
+                },
+                .None => ".",
+            },
+        }
+    } else if q.column_text(6)? == "worktree" {
+        task_checkout(db, tid, rt.worktrees_dir)?
+    } else {
+        q.column_text_opt(8)? ?? rt.default_cwd.clone()
+    }
+    let prompt = q.column_text(0)?
+    if swarm {
+        {
+            let input = db.prepare(
+                "SELECT m.text FROM conversation_input i JOIN message m ON m.id=i.message_id
+                 JOIN conversation c ON c.id=i.conversation_id WHERE i.message_id=?1 AND c.task_id=?2 AND i.reply_id IS NULL;",
+            )?
+            defer input.finalize_quiet()
+            input.bind_text(1, run)?
+            input.bind_text(2, tid)?
+            if input.step()? is .Row { prompt = input.column_text(0)? }
+        }
+        if domain_swarms_bind_task_coordinator(db, mut rt, tid, .Some(run.clone()), at) is .Err((_, reason)) {
+            fail ServerError.InvalidArg { detail: reason }
+        }
+    }
+    let sid = "sess-$run"
+    let aid = q.column_text(2)?
+    let runtime = q.column_text(3)?
+    let model = q.column_text_opt(4)? ?? "acp-default"
+    let profile_id = q.column_text_opt(14)?
+    let agent_updated = q.column_i64_opt(15)? ?? 1i64
+    let config_version = if agent_updated > 0i64 { agent_updated.to_u64() } else { 1u64 }
+    let run_ref = RunRef {
+        session_id: sid.clone(),
+        source: .Task { task_run_id: run.clone() },
+        turn_id: run.clone(),
+    }
+    let config_ref = RuntimeConfigRef {
+        machine_id: owner_machine,
+        agent_id: aid.clone(),
+        runtime_id: runtime.clone(),
+        profile_id,
+        model: model.clone(),
+        role: "task",
+        config_version,
+    }
+    let session = db.with_transaction() {
+        let row = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: sid.clone(), agent_id: .Some(aid.clone()), task_id: .Some(tid.clone()),
+            project_id: q.column_text_opt(1)?, conversation_id: .None, runtime: runtime.clone(),
+            model: model.clone(), cwd: cwd.clone(), at, purpose: "task",
+        })?
+        {
+            let start = db.prepare(
+                "UPDATE task_run SET status='running', queue_reason=NULL, session_id=?2, workspace=?3,
+                     started_at=?4, last_event_at=?4 WHERE id=?1 AND status='queued';",
+            )?
+            defer start.finalize_quiet()
+            start.bind_text(1, run)?
+            start.bind_text(2, sid)?
+            start.bind_text(3, cwd)?
+            start.bind_i64(4, at)?
+            let _ = start.step()?
+        }
+        if db.query_i64("SELECT changes();")? != 1 { fail ServerError.InvalidArg { detail: "task no longer queued" } }
+        if swarm {
+            host_sql_exec_1_text(db, "DELETE FROM conversation_input WHERE message_id=?1 AND reply_id IS NULL;", run)?
+        }
+        {
+            let upd = db.prepare("UPDATE task SET status='in_progress', updated_at=?2 WHERE id=?1;")?
+            defer upd.finalize_quiet()
+            upd.bind_text(1, tid)?
+            upd.bind_i64(2, at)?
+            let _ = upd.step()?
+        }
+        let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
+        row
+    }?
+    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, prompt, [], .Task, .Some(run.clone()), .None, .None, at)?
+}
+
+priv fn api_start_error(
+    move result: Result<HostApiCallResult, ServerError>,
+) -> Option<str> {
+    match move result {
+        .Err(err) => .Some(err.format()),
+        .Ok(.Err { message, .. }) => .Some(message),
+        .Ok(.Ok { .. }) => .None,
+    }
+}
+
+pub fn host_api_dispatch_ready(
+    db: SqliteDb, mut rt: HostRuntimeState, at: i64, scan_tasks: bool,
+) needs { std.sys.Net, std.sys.Random, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    // Flush any cancel-before-claim tombstones into SQLite so cancelled Pending rows survive restarts.
+    if !rt.cancelled_turns.is_empty() {
+        let cancelled = std.mem.replace(mut rt.cancelled_turns, Set.new())
+        let ckeys: Vec<str> = []
+        cancelled.for_each { k => ckeys.push(k.clone()) }
+        for tid in ckeys {
+            let _ = host_db_dispatch_cancel_pending_by_turn_id(db, tid, at)?
+        }
+    }
+    let replies = std.mem.replace(mut rt.pending_replies, [])
+    for id in replies {
+        let res = try api_run_reply(db, mut rt, id, at)
+        if api_start_error(move res) is .Some(reason) {
+            host_db_finish_reply(db, id, "failed", "The reply could not be started: $reason", at)?
+        }
+    }
+    let schedules = std.mem.replace(mut rt.pending_schedules, [])
+    for pair in schedules {
+        let (sid, rid) = pair
+        let res = try api_run_schedule(db, mut rt, sid, rid, at)
+        if api_start_error(move res) is .Some(reason) {
+            let _ = api_fail_schedule(db, mut rt, rid, reason, at)
+            rt.recovered_events.push(HostWireOutboundEvent { target: "schedules", name: "schedule:run_failed", data_json: "{}", at_ms: at })
+        }
+    }
+    if !scan_tasks { return }
+    let ready: Vec<(str, str)> = []
+    {
+        let queued = db.prepare(
+            "SELECT r.id,r.task_id FROM task_run r JOIN task t ON r.task_id=t.id
+             WHERE r.status='queued' AND r.role='executor' AND r.waits_for_deps=1 AND r.continues_run_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM task_run active WHERE active.task_id=t.id AND active.status IN ('running','starting'))
+               AND NOT EXISTS (SELECT 1 FROM task_run older WHERE older.task_id=t.id AND older.status='queued' AND older.rowid<r.rowid)
+             ORDER BY r.created_at,r.id;",
+        )?
+        defer queued.finalize_quiet()
+        while queued.step()? is .Row { ready.push((queued.column_text(0)?, queued.column_text(1)?)) }
+    }
+    for pair in ready {
+        let (rid, tid) = pair
+        let res = try api_run_task(db, mut rt, rid, tid, at)
+        if api_start_error(move res) is .Some(reason) {
+            db.with_transaction() {
+                {
+                    let end_run = db.prepare(
+                        "UPDATE task_run SET status='failed',error=?2,finished_at=?3,last_event_at=?3
+                         WHERE id=?1 AND status IN ('queued','running');",
+                    )?
+                    defer end_run.finalize_quiet()
+                    end_run.bind_text(1, rid)?
+                    end_run.bind_text(2, reason)?
+                    end_run.bind_i64(3, at)?
+                    let _ = end_run.step()?
+                }
+                {
+                    let block = db.prepare("UPDATE task SET status='blocked',updated_at=?2 WHERE id=?1 AND status IN ('todo','in_progress');")?
+                    defer block.finalize_quiet()
+                    block.bind_text(1, tid)?
+                    block.bind_i64(2, at)?
+                    let _ = block.step()?
+                }
+            }?
+            rt.recovered_events.push(HostWireOutboundEvent { target: "tasks", name: "task:failed", data_json: "{}", at_ms: at })
+        }
+    }
+}

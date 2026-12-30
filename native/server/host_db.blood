@@ -1,67 +1,10 @@
 namespace yuki_server
 
-/// SQLite `SQLITE_BUSY` result code.
-pub const HOST_SQLITE_BUSY: i32 = 5
-/// Private directory mode (`0o700`) for Host data directories.
-pub const HOST_DIR_MODE: u32 = 448
-/// First line of a migration that rebuilds a table with foreign keys temporarily disabled.
-pub const HOST_REBUILD_HEADER: str = "-- rebuild: foreign keys off"
-/// Minimum SQLite version required by real product migrations (0009/0033 DROP COLUMN, 0049 unixepoch, 0081 ->> JSON operator).
-pub const HOST_MIN_SQLITE_VERSION_NUMBER: i32 = 3_038_000
-
-/// Enforces that the loaded SQLite library is >= 3.38.0 (3038000) before touching a product DB.
-pub fn host_require_product_sqlite() -> str needs { SqliteFfi } fails { ServerError } {
-    let num = sqlite_version_number()?
-    let ver = sqlite_version()?
-    if num < HOST_MIN_SQLITE_VERSION_NUMBER {
-        fail ServerError.Sqlite {
-            code: -9,
-            detail: "product SQLite schema requires SQLite >= 3.38.0 (3038000), loaded $ver ($num); set YUKI_SQLITE_LIB or place libsqlite3.so.0 (>= 3.38) beside yuki-server",
-        }
-    }
-    ver
-}
-
-/// One product SQL migration loaded from disk with its exact SHA-256 hex checksum.
-pub struct HostMigration {
-    pub id: str
-    pub sql: str
-    pub checksum: str
-}
-
-/// Summary of applying and validating product SQLite migrations on startup.
-pub struct HostMigrationReport {
-    pub total_migrations: u64
-    pub applied_now: Vec<str>
-    pub latest_id: str
-    pub latest_checksum: str
-    pub migrations_digest: str
-}
-
-/// Canonical schema + migration snapshot used to guard automatic rollback (Postmortem 161, C.3).
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
-pub struct HostSchemaSnapshot {
-    pub schema_digest: str
-    pub migrations_digest: str
-    pub migration_count: u64
-    pub latest_migration_id: str
-    @std.Json(rename: "latestMigrationSha256")
-    pub latest_migration_checksum: str
-    pub definition_count: u64
-}
-
-/// Result of `yuki-server db-check` read-only integrity and downgrade-compatibility verification.
-pub struct HostDbCheckReport {
-    pub ok: bool
-    pub downgrade_safe: bool
-    pub integrity_ok: bool
-    pub foreign_keys_ok: bool
-    pub migrations_valid: bool
-    pub snapshot_matched: bool
-    pub snapshot: HostSchemaSnapshot
-    pub reason: str
-}
+// ============================================================================
+// Standalone Blood Host Core Product CRUD (85-migration yuki.sqlite parity)
+// Migrations & read-only verification live in `host_db_migrations.blood`.
+// Session turn commits & `execution_dispatch` ledger live in `host_db_dispatch.blood`.
+// ============================================================================
 
 /// Live counts across core product tables exposed by `/api/n7/status`.
 pub struct HostProductCounts {
@@ -76,1078 +19,6 @@ pub struct HostProductCounts {
     pub latest_migration_id: str
     pub latest_migration_checksum: str
     pub migrations_digest: str
-}
-
-/// Parameters for one atomic Blood-side product session turn + usage ledger commit.
-pub struct HostTurnCommit {
-    pub session_id: str
-    pub entry_id: str
-    pub text: str
-    pub turn_id: str
-    pub thread_id: str
-    pub task_run_id: str
-    pub request_key: str
-    pub provider: str
-    pub model: str
-    pub input: i64
-    pub output: i64
-    pub remote_seq: i64
-    pub usage_seq: i64
-    pub charged_input: i64
-    pub charged_output: i64
-    pub at: i64
-}
-
-/// Committed cursors and row counters returned after `host_commit_session_turn`.
-pub struct HostTurnCommitResult {
-    pub session_id: str
-    pub entry_seq: i64
-    pub remote_seq: i64
-    pub usage_seq: i64
-    pub usage_inserted: i64
-}
-
-/// Exclusive OS-level Host data-directory ownership lock (`host.lock` via SQLite `BEGIN EXCLUSIVE`).
-/// Prevents concurrent Node Host or Blood Host processes from writing the same product database.
-pub linear struct HostExclusiveLock {
-    priv raw_db: u64
-    pub path: str
-}
-
-/// Read-only SQLite connection wrapper used by `db-check` so verification NEVER mutates or creates a DB.
-priv linear struct HostRoDb {
-    priv raw: u64
-}
-
-priv linear struct HostRoStmt {
-    priv raw: u64
-    priv db_raw: u64
-}
-
-priv fn host_map_get(m: Map<str, str>, key: str) -> Option<str> {
-    try {
-        .Some(m.get(key)?.clone())
-    } catch {
-        std.NotFound {} => .None,
-    }
-}
-
-/// Computes the exact lowercase hex SHA-256 digest of `data` (matching Node `crypto.createHash("sha256")`).
-pub fn host_sha256_hex(data: [u8]) -> str {
-    let digest = std.crypto.sha256(data)
-    let out = std.bytes.Bytes.with_capacity(64)
-    for i in 0u64..32u64 {
-        let byte = digest[i]
-        out.push_byte(host_hex_nibble((byte >> 4) & 15u8))
-        out.push_byte(host_hex_nibble(byte & 15u8))
-    }
-    out.into_str_lossy()
-}
-
-/// Computes the exact lowercase hex SHA-256 digest of UTF-8 string `text`.
-pub fn host_sha256_str(text: str) -> str {
-    let b = host_str_bytes(text)
-    host_sha256_hex(b.view_of())
-}
-
-priv fn host_slice_str(text: str, start: u64, end: u64) -> str {
-    if end <= start || start >= text.len() {
-        return ""
-    }
-    let capped = if end > text.len() { text.len() } else { end }
-    let out = std.bytes.Bytes.with_capacity(capped - start)
-    for i in start..capped {
-        out.push_byte(text.byte(i))
-    }
-    out.into_str_lossy()
-}
-
-/// Validates `/^(\d{4})-([a-z0-9-]+)\.sql$/` (exact parity with `apps/host/src/db.ts`)
-/// and returns the migration `id` (filename without `.sql`).
-priv fn host_parse_migration_filename(dir: str, file: str) -> str fails { ServerError } {
-    if file.len() < 10 || !host_ends_with(file, ".sql") {
-        fail ServerError.InvalidArg { detail: "$dir: not a migration: $file" }
-    }
-    for i in 0u64..4u64 {
-        let c = file.byte(i)
-        if c < '0' || c > '9' {
-            fail ServerError.InvalidArg { detail: "$dir: not a migration: $file" }
-        }
-    }
-    if file.byte(4) != '-' {
-        fail ServerError.InvalidArg { detail: "$dir: not a migration: $file" }
-    }
-    let slug_end = file.len() - 4
-    if slug_end <= 5 {
-        fail ServerError.InvalidArg { detail: "$dir: not a migration: $file" }
-    }
-    for i in 5u64..slug_end {
-        let c = file.byte(i)
-        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
-        if !ok {
-            fail ServerError.InvalidArg { detail: "$dir: not a migration: $file" }
-        }
-    }
-    host_slice_str(file, 0, slug_end)
-}
-
-/// Earlier PR builds shipped identical SQL under these exact names (matches `apps/host/src/db.ts`).
-priv fn host_preview_alias(id: str) -> Option<str> {
-    if id == "0036-project-directories" {
-        .Some("0035-project-directories")
-    } else if id == "0068-task-bug-review" {
-        .Some("0066-task-bug-review")
-    } else if id == "0074-interactive-artifacts" {
-        .Some("0073-interactive-artifacts")
-    } else if id == "0075-message-history-revisions" {
-        .Some("0074-message-history-revisions")
-    } else {
-        .None
-    }
-}
-
-priv fn host_read_migration_file(path: str) -> str needs { std.sys.Fs } fails { ServerError } {
-    try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } => fail ServerError.Io { context: "host_db.read_migration", detail: path.clone() },
-        std.Malformed { at } => fail ServerError.InvalidArg { detail: "malformed UTF-8 in migration $path at byte $at" },
-    }
-}
-
-/// Loads shared machine-library migrations (`packages/machine-library/src/migrations/*.sql`)
-/// when `migrations_dir` points at the repository's `apps/host/src/migrations` directory,
-/// matching `apps/host/src/db.ts` (`loadLibraryMigrations()`).
-priv fn host_maybe_load_library_migrations(
-    migrations_dir: str,
-    mut out: Vec<HostMigration>,
-) needs { std.sys.Fs } fails { ServerError } {
-    let trimmed = host_trim_trailing_slash(migrations_dir)
-    if !host_ends_with(trimmed, "apps/host/src/migrations") {
-        return
-    }
-    let manifest_path = std.path.join(
-        trimmed,
-        "../../../../packages/machine-library/src/library-migrations.json",
-    )
-    let raw = host_read_migration_file(manifest_path)?
-    let lib_dir = std.path.join(
-        trimmed,
-        "../../../../packages/machine-library/src/migrations",
-    )
-    let raw_bytes = host_str_bytes(raw)
-    let cur = std.json.Cursor.new(raw_bytes.view_of())
-    let names: Vec<str> = []
-    let parse_err: Option<ServerError> = try {
-        loop {
-            match cur.next_elem()? {
-                .None => break,
-                .Some(elem) => {
-                    names.push(elem.as_str()?)
-                    continue
-                },
-            }
-        }
-        .None
-    } catch {
-        err => .Some(ServerError.InvalidArg {
-            detail: "invalid library-migrations.json: ${err.format()}",
-        }),
-    }
-    if parse_err is .Some(err) {
-        fail err
-    }
-    for i in 0..names.len() {
-        let name = host_parse_migration_filename(lib_dir, "${names[i]}.sql")?
-        let file_path = std.path.join(lib_dir, "$name.sql")
-        let sql = host_read_migration_file(file_path)?
-        let checksum = host_sha256_str(sql)
-        out.push(HostMigration { id: name.clone(), sql, checksum })
-    }
-}
-
-/// Loads, validates, hashes (SHA-256), and sorts all product SQL migrations from `migrations_dir`.
-/// When `migrations_dir` is empty or whitespace, loads the compile-time embedded 84 migrations
-/// (`host_embedded_migrations()`) after verifying count and canonical SHA-256 digest.
-/// Matches `apps/host/src/db.ts` byte-for-byte.
-pub fn host_load_migrations(
-    migrations_dir: str,
-) -> Vec<HostMigration> needs { std.sys.Fs } fails { ServerError } {
-    if migrations_dir.trim().is_empty() {
-        let embedded = host_embedded_migrations()
-        if embedded.len() != EMBEDDED_MIGRATIONS_COUNT {
-            fail ServerError.Assertion {
-                detail: "embedded migrations count mismatch: expected $EMBEDDED_MIGRATIONS_COUNT, got ${embedded.len()}",
-            }
-        }
-        let rows: Vec<HostAppliedRow> = Vec.with_capacity(embedded.len())
-        for i in 0..embedded.len() {
-            rows.push(HostAppliedRow {
-                id: embedded[i].id.clone(),
-                checksum: embedded[i].checksum.clone(),
-            })
-        }
-        let actual_digest = host_compute_migrations_digest(rows)
-        if actual_digest != EMBEDDED_MIGRATIONS_DIGEST {
-            fail ServerError.Assertion {
-                detail: "embedded migrations digest mismatch: expected $EMBEDDED_MIGRATIONS_DIGEST, got $actual_digest",
-            }
-        }
-        return embedded
-    }
-    let entries = try {
-        std.sys.Fs.list(migrations_dir)?
-    } catch {
-        err => fail io_err("host_db.list_migrations", err),
-    }
-    let migrations: Vec<HostMigration> = []
-    for i in 0..entries.len() {
-        let file = entries[i].name
-        let id = host_parse_migration_filename(migrations_dir, file)?
-        let full = std.path.join(migrations_dir, file)
-        let sql = host_read_migration_file(full)?
-        let checksum = host_sha256_str(sql)
-        migrations.push(HostMigration { id, sql, checksum })
-    }
-    let dir = try {
-        std.sys.Fs.resolve(migrations_dir)?
-    } catch {
-        err => fail io_err("host_db.resolve_migrations", err),
-    }
-    host_maybe_load_library_migrations(dir, mut migrations)?
-    if migrations.len() == 0 {
-        fail ServerError.InvalidArg { detail: "$migrations_dir: no migrations found" }
-    }
-    let numbers: Map<str, str> = Map.new()
-    for i in 0..migrations.len() {
-        let id = migrations[i].id
-        let num = host_slice_str(id, 0, 4)
-        if host_map_get(numbers, num) is .Some(also) {
-            fail ServerError.InvalidArg {
-                detail: "$migrations_dir: $also and $id claim one number",
-            }
-        }
-        numbers.insert(num, id.clone())
-    }
-    migrations.sort_by { left, right => left.id.cmp(right.id) }
-    // The Host requires the complete product schema through the blood-native tables migration.
-    if migrations.len() < 85 || migrations[84].id != "0085-blood-native-tables" {
-        fail ServerError.InvalidArg { detail: "$migrations_dir: incomplete product migrations through 0085" }
-    }
-    for i in 0..migrations.len() {
-        let number = host_slice_str(migrations[i].id, 0, 4)
-        if (std.num.parse_u64(number) ?? 0) != i + 1 {
-            fail ServerError.InvalidArg { detail: "$migrations_dir: incomplete migration sequence at $number" }
-        }
-    }
-    migrations
-}
-
-/// Ensures `path` (and its parents) exists with `0o700` permissions.
-pub fn host_ensure_private_dir(path: str) needs { std.sys.Fs } fails { ServerError } {
-    if path.is_empty() {
-        fail ServerError.InvalidArg { detail: "empty data directory path" }
-    }
-    let exists = try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        err => fail io_err("host_db.exists", err),
-    }
-    if exists {
-        return
-    }
-    let parent_opt = std.path.OsPath.from_str(path).parent()
-    if parent_opt is .Some(parent_bytes) {
-        let pb = std.bytes.Bytes.with_capacity(parent_bytes.len)
-        pb.push_bytes(parent_bytes)
-        let parent_str = pb.into_str_lossy()
-        if !parent_str.is_empty() && parent_str != path {
-            let pexists = try {
-                std.sys.Fs.exists(parent_str)?
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if !pexists {
-                try {
-                    std.sys.Fs.make_dir_all(parent_str)?
-                } catch {
-                    err => fail io_err("host_db.make_dir_all", err),
-                }
-            }
-        }
-    }
-    let _created = try {
-        std.sys.Fs.create_dir_mode(path, HOST_DIR_MODE)?
-        true
-    } catch {
-        std.sys.IoError { kind: .Exists, .. } => false,
-        err => fail io_err("host_db.create_dir_mode", err),
-    }
-}
-
-/// Acquires an exclusive OS-level SQLite lock (`BEGIN EXCLUSIVE` with zero busy wait) on `lock_path`.
-/// Mutually excludes BOTH other Blood Hosts and Node Hosts (`host.ts` uses `host.lock`).
-pub fn host_acquire_exclusive_lock(
-    lock_path: str,
-) -> HostExclusiveLock needs { SqliteFfi } fails { ServerError } {
-    let init_rc = SqliteFfi.init()
-    if init_rc != SQLITE_OK {
-        fail ServerError.Sqlite { code: init_rc, detail: "failed to initialize SQLite for host.lock" }
-    }
-    let pbytes = host_str_bytes(lock_path)
-    let out_db: Vec<u64> = [0]
-    let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-    let rc = SqliteFfi.open(pbytes.view_of(), flags, mut out_db.slice_mut(0, 1))
-    if rc == HOST_SQLITE_BUSY {
-        fail ServerError.Sqlite {
-            code: HOST_SQLITE_BUSY,
-            detail: "Another Yuki host is using this data directory ($lock_path)",
-        }
-    }
-    if rc != SQLITE_OK || out_db[0] == 0 {
-        fail ServerError.Sqlite { code: rc, detail: "failed to open host.lock at $lock_path" }
-    }
-    let raw = out_db[0]
-    let _ = SqliteFfi.busy_timeout(raw, 0)
-    // In WAL mode BEGIN EXCLUSIVE still admits Node's shared read lease.
-    let sql = host_str_bytes("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;")
-    let err_buf = std.bytes.Bytes.new()
-    err_buf.resize(256, 0)
-    let err_len: Vec<u32> = [0]
-    let exec_rc = SqliteFfi.exec(raw, sql.view_of(), mut err_buf.slice_mut(0, 256), mut err_len.slice_mut(0, 1))
-    if exec_rc != SQLITE_OK {
-        let _ = SqliteFfi.close(raw)
-        if exec_rc == HOST_SQLITE_BUSY {
-            fail ServerError.Sqlite {
-                code: HOST_SQLITE_BUSY,
-                detail: "Another Yuki host holds exclusive lock on $lock_path",
-            }
-        }
-        let n = if err_len[0].to_u64() > 256 { 256 } else { err_len[0].to_u64() }
-        err_buf.truncate(n)
-        let msg = err_buf.into_str_lossy()
-        fail ServerError.Sqlite { code: exec_rc, detail: "host.lock BEGIN EXCLUSIVE failed: $msg" }
-    }
-    HostExclusiveLock { raw_db: raw, path: lock_path.clone() }
-}
-
-/// Releases the exclusive `host.lock` cleanly.
-pub fn HostExclusiveLock.release(move lock: HostExclusiveLock) needs { SqliteFfi } {
-    let HostExclusiveLock { raw_db, path: _ } = move lock
-    let sql = host_str_bytes("ROLLBACK")
-    let err_buf = std.bytes.Bytes.new()
-    err_buf.resize(64, 0)
-    let err_len: Vec<u32> = [0]
-    let _ = SqliteFfi.exec(raw_db, sql.view_of(), mut err_buf.slice_mut(0, 64), mut err_len.slice_mut(0, 1))
-    let _ = SqliteFfi.close(raw_db)
-}
-
-priv fn host_ro_errmsg(db_raw: u64) -> str needs { SqliteFfi } {
-    let buf = std.bytes.Bytes.new()
-    buf.resize(512, 0)
-    let n = SqliteFfi.errmsg(db_raw, mut buf.slice_mut(0, 512))
-    if n <= 0 {
-        return "unknown sqlite error"
-    }
-    let len = if n.to_u64() > 512 { 512 } else { n.to_u64() }
-    buf.truncate(len)
-    buf.into_str_lossy()
-}
-
-priv fn HostRoDb.open(path: str) -> HostRoDb needs { SqliteFfi } fails { ServerError } {
-    let init_rc = SqliteFfi.init()
-    if init_rc != SQLITE_OK {
-        fail ServerError.Sqlite { code: init_rc, detail: "failed to load sqlite3" }
-    }
-    let pbytes = host_str_bytes(path)
-    let out_db: Vec<u64> = [0]
-    let rc = SqliteFfi.open_readonly(pbytes.view_of(), 0, mut out_db.slice_mut(0, 1))
-    if rc != SQLITE_OK || out_db[0] == 0 {
-        fail ServerError.Sqlite { code: rc, detail: "read-only open failed for $path" }
-    }
-    let raw = out_db[0]
-    let _ = SqliteFfi.busy_timeout(raw, 5000)
-    let ro = HostRoDb { raw }
-    // Pin integrity, FK, ledger and schema checks to a single read snapshot until close.
-    let q_sql = host_str_bytes("PRAGMA query_only = ON; BEGIN;")
-    let ebuf = std.bytes.Bytes.new()
-    ebuf.resize(256, 0)
-    let elen: Vec<u32> = [0]
-    let qrc = SqliteFfi.exec(ro.raw, q_sql.view_of(), mut ebuf.slice_mut(0, 256), mut elen.slice_mut(0, 1))
-    if qrc != SQLITE_OK {
-        let msg = host_ro_errmsg(ro.raw)
-        ro.close_quiet()
-        fail ServerError.Sqlite { code: qrc, detail: "PRAGMA query_only failed: $msg" }
-    }
-    ro
-}
-
-priv fn HostRoDb.close_quiet(move db: HostRoDb) needs { SqliteFfi } {
-    let HostRoDb { raw } = move db
-    let _ = SqliteFfi.close(raw)
-}
-
-priv fn HostRoDb.prepare(db: HostRoDb, sql: str) -> HostRoStmt needs { SqliteFfi } fails { ServerError } {
-    let sbytes = host_str_bytes(sql)
-    let out_stmt: Vec<u64> = [0]
-    let rc = SqliteFfi.prepare(db.raw, sbytes.view_of(), mut out_stmt.slice_mut(0, 1))
-    if rc != SQLITE_OK || out_stmt[0] == 0 {
-        let msg = host_ro_errmsg(db.raw)
-        fail ServerError.Sqlite { code: rc, detail: "read-only prepare failed: $msg" }
-    }
-    HostRoStmt { raw: out_stmt[0], db_raw: db.raw }
-}
-
-priv fn HostRoStmt.step(stmt: HostRoStmt) -> StepResult needs { SqliteFfi } fails { ServerError } {
-    let rc = SqliteFfi.step(stmt.raw)
-    if rc == SQLITE_ROW {
-        .Row
-    } else if rc == SQLITE_DONE {
-        .Done
-    } else {
-        fail ServerError.Sqlite { code: rc, detail: host_ro_errmsg(stmt.db_raw) }
-    }
-}
-
-priv fn HostRoStmt.column_text_or_empty(stmt: HostRoStmt, col: i32) -> str needs { SqliteFfi } fails { ServerError } {
-    let is_null = SqliteFfi.column_is_null(stmt.raw, col)
-    if is_null < 0 {
-        fail ServerError.Sqlite { code: is_null, detail: "column_type failed" }
-    }
-    if is_null == 1 {
-        return ""
-    }
-    let needed = SqliteFfi.column_bytes(stmt.raw, col)
-    if needed < 0 {
-        fail ServerError.Sqlite { code: needed, detail: "column_bytes failed" }
-    }
-    if needed == 0 {
-        return ""
-    }
-    let cap = needed.to_u64()
-    let buf = std.bytes.Bytes.new()
-    buf.resize(cap, 0)
-    let got = SqliteFfi.column_text(stmt.raw, col, mut buf.slice_mut(0, cap))
-    if got < 0 {
-        fail ServerError.Sqlite { code: got, detail: "column_text failed" }
-    }
-    let len = if got.to_u64() > cap { cap } else { got.to_u64() }
-    buf.truncate(len)
-    buf.into_str_lossy()
-}
-
-priv fn HostRoStmt.column_i64(stmt: HostRoStmt, col: i32) -> i64 needs { SqliteFfi } {
-    SqliteFfi.column_int64(stmt.raw, col)
-}
-
-priv fn HostRoStmt.finalize_quiet(move stmt: HostRoStmt) needs { SqliteFfi } {
-    let HostRoStmt { raw, db_raw: _ } = move stmt
-    let _ = SqliteFfi.finalize(raw)
-}
-
-/// Checks `PRAGMA foreign_key_check` on a read-write `SqliteDb` and fails with up to 5 offending rows.
-priv fn host_check_foreign_keys_rw(db: SqliteDb, context: str) needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("PRAGMA foreign_key_check;")?
-    let violations: Vec<str> = []
-    let total: u64 = 0
-    let scan_err: Option<ServerError> = try {
-        loop {
-            match stmt.step()? {
-                .Done => break,
-                .Row => {
-                    total += 1
-                    if violations.len() < 5 {
-                        let tbl = stmt.column_text_opt(0)? ?? "?"
-                        let rowid = stmt.column_i64(1)
-                        let parent = stmt.column_text_opt(2)? ?? "?"
-                        violations.push("$tbl#$rowid -> $parent")
-                    }
-                    continue
-                },
-            }
-        }
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    stmt.finalize_quiet()
-    if scan_err is .Some(err) {
-        fail err
-    }
-    if total > 0 {
-        let joined = std.bytes.Bytes.new()
-        for i in 0..violations.len() {
-            if i > 0 {
-                joined.push_str(", ")
-            }
-            joined.push_str(violations[i])
-        }
-        fail ServerError.Assertion {
-            detail: "$context left $total row(s) pointing at nothing: ${joined.into_str_lossy()}",
-        }
-    }
-}
-
-/// Verifies `PRAGMA quick_check` returns `"ok"` and `PRAGMA foreign_key_check` returns zero violations.
-pub fn host_verify_integrity(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("PRAGMA quick_check;")?
-    let rows: Vec<str> = []
-    let scan_err: Option<ServerError> = try {
-        loop {
-            match stmt.step()? {
-                .Done => break,
-                .Row => {
-                    rows.push(stmt.column_text(0)?)
-                    continue
-                },
-            }
-        }
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    stmt.finalize_quiet()
-    if scan_err is .Some(err) {
-        fail err
-    }
-    if rows.len() != 1 || rows[0] != "ok" {
-        let detail = if rows.len() > 0 { rows[0].clone() } else { "empty quick_check" }
-        fail ServerError.Assertion { detail: "PRAGMA quick_check failed: $detail" }
-    }
-    host_check_foreign_keys_rw(db, "PRAGMA foreign_key_check")?
-}
-
-priv struct HostAppliedRow {
-    id: str
-    checksum: str
-}
-
-priv fn host_read_applied_rows_rw(db: SqliteDb) -> Vec<HostAppliedRow> needs { SqliteFfi } fails { ServerError } {
-    let has_table = db.query_i64(
-        "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='schema_migration';",
-    )?
-    let out: Vec<HostAppliedRow> = []
-    if has_table == 0 {
-        return out
-    }
-    let stmt = db.prepare("SELECT id, checksum FROM schema_migration ORDER BY id;")?
-    let scan_err: Option<ServerError> = try {
-        loop {
-            match stmt.step()? {
-                .Done => break,
-                .Row => {
-                    let id = stmt.column_text(0)?
-                    let checksum = stmt.column_text(1)?
-                    out.push(HostAppliedRow { id, checksum })
-                    continue
-                },
-            }
-        }
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    stmt.finalize_quiet()
-    if scan_err is .Some(err) {
-        fail err
-    }
-    out
-}
-
-priv fn host_compute_migrations_digest(rows: Vec<HostAppliedRow>) -> str {
-    let buf = std.bytes.Bytes.with_capacity(rows.len() * 80)
-    for i in 0..rows.len() {
-        buf.push_str(rows[i].id)
-        buf.push_byte(0u8)
-        buf.push_str(rows[i].checksum)
-        buf.push_byte('\n')
-    }
-    host_sha256_hex(buf.view_of())
-}
-
-/// Pre-validates an existing database's `schema_migration` rows READ-ONLY before opening RW,
-/// guaranteeing zero disk mutation (not even DELETE->WAL header flip) when startup is refused.
-pub fn host_prevalidate_existing_db_ro(
-    db_path: str,
-    migrations: Vec<HostMigration>,
-) needs { SqliteFfi } fails { ServerError } {
-    let _ = host_require_product_sqlite()?
-    let expected_by_id: Map<str, str> = Map.new()
-    for i in 0..migrations.len() {
-        expected_by_id.insert(migrations[i].id.clone(), migrations[i].checksum.clone())
-        if host_preview_alias(migrations[i].id) is .Some(alias) {
-            expected_by_id.insert(alias, migrations[i].checksum.clone())
-        }
-    }
-    let ro = HostRoDb.open(db_path)?
-    let (_, existing) = try {
-        host_ro_capture_snapshot(ro)?
-    } catch {
-        err => {
-            ro.close_quiet()
-            fail err
-        },
-    }
-    ro.close_quiet()
-    for i in 0..existing.len() {
-        let row_id = existing[i].id
-        let row_sum = existing[i].checksum
-        match host_map_get(expected_by_id, row_id) {
-            .None => fail ServerError.Assertion {
-                detail: "unknown migration '$row_id' already applied in database (refusing startup without mutating DB)",
-            },
-            .Some(expected_sum) => {
-                if row_sum != expected_sum {
-                    fail ServerError.Assertion {
-                        detail: "migration $row_id changed after it was applied",
-                    }
-                }
-            },
-        }
-    }
-}
-
-/// Validates ALL existing `schema_migration` rows against `migrations` BEFORE mutating the DB
-/// (refusing tampered checksums AND unknown/newer migrations immediately!), applies pending
-/// migrations atomically inside transactions (honoring `-- rebuild: foreign keys off`), and
-/// runs `PRAGMA quick_check` + `PRAGMA foreign_key_check` after migration.
-pub fn host_apply_migrations(
-    db: SqliteDb,
-    migrations: Vec<HostMigration>,
-) -> HostMigrationReport needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
-    let _ = host_require_product_sqlite()?
-    // 1. Pre-validate every already-applied row BEFORE creating tables or running any pending DDL.
-    let existing = host_read_applied_rows_rw(db)?
-    let expected_by_id: Map<str, str> = Map.new()
-    for i in 0..migrations.len() {
-        expected_by_id.insert(migrations[i].id.clone(), migrations[i].checksum.clone())
-        if host_preview_alias(migrations[i].id) is .Some(alias) {
-            expected_by_id.insert(alias, migrations[i].checksum.clone())
-        }
-    }
-    let applied: Map<str, str> = Map.new()
-    for i in 0..existing.len() {
-        let row_id = existing[i].id
-        let row_sum = existing[i].checksum
-        match host_map_get(expected_by_id, row_id) {
-            .None => fail ServerError.Assertion {
-                detail: "unknown migration '$row_id' already applied in database (refusing startup without mutating DB)",
-            },
-            .Some(expected_sum) => {
-                if row_sum != expected_sum {
-                    fail ServerError.Assertion {
-                        detail: "migration $row_id changed after it was applied",
-                    }
-                }
-            },
-        }
-        applied.insert(row_id.clone(), row_sum.clone())
-    }
-
-    // 2. Ensure schema_migration ledger exists (safe on fresh DBs).
-    if existing.len() == 0 {
-        db.exec(
-            "CREATE TABLE IF NOT EXISTS schema_migration (id TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL);",
-        )?
-    }
-
-    // 3. Apply pending migrations atomically, one transaction per migration.
-    let applied_now: Vec<str> = []
-    for i in 0..migrations.len() {
-        let m = migrations[i]
-        let already = if host_map_get(applied, m.id) is .Some(_) {
-            true
-        } else if host_preview_alias(m.id) is .Some(alias) {
-            host_map_get(applied, alias) is .Some(_)
-        } else {
-            false
-        }
-        if already {
-            continue
-        }
-        let rebuild = host_starts_with(m.sql, HOST_REBUILD_HEADER)
-        if rebuild {
-            db.exec("PRAGMA foreign_keys = OFF;")?
-        }
-        let tx_err: Option<ServerError> = try {
-            db.exec("BEGIN IMMEDIATE;")?
-            let body_err: Option<ServerError> = try {
-                db.exec(m.sql)?
-                if rebuild {
-                    host_check_foreign_keys_rw(db, "the rebuild")?
-                }
-                let ins = db.prepare(
-                    "INSERT INTO schema_migration (id, checksum, applied_at) VALUES (?1, ?2, ?3);",
-                )?
-                let ins_err: Option<ServerError> = try {
-                    ins.bind_text(1, m.id)?
-                    ins.bind_text(2, m.checksum)?
-                    ins.bind_i64(3, host_now_ms())?
-                    let _ = ins.step()?
-                    .None
-                } catch {
-                    err => .Some(err),
-                }
-                ins.finalize_quiet()
-                if ins_err is .Some(err) {
-                    fail err
-                }
-                db.exec("COMMIT;")?
-                .None
-            } catch {
-                err => {
-                    db.exec("ROLLBACK;") ?? ()
-                    .Some(err)
-                },
-            }
-            if body_err is .Some(err) {
-                fail err
-            }
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        if rebuild {
-            db.exec("PRAGMA foreign_keys = ON;")?
-        }
-        if tx_err is .Some(err) {
-            fail ServerError.Assertion { detail: "migration ${m.id}: ${err.format()}" }
-        }
-        applied_now.push(m.id.clone())
-    }
-
-    // 4. Post-migration integrity + foreign key gate.
-    host_verify_integrity(db)?
-
-    let final_rows = host_read_applied_rows_rw(db)?
-    let latest_id = if final_rows.len() > 0 { final_rows[final_rows.len() - 1].id.clone() } else { "" }
-    let latest_checksum = if final_rows.len() > 0 { final_rows[final_rows.len() - 1].checksum.clone() } else { "" }
-    let digest = host_compute_migrations_digest(final_rows)
-
-    HostMigrationReport {
-        total_migrations: final_rows.len(),
-        applied_now,
-        latest_id,
-        latest_checksum,
-        migrations_digest: digest,
-    }
-}
-
-/// Flushes committed WAL frames back into the main SQLite database file cleanly on shutdown.
-pub fn host_checkpoint_wal(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("PRAGMA wal_checkpoint(TRUNCATE);")?
-    let step_err: Option<ServerError> = try {
-        let _ = stmt.step()?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    stmt.finalize_quiet()
-    if step_err is .Some(err) {
-        fail err
-    }
-}
-
-priv fn host_ro_integrity_check(db: HostRoDb) -> bool needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("PRAGMA integrity_check;")?
-    let rows: Vec<str> = []
-    let err_opt: Option<ServerError> = try {
-        loop {
-            match stmt.step()? {
-                .Done => break,
-                .Row => {
-                    rows.push(stmt.column_text_or_empty(0)?)
-                    continue
-                },
-            }
-        }
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    stmt.finalize_quiet()
-    if err_opt is .Some(err) {
-        fail err
-    }
-    rows.len() == 1 && rows[0] == "ok"
-}
-
-priv fn host_ro_fk_check(db: HostRoDb) -> Option<str> needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("PRAGMA foreign_key_check;")?
-    let first: Option<str> = .None
-    let total: u64 = 0
-    let err_opt: Option<ServerError> = try {
-        loop {
-            match stmt.step()? {
-                .Done => break,
-                .Row => {
-                    total += 1
-                    if first is .None {
-                        let tbl = stmt.column_text_or_empty(0)?
-                        let rowid = stmt.column_i64(1)
-                        let parent = stmt.column_text_or_empty(2)?
-                        first = .Some("$tbl#$rowid -> $parent")
-                    }
-                    continue
-                },
-            }
-        }
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    stmt.finalize_quiet()
-    if err_opt is .Some(err) {
-        fail err
-    }
-    if total == 0 {
-        .None
-    } else {
-        let sample = first ?? "unknown"
-        .Some("foreign_key_check found $total violation(s) (first: $sample)")
-    }
-}
-
-priv fn host_ro_capture_snapshot(db: HostRoDb) -> (HostSchemaSnapshot, Vec<HostAppliedRow>) needs { SqliteFfi } fails { ServerError } {
-    let mig_rows: Vec<HostAppliedRow> = []
-    let has_mig_stmt = db.prepare(
-        "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='schema_migration';",
-    )?
-    let has_mig: i64 = try {
-        match has_mig_stmt.step()? {
-            .Row => has_mig_stmt.column_i64(0),
-            .Done => 0,
-        }
-    } catch {
-        err => {
-            has_mig_stmt.finalize_quiet()
-            fail err
-        },
-    }
-    has_mig_stmt.finalize_quiet()
-
-    if has_mig > 0 {
-        let mstmt = db.prepare("SELECT id, checksum FROM schema_migration ORDER BY id;")?
-        let merr: Option<ServerError> = try {
-            loop {
-                match mstmt.step()? {
-                    .Done => break,
-                    .Row => {
-                        let id = mstmt.column_text_or_empty(0)?
-                        let checksum = mstmt.column_text_or_empty(1)?
-                        mig_rows.push(HostAppliedRow { id, checksum })
-                        continue
-                    },
-                }
-            }
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        mstmt.finalize_quiet()
-        if merr is .Some(err) {
-            fail err
-        }
-    }
-
-    let schema_buf = std.bytes.Bytes.with_capacity(4096)
-    let def_count: u64 = 0
-    let sstmt = db.prepare(
-        "SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_schema ORDER BY type, name;",
-    )?
-    let serr: Option<ServerError> = try {
-        loop {
-            match sstmt.step()? {
-                .Done => break,
-                .Row => {
-                    schema_buf.push_str(sstmt.column_text_or_empty(0)?)
-                    schema_buf.push_byte(0u8)
-                    schema_buf.push_str(sstmt.column_text_or_empty(1)?)
-                    schema_buf.push_byte(0u8)
-                    schema_buf.push_str(sstmt.column_text_or_empty(2)?)
-                    schema_buf.push_byte(0u8)
-                    schema_buf.push_str(sstmt.column_text_or_empty(3)?)
-                    schema_buf.push_byte('\n')
-                    def_count += 1
-                    continue
-                },
-            }
-        }
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    sstmt.finalize_quiet()
-    if serr is .Some(err) {
-        fail err
-    }
-
-    let mig_digest = host_compute_migrations_digest(mig_rows)
-    let schema_digest = host_sha256_hex(schema_buf.view_of())
-    let latest_id = if mig_rows.len() > 0 { mig_rows[mig_rows.len() - 1].id.clone() } else { "" }
-    let latest_sum = if mig_rows.len() > 0 { mig_rows[mig_rows.len() - 1].checksum.clone() } else { "" }
-
-    let snap = HostSchemaSnapshot {
-        schema_digest,
-        migrations_digest: mig_digest,
-        migration_count: mig_rows.len(),
-        latest_migration_id: latest_id,
-        latest_migration_checksum: latest_sum,
-        definition_count: def_count,
-    }
-    (snap, mig_rows)
-}
-
-/// Publish a new file without ever replacing an existing DB, lock, or earlier rollback baseline.
-pub fn host_publish_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ServerError } {
-    let (pid, nonce) = std.sys.Fs.temp_seed(path)
-    let staging = std.path.OsPath.from_str("$path.tmp-$pid-$nonce")
-    try {
-        let fd = std.sys.Fs.open_mode_os(staging, .CreateNew, 384)?
-        defer std.sys.Fs.remove_os(staging) ?? ()
-        {
-            defer std.sys.Fs.close(move fd) ?? ()
-            std.sys.Fs.write_all(fd, bytes)?
-        }
-        std.sys.Fs.link_os(staging, std.path.OsPath.from_str(path))?
-    } catch {
-        err => fail io_err("host.publish_new", err),
-    }
-}
-
-/// Atomically writes a schema + migration snapshot JSON file (used before upgrades to guard rollbacks).
-pub fn host_write_snapshot_file(
-    path: str,
-    snap: HostSchemaSnapshot,
-) needs { std.sys.Fs } fails { ServerError } {
-    let bytes = host_str_bytes(std.json.encode(snap))
-    host_publish_new(path, bytes.view_of())?
-}
-
-/// Reads a pre-upgrade `HostSchemaSnapshot` JSON file.
-pub fn host_read_snapshot_file(
-    path: str,
-) -> HostSchemaSnapshot needs { std.sys.Fs } fails { ServerError } {
-    let raw = host_read_migration_file(path)?
-    try {
-        std.json.decode<HostSchemaSnapshot>(raw)?
-    } catch {
-        err => fail ServerError.InvalidArg { detail: "invalid snapshot file $path: ${err.format()}" },
-    }
-}
-
-/// Read-only verification of product DB integrity, foreign keys, migration checksums, and
-/// schema-compatibility downgrade safety against an optional pre-upgrade snapshot (Postmortem 161, C.3).
-/// Explicitly blocks automatic downgrade if schema definitions OR migration digests changed,
-/// preserving live post-upgrade data instead of overwriting it with an old backup.
-pub fn host_verify_downgrade_compatibility(
-    db_path: str,
-    migrations_dir: str,
-    snapshot_path: Option<str>,
-) -> HostDbCheckReport needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
-    let _ = host_require_product_sqlite()?
-    let expected = host_load_migrations(migrations_dir)?
-    let expected_by_id: Map<str, str> = Map.new()
-    for i in 0..expected.len() {
-        expected_by_id.insert(expected[i].id.clone(), expected[i].checksum.clone())
-        if host_preview_alias(expected[i].id) is .Some(alias) {
-            expected_by_id.insert(alias, expected[i].checksum.clone())
-        }
-    }
-
-    let ro = HostRoDb.open(db_path)?
-    let integrity_ok = try {
-        host_ro_integrity_check(ro)?
-    } catch {
-        err => {
-            ro.close_quiet()
-            fail err
-        },
-    }
-    let fk_err = try {
-        host_ro_fk_check(ro)?
-    } catch {
-        err => {
-            ro.close_quiet()
-            fail err
-        },
-    }
-    let (snap, applied_rows) = try {
-        host_ro_capture_snapshot(ro)?
-    } catch {
-        err => {
-            ro.close_quiet()
-            fail err
-        },
-    }
-    ro.close_quiet()
-
-    let foreign_keys_ok = fk_err is .None
-    let migrations_valid = true
-    let reason = ""
-    if !integrity_ok {
-        reason = "PRAGMA integrity_check failed"
-    } else if fk_err is .Some(fmsg) {
-        reason = fmsg
-    }
-
-    if applied_rows.len() == 0 {
-        migrations_valid = false
-        if reason.is_empty() {
-            reason = "database has no schema_migration history; refusing downgrade verification"
-        }
-    }
-    for i in 0..applied_rows.len() {
-        let rid = applied_rows[i].id
-        let rsum = applied_rows[i].checksum
-        match host_map_get(expected_by_id, rid) {
-            .None => {
-                migrations_valid = false
-                if reason.is_empty() {
-                    reason = "unknown migration '$rid' present in database; automatic downgrade blocked (do NOT overwrite live DB with old backup; run explicit schema export/convert)"
-                }
-            },
-            .Some(exp_sum) => {
-                if rsum != exp_sum {
-                    migrations_valid = false
-                    if reason.is_empty() {
-                        reason = "migration checksum drift for '$rid'; automatic downgrade blocked"
-                    }
-                }
-            },
-        }
-    }
-
-    let snapshot_matched = snapshot_path is .Some(_)
-    if snapshot_path is .Some(sp) {
-        let baseline = host_read_snapshot_file(sp)?
-        if snap.migrations_digest != baseline.migrations_digest
-            || snap.migration_count != baseline.migration_count
-            || snap.latest_migration_id != baseline.latest_migration_id
-            || snap.latest_migration_checksum != baseline.latest_migration_checksum {
-            snapshot_matched = false
-            if reason.is_empty() {
-                reason = "migration history does not match the snapshot; automatic downgrade blocked to protect post-upgrade writes"
-            }
-        } else if snap.schema_digest != baseline.schema_digest || snap.definition_count != baseline.definition_count {
-            snapshot_matched = false
-            if reason.is_empty() {
-                reason = "sqlite_schema definitions changed (${baseline.definition_count} -> ${snap.definition_count} objects); automatic downgrade blocked to protect post-upgrade writes (do NOT overwrite live DB with old backup; use explicit verified schema export/convert)"
-            }
-        }
-    }
-
-    let ok = integrity_ok && foreign_keys_ok && migrations_valid && (snapshot_path is .None || snapshot_matched)
-    HostDbCheckReport {
-        ok,
-        downgrade_safe: ok && snapshot_matched,
-        integrity_ok,
-        foreign_keys_ok,
-        migrations_valid,
-        snapshot_matched,
-        snapshot: snap,
-        reason,
-    }
 }
 
 /// Reads live product table counts and migration metadata from an open product SQLite DB.
@@ -1194,307 +65,31 @@ pub fn host_create_project_conversation(
     seed: HostProjectSeed,
 ) needs { SqliteFfi } fails { ServerError } {
     db.with_transaction() {
-        let ps = db.prepare(
-            "INSERT INTO project (id, project_mode, machine_id, name, kind, created_at, updated_at) VALUES (?1, 'git', NULL, ?2, 'project', ?3, ?4);",
-        )?
-        let perr: Option<ServerError> = try {
+        {
+            let ps = db.prepare(
+                "INSERT INTO project (id, project_mode, machine_id, name, kind, created_at, updated_at) VALUES (?1, 'git', NULL, ?2, 'project', ?3, ?4);",
+            )?
+            defer ps.finalize_quiet()
             ps.bind_text(1, seed.project_id)?
             ps.bind_text(2, seed.project_name)?
             ps.bind_i64(3, seed.at)?
             ps.bind_i64(4, seed.at)?
             let _ = ps.step()?
-            .None
-        } catch {
-            err => .Some(err),
         }
-        ps.finalize_quiet()
-        if perr is .Some(err) {
-            fail err
-        }
-
-        let cs = db.prepare(
-            "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES (?1, ?2, 'group', ?3, 'project', ?4, ?5);",
-        )?
-        let cerr: Option<ServerError> = try {
+        {
+            let cs = db.prepare(
+                "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES (?1, ?2, 'group', ?3, 'project', ?4, ?5);",
+            )?
+            defer cs.finalize_quiet()
             cs.bind_text(1, seed.conversation_id)?
             cs.bind_text(2, seed.project_id)?
             cs.bind_text(3, seed.conversation_name)?
             cs.bind_i64(4, seed.at)?
             cs.bind_i64(5, seed.at)?
             let _ = cs.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        cs.finalize_quiet()
-        if cerr is .Some(err) {
-            fail err
         }
     }?
 }
-
-/// Builds a Node `AgentMessage` JSON payload compatible with `apps/host/src/sessions/store.ts`.
-priv fn host_build_assistant_message_json(commit: HostTurnCommit) -> str {
-    let total = commit.input + commit.output
-    let w = std.json.Writer.with_capacity(256)
-    w.begin_object()
-    w.field_str("role", "assistant")
-    w.key("content")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", commit.text)
-    w.end_object()
-    w.end_array()
-    w.field_str("api", "messages")
-    w.field_str("provider", commit.provider)
-    w.field_str("model", commit.model)
-    w.key("usage")
-    w.begin_object()
-    w.field_i64("input", commit.input)
-    w.field_i64("output", commit.output)
-    w.field_i64("cacheRead", 0)
-    w.field_i64("cacheWrite", 0)
-    w.field_i64("totalTokens", total)
-    w.key("cost")
-    w.begin_object()
-    w.field_i64("input", 0)
-    w.field_i64("output", 0)
-    w.field_i64("cacheRead", 0)
-    w.field_i64("cacheWrite", 0)
-    w.field_i64("total", 0)
-    w.end_object()
-    w.end_object()
-    w.field_str("stopReason", "stop")
-    w.field_i64("timestamp", commit.at)
-    w.end_object()
-    w.finish()
-}
-
-/// Builds a `session.charged_usage` JSON baseline compatible with `parseChargedBaseline` (`counters.ts`).
-priv fn host_build_charged_usage_json(input: i64, output: i64) -> str {
-    let w = std.json.Writer.with_capacity(64)
-    w.begin_object()
-    w.key("root")
-    w.begin_object()
-    w.field_i64("input", input)
-    w.field_i64("output", output)
-    w.end_object()
-    w.end_object()
-    w.finish()
-}
-
-/// Atomically commits a Blood-side session transcript entry (`session_entry`), turn attribution
-/// (`usage_turn`), request usage row (`usage`), and updated session cursors (`last_seq`,
-/// `remote_seq`, `usage_seq`, `charged_usage`) inside a single SQLite IMMEDIATE transaction.
-/// Exact schema parity with Node Host `SessionStore.append` / `applyCommitBatch`.
-pub fn host_commit_session_turn(
-    db: SqliteDb,
-    commit: HostTurnCommit,
-) -> HostTurnCommitResult needs { SqliteFfi } fails { ServerError } {
-    if commit.session_id.is_empty() || commit.entry_id.is_empty() || commit.request_key.is_empty() {
-        fail ServerError.InvalidArg { detail: "sessionId, entryId, and requestKey must be non-empty" }
-    }
-    db.with_transaction() {
-        // 1. Read authoritative session metadata & current monotonic cursors inside transaction.
-        let sel = db.prepare(
-            "SELECT agent_id, conversation_id, task_id, native_id, last_seq, remote_seq, usage_seq FROM session WHERE id = ?1;",
-        )?
-        let (agent_id, conv_id, task_id, native_id, last_seq, cur_remote_seq, cur_usage_seq) = try {
-            sel.bind_text(1, commit.session_id)?
-            match sel.step()? {
-                .Done => fail ServerError.InvalidArg { detail: "session '${commit.session_id}' not found" },
-                .Row => {
-                    let a = sel.column_text(0)?
-                    let c = sel.column_text_opt(1)?
-                    let t = sel.column_text_opt(2)?
-                    let n = sel.column_text_opt(3)?
-                    let s = sel.column_i64(4)
-                    let rs = sel.column_i64_opt(5)?
-                    let us = sel.column_i64_opt(6)?
-                    (a, c, t, n, s, rs, us)
-                },
-            }
-        } catch {
-            err => {
-                sel.finalize_quiet()
-                fail err
-            },
-        }
-        sel.finalize_quiet()
-
-        // 2. Deduplicate entry by (session_id, entry_id) or append at last_seq + 1.
-        let dup_stmt = db.prepare(
-            "SELECT seq FROM session_entry WHERE session_id = ?1 AND entry_id = ?2 LIMIT 1;",
-        )?
-        let existing_seq: Option<i64> = try {
-            dup_stmt.bind_text(1, commit.session_id)?
-            dup_stmt.bind_text(2, commit.entry_id)?
-            match dup_stmt.step()? {
-                .Row => .Some(dup_stmt.column_i64(0)),
-                .Done => .None,
-            }
-        } catch {
-            err => {
-                dup_stmt.finalize_quiet()
-                fail err
-            },
-        }
-        dup_stmt.finalize_quiet()
-
-        if existing_seq is .Some(_) {
-            // Retry after a lost acknowledgement. No other table may change on this path.
-            let remote = cur_remote_seq ?? 0
-            let usage = cur_usage_seq ?? 0
-            if commit.remote_seq > remote || commit.usage_seq > usage {
-                fail ServerError.InvalidArg { detail: "duplicate entry cannot advance session cursors" }
-            }
-            return HostTurnCommitResult {
-                session_id: commit.session_id.clone(),
-                entry_seq: last_seq,
-                remote_seq: remote,
-                usage_seq: usage,
-                usage_inserted: 0,
-            }
-        }
-        if (cur_remote_seq is .Some(cr) && commit.remote_seq <= cr)
-            || (cur_usage_seq is .Some(cu) && commit.usage_seq <= cu)
-        {
-            fail ServerError.InvalidArg { detail: "stale turn cannot append a transcript entry" }
-        }
-
-        let next_seq = last_seq + 1
-        let msg_json = host_build_assistant_message_json(commit)
-        let ins_e = db.prepare(
-            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
-        )?
-        let e_err: Option<ServerError> = try {
-            ins_e.bind_text(1, commit.session_id)?
-            ins_e.bind_i64(2, next_seq)?
-            ins_e.bind_text(3, commit.entry_id)?
-            ins_e.bind_text(4, msg_json)?
-            ins_e.bind_i64(5, commit.at)?
-            let _ = ins_e.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        ins_e.finalize_quiet()
-        if e_err is .Some(err) {
-            fail err
-        }
-
-        // 3. Insert usage_turn attribution when task_run_id & turn_id are provided.
-        let thread = if !commit.thread_id.is_empty() {
-            commit.thread_id.clone()
-        } else {
-            match native_id {
-                .Some(n) => n.clone(),
-                .None => "root",
-            }
-        }
-        if !commit.turn_id.is_empty() && !commit.task_run_id.is_empty() {
-            let ut = db.prepare(
-                "INSERT INTO usage_turn (session_id, thread_id, turn_id, task_run_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id, thread_id, turn_id) DO NOTHING;",
-            )?
-            let ut_err: Option<ServerError> = try {
-                ut.bind_text(1, commit.session_id)?
-                ut.bind_text(2, thread)?
-                ut.bind_text(3, commit.turn_id)?
-                ut.bind_text(4, commit.task_run_id)?
-                let _ = ut.step()?
-                .None
-            } catch {
-                err => .Some(err),
-            }
-            ut.finalize_quiet()
-            if ut_err is .Some(err) {
-                fail err
-            }
-        }
-
-        // 4. A new entry requires a new usage request in the same transaction.
-        let total = commit.input + commit.output
-        let u_stmt = db.prepare(
-            "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, 0, 0, NULL, 'ok', NULL, ?12, ?13, NULL, ?14, ?15, 'live');",
-        )?
-        let u_err: Option<ServerError> = try {
-            u_stmt.bind_i64(1, commit.at)?
-            u_stmt.bind_text(2, commit.session_id)?
-            u_stmt.bind_text(3, agent_id)?
-            match conv_id {
-                .Some(cid) => u_stmt.bind_text(4, cid)?,
-                .None => u_stmt.bind_null(4)?,
-            }
-            match task_id {
-                .Some(tid) => u_stmt.bind_text(5, tid)?,
-                .None => u_stmt.bind_null(5)?,
-            }
-            if commit.task_run_id.is_empty() {
-                u_stmt.bind_null(6)?
-            } else {
-                u_stmt.bind_text(6, commit.task_run_id)?
-            }
-            u_stmt.bind_text(7, commit.provider)?
-            u_stmt.bind_text(8, commit.model)?
-            u_stmt.bind_i64(9, commit.input)?
-            u_stmt.bind_i64(10, commit.output)?
-            u_stmt.bind_i64(11, total)?
-            match native_id {
-                .Some(nid) => u_stmt.bind_text(12, nid)?,
-                .None => u_stmt.bind_null(12)?,
-            }
-            u_stmt.bind_text(13, thread)?
-            if commit.turn_id.is_empty() {
-                u_stmt.bind_null(14)?
-            } else {
-                u_stmt.bind_text(14, commit.turn_id)?
-            }
-            u_stmt.bind_text(15, commit.request_key)?
-            let _ = u_stmt.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        u_stmt.finalize_quiet()
-        if u_err is .Some(err) {
-            fail err
-        }
-        // 5. Publish the new cursors and baseline together.
-        let final_charged_json = host_build_charged_usage_json(commit.charged_input, commit.charged_output)
-        let upd = db.prepare(
-            "UPDATE session SET last_seq = ?1, updated_at = CASE WHEN ?2 > updated_at THEN ?2 ELSE updated_at END, remote_seq = ?3, usage_seq = ?4, charged_usage = ?5 WHERE id = ?6;",
-        )?
-        let upd_err: Option<ServerError> = try {
-            upd.bind_i64(1, next_seq)?
-            upd.bind_i64(2, commit.at)?
-            upd.bind_i64(3, commit.remote_seq)?
-            upd.bind_i64(4, commit.usage_seq)?
-            upd.bind_text(5, final_charged_json)?
-            upd.bind_text(6, commit.session_id)?
-            let _ = upd.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        upd.finalize_quiet()
-        if upd_err is .Some(err) {
-            fail err
-        }
-
-        HostTurnCommitResult {
-            session_id: commit.session_id.clone(),
-            entry_seq: next_seq,
-            remote_seq: commit.remote_seq,
-            usage_seq: commit.usage_seq,
-            usage_inserted: 1,
-        }
-    }?
-}
-
-// ============================================================================
-// Standalone Blood Host Domain CRUD (84-migration yuki.sqlite parity)
-// ============================================================================
 
 /// Persisted `agent` row.
 pub struct HostAgentRow {
@@ -1580,33 +175,6 @@ pub struct HostTaskRow {
     pub updated_at: i64
 }
 
-/// Atomic commit input for a completed live ACP turn in standalone Blood Host.
-pub struct HostLiveTurnCommit {
-    pub session_id: str
-    pub conversation_id: Option<str>
-    pub task_id: Option<str>
-    pub task_run_id: Option<str>
-    pub agent_id: str
-    pub native_id: str
-    pub turn_id: str
-    pub user_entry_id: str
-    pub user_text: str
-    pub assistant_entry_id: str
-    pub assistant_text: str
-    pub status: str
-    pub error: Option<str>
-    pub request_key: str
-    pub provider: str
-    pub model: str
-    pub input: i64
-    pub output: i64
-    pub remote_seq: i64
-    pub usage_seq: i64
-    pub charged_input: i64
-    pub charged_output: i64
-    pub at: i64
-}
-
 /// Ensures at least one default Blood agent row exists and returns its `id`.
 pub fn host_db_ensure_default_agent(
     db: SqliteDb,
@@ -1615,41 +183,23 @@ pub fn host_db_ensure_default_agent(
     runtime: str,
     at: i64,
 ) -> str needs { SqliteFfi } fails { ServerError } {
-    let chk = db.prepare("SELECT id FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
-    let found: Option<str> = try {
-        chk.bind_text(1, agent_id)?
-        match chk.step()? {
-            .Row => .Some(chk.column_text(0)?),
-            .Done => .None,
-        }
-    } catch {
-        err => {
-            chk.finalize_quiet()
-            fail err
-        },
-    }
-    chk.finalize_quiet()
-    if found is .Some(id) {
+    if host_sql_query_opt_text_1(
+        db,
+        "SELECT id FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+        agent_id,
+    )? is .Some(id) {
         return id
     }
     let ins = db.prepare(
         "INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO NOTHING;",
     )?
-    let err_opt: Option<ServerError> = try {
-        ins.bind_text(1, agent_id)?
-        ins.bind_text(2, name)?
-        ins.bind_text(3, runtime)?
-        ins.bind_i64(4, at)?
-        ins.bind_i64(5, at)?
-        let _ = ins.step()?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    ins.finalize_quiet()
-    if err_opt is .Some(err) {
-        fail err
-    }
+    defer ins.finalize_quiet()
+    ins.bind_text(1, agent_id)?
+    ins.bind_text(2, name)?
+    ins.bind_text(3, runtime)?
+    ins.bind_i64(4, at)?
+    ins.bind_i64(5, at)?
+    let _ = ins.step()?
     agent_id.clone()
 }
 
@@ -1675,38 +225,30 @@ pub fn host_db_get_session(
     let stmt = db.prepare(
         "SELECT id, agent_id, conversation_id, project_id, task_id, runtime, native_id, cwd, model, purpose, last_seq, remote_seq, usage_seq, charged_usage, created_at, updated_at, retired FROM session WHERE id = ?1 LIMIT 1;",
     )?
-    let res: Option<HostSessionRow> = try {
-        stmt.bind_text(1, session_id)?
-        match stmt.step()? {
-            .Done => .None,
-            .Row => .Some(HostSessionRow {
-                id: stmt.column_text(0)?,
-                agent_id: stmt.column_text(1)?,
-                conversation_id: stmt.column_text_opt(2)?,
-                project_id: stmt.column_text_opt(3)?,
-                task_id: stmt.column_text_opt(4)?,
-                runtime: stmt.column_text(5)?,
-                native_id: stmt.column_text_opt(6)?,
-                cwd: stmt.column_text(7)?,
-                model: stmt.column_text_opt(8)?,
-                purpose: stmt.column_text(9)?,
-                last_seq: stmt.column_i64(10),
-                remote_seq: stmt.column_i64_opt(11)?,
-                usage_seq: stmt.column_i64_opt(12)?,
-                charged_usage: stmt.column_text_opt(13)?,
-                created_at: stmt.column_i64(14),
-                updated_at: stmt.column_i64(15),
-                retired: stmt.column_i64(16) != 0,
-            }),
-        }
-    } catch {
-        err => {
-            stmt.finalize_quiet()
-            fail err
-        },
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, session_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(HostSessionRow {
+            id: stmt.column_text(0)?,
+            agent_id: stmt.column_text(1)?,
+            conversation_id: stmt.column_text_opt(2)?,
+            project_id: stmt.column_text_opt(3)?,
+            task_id: stmt.column_text_opt(4)?,
+            runtime: stmt.column_text(5)?,
+            native_id: stmt.column_text_opt(6)?,
+            cwd: stmt.column_text(7)?,
+            model: stmt.column_text_opt(8)?,
+            purpose: stmt.column_text(9)?,
+            last_seq: stmt.column_i64(10),
+            remote_seq: stmt.column_i64_opt(11)?,
+            usage_seq: stmt.column_i64_opt(12)?,
+            charged_usage: stmt.column_text_opt(13)?,
+            created_at: stmt.column_i64(14),
+            updated_at: stmt.column_i64(15),
+            retired: stmt.column_bool(16),
+        }),
     }
-    stmt.finalize_quiet()
-    res
 }
 
 /// Named input parameters for `host_db_ensure_session`.
@@ -1743,42 +285,23 @@ pub fn host_db_ensure_session(
     }
     let agent_id = input.agent_id ?? "agent-blood-default"
     let _ = host_db_ensure_default_agent(db, agent_id, "Blood ACP Agent", input.runtime, input.at)?
-    let stmt = db.prepare(
-        "INSERT INTO session (id, agent_id, conversation_id, project_id, task_id, runtime, native_id, cwd, model, purpose, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11);",
-    )?
-    let err_opt: Option<ServerError> = try {
+    {
+        let stmt = db.prepare(
+            "INSERT INTO session (id, agent_id, conversation_id, project_id, task_id, runtime, native_id, cwd, model, purpose, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11);",
+        )?
+        defer stmt.finalize_quiet()
         stmt.bind_text(1, input.session_id)?
         stmt.bind_text(2, agent_id)?
-        match input.conversation_id {
-            .Some(cid) if !cid.is_empty() => stmt.bind_text(3, cid)?,
-            _ => stmt.bind_null(3)?,
-        }
-        match input.project_id {
-            .Some(pid) if !pid.is_empty() => stmt.bind_text(4, pid)?,
-            _ => stmt.bind_null(4)?,
-        }
-        match input.task_id {
-            .Some(tid) if !tid.is_empty() => stmt.bind_text(5, tid)?,
-            _ => stmt.bind_null(5)?,
-        }
+        stmt.bind_opt_text(3, host_db_nonempty_opt(input.conversation_id))?
+        stmt.bind_opt_text(4, host_db_nonempty_opt(input.project_id))?
+        stmt.bind_opt_text(5, host_db_nonempty_opt(input.task_id))?
         stmt.bind_text(6, input.runtime)?
         stmt.bind_text(7, input.cwd)?
-        if input.model.is_empty() {
-            stmt.bind_null(8)?
-        } else {
-            stmt.bind_text(8, input.model)?
-        }
+        stmt.bind_opt_text(8, if input.model.is_empty() { .None } else { .Some(input.model.clone()) })?
         stmt.bind_text(9, input.purpose)?
         stmt.bind_i64(10, input.at)?
         stmt.bind_i64(11, input.at)?
         let _ = stmt.step()?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    stmt.finalize_quiet()
-    if err_opt is .Some(err) {
-        fail err
     }
     match host_db_get_session(db, input.session_id)? {
         .Some(row) => row,
@@ -1796,765 +319,11 @@ pub fn host_db_update_session_native_id(
     let stmt = db.prepare(
         "UPDATE session SET native_id = ?1, updated_at = CASE WHEN ?2 > updated_at THEN ?2 ELSE updated_at END WHERE id = ?3;",
     )?
-    let err_opt: Option<ServerError> = try {
-        stmt.bind_text(1, native_id)?
-        stmt.bind_i64(2, at)?
-        stmt.bind_text(3, session_id)?
-        let _ = stmt.step()?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    stmt.finalize_quiet()
-    if err_opt is .Some(err) {
-        fail err
-    }
-}
-
-/// Builds a Node `AgentMessage` JSON payload for a user message (`sessions/store.ts` parity).
-priv fn host_build_user_message_json(text: str, at: i64) -> str {
-    let w = std.json.Writer.with_capacity(128 + text.len())
-    w.begin_object()
-    w.field_str("role", "user")
-    w.key("content")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", text)
-    w.end_object()
-    w.end_array()
-    w.field_i64("timestamp", at)
-    w.end_object()
-    w.finish()
-}
-
-priv fn host_build_live_assistant_json(c: HostLiveTurnCommit) -> str {
-    let total = c.input + c.output
-    let stop_reason = if c.status == "aborted" {
-        "aborted"
-    } else if c.status == "failed" {
-        "error"
-    } else {
-        "stop"
-    }
-    let w = std.json.Writer.with_capacity(256 + c.assistant_text.len())
-    w.begin_object()
-    w.field_str("role", "assistant")
-    w.key("content")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", c.assistant_text)
-    w.end_object()
-    w.end_array()
-    w.field_str("api", "messages")
-    w.field_str("provider", c.provider)
-    w.field_str("model", c.model)
-    w.key("usage")
-    w.begin_object()
-    w.field_i64("input", c.input)
-    w.field_i64("output", c.output)
-    w.field_i64("cacheRead", 0)
-    w.field_i64("cacheWrite", 0)
-    w.field_i64("totalTokens", total)
-    w.key("cost")
-    w.begin_object()
-    w.field_i64("input", 0)
-    w.field_i64("output", 0)
-    w.field_i64("cacheRead", 0)
-    w.field_i64("cacheWrite", 0)
-    w.field_i64("total", 0)
-    w.end_object()
-    w.end_object()
-    w.field_str("stopReason", stop_reason)
-    w.field_i64("timestamp", c.at)
-    w.end_object()
-    w.finish()
-}
-
-pub fn host_db_has_entry(db: SqliteDb, sid: str, entry_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("SELECT 1 FROM session_entry WHERE session_id = ?1 AND entry_id = ?2 LIMIT 1;")?
     defer stmt.finalize_quiet()
-    stmt.bind_text(1, sid)?
-    stmt.bind_text(2, entry_id)?
-    stmt.step()? is .Row
-}
-
-/// Inner transactional body of live turn commit (caller holds `BEGIN IMMEDIATE`).
-priv fn host_db_commit_live_turn_tx(
-    db: SqliteDb,
-    c: HostLiveTurnCommit,
-    schedule_run_id: Option<str>,
-) -> HostTurnCommitResult needs { SqliteFfi } fails { ServerError } {
-    let sel = db.prepare(
-        "SELECT last_seq, remote_seq, usage_seq, charged_usage FROM session WHERE id = ?1;",
-    )?
-    let (last_seq, cur_remote_seq, cur_usage_seq, cur_charged) = try {
-        sel.bind_text(1, c.session_id)?
-        match sel.step()? {
-            .Done => fail ServerError.InvalidArg { detail: "session '${c.session_id}' not found" },
-            .Row => (
-                sel.column_i64(0),
-                sel.column_i64_opt(1)?,
-                sel.column_i64_opt(2)?,
-                sel.column_text_opt(3)?,
-            ),
-        }
-    } catch {
-        err => {
-            sel.finalize_quiet()
-            fail err
-        },
-    }
-    sel.finalize_quiet()
-
-    let seq_cursor = last_seq
-
-    // 1. User session_entry (idempotent on entry_id).
-    if !c.user_entry_id.is_empty() {
-        let has_u = host_db_has_entry(db, c.session_id, c.user_entry_id)?
-        if !has_u {
-            seq_cursor += 1
-            let u_json = host_build_user_message_json(c.user_text, c.at)
-            let ins_u = db.prepare(
-                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
-            )?
-            let u_err: Option<ServerError> = try {
-                ins_u.bind_text(1, c.session_id)?
-                ins_u.bind_i64(2, seq_cursor)?
-                ins_u.bind_text(3, c.user_entry_id)?
-                ins_u.bind_text(4, u_json)?
-                ins_u.bind_i64(5, c.at)?
-                let _ = ins_u.step()?
-                .None
-            } catch {
-                err => .Some(err),
-            }
-            ins_u.finalize_quiet()
-            if u_err is .Some(err) {
-                fail err
-            }
-        }
-    }
-
-    // 2. Assistant session_entry (idempotent on entry_id).
-    let has_a = host_db_has_entry(db, c.session_id, c.assistant_entry_id)?
-    if !has_a {
-        seq_cursor += 1
-        let a_json = host_build_live_assistant_json(c)
-        let ins_a = db.prepare(
-            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
-        )?
-        let a_err: Option<ServerError> = try {
-            ins_a.bind_text(1, c.session_id)?
-            ins_a.bind_i64(2, seq_cursor)?
-            ins_a.bind_text(3, c.assistant_entry_id)?
-            ins_a.bind_text(4, a_json)?
-            ins_a.bind_i64(5, c.at)?
-            let _ = ins_a.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        ins_a.finalize_quiet()
-        if a_err is .Some(err) {
-            fail err
-        }
-    }
-
-    // conversations.send already reserved both timeline entries. The reply id is
-    // the turn id, so a retry cannot append a second pair or finish a newer reply.
-    if c.conversation_id is .Some(cid) && !has_a {
-        let status = if c.status == "aborted" { "stopped" } else if c.status == "failed" { "failed" } else { "done" }
-        if status == "failed" && c.assistant_text.is_empty() {
-            host_db_finish_reply(db, c.turn_id, status, acp_reply_failure_text(c.error), c.at)?
-        } else {
-            host_db_finish_reply(db, c.turn_id, status, c.assistant_text, c.at)?
-        }
-        let upd = db.prepare(
-            "UPDATE participant SET last_seq = (SELECT seq FROM message WHERE id=?1)
-             WHERE conversation_id=?2 AND session_id=?3;",
-        )?
-        defer upd.finalize_quiet()
-        upd.bind_text(1, c.turn_id)?
-        upd.bind_text(2, cid)?
-        upd.bind_text(3, c.session_id)?
-        let _ = upd.step()?
-    }
-
-    // 4. `usage_turn` row (exact attribution for turns / task runs).
-    let thread = if c.native_id.is_empty() { "root" } else { c.native_id.clone() }
-    let run_attr = match c.task_run_id {
-        .Some(rid) if !rid.is_empty() => rid.clone(),
-        _ => "chat-${c.turn_id}",
-    }
-    if !c.turn_id.is_empty() {
-        let ut = db.prepare(
-            "INSERT INTO usage_turn (session_id, thread_id, turn_id, task_run_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id, thread_id, turn_id) DO NOTHING;",
-        )?
-        let ut_err: Option<ServerError> = try {
-            ut.bind_text(1, c.session_id)?
-            ut.bind_text(2, thread)?
-            ut.bind_text(3, c.turn_id)?
-            ut.bind_text(4, run_attr)?
-            let _ = ut.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        ut.finalize_quiet()
-        if ut_err is .Some(err) {
-            fail err
-        }
-    }
-
-    // 5. Idempotent `usage` row.
-    let before_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
-    let total = c.input + c.output
-    let usage_status = if c.status == "aborted" {
-        "aborted"
-    } else if c.status == "failed" {
-        "error"
-    } else {
-        "ok"
-    }
-    let u_stmt = db.prepare(
-        "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, 0, 0, NULL, ?12, ?13, ?14, ?15, NULL, ?16, ?17, 'live') ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
-    )?
-    let u_err: Option<ServerError> = try {
-        u_stmt.bind_i64(1, c.at)?
-        u_stmt.bind_text(2, c.session_id)?
-        u_stmt.bind_text(3, c.agent_id)?
-        match c.conversation_id {
-            .Some(cid) if !cid.is_empty() => u_stmt.bind_text(4, cid)?,
-            _ => u_stmt.bind_null(4)?,
-        }
-        match c.task_id {
-            .Some(tid) if !tid.is_empty() => u_stmt.bind_text(5, tid)?,
-            _ => u_stmt.bind_null(5)?,
-        }
-        match c.task_run_id {
-            .Some(rid) if !rid.is_empty() => u_stmt.bind_text(6, rid)?,
-            _ => u_stmt.bind_null(6)?,
-        }
-        u_stmt.bind_text(7, c.provider)?
-        u_stmt.bind_text(8, c.model)?
-        u_stmt.bind_i64(9, c.input)?
-        u_stmt.bind_i64(10, c.output)?
-        u_stmt.bind_i64(11, total)?
-        u_stmt.bind_text(12, usage_status)?
-        match c.error {
-            .Some(emsg) if !emsg.is_empty() => u_stmt.bind_text(13, emsg)?,
-            _ => u_stmt.bind_null(13)?,
-        }
-        u_stmt.bind_text(14, thread)?
-        u_stmt.bind_text(15, thread)?
-        u_stmt.bind_text(16, c.turn_id)?
-        u_stmt.bind_text(17, c.request_key)?
-        let _ = u_stmt.step()?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    u_stmt.finalize_quiet()
-    if u_err is .Some(err) {
-        fail err
-    }
-    let after_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
-
-    // 6. Monotonic session cursors + charged_usage baseline.
-    let final_remote_seq = match cur_remote_seq {
-        .Some(cr) => if cr > c.remote_seq { cr } else { c.remote_seq },
-        .None => c.remote_seq,
-    }
-    let final_usage_seq = match cur_usage_seq {
-        .Some(cu) => if cu > c.usage_seq { cu } else { c.usage_seq },
-        .None => c.usage_seq,
-    }
-    let is_stale = has_a
-        || (cur_remote_seq is .Some(cr) && c.remote_seq < cr)
-        || (cur_usage_seq is .Some(cu) && c.usage_seq < cu)
-    let final_charged = if is_stale {
-        match cur_charged {
-            .Some(ex) => ex.clone(),
-            .None => host_build_charged_usage_json(c.charged_input, c.charged_output),
-        }
-    } else {
-        host_build_charged_usage_json(c.charged_input, c.charged_output)
-    }
-    let upd = db.prepare(
-        "UPDATE session SET last_seq = ?1, native_id = COALESCE(?2, native_id), updated_at = CASE WHEN ?3 > updated_at THEN ?3 ELSE updated_at END, remote_seq = ?4, usage_seq = ?5, charged_usage = ?6 WHERE id = ?7;",
-    )?
-    let upd_err: Option<ServerError> = try {
-        upd.bind_i64(1, seq_cursor)?
-        if c.native_id.is_empty() {
-            upd.bind_null(2)?
-        } else {
-            upd.bind_text(2, c.native_id)?
-        }
-        upd.bind_i64(3, c.at)?
-        upd.bind_i64(4, final_remote_seq)?
-        upd.bind_i64(5, final_usage_seq)?
-        upd.bind_text(6, final_charged)?
-        upd.bind_text(7, c.session_id)?
-        let _ = upd.step()?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    upd.finalize_quiet()
-    if upd_err is .Some(err) {
-        fail err
-    }
-
-    // 7. Atomically settle `task_run` + `task` status if this turn belongs to a task run.
-    if c.task_run_id is .Some(rid) {
-        if !rid.is_empty() {
-            let run_status = if c.status == "aborted" {
-                "interrupted"
-            } else if c.status == "failed" {
-                "failed"
-            } else {
-                "completed"
-            }
-            let tr = db.prepare(
-                "UPDATE task_run SET status = ?1, error = ?2, last_event_at = ?3, finished_at = ?4, reported = 1 WHERE id = ?5;",
-            )?
-            let tr_err: Option<ServerError> = try {
-                tr.bind_text(1, run_status)?
-                match c.error {
-                    .Some(emsg) if !emsg.is_empty() => tr.bind_text(2, emsg)?,
-                    _ => tr.bind_null(2)?,
-                }
-                tr.bind_i64(3, c.at)?
-                tr.bind_i64(4, c.at)?
-                tr.bind_text(5, rid)?
-                let _ = tr.step()?
-                .None
-            } catch {
-                err => .Some(err),
-            }
-            tr.finalize_quiet()
-            if tr_err is .Some(err) {
-                fail err
-            }
-            if c.task_id is .Some(tid) {
-                if !tid.is_empty() {
-                    let task_status = if c.status == "completed" {
-                        "done"
-                    } else if c.status == "aborted" {
-                        "cancelled"
-                    } else {
-                        "blocked"
-                    }
-                    let tu = db.prepare(
-                        "UPDATE task SET status = ?1, updated_at = ?2 WHERE id = ?3
-                         AND (execution_mode <> 'swarm' OR (?1 <> 'done' AND status='in_progress'));",
-                    )?
-                    let tu_err: Option<ServerError> = try {
-                        tu.bind_text(1, task_status)?
-                        tu.bind_i64(2, c.at)?
-                        tu.bind_text(3, tid)?
-                        let _ = tu.step()?
-                        .None
-                    } catch {
-                        err => .Some(err),
-                    }
-                    tu.finalize_quiet()
-                    if tu_err is .Some(err) {
-                        fail err
-                    }
-                }
-            }
-        }
-    }
-
-    if schedule_run_id is .Some(id) {
-        let status = if c.status == "completed" { "completed" } else { "failed" }
-        host_db_settle_schedule_run(db, id, status, .Some(c.assistant_text.clone()), c.error, c.at)?
-    }
-
-    HostTurnCommitResult {
-        session_id: c.session_id.clone(),
-        entry_seq: seq_cursor,
-        remote_seq: final_remote_seq,
-        usage_seq: final_usage_seq,
-        usage_inserted: after_usage - before_usage,
-    }
-}
-
-/// Outcome of attempting an atomic `Pending -> Claimed` CAS transition on `setting('execution.dispatch.<key>')`.
-pub enum DispatchClaimOutcome {
-    Claimed { record: DispatchLedgerRecord }
-    Missing
-    AlreadyCancelled
-    AlreadyCommitted { ack_json: str }
-    AlreadyClaimed { run_token: str, turn_gen: u64 }
-    AlreadyFailed
-    ConfigVersionMismatch { expected: u64, actual: u64 }
-}
-
-/// Outcome of atomic turn commit + dispatch ledger completion + idempotent ack replay.
-pub enum DispatchCommitOutcome {
-    Committed { result: HostTurnCommitResult, ack_json: str }
-    IdempotentReplay { result: HostTurnCommitResult, ack_json: str }
-    StaleFence { detail: str }
-}
-
-/// Reads a persisted `DispatchLedgerRecord` from `setting('execution.dispatch.<key>')`.
-pub fn host_db_dispatch_get(
-    db: SqliteDb,
-    dispatch_key: str,
-) -> Option<DispatchLedgerRecord> needs { SqliteFfi } fails { ServerError } {
-    let key = execution_dispatch_setting_key(dispatch_key)
-    let .Some(row) = host_db_get_setting(db, key)? else { return .None }
-    dispatch_ledger_from_json(row.value)
-}
-
-/// Lists all persisted `DispatchLedgerRecord` rows currently in `phase` (ZERO DDL drift).
-pub fn host_db_list_dispatches_by_phase(
-    db: SqliteDb,
-    phase: DispatchPhase,
-) -> Vec<DispatchLedgerRecord> needs { SqliteFfi } fails { ServerError } {
-    let pattern = "$EXECUTION_DISPATCH_SETTING_PREFIX%"
-    let stmt = db.prepare("SELECT value FROM setting WHERE key LIKE ?1 ORDER BY updated_at ASC, key ASC;")?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, pattern)?
-    let out: Vec<DispatchLedgerRecord> = []
-    while stmt.step()? is .Row {
-        let raw = stmt.column_text(0)?
-        if dispatch_ledger_from_json(raw) is .Some(rec) && rec.phase == phase {
-            out.push(move rec)
-        }
-    }
-    out
-}
-
-/// Inserts a `Pending` dispatch ledger row inside the caller's open SQLite transaction.
-/// Never overwrites an existing row (preserving `Cancelled`, `Claimed`, `Delivered`, `Committed`, `Failed`).
-pub fn host_db_dispatch_put_pending_tx(
-    db: SqliteDb,
-    run_ref: RunRef,
-    config_ref: RuntimeConfigRef,
-    host_epoch: i64,
-    now_ms: i64,
-) -> DispatchLedgerRecord needs { SqliteFfi } fails { ServerError } {
-    let dispatch_key = run_ref.dispatch_key("primary")
-    if host_db_dispatch_get(db, dispatch_key)? is .Some(existing) {
-        return existing
-    }
-    let rec = DispatchLedgerRecord {
-        dispatch_key: dispatch_key.clone(),
-        run_ref: run_ref.clone_ref(),
-        config_ref: config_ref.clone_ref(),
-        phase: .Pending,
-        host_epoch,
-        turn_gen: 0u64,
-        run_token: "",
-        conn_gen: 0u64,
-        native_id: .None,
-        committed_remote_seq: .None,
-        committed_entry_seq: 0i64,
-        ack_json: .None,
-        delivery_attempts: 0u64,
-        updated_at: now_ms,
-    }
-    let key = execution_dispatch_setting_key(dispatch_key)
-    let _ = host_db_set_setting(db, key, rec.to_json(), now_ms)?
-    rec
-}
-
-/// Performs an atomic `Pending -> Claimed` CAS transition inside the caller's open SQLite transaction.
-pub fn host_db_dispatch_cas_claim_tx(
-    db: SqliteDb,
-    dispatch_key: str,
-    host_epoch: i64,
-    expected_config_version: u64,
-    turn_gen: u64,
-    run_token: str,
-    conn_gen: u64,
-    now_ms: i64,
-) -> DispatchClaimOutcome needs { SqliteFfi } fails { ServerError } {
-    let .Some(rec) = host_db_dispatch_get(db, dispatch_key)? else {
-        return .Missing
-    }
-    match rec.phase {
-        .Cancelled => return .AlreadyCancelled,
-        .Committed => return .AlreadyCommitted { ack_json: rec.ack_json ?? "{}" },
-        .Claimed | .Delivered => return .AlreadyClaimed { run_token: rec.run_token, turn_gen: rec.turn_gen },
-        .Failed => return .AlreadyFailed,
-        .Pending => (),
-    }
-    if rec.config_ref.config_version != expected_config_version {
-        return .ConfigVersionMismatch {
-            expected: expected_config_version,
-            actual: rec.config_ref.config_version,
-        }
-    }
-    rec.phase = .Claimed
-    rec.host_epoch = host_epoch
-    rec.turn_gen = turn_gen
-    rec.run_token = run_token.clone()
-    rec.conn_gen = conn_gen
-    rec.updated_at = now_ms
-    let key = execution_dispatch_setting_key(dispatch_key)
-    let _ = host_db_set_setting(db, key, rec.to_json(), now_ms)?
-    .Claimed { record: rec }
-}
-
-/// Atomically cancels a dispatch BEFORE claim (`Pending` or absent -> `Cancelled`).
-/// Returns `true` if cancelled before claim (preventing any future delivery), or `false` if already claimed/delivered/committed.
-pub fn host_db_dispatch_cancel_before_claim(
-    db: SqliteDb,
-    dispatch_key: str,
-    run_ref: Option<RunRef>,
-    config_ref: Option<RuntimeConfigRef>,
-    host_epoch: i64,
-    now_ms: i64,
-) -> bool needs { SqliteFfi } fails { ServerError } {
-    db.with_transaction() {
-        let key = execution_dispatch_setting_key(dispatch_key)
-        match host_db_dispatch_get(db, dispatch_key)? {
-            .Some(rec) => match rec.phase {
-                .Pending => {
-                    rec.phase = .Cancelled
-                    rec.updated_at = now_ms
-                    let _ = host_db_set_setting(db, key, rec.to_json(), now_ms)?
-                    true
-                },
-                .Cancelled => true,
-                .Claimed | .Delivered | .Committed | .Failed => false,
-            },
-            .None => {
-                if run_ref is .Some(rr) && config_ref is .Some(cf) {
-                    let tomb = DispatchLedgerRecord {
-                        dispatch_key: dispatch_key.clone(),
-                        run_ref: rr.clone_ref(),
-                        config_ref: cf.clone_ref(),
-                        phase: .Cancelled,
-                        host_epoch,
-                        turn_gen: 0u64,
-                        run_token: "",
-                        conn_gen: 0u64,
-                        native_id: .None,
-                        committed_remote_seq: .None,
-                        committed_entry_seq: 0i64,
-                        ack_json: .None,
-                        delivery_attempts: 0u64,
-                        updated_at: now_ms,
-                    }
-                    let _ = host_db_set_setting(db, key, tomb.to_json(), now_ms)?
-                }
-                true
-            },
-        }
-    }?
-}
-
-/// Transitions a claimed dispatch (`Claimed -> Delivered`) strictly fenced by `ExecutionFence`.
-pub fn host_db_dispatch_mark_delivered(
-    db: SqliteDb,
-    dispatch_key: str,
-    fence: ExecutionFence,
-    native_id: str,
-    now_ms: i64,
-) -> bool needs { SqliteFfi } fails { ServerError } {
-    db.with_transaction() {
-        let .Some(rec) = host_db_dispatch_get(db, dispatch_key)? else { return false }
-        if rec.phase != .Claimed {
-            return false
-        }
-        let expected = ExecutionFence {
-            turn: TurnFence {
-                host_epoch: rec.host_epoch,
-                session_id: rec.run_ref.session_id.clone(),
-                turn_gen: rec.turn_gen,
-                run_token: rec.run_token.clone(),
-            },
-            conn_gen: rec.conn_gen,
-        }
-        if !expected.matches(fence) {
-            return false
-        }
-        rec.phase = .Delivered
-        rec.native_id = .Some(native_id.clone())
-        rec.delivery_attempts += 1u64
-        rec.updated_at = now_ms
-        let key = execution_dispatch_setting_key(dispatch_key)
-        let _ = host_db_set_setting(db, key, rec.to_json(), now_ms)?
-        true
-    }?
-}
-
-/// Marks a non-committed, non-cancelled dispatch as `Failed` (respecting optional `ExecutionFence`).
-pub fn host_db_dispatch_mark_failed(
-    db: SqliteDb,
-    dispatch_key: str,
-    fence_opt: Option<ExecutionFence>,
-    now_ms: i64,
-) -> bool needs { SqliteFfi } fails { ServerError } {
-    db.with_transaction() {
-        let .Some(rec) = host_db_dispatch_get(db, dispatch_key)? else { return false }
-        if rec.phase == .Committed || rec.phase == .Cancelled {
-            return false
-        }
-        if fence_opt is .Some(fence) && rec.phase != .Pending {
-            let expected = ExecutionFence {
-                turn: TurnFence {
-                    host_epoch: rec.host_epoch,
-                    session_id: rec.run_ref.session_id.clone(),
-                    turn_gen: rec.turn_gen,
-                    run_token: rec.run_token.clone(),
-                },
-                conn_gen: rec.conn_gen,
-            }
-            if !expected.matches(fence) {
-                return false
-            }
-        }
-        rec.phase = .Failed
-        rec.updated_at = now_ms
-        let key = execution_dispatch_setting_key(dispatch_key)
-        let _ = host_db_set_setting(db, key, rec.to_json(), now_ms)?
-        true
-    }?
-}
-
-/// Atomically cancels any `Pending` dispatch ledger row matching `turn_id` (`Pending -> Cancelled`)
-/// so a queued reply stopped before claim stays cancelled across restarts with ZERO delivery.
-pub fn host_db_dispatch_cancel_pending_by_turn_id(
-    db: SqliteDb,
-    turn_id: str,
-    now_ms: i64,
-) -> u64 needs { SqliteFfi } fails { ServerError } {
-    if turn_id.is_empty() {
-        return 0u64
-    }
-    db.with_transaction() {
-        let pattern = "$EXECUTION_DISPATCH_SETTING_PREFIX%"
-        let stmt = db.prepare("SELECT key, value FROM setting WHERE key LIKE ?1;")?
-        defer stmt.finalize_quiet()
-        stmt.bind_text(1, pattern)?
-        let matched: Vec<(str, DispatchLedgerRecord)> = []
-        while stmt.step()? is .Row {
-            let sk = stmt.column_text(0)?
-            let sv = stmt.column_text(1)?
-            if dispatch_ledger_from_json(sv) is .Some(rec) {
-                if rec.phase == .Pending && (rec.run_ref.turn_id == turn_id || rec.run_ref.source.id() == turn_id) {
-                    matched.push((sk, move rec))
-                }
-            }
-        }
-        let cancelled: u64 = 0u64
-        for pair in move matched {
-            let (sk, rec) = pair
-            rec.phase = .Cancelled
-            rec.updated_at = now_ms
-            let _ = host_db_set_setting(db, sk, rec.to_json(), now_ms)?
-            cancelled += 1u64
-        }
-        cancelled
-    }?
-}
-
-/// Atomically commits a live turn AND transitions `setting('execution.dispatch.<key>')` to `Committed`
-/// with its cached `SessionCommitAck` JSON inside a single SQLite `BEGIN IMMEDIATE` transaction:
-/// - Missing or empty `dispatch_key` ledger row: fails closed with `.StaleFence` and ZERO DB writes.
-/// - Already `Committed`: returns `.IdempotentReplay` with the ORIGINAL `ack_json` and ZERO DB writes/usage.
-/// - Mismatched `ExecutionFence` (`TurnFence` + `conn_gen`): returns `.StaleFence` with ZERO DB writes.
-/// - Any SQLite error rolls back BOTH turn rows/usage AND the ledger row so replay performs a single commit.
-pub fn host_db_dispatch_commit_and_ack(
-    db: SqliteDb,
-    dispatch_key: str,
-    fence: ExecutionFence,
-    c: HostLiveTurnCommit,
-    schedule_run_id: Option<str>,
-) -> DispatchCommitOutcome needs { SqliteFfi } fails { ServerError } {
-    if dispatch_key.is_empty() {
-        return .StaleFence {
-            detail: "missing dispatch_key for turn commit",
-        }
-    }
-    db.with_transaction() {
-        let .Some(rec) = host_db_dispatch_get(db, dispatch_key)? else {
-            return .StaleFence {
-                detail: "no dispatch ledger record found for '$dispatch_key'",
-            }
-        }
-        if rec.phase == .Committed {
-            let nat_id = match rec.native_id {
-                .Some(n) => n.clone(),
-                .None => c.native_id.clone(),
-            }
-            let ack_json = match rec.ack_json {
-                .Some(aj) => aj.clone(),
-                .None => execution_build_commit_ack_json(SessionCommitAck {
-                    conn_gen: rec.conn_gen,
-                    session_id: c.session_id.clone(),
-                    native_id: nat_id,
-                    turn_id: c.turn_id.clone(),
-                    batch_seq: 1u64,
-                    ok: true,
-                    committed_remote_seq: rec.committed_remote_seq,
-                    committed_entry_seq: rec.committed_entry_seq,
-                    error: .None,
-                }),
-            }
-            let rseq = rec.committed_remote_seq ?? c.remote_seq
-            return .IdempotentReplay {
-                result: HostTurnCommitResult {
-                    session_id: c.session_id.clone(),
-                    entry_seq: rec.committed_entry_seq,
-                    remote_seq: rseq,
-                    usage_seq: rseq,
-                    usage_inserted: 0i64,
-                },
-                ack_json,
-            }
-        }
-        let expected = ExecutionFence {
-            turn: TurnFence {
-                host_epoch: rec.host_epoch,
-                session_id: rec.run_ref.session_id.clone(),
-                turn_gen: rec.turn_gen,
-                run_token: rec.run_token.clone(),
-            },
-            conn_gen: rec.conn_gen,
-        }
-        if !expected.matches(fence) {
-            return .StaleFence {
-                detail: "stale execution fence for dispatch '$dispatch_key'",
-            }
-        }
-        if rec.phase != .Delivered && rec.phase != .Claimed {
-            return .StaleFence {
-                detail: "dispatch '$dispatch_key' is in non-committable phase '${rec.phase.as_str()}'",
-            }
-        }
-
-        let cr = host_db_commit_live_turn_tx(db, c, schedule_run_id)?
-        let ack_json = execution_build_commit_ack_json(SessionCommitAck {
-            conn_gen: fence.conn_gen,
-            session_id: c.session_id.clone(),
-            native_id: c.native_id.clone(),
-            turn_id: c.turn_id.clone(),
-            batch_seq: 1u64,
-            ok: true,
-            committed_remote_seq: .Some(cr.remote_seq),
-            committed_entry_seq: cr.entry_seq,
-            error: .None,
-        })
-
-        rec.phase = .Committed
-        rec.committed_remote_seq = .Some(cr.remote_seq)
-        rec.committed_entry_seq = cr.entry_seq
-        rec.ack_json = .Some(ack_json.clone())
-        rec.updated_at = c.at
-        let key = execution_dispatch_setting_key(dispatch_key)
-        let _ = host_db_set_setting(db, key, rec.to_json(), c.at)?
-
-        .Committed { result: cr, ack_json }
-    }?
+    stmt.bind_text(1, native_id)?
+    stmt.bind_i64(2, at)?
+    stmt.bind_text(3, session_id)?
+    let _ = stmt.step()?
 }
 
 /// Reads a single `task` row by `id`.
@@ -2597,42 +366,26 @@ pub fn host_db_complete_task(
     }
     let _ = existing.number
     db.with_transaction() {
-        let tu = db.prepare("UPDATE task SET status = ?1, updated_at = ?2 WHERE id = ?3;")?
-        let terr: Option<ServerError> = try {
+        {
+            let tu = db.prepare("UPDATE task SET status = ?1, updated_at = ?2 WHERE id = ?3;")?
+            defer tu.finalize_quiet()
             tu.bind_text(1, status)?
             tu.bind_i64(2, at)?
             tu.bind_text(3, task_id)?
             let _ = tu.step()?
-            .None
-        } catch {
-            err => .Some(err),
         }
-        tu.finalize_quiet()
-        if terr is .Some(err) {
-            fail err
-        }
-        if run_id_opt is .Some(rid) {
-            if !rid.is_empty() {
-                let rstatus = if status == "cancelled" { "interrupted" } else { "completed" }
-                let ru = db.prepare(
-                    "UPDATE task_run SET status = ?1, finished_at = COALESCE(finished_at, ?2), last_event_at = ?3, reported = 1 WHERE id = ?4 AND task_id = ?5;",
-                )?
-                let rerr: Option<ServerError> = try {
-                    ru.bind_text(1, rstatus)?
-                    ru.bind_i64(2, at)?
-                    ru.bind_i64(3, at)?
-                    ru.bind_text(4, rid)?
-                    ru.bind_text(5, task_id)?
-                    let _ = ru.step()?
-                    .None
-                } catch {
-                    err => .Some(err),
-                }
-                ru.finalize_quiet()
-                if rerr is .Some(err) {
-                    fail err
-                }
-            }
+        if run_id_opt is .Some(rid) && !rid.is_empty() {
+            let rstatus = if status == "cancelled" { "interrupted" } else { "completed" }
+            let ru = db.prepare(
+                "UPDATE task_run SET status = ?1, finished_at = COALESCE(finished_at, ?2), last_event_at = ?3, reported = 1 WHERE id = ?4 AND task_id = ?5;",
+            )?
+            defer ru.finalize_quiet()
+            ru.bind_text(1, rstatus)?
+            ru.bind_i64(2, at)?
+            ru.bind_i64(3, at)?
+            ru.bind_text(4, rid)?
+            ru.bind_text(5, task_id)?
+            let _ = ru.step()?
         }
     }?
     match host_db_get_task(db, task_id)? {
@@ -2642,7 +395,7 @@ pub fn host_db_complete_task(
 }
 
 // ============================================================================
-// Wave 6 N7 Full-Surface SQLite Helpers (Settings, Task Dependencies, Schedules)
+// Scalar Settings, Task Dependencies & Schedule CRUD
 // ============================================================================
 
 /// Persisted key/value entry from the `setting` table (migration 0001).
@@ -2751,6 +504,12 @@ pub fn host_db_set_setting(
     HostSettingRow { key: key.clone(), value: value.clone(), updated_at: at }
 }
 
+/// Deletes a single key from the `setting` table and returns whether a row was removed.
+pub fn host_db_delete_setting(db: SqliteDb, key: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    host_sql_exec_1_text(db, "DELETE FROM setting WHERE key = ?1;", key)?
+    db.query_i64("SELECT changes();")? > 0
+}
+
 /// Inserts or updates a `task_dependency` edge in `yuki.sqlite`.
 pub fn host_db_add_task_dependency(
     db: SqliteDb,
@@ -2773,7 +532,7 @@ pub fn host_db_add_task_dependency(
     defer stmt.finalize_quiet()
     stmt.bind_text(1, task_id)?
     stmt.bind_text(2, depends_on_id)?
-    stmt.bind_i64(3, if require_done { 1 } else { 0 })?
+    stmt.bind_bool(3, require_done)?
     stmt.bind_i64(4, at)?
     let _ = stmt.step()?
 }
@@ -2789,7 +548,7 @@ pub fn host_db_list_task_dependencies(db: SqliteDb) -> Vec<HostTaskDepRow> needs
         out.push(HostTaskDepRow {
             task_id: stmt.column_text(0)?,
             depends_on_id: stmt.column_text(1)?,
-            require_done: stmt.column_i64(2) != 0,
+            require_done: stmt.column_bool(2),
         })
     }
     out
@@ -2914,12 +673,11 @@ pub fn host_db_has_running_schedule_run(
     db: SqliteDb,
     schedule_id: str,
 ) -> bool needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "SELECT COUNT(*) FROM schedule_run WHERE schedule_id = ?1 AND status = 'running';",
+    host_sql_exists_1(
+        db,
+        "SELECT 1 FROM schedule_run WHERE schedule_id = ?1 AND status = 'running' LIMIT 1;",
+        schedule_id,
     )?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, schedule_id)?
-    if stmt.step()? is .Row { stmt.column_i64(0) > 0 } else { false }
 }
 
 /// Counts completed `schedule_run` rows for `schedule_id`.
@@ -2927,12 +685,11 @@ pub fn host_db_count_completed_schedule_runs(
     db: SqliteDb,
     schedule_id: str,
 ) -> i64 needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
+    host_sql_query_opt_i64_1(
+        db,
         "SELECT COUNT(*) FROM schedule_run WHERE schedule_id = ?1 AND trigger = 'schedule' AND status != 'running';",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, schedule_id)?
-    if stmt.step()? is .Row { stmt.column_i64(0) } else { 0 }
+        schedule_id,
+    )? ?? 0i64
 }
 
 /// Lists all `schedule_run` rows for `schedule_id` newest first.
@@ -2959,253 +716,38 @@ pub fn host_db_create_schedule_run(
     db: SqliteDb,
     inp: HostCreateScheduleRunInput,
 ) -> HostScheduleRunRow needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "INSERT INTO schedule_run (
-           id, schedule_id, trigger, scheduled_for, started_at, status, agent_id, runtime_id, cwd
-         ) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?8);",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, inp.run_id)?
-    stmt.bind_text(2, inp.schedule_id)?
-    stmt.bind_text(3, inp.trigger)?
-    stmt.bind_i64(4, inp.scheduled_for)?
-    stmt.bind_i64(5, inp.at)?
-    match inp.agent_id {
-        .Some(v) if !v.is_empty() => stmt.bind_text(6, v)?,
-        _ => stmt.bind_null(6)?,
+    {
+        let stmt = db.prepare(
+            "INSERT INTO schedule_run (
+               id, schedule_id, trigger, scheduled_for, started_at, status, agent_id, runtime_id, cwd
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?8);",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, inp.run_id)?
+        stmt.bind_text(2, inp.schedule_id)?
+        stmt.bind_text(3, inp.trigger)?
+        stmt.bind_i64(4, inp.scheduled_for)?
+        stmt.bind_i64(5, inp.at)?
+        stmt.bind_opt_text(6, host_db_nonempty_opt(inp.agent_id))?
+        stmt.bind_opt_text(7, host_db_nonempty_opt(inp.runtime_id))?
+        stmt.bind_opt_text(8, host_db_nonempty_opt(inp.cwd))?
+        let _ = stmt.step()?
     }
-    match inp.runtime_id {
-        .Some(v) if !v.is_empty() => stmt.bind_text(7, v)?,
-        _ => stmt.bind_null(7)?,
-    }
-    match inp.cwd {
-        .Some(v) if !v.is_empty() => stmt.bind_text(8, v)?,
-        _ => stmt.bind_null(8)?,
-    }
-    let _ = stmt.step()?
     match host_db_get_schedule_run(db, inp.run_id)? {
         .Some(row) => row,
         .None => fail ServerError.Assertion { detail: "schedule_run '${inp.run_id}' missing after insert" },
     }
 }
 
-/// Caller owns the transaction, including session entries and usage when a turn ran.
-priv fn host_db_settle_schedule_run(
-    db: SqliteDb,
-    run_id: str,
-    status: str,
-    output: Option<str>,
-    error: Option<str>,
-    at: i64,
-) needs { SqliteFfi } fails { ServerError } {
-    let .Some(run) = host_db_get_schedule_run(db, run_id)? else {
-        fail ServerError.InvalidArg { detail: "unknown schedule run '$run_id'" }
-    }
-    if run.status != "running" {
-        fail ServerError.InvalidArg { detail: "schedule run '$run_id' already settled" }
-    }
-    let ru = db.prepare(
-        "UPDATE schedule_run SET status = ?1, finished_at = ?2, output = ?3, error = ?4 WHERE id = ?5;",
-    )?
-    defer ru.finalize_quiet()
-    ru.bind_text(1, status)?
-    ru.bind_i64(2, at)?
-    match output {
-        .Some(v) => ru.bind_text(3, v)?,
-        .None => ru.bind_null(3)?,
-    }
-    match error {
-        .Some(e) => ru.bind_text(4, e)?,
-        .None => ru.bind_null(4)?,
-    }
-    ru.bind_text(5, run_id)?
-    let _ = ru.step()?
-
-    // The next slot was reserved on claim. Manual runs never consume automatic quota.
-    let su = db.prepare(
-        "UPDATE schedule SET last_run_at = ?1, last_error = ?2, updated_at = ?1,
-          status = CASE WHEN status = 'active' AND max_runs <= ?3 THEN 'completed' ELSE status END,
-          next_run_at = CASE WHEN max_runs <= ?3 THEN NULL ELSE next_run_at END WHERE id = ?4;",
-    )?
-    defer su.finalize_quiet()
-    su.bind_i64(1, at)?
-    match error {
-        .Some(e) => su.bind_text(2, e)?,
-        .None => su.bind_null(2)?,
-    }
-    if run.trigger == "schedule" {
-        su.bind_i64(3, host_db_count_completed_schedule_runs(db, run.schedule_id)?)?
-    } else {
-        su.bind_null(3)?
-    }
-    su.bind_text(4, run.schedule_id)?
-    let _ = su.step()?
-}
-
-pub fn host_db_fail_schedule_run(
-    db: SqliteDb,
-    run_id: str,
-    reason: str,
-    at: i64,
-) needs { SqliteFfi } fails { ServerError } {
-    db.with_transaction() {
-        host_db_settle_schedule_run(db, run_id, "failed", .None, .Some(reason.clone()), at)?
-    }?
-}
-
-pub fn host_db_advance_schedule(db: SqliteDb, id: str, next: Option<i64>) needs { SqliteFfi } fails { ServerError } {
-    let primary_mid = host_db_primary_machine_id(db)?
-    let stmt = db.prepare(
-        "UPDATE schedule SET next_run_at = ?1, status = CASE WHEN ?1 IS NULL THEN 'completed' ELSE 'active' END
-         WHERE id = ?2 AND status = 'active' AND machine_id IN ('primary', ?3);",
-    )?
-    defer stmt.finalize_quiet()
-    match next {
-        .Some(t) => stmt.bind_i64(1, t)?,
-        .None => stmt.bind_null(1)?,
-    }
-    stmt.bind_text(2, id)?
-    stmt.bind_text(3, primary_mid)?
-    let _ = stmt.step()?
-}
-
-/// Local slots only. A remote daemon remains authoritative while disconnected.
-pub fn host_db_due_schedules(db: SqliteDb, at: i64, startup: bool) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
-    let primary_mid = host_db_primary_machine_id(db)?
-    let stmt = db.prepare(
-        "SELECT id FROM schedule WHERE machine_id IN ('primary', ?3) AND status = 'active' AND (?2 OR next_run_at <= ?1)
-         AND EXISTS (SELECT 1 FROM project p WHERE p.id = schedule.project_id AND p.archived = 0 AND p.deleted_at IS NULL)
-         AND NOT EXISTS (SELECT 1 FROM schedule_run WHERE schedule_id = schedule.id AND status = 'running')
-         ORDER BY next_run_at, created_at, id;",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_i64(1, at)?
-    stmt.bind_i64(2, if startup { 1 } else { 0 })?
-    stmt.bind_text(3, primary_mid)?
-    let out: Vec<str> = []
-    while stmt.step()? is .Row { out.push(stmt.column_text(0)?) }
-    out
-}
-
-pub fn host_db_finish_reply(
-    db: SqliteDb, id: str, status: str, text: str, at: i64,
-) needs { SqliteFfi } fails { ServerError } {
-    let done = db.prepare(
-        "UPDATE message SET status=?2, text=?3, revision=revision+1, text_revision=text_revision+1, updated_at=?4
-         WHERE id=?1 AND author='agent' AND status IN ('working','queued','waiting_for_input');",
-    )?
-    defer done.finalize_quiet()
-    done.bind_text(1, id)?
-    done.bind_text(2, status)?
-    done.bind_text(3, text)?
-    done.bind_i64(4, at)?
-    let _ = done.step()?
-}
-
 /// Resolves the local primary machine ID via `machine.kind = 'primary'` (supporting both
 /// `"primary"` and Node-upgraded UUID primary machine IDs).
 pub fn host_db_primary_machine_id(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
-    let s = db.prepare("SELECT id FROM machine WHERE kind = 'primary' ORDER BY created_at ASC LIMIT 1;")?
-    defer s.finalize_quiet()
-    match s.step()? {
-        .Row => s.column_text(0)?,
-        .Done => "primary",
-    }
+    host_sql_primary_machine_id(db)?
 }
-
-/// Sweeps any orphaned `'running'` `schedule_run` and `'running'`/`'starting'` `task_run` rows
-/// on host startup (after `host.lock` acquisition) or graceful shutdown so schedules/tasks can
-/// never remain permanently wedged as `schedule_busy` after `SIGTERM` or crash recovery.
-pub fn host_db_sweep_orphaned_runs(
-    db: SqliteDb,
-    reason: str,
-    at: i64,
-) needs { SqliteFfi } fails { ServerError } {
-    db.with_transaction() {
-        let primary_mid = host_db_primary_machine_id(db)?
-        // A prompt may already have run. Never replay it after losing its process.
-        let replies = db.prepare(
-            "UPDATE message SET status='failed', revision=revision+1, updated_at=?1
-             WHERE author='agent' AND status IN ('working','waiting_for_input')
-               AND agent_id IN (SELECT id FROM agent WHERE COALESCE(machine_id,'primary') IN ('primary', ?2))
-               AND conversation_id IN (SELECT c.id FROM conversation c LEFT JOIN project p ON p.id=c.project_id
-                 WHERE COALESCE(p.machine_id,'primary') IN ('primary', ?2) AND c.scope <> 'task');",
-        )?
-        defer replies.finalize_quiet()
-        replies.bind_i64(1, at)?
-        replies.bind_text(2, primary_mid)?
-        let _ = replies.step()?
-
-        let su = db.prepare(
-            "UPDATE schedule_run SET status = 'failed', finished_at = ?1, error = COALESCE(error, ?2)
-             WHERE status = 'running' AND schedule_id IN (SELECT id FROM schedule WHERE machine_id IN ('primary', ?3));",
-        )?
-        defer su.finalize_quiet()
-        su.bind_i64(1, at)?
-        su.bind_text(2, reason)?
-        su.bind_text(3, primary_mid)?
-        let _ = su.step()?
-
-        let tu = db.prepare(
-            "UPDATE task_run SET status = 'interrupted', finished_at = ?1, last_event_at = ?1, error = COALESCE(error, ?2)
-             WHERE status IN ('starting', 'running')
-               AND COALESCE(machine_id, (SELECT machine_id FROM task WHERE id = task_run.task_id), 'primary') IN ('primary', ?3);",
-        )?
-        defer tu.finalize_quiet()
-        tu.bind_i64(1, at)?
-        tu.bind_text(2, reason)?
-        tu.bind_text(3, primary_mid)?
-        let _ = tu.step()?
-
-        // Sweep orphaned local (`machine.kind == 'primary'` or `'primary'`) `Claimed`/`Delivered`
-        // dispatch ledger rows while preserving `Pending` local rows and ALL remote rows (PM 208).
-        let dp_pat = "$EXECUTION_DISPATCH_SETTING_PREFIX%"
-        let ds = db.prepare("SELECT key, value FROM setting WHERE key LIKE ?1;")?
-        defer ds.finalize_quiet()
-        ds.bind_text(1, dp_pat)?
-        let stale_local: Vec<(str, DispatchLedgerRecord)> = []
-        while ds.step()? is .Row {
-            let sk = ds.column_text(0)?
-            let sv = ds.column_text(1)?
-            if dispatch_ledger_from_json(sv) is .Some(rec) {
-                let is_local = rec.config_ref.machine_id == "primary" || rec.config_ref.machine_id == primary_mid
-                if is_local && (rec.phase == .Claimed || rec.phase == .Delivered) {
-                    stale_local.push((sk, move rec))
-                }
-            }
-        }
-        for pair in move stale_local {
-            let (sk, rec) = pair
-            rec.phase = .Failed
-            rec.updated_at = at
-            let _ = host_db_set_setting(db, sk, rec.to_json(), at)?
-        }
-    }?
-}
-
-pub fn host_db_claim_schedule_run(
-    db: SqliteDb, inp: HostCreateScheduleRunInput, next: Option<i64>,
-) needs { SqliteFfi } fails { ServerError } {
-    db.with_transaction() {
-        let _ = host_db_create_schedule_run(db, inp)?
-        if inp.trigger == "schedule" {
-            host_db_advance_schedule(db, inp.schedule_id, next)?
-        }
-    }?
-}
-
-// ============================================================================
-// Wave 8 N7 Client Wire Ops SQLite Helpers (Artifacts, Attachments, Channels/Collab, Pairing)
-// Uses ONLY real 84-migration `yuki.sqlite` tables (`artifact`, `artifact_version`,
-// `attachment`, `channel`, `message`, `mutation_dedup`, `paired_device`) — ZERO extra DDL!
-// ============================================================================
 
 /// Returns `true` if `project_id` exists and is not deleted in `project`.
 pub fn host_db_project_exists(db: SqliteDb, project_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("SELECT 1 FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, project_id)?
-    stmt.step()? is .Row
+    host_sql_exists_1(db, "SELECT 1 FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", project_id)?
 }
 
 /// Persisted metadata row from `attachment` (migration 0014).
@@ -3245,19 +787,13 @@ pub fn host_db_put_attachment(
     )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, inp.id)?
-    match inp.conversation_id {
-        .Some(v) if !v.is_empty() => stmt.bind_text(2, v)?,
-        _ => stmt.bind_null(2)?,
-    }
-    match inp.task_id {
-        .Some(v) if !v.is_empty() => stmt.bind_text(3, v)?,
-        _ => stmt.bind_null(3)?,
-    }
+    stmt.bind_opt_text(2, host_db_nonempty_opt(inp.conversation_id))?
+    stmt.bind_opt_text(3, host_db_nonempty_opt(inp.task_id))?
     stmt.bind_text(4, inp.name)?
     stmt.bind_text(5, inp.content_type)?
     stmt.bind_i64(6, inp.size)?
     stmt.bind_text(7, inp.sha256)?
-    stmt.bind_i64(8, if inp.sent { 1 } else { 0 })?
+    stmt.bind_bool(8, inp.sent)?
     stmt.bind_i64(9, inp.at)?
     let _ = stmt.step()?
     HostAttachmentRow {
@@ -3294,14 +830,14 @@ pub fn host_db_get_attachment(
             content_type: stmt.column_text(4)?,
             size: stmt.column_i64(5),
             sha256: stmt.column_text(6)?,
-            sent: stmt.column_i64(7) != 0,
+            sent: stmt.column_bool(7),
             created_at: stmt.column_i64(8),
         }),
     }
 }
 
 // ============================================================================
-// Wave 10 Client Lifecycle CRUD & Read Ops (Real 84-Migration SQLite Helpers)
+// Client Lifecycle CRUD & Read Ops
 // ============================================================================
 
 priv fn host_db_read_agent_row(stmt: SqliteStmt) -> HostAgentRow needs { SqliteFfi } fails { ServerError } {
@@ -3327,8 +863,8 @@ priv fn host_db_read_project_row(stmt: SqliteStmt) -> HostProjectRow needs { Sql
         name: stmt.column_text(1)?,
         kind: stmt.column_text(2)?,
         description: stmt.column_text(3)?,
-        archived: stmt.column_i64(4) != 0,
-        share_reports: stmt.column_i64(5) != 0,
+        archived: stmt.column_bool(4),
+        share_reports: stmt.column_bool(5),
         rust_acceleration: stmt.column_text(6)?,
         created_at: stmt.column_i64(7),
         updated_at: stmt.column_i64(8),
@@ -3344,7 +880,7 @@ priv fn host_db_read_conversation_row(stmt: SqliteStmt) -> HostConversationRow n
         decided: stmt.column_text(4)?,
         steward_id: stmt.column_text_opt(5)?,
         model_override: stmt.column_text_opt(6)?,
-        archived: stmt.column_i64(7) != 0,
+        archived: stmt.column_bool(7),
         archived_at: stmt.column_i64_opt(8)?,
         scope: stmt.column_text(9)?,
         last_seq: stmt.column_i64(10),
@@ -3363,7 +899,7 @@ priv fn host_db_read_task_row(stmt: SqliteStmt) -> HostTaskRow needs { SqliteFfi
         project_id: stmt.column_text_opt(5)?,
         assignee_agent: stmt.column_text_opt(6)?,
         parent_id: stmt.column_text_opt(7)?,
-        pinned: stmt.column_i64(8) != 0,
+        pinned: stmt.column_bool(8),
         archived_at: stmt.column_i64_opt(9)?,
         model_override: stmt.column_text_opt(10)?,
         created_at: stmt.column_i64(11),
@@ -3497,21 +1033,23 @@ pub fn host_db_update_project_tx(
     db: SqliteDb,
     inp: HostUpdateProjectInput,
 ) -> HostProjectRow needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "UPDATE project
-         SET name = ?1, description = ?2, archived = ?3, share_reports = ?4,
-             rust_acceleration = ?5, updated_at = ?6
-         WHERE id = ?7 AND deleted_at IS NULL;",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, inp.name)?
-    stmt.bind_text(2, inp.description)?
-    stmt.bind_i64(3, if inp.archived { 1 } else { 0 })?
-    stmt.bind_i64(4, if inp.share_reports { 1 } else { 0 })?
-    stmt.bind_text(5, inp.rust_acceleration)?
-    stmt.bind_i64(6, inp.at)?
-    stmt.bind_text(7, inp.id)?
-    let _ = stmt.step()?
+    {
+        let stmt = db.prepare(
+            "UPDATE project
+             SET name = ?1, description = ?2, archived = ?3, share_reports = ?4,
+                 rust_acceleration = ?5, updated_at = ?6
+             WHERE id = ?7 AND deleted_at IS NULL;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, inp.name)?
+        stmt.bind_text(2, inp.description)?
+        stmt.bind_bool(3, inp.archived)?
+        stmt.bind_bool(4, inp.share_reports)?
+        stmt.bind_text(5, inp.rust_acceleration)?
+        stmt.bind_i64(6, inp.at)?
+        stmt.bind_text(7, inp.id)?
+        let _ = stmt.step()?
+    }
     if inp.mark_reports_since {
         let _ = host_db_set_setting(db, "reports.since.${inp.id}", "${inp.at}", inp.at)?
     }
@@ -3526,25 +1064,20 @@ pub fn host_db_project_has_active_work(
     db: SqliteDb,
     project_id: str,
 ) -> bool needs { SqliteFfi } fails { ServerError } {
-    {
-        let s = db.prepare(
-            "SELECT 1 FROM task_run r JOIN task t ON t.id = r.task_id
-             WHERE t.project_id = ?1 AND r.status IN ('queued','starting','running') LIMIT 1;",
-        )?
-        defer s.finalize_quiet()
-        s.bind_text(1, project_id)?
-        if s.step()? is .Row { return true }
+    if host_sql_exists_1(
+        db,
+        "SELECT 1 FROM task_run r JOIN task t ON t.id = r.task_id
+         WHERE t.project_id = ?1 AND r.status IN ('queued','starting','running') LIMIT 1;",
+        project_id,
+    )? {
+        return true
     }
-    {
-        let s = db.prepare(
-            "SELECT 1 FROM schedule_run r JOIN schedule s ON s.id = r.schedule_id
-             WHERE s.project_id = ?1 AND r.status = 'running' LIMIT 1;",
-        )?
-        defer s.finalize_quiet()
-        s.bind_text(1, project_id)?
-        if s.step()? is .Row { return true }
-    }
-    false
+    host_sql_exists_1(
+        db,
+        "SELECT 1 FROM schedule_run r JOIN schedule s ON s.id = r.schedule_id
+         WHERE s.project_id = ?1 AND r.status = 'running' LIMIT 1;",
+        project_id,
+    )?
 }
 
 /// Soft-deletes projects and safely cascades soft-deletion to their conversations and retires their sessions.
@@ -3556,31 +1089,35 @@ pub fn host_db_soft_delete_projects_tx(
     let deleted: Vec<str> = []
     for i in 0..ids.len() {
         let pid = ids[i]
-        let up = db.prepare(
-            "UPDATE project SET deleted_at = ?1, archived = 1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL;",
-        )?
-        defer up.finalize_quiet()
-        up.bind_i64(1, at)?
-        up.bind_text(2, pid)?
-        let _ = up.step()?
+        {
+            let up = db.prepare(
+                "UPDATE project SET deleted_at = ?1, archived = 1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL;",
+            )?
+            defer up.finalize_quiet()
+            up.bind_i64(1, at)?
+            up.bind_text(2, pid)?
+            let _ = up.step()?
+        }
         if db.query_i64("SELECT changes();")? > 0 {
-            let uc = db.prepare(
-                "UPDATE conversation SET deleted_at = ?1, archived = 1, archived_at = COALESCE(archived_at, ?1), updated_at = ?1
-                 WHERE project_id = ?2 AND deleted_at IS NULL;",
-            )?
-            defer uc.finalize_quiet()
-            uc.bind_i64(1, at)?
-            uc.bind_text(2, pid)?
-            let _ = uc.step()?
-
-            let us = db.prepare(
-                "UPDATE session SET retired = 1, updated_at = ?1 WHERE project_id = ?2 AND retired = 0;",
-            )?
-            defer us.finalize_quiet()
-            us.bind_i64(1, at)?
-            us.bind_text(2, pid)?
-            let _ = us.step()?
-
+            {
+                let uc = db.prepare(
+                    "UPDATE conversation SET deleted_at = ?1, archived = 1, archived_at = COALESCE(archived_at, ?1), updated_at = ?1
+                     WHERE project_id = ?2 AND deleted_at IS NULL;",
+                )?
+                defer uc.finalize_quiet()
+                uc.bind_i64(1, at)?
+                uc.bind_text(2, pid)?
+                let _ = uc.step()?
+            }
+            {
+                let us = db.prepare(
+                    "UPDATE session SET retired = 1, updated_at = ?1 WHERE project_id = ?2 AND retired = 0;",
+                )?
+                defer us.finalize_quiet()
+                us.bind_i64(1, at)?
+                us.bind_text(2, pid)?
+                let _ = us.step()?
+            }
             deleted.push(pid.clone())
         }
     }
@@ -3623,37 +1160,27 @@ pub fn host_db_update_task(
     db: SqliteDb,
     inp: HostUpdateTaskInput,
 ) -> HostTaskRow needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "UPDATE task
-         SET title = ?1, description = ?2, status = ?3, project_id = ?4, assignee_agent = ?5,
-             pinned = ?6, archived_at = ?7, archived_by = CASE WHEN ?7 IS NULL THEN NULL ELSE COALESCE(archived_by, 'user') END,
-             model_override = ?8, updated_at = ?9
-         WHERE id = ?10;",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, inp.title)?
-    stmt.bind_text(2, inp.description)?
-    stmt.bind_text(3, inp.status)?
-    match inp.project_id {
-        .Some(v) if !v.is_empty() => stmt.bind_text(4, v)?,
-        _ => stmt.bind_null(4)?,
+    {
+        let stmt = db.prepare(
+            "UPDATE task
+             SET title = ?1, description = ?2, status = ?3, project_id = ?4, assignee_agent = ?5,
+                 pinned = ?6, archived_at = ?7, archived_by = CASE WHEN ?7 IS NULL THEN NULL ELSE COALESCE(archived_by, 'user') END,
+                 model_override = ?8, updated_at = ?9
+             WHERE id = ?10;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, inp.title)?
+        stmt.bind_text(2, inp.description)?
+        stmt.bind_text(3, inp.status)?
+        stmt.bind_opt_text(4, host_db_nonempty_opt(inp.project_id))?
+        stmt.bind_opt_text(5, host_db_nonempty_opt(inp.assignee_agent))?
+        stmt.bind_bool(6, inp.pinned)?
+        stmt.bind_opt_i64(7, inp.archived_at)?
+        stmt.bind_opt_text(8, host_db_nonempty_opt(inp.model_override))?
+        stmt.bind_i64(9, inp.at)?
+        stmt.bind_text(10, inp.id)?
+        let _ = stmt.step()?
     }
-    match inp.assignee_agent {
-        .Some(v) if !v.is_empty() => stmt.bind_text(5, v)?,
-        _ => stmt.bind_null(5)?,
-    }
-    stmt.bind_i64(6, if inp.pinned { 1 } else { 0 })?
-    match inp.archived_at {
-        .Some(ts) => stmt.bind_i64(7, ts)?,
-        .None => stmt.bind_null(7)?,
-    }
-    match inp.model_override {
-        .Some(v) if !v.is_empty() => stmt.bind_text(8, v)?,
-        _ => stmt.bind_null(8)?,
-    }
-    stmt.bind_i64(9, inp.at)?
-    stmt.bind_text(10, inp.id)?
-    let _ = stmt.step()?
     match host_db_get_task(db, inp.id)? {
         .Some(row) => row,
         .None => fail ServerError.InvalidArg { detail: "task '${inp.id}' not found" },
@@ -3662,10 +1189,7 @@ pub fn host_db_update_task(
 
 /// Hard-deletes a `task` row (cascading `task_run`, `task_dependency`, `task_activity`, `session` per schema FKs).
 pub fn host_db_delete_task(db: SqliteDb, task_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("DELETE FROM task WHERE id = ?1;")?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, task_id)?
-    let _ = stmt.step()?
+    host_sql_exec_1_text(db, "DELETE FROM task WHERE id = ?1;", task_id)?
     db.query_i64("SELECT changes();")? > 0
 }
 
@@ -3701,11 +1225,13 @@ pub fn host_db_cancel_task(
     let row = if update is .Some(inp) {
         host_db_update_task(db, inp)?
     } else {
-        let tu = db.prepare("UPDATE task SET status = 'cancelled', updated_at = ?1 WHERE id = ?2;")?
-        defer tu.finalize_quiet()
-        tu.bind_i64(1, at)?
-        tu.bind_text(2, task_id)?
-        let _ = tu.step()?
+        {
+            let tu = db.prepare("UPDATE task SET status = 'cancelled', updated_at = ?1 WHERE id = ?2;")?
+            defer tu.finalize_quiet()
+            tu.bind_i64(1, at)?
+            tu.bind_text(2, task_id)?
+            let _ = tu.step()?
+        }
         match host_db_get_task(db, task_id)? {
             .Some(r) => r,
             .None => fail ServerError.InvalidArg { detail: "task '$task_id' not found" },
@@ -3741,7 +1267,7 @@ pub fn host_db_list_task_graph_nodes(db: SqliteDb) -> Vec<HostTaskGraphNode> nee
         out.push(HostTaskGraphNode {
             id: stmt.column_text(0)?,
             parent_id: stmt.column_text_opt(1)?,
-            runs_with_children: stmt.column_i64(2) != 0,
+            runs_with_children: stmt.column_bool(2),
         })
     }
     out
@@ -3874,10 +1400,7 @@ priv fn host_db_read_machine_row(stmt: SqliteStmt) -> HostMachineRow needs { Sql
         ssh_label: stmt.column_text_opt(12)?,
         ssh_source: stmt.column_text_opt(13)?,
         ssh_last_test_at: stmt.column_i64_opt(14)?,
-        ssh_last_test_ok: match stmt.column_i64_opt(15)? {
-            .Some(v) => .Some(v != 0),
-            .None => .None,
-        },
+        ssh_last_test_ok: stmt.column_bool_opt(15)?,
     }
 }
 
@@ -3913,10 +1436,7 @@ pub fn host_db_ensure_primary_machine(
         )?
         defer ins.finalize_quiet()
         ins.bind_text(1, if name.is_empty() { "local" } else { name })?
-        match home {
-            .Some(h) if !h.is_empty() => ins.bind_text(2, h)?,
-            _ => ins.bind_null(2)?,
-        }
+        ins.bind_opt_text(2, host_db_nonempty_opt(home))?
         ins.bind_text(3, os)?
         ins.bind_i64(4, at)?
         let _ = ins.step()?
@@ -3960,13 +1480,4 @@ pub fn host_db_get_machine(
         .Done => .None,
         .Row => .Some(host_db_read_machine_row(stmt)?),
     }
-}
-
-/// Deletes a single key from the `setting` table and returns whether a row was removed.
-pub fn host_db_delete_setting(db: SqliteDb, key: str) -> bool needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("DELETE FROM setting WHERE key = ?1;")?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, key)?
-    let _ = stmt.step()?
-    db.query_i64("SELECT changes();")? > 0
 }

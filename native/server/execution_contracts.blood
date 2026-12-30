@@ -7,11 +7,12 @@ namespace yuki_server
 // - Initiators (conversations, tasks/swarms, schedules) -> Session/Dispatch (T03/T01)
 // - Target resolution (local Broker vs verified SSH daemon vs offline / mismatch)
 // - Broker execution-endpoint query (`session.queryDispatch` + `session.queryDispatchV1`)
-// - Transactional dispatch ledger stored in `setting('execution.dispatch.<key>')`
-//   (preserving 0084 `downgradeSafe: true` with ZERO DDL drift and ZERO expanded argv/env)
+// - Transactional dispatch ledger stored in the normalized `execution_dispatch` table
+//   (migration 0085, ZERO expanded argv/env)
 // ============================================================================
 
-/// Setting key prefix for transactional execution dispatch ledger entries (ZERO DDL drift).
+/// Legacy setting key prefix for execution dispatch ledger entries.
+// TODO(w2-integrator): remove legacy setting key helper after w2-3 merges
 pub const EXECUTION_DISPATCH_SETTING_PREFIX: str = "execution.dispatch."
 
 /// Broker capability string negotiated in `hello.capabilities` for `session.queryDispatch`.
@@ -130,10 +131,7 @@ pub fn RuntimeConfigRef.fingerprint(c: RuntimeConfigRef) -> str {
     w.field_str("machineId", c.machine_id)
     w.field_str("agentId", c.agent_id)
     w.field_str("runtimeId", c.runtime_id)
-    match c.profile_id {
-        .Some(p) => w.field_str("profileId", p),
-        .None => w.field_null("profileId"),
-    }
+    host_json_write_opt_str(mut w, "profileId", c.profile_id)
     w.field_str("model", c.model)
     w.field_str("role", c.role)
     w.field_u64("configVersion", c.config_version)
@@ -312,10 +310,7 @@ pub fn DispatchQueryResult.to_json(r: DispatchQueryResult) -> str {
         .Finished { status, error, last_seq } => {
             w.field_str("status", "finished")
             w.field_str("runStatus", status)
-            match error {
-                .Some(e) => w.field_str("error", e),
-                .None => w.field_null("error"),
-            }
+            host_json_write_opt_str(mut w, "error", error)
             w.field_i64("lastSeq", last_seq)
         },
         .Unknown { reason } => {
@@ -376,12 +371,7 @@ pub fn dispatch_query_result_from_json(cur: std.json.Cursor) -> DispatchQueryRes
 
 /// Checks whether a broker's negotiated `hello.capabilities` advertises `session.queryDispatchV1`.
 pub fn execution_broker_supports_query_dispatch(capabilities: Vec<str>) -> bool {
-    for i in 0..capabilities.len() {
-        if capabilities[i] == BROKER_CAP_QUERY_DISPATCH_V1 {
-            return true
-        }
-    }
-    false
+    host_vec_contains_str(capabilities, BROKER_CAP_QUERY_DISPATCH_V1)
 }
 
 /// Deterministic recovery action derived from `DispatchQueryResult` + persisted `committed_seq`.
@@ -432,7 +422,7 @@ pub fn execution_plan_dispatch_recovery(
     }
 }
 
-/// Lifecycle phase of a transactional dispatch ledger row stored in `setting('execution.dispatch.<key>')`.
+/// Lifecycle phase of a transactional dispatch ledger row in `execution_dispatch`.
 @derive(Copy, Eq)
 pub enum DispatchPhase {
     Pending
@@ -472,7 +462,7 @@ pub fn dispatch_phase_from_str(raw: str) -> Option<DispatchPhase> {
     }
 }
 
-/// Durable dispatch ledger record persisted in `setting('execution.dispatch.<key>')`.
+/// Durable dispatch ledger record persisted in the normalized `execution_dispatch` table.
 /// Stores ONLY `RunRef` + `RuntimeConfigRef` + phase + fence + cursors + cached commit ack;
 /// NEVER stores expanded command argv or environment pairs!
 @derive(Eq)
@@ -493,7 +483,8 @@ pub struct DispatchLedgerRecord {
     pub updated_at: i64
 }
 
-pub fn execution_dispatch_setting_key(dispatch_key: str) -> str {
+// TODO(w2-integrator): remove legacy setting key helper after w2-3 merges
+priv fn execution_dispatch_setting_key(dispatch_key: str) -> str {
     "$EXECUTION_DISPATCH_SETTING_PREFIX$dispatch_key"
 }
 
@@ -513,10 +504,7 @@ pub fn DispatchLedgerRecord.to_json(rec: DispatchLedgerRecord) -> str {
     w.field_str("machineId", rec.config_ref.machine_id)
     w.field_str("agentId", rec.config_ref.agent_id)
     w.field_str("runtimeId", rec.config_ref.runtime_id)
-    match rec.config_ref.profile_id {
-        .Some(p) => w.field_str("profileId", p),
-        .None => w.field_null("profileId"),
-    }
+    host_json_write_opt_str(mut w, "profileId", rec.config_ref.profile_id)
     w.field_str("model", rec.config_ref.model)
     w.field_str("role", rec.config_ref.role)
     w.field_u64("configVersion", rec.config_ref.config_version)
@@ -527,19 +515,10 @@ pub fn DispatchLedgerRecord.to_json(rec: DispatchLedgerRecord) -> str {
     w.field_u64("turnGen", rec.turn_gen)
     w.field_str("runToken", rec.run_token)
     w.field_u64("connGen", rec.conn_gen)
-    match rec.native_id {
-        .Some(nid) => w.field_str("nativeId", nid),
-        .None => w.field_null("nativeId"),
-    }
-    match rec.committed_remote_seq {
-        .Some(rs) => w.field_i64("committedRemoteSeq", rs),
-        .None => w.field_null("committedRemoteSeq"),
-    }
+    host_json_write_opt_str(mut w, "nativeId", rec.native_id)
+    host_json_write_opt_i64(mut w, "committedRemoteSeq", rec.committed_remote_seq)
     w.field_i64("committedEntrySeq", rec.committed_entry_seq)
-    match rec.ack_json {
-        .Some(aj) => w.field_str("ackJson", aj),
-        .None => w.field_null("ackJson"),
-    }
+    host_json_write_opt_str(mut w, "ackJson", rec.ack_json)
     w.field_u64("deliveryAttempts", rec.delivery_attempts)
     w.field_i64("updatedAt", rec.updated_at)
     w.end_object()
@@ -550,8 +529,7 @@ pub fn dispatch_ledger_from_json(raw: str) -> Option<DispatchLedgerRecord> {
     if raw.is_empty() {
         return .None
     }
-    let buf = std.bytes.Bytes.with_capacity(raw.len())
-    buf.push_str(raw)
+    let buf = host_str_bytes(raw)
     let cur = std.json.Cursor.new(buf.view_of())
     let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
     let .Some(doc) = doc_opt else { return .None }
@@ -631,15 +609,9 @@ pub fn execution_build_commit_ack_json(ack: SessionCommitAck) -> str {
     w.field_str("turnId", ack.turn_id)
     w.field_u64("batchSeq", ack.batch_seq)
     w.field_bool("ok", ack.ok)
-    match ack.committed_remote_seq {
-        .Some(rs) => w.field_i64("committedRemoteSeq", rs),
-        .None => w.field_null("committedRemoteSeq"),
-    }
+    host_json_write_opt_i64(mut w, "committedRemoteSeq", ack.committed_remote_seq)
     w.field_i64("committedEntrySeq", ack.committed_entry_seq)
-    match ack.error {
-        .Some(e) => w.field_str("error", e),
-        .None => w.field_null("error"),
-    }
+    host_json_write_opt_str(mut w, "error", ack.error)
     w.end_object()
     w.finish()
 }
