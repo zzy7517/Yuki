@@ -421,14 +421,20 @@ priv fn dbrow_handle_host_reply(
         return match dbrow_register_popup_tab(db, node, parent, spec, now_ms) {
             .Ok((_, evs)) => .Ok { result_json: "{\"accepted\":true}", events: move evs },
             .Err((code, msg)) => {
-                // Quota or duplicate refusal: instruct client node to close the rejected popup tab!
-                let cw = std.json.Writer.with_capacity(128)
-                cw.begin_object()
-                cw.field_str("kind", "close")
-                cw.field_str("browserId", child_bid)
-                cw.field_str("reason", "evicted_lru")
-                cw.end_object()
-                let _ = dbrow_record_reverse_cmd(db, node_id, .Some(child_bid), "close", cw.finish(), now_ms)
+                // Quota or duplicate refusal: push fire-and-forget unicast `close` frame to client WS
+                // without leaving a zombie `pending` row in `_domain_browser_pending_cmds`!
+                if node.owner_conn_id is .Some(cid) {
+                    let seq = dbrow_next_seq(db, "cmd")
+                    let cw = std.json.Writer.with_capacity(160)
+                    cw.begin_object()
+                    cw.field_str("commandId", "cmd_$now_ms-$seq")
+                    cw.field_str("kind", "close")
+                    cw.field_str("browserId", child_bid)
+                    cw.field_str("reason", "evicted_lru")
+                    cw.end_object()
+                    let frame = host_wire_encode_event(dbrow_cmd_target(node_id), "command", cw.finish(), now_ms)
+                    let _ = rt.wire.enqueue_text(cid, frame)
+                }
                 .Err { message: msg, problem_code: .Some(code) }
             },
         }

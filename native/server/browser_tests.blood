@@ -1389,8 +1389,25 @@ test "domain_browser all remaining op paths: unregister happy path, reply events
         }
         assert !cmd_id.is_empty()
 
-        // Reply with ok=false error payload -> accepted: true; second reply to same cmd -> accepted: false
-        let err_rep = "{\"kind\":\"result\",\"nodeId\":\"desk-77\",\"commandId\":\"$cmd_id\",\"ok\":false,\"error\":{\"code\":\"browser_timeout\",\"message\":\"slow\"}}"
+        // Confirm `open` succeeds so `$bid` stays open (M-095 rolls back failed `open` tabs),
+        // then test `ok=false` error reply + duplicate reply refusal on a subsequent command.
+        let ok_open_rep = "{\"kind\":\"result\",\"nodeId\":\"desk-77\",\"commandId\":\"$cmd_id\",\"ok\":true,\"result\":{\"kind\":\"open\",\"browserId\":\"$bid\"}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", ok_open_rep, caller, 40_003)
+            is .Some(.Ok { result_json: "{\"accepted\":true}", .. })
+        let r_cmd_nav = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserNavigate", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"reload\"}}", caller, 40_003)
+        let .Some(.Ok { events: nav_cmd_evs, .. }) = r_cmd_nav else { fail ServerError.Assertion { detail: "reload cmd failed" } }
+        let nav_cmd_id = ""
+        for i in 0..nav_cmd_evs.len() {
+            if nav_cmd_evs[i].name == "command" {
+                let eb = host_str_bytes(if nav_cmd_evs[i].data_json.is_empty() { "{}" } else { nav_cmd_evs[i].data_json })
+                let ecur = std.json.Cursor.new(eb.view_of())
+                if host_json_parse_object(mut ecur) is .Ok(edoc) {
+                    nav_cmd_id = acp_json_opt_str(edoc, "commandId") ?? ""
+                }
+            }
+        }
+        assert !nav_cmd_id.is_empty()
+        let err_rep = "{\"kind\":\"result\",\"nodeId\":\"desk-77\",\"commandId\":\"$nav_cmd_id\",\"ok\":false,\"error\":{\"code\":\"browser_timeout\",\"message\":\"slow\"}}"
         let r_err1 = domain_browser_dispatch(db, mut rt, "browserHost", "reply", err_rep, caller, 40_003)
         assert r_err1 is .Some(.Ok { result_json: "{\"accepted\":true}", .. })
         let r_err2 = domain_browser_dispatch(db, mut rt, "browserHost", "reply", err_rep, caller, 40_004)

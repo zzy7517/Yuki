@@ -971,9 +971,11 @@ priv fn dbrow_get_viewer(db: SqliteDb, browser_id: str, viewer_id: str) -> Optio
     }
 }
 
-/// Enforces strict 1-frame inflight ack backpressure (`DOMAIN_BROWSER_STREAM_ACK_WINDOW == 1`).
+/// Enforces strict 1-frame inflight ack backpressure (`DOMAIN_BROWSER_STREAM_ACK_WINDOW == 1`)
+/// and monotonic frame sequence ordering (`seq > last_seq`).
 /// Returns `(true, viewer.conn_id)` and sets `inflight_seq = seq` when the window is open,
-/// or `(false, .None)` (incrementing `dropped_frames`) when a prior frame is still unacked.
+/// or `(false, .None)` (incrementing `dropped_frames`) when a prior frame is still unacked
+/// OR the incoming `seq` is duplicate/stale (`seq <= last_seq`).
 priv fn dbrow_viewer_try_send_frame(
     db: SqliteDb,
     browser_id: str,
@@ -985,7 +987,7 @@ priv fn dbrow_viewer_try_send_frame(
         return (false, .None)
     }
     let seq_i64 = seq.to_i64()
-    if v.inflight_seq is .Some(in_seq) && seq_i64 > in_seq {
+    if v.inflight_seq.is_some() || seq_i64 <= v.last_seq {
         let bumped = match try {
             let u = db.prepare(
                 "UPDATE _domain_browser_viewers SET dropped_frames = dropped_frames + 1

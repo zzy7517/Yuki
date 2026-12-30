@@ -110,7 +110,7 @@ pub fn domain_browser_mcp_check_policy(
         if host_sql_has_table(db, "conversation") {
             let conv_res: Result<Option<(Option<str>, Option<str>)>, ServerError> = try {
                 let s = db.prepare(
-                    "SELECT task_id, workspace_task_id FROM conversation WHERE id = ?1 LIMIT 1;",
+                    "SELECT task_id, workspace_task_id FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
                 )?
                 defer s.finalize_quiet()
                 s.bind_text(1, cid)?
@@ -358,6 +358,74 @@ pub struct DomainBrowserExecReq {
     pub agent_label: Option<str>
 }
 
+priv fn dbrow_is_strictly_inside_root(real_path: str, root_real: str) -> bool {
+    if root_real == "/" {
+        return real_path.len() > 1u64 && real_path.byte(0) == '/'
+    }
+    real_path.len() > root_real.len()
+        && real_path.starts_with(root_real)
+        && real_path.byte(root_real.len()) == '/'
+}
+
+/// Validates `upload` `paths` against `where.path` (`workspace_root`):
+/// - Requires a non-empty JSON string array (`bad_request` otherwise).
+/// - For local workspaces (`where.local`), resolves every path relative to `where.path` via
+///   `std.sys.Fs.resolve` (canonical realpath), enforces strict containment inside
+///   `resolve(where.path)` (blocking `/etc/passwd`, `..` escapes, and symlink escapes),
+///   and verifies each target is a regular `.File` (`browser_policy_denied` otherwise).
+priv fn dbrow_validate_upload_paths(
+    where: DomainWorkspaceWhere,
+    cdoc: std.json.Cursor,
+) -> Result<Vec<str>, (str, str)> needs { std.sys.Fs } {
+    let .Some(pf) = acp_json_opt_field(cdoc, "paths") else {
+        return .Err(("bad_request", "upload requires a non-empty paths array"))
+    }
+    if acp_json_kind_or_null(pf) != .Array {
+        return .Err(("bad_request", "upload paths must be an array of strings"))
+    }
+    let raw_paths: Vec<str> = []
+    let it = pf
+    loop {
+        let .Some(el) = acp_json_next_elem(mut it) else { break }
+        let .Some(ps) = acp_json_as_str_opt(el) else {
+            return .Err(("bad_request", "upload paths entries must be strings"))
+        }
+        let trimmed = ps.trim()
+        if trimmed.is_empty() || host_str_find_byte(trimmed, '\0', 0u64).is_some() {
+            return .Err(("bad_request", "upload paths entries must be non-empty valid paths"))
+        }
+        raw_paths.push(trimmed)
+    }
+    if raw_paths.is_empty() {
+        return .Err(("bad_request", "upload requires at least one file path"))
+    }
+    if !where.local {
+        return .Ok(raw_paths)
+    }
+    let root_real = match try std.sys.Fs.resolve(where.path) {
+        .Ok(r) => r,
+        .Err(_) => return .Err(("no_workspace", "Workspace root directory is unavailable")),
+    }
+    let resolved: Vec<str> = []
+    for i in 0..raw_paths.len() {
+        let p = raw_paths[i]
+        let candidate = if p.byte(0) == '/' { p.clone() } else { std.path.join(where.path, p) }
+        let real = match try std.sys.Fs.resolve(candidate) {
+            .Ok(r) => r,
+            .Err(_) => return .Err(("browser_policy_denied", "Upload path is outside workspace or does not exist: $p")),
+        }
+        if !dbrow_is_strictly_inside_root(real, root_real) {
+            return .Err(("browser_policy_denied", "Upload path escapes workspace root: $p"))
+        }
+        match try std.sys.Fs.stat(real) {
+            .Ok(st) if st.kind == .File => resolved.push(real),
+            .Ok(_) => return .Err(("browser_policy_denied", "Upload path must be a regular file: $p")),
+            .Err(_) => return .Err(("browser_policy_denied", "Upload path is unreadable: $p")),
+        }
+    }
+    .Ok(resolved)
+}
+
 /// Executes any unified `BrowserCommand` on `req.browser_id` within `where`, enforcing:
 /// - Workspace ownership (`unknown_browser`)
 /// - Agent HITL (`browser_control_conflict`) & `secretTaint` (`browser_policy_denied`)
@@ -406,11 +474,14 @@ pub fn domain_browser_execute_command(
         .Some(mid) => mid == where.machine_id,
         .None => false,
     }
-    if cmd_kind == "upload" && (!same_machine || tab.node_kind == "client") {
-        return .Err((
-            "browser_policy_denied",
-            "Workspace file uploads require the browser to run on the same machine as the workspace",
-        ))
+    if cmd_kind == "upload" {
+        if !same_machine || tab.node_kind == "client" {
+            return .Err((
+                "browser_policy_denied",
+                "Workspace file uploads require the browser to run on the same machine as the workspace",
+            ))
+        }
+        let _ = dbrow_validate_upload_paths(where, cdoc)?
     }
 
     let events: Vec<HostWireOutboundEvent> = []
@@ -738,8 +809,9 @@ priv fn dbrow_mcp_merge_owner_args(owner_json: str, args_raw: str) -> str {
 }
 
 /// Executes one `yuki-browser` MCP tool call with live Leader/policy checks, workspace isolation,
-/// `activeAgentOps` refcount, and `secretTaint` enforcement.
-pub fn domain_browser_mcp_handle_tool_call(
+/// `activeAgentOps` refcount, and `secretTaint` enforcement, returning both the MCP tool result
+/// and all collected Wire outbound events (state transitions, Scenario B reverse commands, etc.).
+priv fn dbrow_mcp_handle_tool_call_with_events(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     mut comps: Vec<DomainBrowserCompanion>,
@@ -747,42 +819,42 @@ pub fn domain_browser_mcp_handle_tool_call(
     tool_name: str,
     args_json: str,
     now_ms: i64,
-) -> HostMcpToolCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> (HostMcpToolCallResult, Vec<HostWireOutboundEvent>) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let owner_json = match domain_browser_mcp_check_policy(db, ctx) {
         .Ok(oj) => oj,
-        .Err((code, msg)) => return dbrow_mcp_err_result(code, msg),
+        .Err((code, msg)) => return (dbrow_mcp_err_result(code, msg), []),
     }
     let ob = host_str_bytes(owner_json)
     let ocur = std.json.Cursor.new(ob.view_of())
     let odoc = match host_json_parse_object(mut ocur) {
         .Ok(d) => d,
-        .Err(m) => return dbrow_mcp_err_result("bad_request", m),
+        .Err(m) => return (dbrow_mcp_err_result("bad_request", m), []),
     }
     let where = match domain_workspace_where(db, rt, odoc) {
         .Ok(w) => w,
-        .Err((code, msg)) => return dbrow_mcp_err_result(code, msg),
+        .Err((code, msg)) => return (dbrow_mcp_err_result(code, msg), []),
     }
     let ab = host_str_bytes(if args_json.is_empty() { "{}" } else { args_json })
     let acur = std.json.Cursor.new(ab.view_of())
     let adoc = match host_json_parse_object(mut acur) {
         .Ok(d) => d,
-        .Err(m) => return dbrow_mcp_err_result("bad_request", m),
+        .Err(m) => return (dbrow_mcp_err_result("bad_request", m), []),
     }
     let caller = CallerContext.local(0u64, now_ms)
 
     if tool_name == "browser_nodes" {
         let merged = dbrow_mcp_merge_owner_args(owner_json, args_json)
         return match domain_browser_dispatch_with_companion(db, mut rt, mut comps, "taskWorkspace", "browserNodes", merged, caller, now_ms) {
-            .Some(.Ok { result_json, .. }) => HostMcpToolCallResult.ok_text(result_json),
-            .Some(.Err { message, problem_code }) => dbrow_mcp_err_result(problem_code ?? "runtime_error", message),
-            .None => dbrow_mcp_err_result("runtime_error", "browserNodes dispatch unavailable"),
+            .Some(.Ok { result_json, events }) => (HostMcpToolCallResult.ok_text(result_json), move events),
+            .Some(.Err { message, problem_code }) => (dbrow_mcp_err_result(problem_code ?? "runtime_error", message), []),
+            .None => (dbrow_mcp_err_result("runtime_error", "browserNodes dispatch unavailable"), []),
         }
     }
     if tool_name == "browser_tabs" || tool_name == "browser_list" {
         return match domain_browser_dispatch_with_companion(db, mut rt, mut comps, "taskWorkspace", "browserList", owner_json, caller, now_ms) {
-            .Some(.Ok { result_json, .. }) => HostMcpToolCallResult.ok_text(result_json),
-            .Some(.Err { message, problem_code }) => dbrow_mcp_err_result(problem_code ?? "runtime_error", message),
-            .None => dbrow_mcp_err_result("runtime_error", "browserList dispatch unavailable"),
+            .Some(.Ok { result_json, events }) => (HostMcpToolCallResult.ok_text(result_json), move events),
+            .Some(.Err { message, problem_code }) => (dbrow_mcp_err_result(problem_code ?? "runtime_error", message), []),
+            .None => (dbrow_mcp_err_result("runtime_error", "browserList dispatch unavailable"), []),
         }
     }
     if tool_name == "browser_open" {
@@ -813,56 +885,56 @@ pub fn domain_browser_mcp_handle_tool_call(
         }
         let merged = dbrow_mcp_merge_owner_args(owner_json, eff_args)
         return match domain_browser_dispatch_with_companion(db, mut rt, mut comps, "taskWorkspace", "browserOpen", merged, caller, now_ms) {
-            .Some(.Ok { result_json, .. }) => HostMcpToolCallResult.ok_text(result_json),
-            .Some(.Err { message, problem_code }) => dbrow_mcp_err_result(problem_code ?? "runtime_error", message),
-            .None => dbrow_mcp_err_result("runtime_error", "browserOpen dispatch unavailable"),
+            .Some(.Ok { result_json, events }) => (HostMcpToolCallResult.ok_text(result_json), move events),
+            .Some(.Err { message, problem_code }) => (dbrow_mcp_err_result(problem_code ?? "runtime_error", message), []),
+            .None => (dbrow_mcp_err_result("runtime_error", "browserOpen dispatch unavailable"), []),
         }
     }
     if tool_name == "browser_close" {
         let bid = (acp_json_opt_str(adoc, "browserId") ?? "").trim()
         if bid.is_empty() {
-            return dbrow_mcp_err_result("bad_request", "browserId must be a non-empty string")
+            return (dbrow_mcp_err_result("bad_request", "browserId must be a non-empty string"), [])
         }
         let .Some(tab) = dbrow_get_tab(db, bid) else {
-            return dbrow_mcp_err_result("unknown_browser", "That browser tab is not this workspace's")
+            return (dbrow_mcp_err_result("unknown_browser", "That browser tab is not this workspace's"), [])
         }
         if !tab.open || tab.scope != where.scope {
-            return dbrow_mcp_err_result("unknown_browser", "That browser tab is not this workspace's")
+            return (dbrow_mcp_err_result("unknown_browser", "That browser tab is not this workspace's"), [])
         }
         // Agent close MUST be blocked under secretTaint & human takeover!
         if tab.secret_taint || tab.control == "secretTaint" {
-            return dbrow_mcp_err_result(
+            return (dbrow_mcp_err_result(
                 "browser_policy_denied",
                 "Tab '$bid' is under secretTaint privacy protection; agent close is blocked",
-            )
+            ), [])
         }
         if tab.control == "human" {
-            return dbrow_mcp_err_result(
+            return (dbrow_mcp_err_result(
                 "browser_control_conflict",
                 "Tab '$bid' is currently under human takeover control",
-            )
+            ), [])
         }
         let merged = dbrow_mcp_merge_owner_args(owner_json, "{\"browserId\":${std.json.encode<str>(bid)}}")
         return match domain_browser_dispatch_with_companion(db, mut rt, mut comps, "taskWorkspace", "browserClose", merged, caller, now_ms) {
-            .Some(.Ok { result_json, .. }) => HostMcpToolCallResult.ok_text(result_json),
-            .Some(.Err { message, problem_code }) => dbrow_mcp_err_result(problem_code ?? "runtime_error", message),
-            .None => dbrow_mcp_err_result("runtime_error", "browserClose dispatch unavailable"),
+            .Some(.Ok { result_json, events }) => (HostMcpToolCallResult.ok_text(result_json), move events),
+            .Some(.Err { message, problem_code }) => (dbrow_mcp_err_result(problem_code ?? "runtime_error", message), []),
+            .None => (dbrow_mcp_err_result("runtime_error", "browserClose dispatch unavailable"), []),
         }
     }
 
     let .Some(cmd_kind) = dbrow_mcp_tool_to_cmd_kind(tool_name) else {
-        return dbrow_mcp_err_result("bad_request", "unknown yuki-browser tool '$tool_name'")
+        return (dbrow_mcp_err_result("bad_request", "unknown yuki-browser tool '$tool_name'"), [])
     }
     let bid = (acp_json_opt_str(adoc, "browserId") ?? "").trim()
     if bid.is_empty() {
-        return dbrow_mcp_err_result("bad_request", "browserId must be a non-empty string")
+        return (dbrow_mcp_err_result("bad_request", "browserId must be a non-empty string"), [])
     }
     let cmd_json = dbrow_mcp_build_cmd_json(cmd_kind, args_json)
     let agent_lbl: Option<str> = match ctx.agent_label {
         .Some(l) if !l.is_empty() => .Some(l.clone()),
         _ => dbrow_clone_opt_str(ctx.agent_id),
     }
-    let (res_json, _) = match domain_browser_execute_command(
+    let (res_json, cmd_evs) = match domain_browser_execute_command(
         db,
         mut rt,
         mut comps,
@@ -877,7 +949,7 @@ pub fn domain_browser_mcp_handle_tool_call(
         now_ms,
     ) {
         .Ok(pair) => move pair,
-        .Err((code, msg)) => return dbrow_mcp_err_result(code, msg),
+        .Err((code, msg)) => return (dbrow_mcp_err_result(code, msg), []),
     }
 
     // Screenshot tool returns image + metadata content array per `apps/host/src/mcp/browser.ts:448-464`.
@@ -907,10 +979,10 @@ pub fn domain_browser_mcp_handle_tool_call(
             cw.field_str("text", meta_w.finish())
             cw.end_object()
             cw.end_array()
-            return HostMcpToolCallResult { content_json: cw.finish(), is_error: false }
+            return (HostMcpToolCallResult { content_json: cw.finish(), is_error: false }, move cmd_evs)
         }
     }
-    HostMcpToolCallResult.ok_text(res_json)
+    (HostMcpToolCallResult.ok_text(res_json), move cmd_evs)
 }
 
 priv fn dbrow_mcp_route_single_tool_call(
@@ -921,6 +993,7 @@ priv fn dbrow_mcp_route_single_tool_call(
     ctx: DomainBrowserMcpContext,
     doc: std.json.Cursor,
     now_ms: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
 ) -> Option<str> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if acp_json_opt_str(doc, "method") != .Some("tools/call") {
         return .None
@@ -935,7 +1008,8 @@ priv fn dbrow_mcp_route_single_tool_call(
                     .Some(ac) => if acp_json_kind_or_null(ac) == .Null { "{}" } else { acp_cursor_raw_str(ac) ?? "{}" },
                 }
                 srv.tool_invocations += 1u64
-                let _ = domain_browser_mcp_handle_tool_call(db, mut rt, mut comps, ctx, tool_name, args_json, now_ms)
+                let (_, evs) = dbrow_mcp_handle_tool_call_with_events(db, mut rt, mut comps, ctx, tool_name, args_json, now_ms)
+                for ev in move evs { out_events.push(move ev) }
             }
         }
         return .Some("")
@@ -961,7 +1035,8 @@ priv fn dbrow_mcp_route_single_tool_call(
         }
     }
     srv.tool_invocations += 1u64
-    let call_res = domain_browser_mcp_handle_tool_call(db, mut rt, mut comps, ctx, tool_name, args_json, now_ms)
+    let (call_res, evs) = dbrow_mcp_handle_tool_call_with_events(db, mut rt, mut comps, ctx, tool_name, args_json, now_ms)
+    for ev in move evs { out_events.push(move ev) }
     let rw = std.json.Writer.with_capacity(call_res.content_json.len() + 96)
     rw.begin_object()
     rw.field_str("jsonrpc", "2.0")
@@ -987,7 +1062,8 @@ priv fn dbrow_mcp_route_single_tool_call(
 
 /// Constructs a role-scoped `HostMcpServer` (`yuki-browser`), registers all 22 browser tools
 /// (enforcing Leader & `policy.mcpTools` gates), and routes one raw JSON-RPC 2.0 request
-/// (single object OR JSON-RPC 2.0 batch array — never bypassing real tool execution!).
+/// (single object OR JSON-RPC 2.0 batch array — never bypassing real tool execution!),
+/// returning `(HostMcpRouteOutcome, Vec<HostWireOutboundEvent>)`.
 pub fn domain_browser_mcp_route_jsonrpc(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -995,7 +1071,7 @@ pub fn domain_browser_mcp_route_jsonrpc(
     ctx: DomainBrowserMcpContext,
     raw_json: str,
     now_ms: i64,
-) -> Result<HostMcpRouteOutcome, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Result<(HostMcpRouteOutcome, Vec<HostWireOutboundEvent>), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let srv = match try HostMcpServer.new(
         DOMAIN_BROWSER_MCP_SERVER_NAME,
         .YukiBrowser,
@@ -1006,6 +1082,7 @@ pub fn domain_browser_mcp_route_jsonrpc(
         .Err(err) => return .Err(("internal_error", err.format())),
     }
     let _ = domain_browser_register_mcp_tools(mut srv, db, ctx)?
+    let out_events: Vec<HostWireOutboundEvent> = []
 
     // Intercept both single `tools/call` objects AND JSON-RPC 2.0 batch arrays so `tools/call`
     // NEVER falls through to `HostMcpServer`'s default stub executor!
@@ -1015,11 +1092,11 @@ pub fn domain_browser_mcp_route_jsonrpc(
     if root_opt is .Some(root) {
         let root_kind = acp_json_kind_or_null(root)
         if root_kind == .Object {
-            if dbrow_mcp_route_single_tool_call(db, mut rt, mut comps, mut srv, ctx, root, now_ms) is .Some(line) {
+            if dbrow_mcp_route_single_tool_call(db, mut rt, mut comps, mut srv, ctx, root, now_ms, mut out_events) is .Some(line) {
                 if line.is_empty() {
-                    return .Ok(HostMcpRouteOutcome { status_code: 202u16, body: "", is_batch: false, replies: [], initialized: false })
+                    return .Ok((HostMcpRouteOutcome { status_code: 202u16, body: "", is_batch: false, replies: [], initialized: false }, move out_events))
                 }
-                return .Ok(HostMcpRouteOutcome { status_code: 200u16, body: line.clone(), is_batch: false, replies: [line], initialized: false })
+                return .Ok((HostMcpRouteOutcome { status_code: 200u16, body: line.clone(), is_batch: false, replies: [line], initialized: false }, move out_events))
             }
         } else if root_kind == .Array {
             let replies: Vec<str> = []
@@ -1030,7 +1107,7 @@ pub fn domain_browser_mcp_route_jsonrpc(
                 let .Some(el) = acp_json_next_elem(mut it) else { break }
                 count += 1u64
                 if acp_json_kind_or_null(el) == .Object {
-                    if dbrow_mcp_route_single_tool_call(db, mut rt, mut comps, mut srv, ctx, el, now_ms) is .Some(line) {
+                    if dbrow_mcp_route_single_tool_call(db, mut rt, mut comps, mut srv, ctx, el, now_ms, mut out_events) is .Some(line) {
                         if !line.is_empty() { replies.push(line) }
                         continue
                     }
@@ -1044,10 +1121,10 @@ pub fn domain_browser_mcp_route_jsonrpc(
             }
             if count == 0u64 {
                 let err_l = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"empty batch\"}}"
-                return .Ok(HostMcpRouteOutcome { status_code: 200u16, body: err_l.clone(), is_batch: true, replies: [err_l], initialized: false })
+                return .Ok((HostMcpRouteOutcome { status_code: 200u16, body: err_l.clone(), is_batch: true, replies: [err_l], initialized: false }, move out_events))
             }
             if replies.is_empty() {
-                return .Ok(HostMcpRouteOutcome { status_code: 202u16, body: "", is_batch: true, replies: [], initialized: initialized })
+                return .Ok((HostMcpRouteOutcome { status_code: 202u16, body: "", is_batch: true, replies: [], initialized: initialized }, move out_events))
             }
             let bw = std.bytes.Bytes.with_capacity(replies.len() * 128 + 16)
             bw.push_byte('[')
@@ -1056,20 +1133,20 @@ pub fn domain_browser_mcp_route_jsonrpc(
                 bw.push_str(replies[i])
             }
             bw.push_byte(']')
-            return .Ok(HostMcpRouteOutcome {
+            return .Ok((HostMcpRouteOutcome {
                 status_code: 200u16,
                 body: bw.into_str_lossy(),
                 is_batch: true,
                 replies: replies,
                 initialized: initialized,
-            })
+            }, move out_events))
         }
     }
 
     let no_db: Option<SqliteDb> = .None
     let out = srv.route_jsonrpc(no_db, DOMAIN_BROWSER_MCP_SERVER_NAME, 1i64, raw_json, now_ms)
     if move no_db is .Some(d) { d.close_quiet() }
-    .Ok(out)
+    .Ok((out, move out_events))
 }
 
 // ============================================================================

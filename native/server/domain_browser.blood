@@ -1005,7 +1005,7 @@ pub fn domain_browser_dispatch_with_companion(
                 .None => acp_json_opt_str(doc, "rpcJson") ?? "{}",
             }
             return match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ctx, payload_raw, now_ms) {
-                .Ok(out) => .Some(.Ok { result_json: out.body, events: [] }),
+                .Ok((out, evs)) => .Some(.Ok { result_json: out.body, events: move evs }),
                 .Err((code, msg)) => .Some(.Err { message: msg, problem_code: .Some(code) }),
             }
         }
@@ -1496,6 +1496,11 @@ pub fn domain_browser_correlate_client_result(
                         match dbrow_rebind_tab_browser_id(db, prov_bid, real_bid) {
                             .Ok(_) => eff_bid = .Some(real_bid.clone()),
                             .Err((code, msg)) => {
+                                // Unconditionally roll back the provisional tab so no ghost tab leaks against quotas!
+                                if dbrow_get_tab(db, prov_bid) is .Some(prov_tab) {
+                                    let evs = dbrow_close_tab_internal(db, prov_tab, "error", .Some(msg.clone()), now_ms, false)
+                                    for ev in move evs { events.push(move ev) }
+                                }
                                 if pending.request_id is .Some(rid) && pending.caller_conn_id is .Some(cid) {
                                     let frame = host_wire_encode_reply_err(rid, msg, .Some(code))
                                     let _ = rt.wire.enqueue_text(cid, frame)
@@ -1602,15 +1607,16 @@ pub fn domain_browser_correlate_client_result(
             .Some(d) => acp_json_opt_str(d, "message") ?? "Client browser command failed",
             .None => "Client browser command failed",
         }
-        if pending.request_id is .Some(rid) && pending.caller_conn_id is .Some(cid) {
-            if pending.kind == "open" {
-                if pending.browser_id is .Some(prov_bid) {
-                    if dbrow_get_tab(db, prov_bid) is .Some(tab) {
-                        let evs = dbrow_close_tab_internal(db, tab, "error", .Some(err_msg.clone()), now_ms, false)
-                        for ev in move evs { events.push(move ev) }
-                    }
+        // Error reply: unconditionally roll back provisional `open` tab (with or without `requestId`)!
+        if pending.kind == "open" {
+            if pending.browser_id is .Some(prov_bid) {
+                if dbrow_get_tab(db, prov_bid) is .Some(tab) {
+                    let evs = dbrow_close_tab_internal(db, tab, "error", .Some(err_msg.clone()), now_ms, false)
+                    for ev in move evs { events.push(move ev) }
                 }
             }
+        }
+        if pending.request_id is .Some(rid) && pending.caller_conn_id is .Some(cid) {
             let frame = host_wire_encode_reply_err(rid, err_msg, .Some(err_code))
             let _ = rt.wire.enqueue_text(cid, frame)
             settled = .Some(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd_id.clone(), frame_json: frame })
@@ -1680,15 +1686,16 @@ pub fn domain_browser_sweep_pending_cmds(
             .Err(_) => false,
         }
         let _ = marked
-        if cmd.request_id is .Some(rid) && cmd.caller_conn_id is .Some(cid) {
-            if cmd.kind == "open" {
-                if cmd.browser_id is .Some(prov_bid) {
-                    if dbrow_get_tab(db, prov_bid) is .Some(tab) {
-                        let evs = dbrow_close_tab_internal(db, tab, "error", .Some("Client browser open timed out"), now_ms, false)
-                        for ev in move evs { events.push(move ev) }
-                    }
+        // Unconditionally roll back unconfirmed provisional `open` tab on 30s timeout (with or without `requestId`)!
+        if cmd.kind == "open" {
+            if cmd.browser_id is .Some(prov_bid) {
+                if dbrow_get_tab(db, prov_bid) is .Some(tab) {
+                    let evs = dbrow_close_tab_internal(db, tab, "error", .Some("Client browser open timed out"), now_ms, false)
+                    for ev in move evs { events.push(move ev) }
                 }
             }
+        }
+        if cmd.request_id is .Some(rid) && cmd.caller_conn_id is .Some(cid) {
             let msg = "Client browser node '${cmd.node_id}' timed out executing '${cmd.kind}'"
             let frame = host_wire_encode_reply_err(rid, msg, .Some("browser_timeout"))
             let _ = rt.wire.enqueue_text(cid, frame)

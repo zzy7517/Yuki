@@ -303,22 +303,24 @@ test "W3C-5 M-095: Scenario B auto-subscribe unicast, deferred reply correlation
         assert out502.contains("\"requestId\":\"req-open-1\"")
         assert out502.contains("\"browserId\":\"real-cdp-tab-777\"")
 
-        // 3. Duplicate `browserId` collision refused with `browser_policy_denied`!
+        // 3. Duplicate `browserId` collision refused with `browser_policy_denied` AND rolls back ghost `dup_prov`!
         let r_dup = domain_browser_dispatch(
             db, mut rt, "taskWorkspace", "browserOpen",
             "{\"taskId\":\"task-w2\",\"node\":\"client\",\"requestId\":\"req-open-dup\"}",
             ui_caller, 20_020,
         )
-        let .Some(.Ok { events: dup_evs, .. }) = r_dup else { fail ServerError.Assertion { detail: "dup open failed" } }
+        let .Some(.Ok { result_json: dup_j, events: dup_evs }) = r_dup else { fail ServerError.Assertion { detail: "dup open failed" } }
+        let dup_prov = w3c5_extract_bid(dup_j)
         let (dup_cmd, _) = w3c5_extract_cmd_id(dup_evs)
         let rep_dup = "{\"kind\":\"result\",\"nodeId\":\"mac-pro\",\"commandId\":\"$dup_cmd\",\"ok\":true,\"result\":{\"kind\":\"open\",\"browserId\":\"real-cdp-tab-777\"}}"
         assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", rep_dup, node_caller, 20_021) is .Some(.Ok { .. })
+        assert dbrow_get_tab(db, dup_prov).is_none()
         let dup_out = rt.wire.conn_take_outbox(502u64).into_str_lossy()
         assert dup_out.contains("\"requestId\":\"req-open-dup\"")
         assert dup_out.contains("browser_policy_denied")
         assert (dbrow_get_tab(db, "real-cdp-tab-777") ?? fail ServerError.Assertion { detail: "original tab lost" }).owner_id == "task-w1"
 
-        // 4. Real CDP/launch error propagation rolls back deferred open tab and sends error frame to conn 502!
+        // 4. Real CDP/launch error propagation rolls back provisional tab (both WITH and WITHOUT `requestId`)!
         let r_err_open = domain_browser_dispatch(
             db, mut rt, "taskWorkspace", "browserOpen",
             "{\"taskId\":\"task-w1\",\"node\":\"client\",\"requestId\":\"req-open-err\"}",
@@ -335,7 +337,20 @@ test "W3C-5 M-095: Scenario B auto-subscribe unicast, deferred reply correlation
         assert err_out.contains("browser_unavailable")
         assert err_out.contains("Chrome binary missing")
 
-        // 5. 30s timeout sweeps unanswered deferred command -> rolls back provisional tab & sends `browser_timeout`!
+        // Also WITHOUT `requestId`: error reply MUST still roll back provisional tab (no ghost leak)!
+        let r_nr_err = domain_browser_dispatch(
+            db, mut rt, "taskWorkspace", "browserOpen",
+            "{\"taskId\":\"task-w1\",\"node\":\"client\"}",
+            ui_caller, 20_032,
+        )
+        let .Some(.Ok { result_json: nre_j, events: nre_evs }) = r_nr_err else { fail ServerError.Assertion { detail: "no-req err open failed" } }
+        let nre_prov = w3c5_extract_bid(nre_j)
+        let (nre_cmd, _) = w3c5_extract_cmd_id(nre_evs)
+        let rep_nre = "{\"kind\":\"result\",\"nodeId\":\"mac-pro\",\"commandId\":\"$nre_cmd\",\"ok\":false,\"error\":{\"code\":\"browser_unavailable\",\"message\":\"launch crash\"}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", rep_nre, node_caller, 20_033) is .Some(.Ok { .. })
+        assert dbrow_get_tab(db, nre_prov).is_none()
+
+        // 5. 30s timeout sweeps unanswered open commands (both WITH and WITHOUT `requestId`) -> rolls back both provisional tabs!
         let r_to = domain_browser_dispatch(
             db, mut rt, "taskWorkspace", "browserOpen",
             "{\"taskId\":\"task-w1\",\"node\":\"client\",\"requestId\":\"req-open-to\"}",
@@ -343,10 +358,18 @@ test "W3C-5 M-095: Scenario B auto-subscribe unicast, deferred reply correlation
         )
         let .Some(.Ok { result_json: to_j, .. }) = r_to else { fail ServerError.Assertion { detail: "to open failed" } }
         let to_prov = w3c5_extract_bid(to_j)
+        let r_nr_to = domain_browser_dispatch(
+            db, mut rt, "taskWorkspace", "browserOpen",
+            "{\"taskId\":\"task-w1\",\"node\":\"client\"}",
+            ui_caller, 20_040,
+        )
+        let .Some(.Ok { result_json: nrto_j, .. }) = r_nr_to else { fail ServerError.Assertion { detail: "no-req to open failed" } }
+        let nrto_prov = w3c5_extract_bid(nrto_j)
         let r_sw = domain_browser_dispatch(db, mut rt, "browserHost", "sweep", "{}", ui_caller, 20_040 + DOMAIN_BROWSER_CLIENT_CMD_TIMEOUT_MS + 1)
         let .Some(.Ok { result_json: swj, .. }) = r_sw else { fail ServerError.Assertion { detail: "timeout sweep failed" } }
         assert swj.contains("\"timedOutCommands\":1")
         assert dbrow_get_tab(db, to_prov).is_none()
+        assert dbrow_get_tab(db, nrto_prov).is_none()
         let to_out = rt.wire.conn_take_outbox(502u64).into_str_lossy()
         assert to_out.contains("\"requestId\":\"req-open-to\"")
         assert to_out.contains("browser_timeout")
@@ -525,12 +548,14 @@ test "W3C-5 M-096: yuki-browser MCP registration, Leader & policy.mcpTools gates
         let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
         defer { let _ = host_api_shutdown_all(db, move rt) }
 
-        // Seed 3 conversations: Global Leader chat, isolated task-workspace free chat (`mcpTools="none"`), and normal task chat.
+        // Seed 4 conversations: Global Leader, isolated task-workspace free chat (`mcpTools="none"`),
+        // soft-deleted task chat (`deleted_at IS NOT NULL`), and normal active task chat.
         db.exec(
-            "INSERT INTO conversation (id, project_id, name, kind, task_id, workspace_task_id, created_at, updated_at) VALUES
-               ('conv-leader', 'proj-w3c5', 'Global Leader', 'group', NULL, NULL, 40000, 40000),
-               ('conv-iso', 'proj-w3c5', 'Isolated WS', 'group', NULL, 'task-w1', 40000, 40000),
-               ('conv-task', 'proj-w3c5', 'Task Chat', 'group', 'task-w1', NULL, 40000, 40000);
+            "INSERT INTO conversation (id, project_id, name, kind, task_id, workspace_task_id, deleted_at, created_at, updated_at) VALUES
+               ('conv-leader', 'proj-w3c5', 'Global Leader', 'group', NULL, NULL, NULL, 40000, 40000),
+               ('conv-iso', 'proj-w3c5', 'Isolated WS', 'group', NULL, 'task-w1', NULL, 40000, 40000),
+               ('conv-del', 'proj-w3c5', 'Deleted Chat', 'group', 'task-w2', NULL, 40000, 40000, 40000),
+               ('conv-task', 'proj-w3c5', 'Task Chat', 'group', 'task-w1', NULL, NULL, 40000, 40000);
              INSERT OR REPLACE INTO setting (key, value, updated_at) VALUES ('leader.globalChat', '\"conv-leader\"', 40000);",
         )?
 
@@ -550,6 +575,11 @@ test "W3C-5 M-096: yuki-browser MCP registration, Leader & policy.mcpTools gates
             conversation_id: .Some("conv-iso"), task_id: .None, directory_id: .None,
             agent_id: .Some("ag-w3c5"), agent_label: .Some("Worker"), is_leader: false,
         }) is .Err(("browser_policy_denied", _))
+        // 3b. Soft-deleted conversation (`deleted_at IS NOT NULL`) MUST be refused (`no_workspace`)!
+        assert domain_browser_register_mcp_tools(mut srv_denied, db, DomainBrowserMcpContext {
+            conversation_id: .Some("conv-del"), task_id: .Some("task-w1"), directory_id: .None,
+            agent_id: .Some("ag-w3c5"), agent_label: .Some("Worker"), is_leader: false,
+        }) is .Err(("no_workspace", _))
         assert srv_denied.visible_tool_names().is_empty()
 
         // 4. Permitted non-Leader task conversation registers all 22 canonical tools!
@@ -579,7 +609,7 @@ test "W3C-5 M-096: yuki-browser MCP registration, Leader & policy.mcpTools gates
         let comps: Vec<DomainBrowserCompanion> = []
         defer { for c in move comps { domain_browser_companion_close(move c, 100u64) } }
 
-        let list_out = match domain_browser_mcp_route_jsonrpc(
+        let (list_out, _) = match domain_browser_mcp_route_jsonrpc(
             db, mut rt, mut comps, ok_ctx, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", 40_001,
         ) {
             .Ok(o) => o,
@@ -587,32 +617,67 @@ test "W3C-5 M-096: yuki-browser MCP registration, Leader & policy.mcpTools gates
         }
         assert list_out.body.contains("\"browser_open\"") && list_out.body.contains("\"browser_list\"")
 
-        // `browser_open` with string shorthand `profile: "incognito"`
+        // `browser_open` with string shorthand `profile: "incognito"` via `browserHost.mcpRoute` -> propagates outbound `state` event!
         let open_rpc = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_open\",\"arguments\":{\"url\":\"https://mcp.test\",\"profile\":\"incognito\"}}}"
-        let open_out = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, open_rpc, 40_002) {
-            .Ok(o) => o,
-            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        let mcp_route_args = "{\"conversationId\":\"conv-task\",\"taskId\":\"task-w1\",\"agentId\":\"ag-w3c5\",\"agentLabel\":\"Worker\",\"rpc\":$open_rpc}"
+        let r_mopen = domain_browser_dispatch_with_companion(db, mut rt, mut comps, "browserHost", "mcpRoute", mcp_route_args, CallerContext.local(0u64, 40_002), 40_002)
+        let .Some(.Ok { result_json: open_body, events: open_route_evs }) = r_mopen else {
+            fail ServerError.Assertion { detail: "mcpRoute browser_open failed" }
         }
-        assert !open_out.body.contains("\"isError\":true")
+        assert !open_body.contains("\"isError\":true")
+        assert !open_route_evs.is_empty() && open_route_evs[0].name == "state"
         let tabs = dbrow_list_open_tabs(db)
         assert tabs.len() == 1u64
         let bid = tabs[0].browser_id.clone()
         assert tabs[0].profile_kind == "incognito"
 
-        // `browser_navigate` updates URL and cleanly restores `activeAgentOps == 0`, `control == "idle"`!
+        // `browser_navigate` updates URL, emits `state` events, and cleanly restores `activeAgentOps == 0`, `control == "idle"`!
         let nav_rpc = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_navigate\",\"arguments\":{\"browserId\":\"$bid\",\"url\":\"https://mcp.test/docs\"}}}"
-        let nav_out = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, nav_rpc, 40_003) {
+        let (nav_out, nav_evs) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, nav_rpc, 40_003) {
             .Ok(o) => o,
             .Err((_, m)) => fail ServerError.Assertion { detail: m },
         }
         assert !nav_out.body.contains("\"isError\":true")
+        assert !nav_evs.is_empty()
         let t_after = dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing" }
         assert t_after.url == "https://mcp.test/docs"
         assert t_after.active_agent_ops == 0i64 && t_after.control == "idle"
 
+        // `browser_upload` workspace root confinement: blocks `/etc/passwd`, `..` escape & symlink escape; allows in-workspace file!
+        let ok_file = std.path.join(ws1, "upload-ok.txt")
+        std.sys.write_text(ok_file, "safe upload")?
+        let out_file = std.path.join(tmp.path(), "outside-secret.txt")
+        std.sys.write_text(out_file, "secret")?
+        let sym_escape = std.path.join(ws1, "escape-link.txt")
+        std.sys.Fs.symlink(out_file, sym_escape)?
+        let up_etc = "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_upload\",\"arguments\":{\"browserId\":\"$bid\",\"ref\":\"@e1\",\"paths\":[\"/etc/passwd\"]}}}"
+        let (up_etc_out, _) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, up_etc, 40_003) {
+            .Ok(o) => o,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert up_etc_out.body.contains("\"isError\":true") && up_etc_out.body.contains("browser_policy_denied")
+        let up_sym = "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_upload\",\"arguments\":{\"browserId\":\"$bid\",\"ref\":\"@e1\",\"paths\":[\"escape-link.txt\"]}}}"
+        let (up_sym_out, _) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, up_sym, 40_003) {
+            .Ok(o) => o,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert up_sym_out.body.contains("\"isError\":true") && up_sym_out.body.contains("browser_policy_denied")
+        let up_empty = "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_upload\",\"arguments\":{\"browserId\":\"$bid\",\"ref\":\"@e1\",\"paths\":[]}}}"
+        let (up_empty_out, _) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, up_empty, 40_003) {
+            .Ok(o) => o,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert up_empty_out.body.contains("\"isError\":true") && up_empty_out.body.contains("bad_request")
+        let up_ok = "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_upload\",\"arguments\":{\"browserId\":\"$bid\",\"ref\":\"@e1\",\"paths\":[\"upload-ok.txt\"]}}}"
+        let (up_ok_out, _) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, up_ok, 40_003) {
+            .Ok(o) => o,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert !up_ok_out.body.contains("\"isError\":true")
+
         // `browser_screenshot` returns MCP image + text content array!
         let ss_rpc = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_screenshot\",\"arguments\":{\"browserId\":\"$bid\"}}}"
-        let ss_out = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, ss_rpc, 40_004) {
+        let (ss_out, _) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, ss_rpc, 40_004) {
             .Ok(o) => o,
             .Err((_, m)) => fail ServerError.Assertion { detail: m },
         }
@@ -620,7 +685,7 @@ test "W3C-5 M-096: yuki-browser MCP registration, Leader & policy.mcpTools gates
 
         // `browser_list` returns open tab!
         let bl_rpc = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_list\",\"arguments\":{}}}"
-        let bl_out = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, bl_rpc, 40_005) {
+        let (bl_out, _) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, bl_rpc, 40_005) {
             .Ok(o) => o,
             .Err((_, m)) => fail ServerError.Assertion { detail: m },
         }
@@ -631,7 +696,7 @@ test "W3C-5 M-096: yuki-browser MCP registration, Leader & policy.mcpTools gates
         let caller = CallerContext.local(1u64, 40_006)
         assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-w1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"takeover\"}}", caller, 40_006) is .Some(.Ok { .. })
         let clk_rpc = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_click\",\"arguments\":{\"browserId\":\"$bid\",\"ref\":\"@e1\"}}}"
-        let clk_out = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, clk_rpc, 40_007) {
+        let (clk_out, _) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, clk_rpc, 40_007) {
             .Ok(o) => o,
             .Err((_, m)) => fail ServerError.Assertion { detail: m },
         }
@@ -639,14 +704,14 @@ test "W3C-5 M-096: yuki-browser MCP registration, Leader & policy.mcpTools gates
 
         assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-w1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"secretTaint\",\"enabled\":true}}", caller, 40_008) is .Some(.Ok { .. })
         let snap_rpc = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_snapshot\",\"arguments\":{\"browserId\":\"$bid\"}}}"
-        let snap_out = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, snap_rpc, 40_009) {
+        let (snap_out, _) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, snap_rpc, 40_009) {
             .Ok(o) => o,
             .Err((_, m)) => fail ServerError.Assertion { detail: m },
         }
         assert snap_out.body.contains("\"isError\":true") && snap_out.body.contains("browser_policy_denied")
         // JSON-RPC 2.0 batch `tools/call` MUST ALSO run real gating/handlers (never HostMcpServer stub)!
         let batch_rpc = "[{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_snapshot\",\"arguments\":{\"browserId\":\"$bid\"}}},{\"jsonrpc\":\"2.0\",\"id\":72,\"method\":\"tools/list\",\"params\":{}}]"
-        let batch_out = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, batch_rpc, 40_009) {
+        let (batch_out, _) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, batch_rpc, 40_009) {
             .Ok(o) => o,
             .Err((_, m)) => fail ServerError.Assertion { detail: m },
         }
@@ -655,7 +720,7 @@ test "W3C-5 M-096: yuki-browser MCP registration, Leader & policy.mcpTools gates
         assert !batch_out.replies[0].contains("\"role\":\"yuki-browser\"")
         assert batch_out.replies[1].contains("\"browser_open\"")
         let cls_blocked_rpc = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_close\",\"arguments\":{\"browserId\":\"$bid\"}}}"
-        let cls_blocked_out = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, cls_blocked_rpc, 40_010) {
+        let (cls_blocked_out, _) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, cls_blocked_rpc, 40_010) {
             .Ok(o) => o,
             .Err((_, m)) => fail ServerError.Assertion { detail: m },
         }
@@ -664,11 +729,12 @@ test "W3C-5 M-096: yuki-browser MCP registration, Leader & policy.mcpTools gates
         // Release control -> `browser_close` succeeds!
         assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-w1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"release\"}}", caller, 40_011) is .Some(.Ok { .. })
         let cls_ok_rpc = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_close\",\"arguments\":{\"browserId\":\"$bid\"}}}"
-        let cls_ok_out = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, cls_ok_rpc, 40_012) {
+        let (cls_ok_out, cls_evs) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ok_ctx, cls_ok_rpc, 40_012) {
             .Ok(o) => o,
             .Err((_, m)) => fail ServerError.Assertion { detail: m },
         }
         assert !cls_ok_out.body.contains("\"isError\":true")
+        assert !cls_evs.is_empty()
         assert dbrow_get_tab(db, bid).is_none()
     }
 }
@@ -772,15 +838,25 @@ test "W3C-5 M-097: download relay to domain_attachments_save, popup quotas, infl
         assert f2_evs.len() == 1u64 && f2_evs[0].name == "command" && f2_evs[0].conn_id == .Some(300u64)
         assert (dbrow_get_viewer(db, bid, "v-bp") ?? fail ServerError.Assertion { detail: "missing viewer" }).dropped_frames == 1i64
 
+        // Duplicate seq=1 while seq=1 is STILL inflight -> MUST ALSO drop & auto-ack (no backpressure bypass)!
+        let r_f1_dup = domain_browser_dispatch(db, mut rt, "browserHost", "reply", f1, node_c, 50_022)
+        let .Some(.Ok { events: f1d_evs, .. }) = r_f1_dup else { fail ServerError.Assertion { detail: "f1 dup failed" } }
+        assert f1d_evs.len() == 1u64 && f1d_evs[0].name == "command" && f1d_evs[0].conn_id == .Some(300u64)
+        assert (dbrow_get_viewer(db, bid, "v-bp") ?? fail ServerError.Assertion { detail: "missing viewer" }).dropped_frames == 2i64
+
         // Intruder conn 302 CANNOT ack or detach conn 301's viewer (`forbidden`)!
         assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserFrameAck", "{\"taskId\":\"task-w1\",\"browserId\":\"$bid\",\"viewerId\":\"v-bp\",\"seq\":1}", intruder_c, 50_023)
             is .Some(.Err { problem_code: .Some("forbidden"), .. })
         assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserDetach", "{\"taskId\":\"task-w1\",\"browserId\":\"$bid\",\"viewerId\":\"v-bp\"}", intruder_c, 50_023)
             is .Some(.Err { problem_code: .Some("forbidden"), .. })
 
-        // Owner conn 301 acks seq=1 -> clears backpressure -> frame seq=3 is delivered!
+        // Owner conn 301 acks seq=1 -> clears backpressure; stale seq=1 (<= last_seq) STILL dropped, while seq=3 is delivered!
         assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserFrameAck", "{\"taskId\":\"task-w1\",\"browserId\":\"$bid\",\"viewerId\":\"v-bp\",\"seq\":1}", viewer_c, 50_024)
             is .Some(.Ok { .. })
+        let r_f1_stale = domain_browser_dispatch(db, mut rt, "browserHost", "reply", f1, node_c, 50_024)
+        let .Some(.Ok { events: f1s_evs, .. }) = r_f1_stale else { fail ServerError.Assertion { detail: "f1 stale failed" } }
+        assert f1s_evs.len() == 1u64 && f1s_evs[0].name == "command" && f1s_evs[0].conn_id == .Some(300u64)
+        assert (dbrow_get_viewer(db, bid, "v-bp") ?? fail ServerError.Assertion { detail: "missing viewer" }).dropped_frames == 3i64
         let f3 = "{\"kind\":\"event\",\"nodeId\":\"desk-300\",\"event\":{\"kind\":\"frame\",\"browserId\":\"$bid\",\"viewerId\":\"v-bp\",\"seq\":3,\"jpegBase64\":\"/9j/4AAQSkZJRgABAQAAAQAB/9k=\",\"width\":1280,\"height\":800,\"timestamp\":50025}}"
         let r_f3 = domain_browser_dispatch(db, mut rt, "browserHost", "reply", f3, node_c, 50_025)
         let .Some(.Ok { events: f3_evs, .. }) = r_f3 else { fail ServerError.Assertion { detail: "f3 failed" } }
@@ -796,9 +872,17 @@ test "W3C-5 M-097: download relay to domain_attachments_save, popup quotas, infl
             pinned_ids.push(cbid.clone())
             assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-w1\",\"browserId\":\"$cbid\",\"action\":{\"kind\":\"takeover\"}}", viewer_c, 50_030 + k.to_i64()) is .Some(.Ok { .. })
         }
+        let _ = rt.wire.conn_take_outbox(300u64)
         let pop_ev = "{\"kind\":\"event\",\"nodeId\":\"desk-300\",\"event\":{\"kind\":\"popup\",\"parentBrowserId\":\"$bid\",\"browserId\":\"pop-child-1\",\"url\":\"https://dl.test/oauth\",\"title\":\"OAuth\"}}"
         assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", pop_ev, node_c, 50_040)
             is .Some(.Err { problem_code: .Some("browser_limit_reached"), .. })
+        // Rejected popup delivers unicast `close` directly to node WS AND leaves ZERO zombie pending `close` rows!
+        let pop_out300 = rt.wire.conn_take_outbox(300u64).into_str_lossy()
+        assert pop_out300.contains("\"kind\":\"close\"") && pop_out300.contains("\"browserId\":\"pop-child-1\"")
+        let zq = db.prepare("SELECT COUNT(*) FROM _domain_browser_pending_cmds WHERE browser_id = 'pop-child-1' AND status = 'pending';")?
+        defer zq.finalize_quiet()
+        assert zq.step()? is .Row
+        assert zq.column_i64(0) == 0i64
 
         // Release 1 pinned tab -> popup evicts LRU idle tab and registers under parent scope!
         let victim_id = pinned_ids[0]
