@@ -135,6 +135,7 @@ priv struct DsshJobMeta {
     ready_clock: SshReadyClock
     askpass: Option<DsshAskpassChannel>
     deploy_bin_opt: Option<str>
+    allow_direct_ssh: bool
     sha_override_opt: Option<str>
     remote_root_override: Option<str>
     hs_home: str
@@ -496,7 +497,7 @@ priv fn dssh_spawn_publish_candidate(
     let prev_dir = if host_ends_with(prev_target, "/yuki-server") {
         host_str_slice(prev_target, 0u64, prev_target.len() - 12u64)
     } else { prev_target.clone() }
-    let script = "umask 077; ROOT=${ssh_shell_quote(remote_root)}; NEWBIN=${ssh_shell_quote(binary_path)}; NEWDIR=${ssh_shell_quote(candidate_dir)}; PREV=${ssh_shell_quote(prev_target)}; PREVDIR=${ssh_shell_quote(prev_dir)}; cd \"$$ROOT/versions\" || exit 1; ( flock -x 9 || exit 1; CUR=$$(readlink current 2>/dev/null || true); if [ \"$$CUR\" != \"$$NEWBIN\" ] && [ \"$$CUR\" != \"$$NEWDIR\" ]; then [ \"$$CUR\" = \"$$PREV\" ] || [ \"$$CUR\" = \"$$PREVDIR\" ] || exit 1; ln -s \"$$NEWBIN\" .current.$$$$ && mv -Tf .current.$$$$ current || { rm -f .current.$$$$; exit 1; }; fi; for d in \"$$ROOT/versions\"/blood-*; do [ -d \"$$d\" ] || continue; [ \"$$d\" = \"$$NEWDIR\" ] && continue; [ -n \"$$PREVDIR\" ] && [ \"$$d\" = \"$$PREVDIR\" ] && continue; [ -f \"$$d/.draining\" ] && continue; rm -rf \"$$d\"; done ) 9>\"$$ROOT/versions/.lock\""
+    let script = "umask 077; ROOT=${ssh_shell_quote(remote_root)}; NEWBIN=${ssh_shell_quote(binary_path)}; NEWDIR=${ssh_shell_quote(candidate_dir)}; PREV=${ssh_shell_quote(prev_target)}; PREVDIR=${ssh_shell_quote(prev_dir)}; cd \"$$ROOT/versions\" || exit 1; ( flock -x 9 || exit 1; CUR=$$(readlink current 2>/dev/null || true); if [ \"$$CUR\" != \"$$NEWBIN\" ] && [ \"$$CUR\" != \"$$NEWDIR\" ]; then [ \"$$CUR\" = \"$$PREV\" ] || [ \"$$CUR\" = \"$$PREVDIR\" ] || exit 1; ln -s \"$$NEWDIR\" .current.$$$$ && mv -Tf .current.$$$$ current || { rm -f .current.$$$$; exit 1; }; fi; for d in \"$$ROOT/versions\"/blood-*; do [ -d \"$$d\" ] || continue; [ \"$$d\" = \"$$NEWDIR\" ] && continue; [ -n \"$$PREVDIR\" ] && [ \"$$d\" = \"$$PREVDIR\" ] && continue; [ -f \"$$d/.draining\" ] && continue; rm -rf \"$$d\"; done ) 9>\"$$ROOT/versions/.lock\""
     let cmd = std.sys.command(ssh_bin)
     for arg in base_args { std.sys.arg(mut cmd, arg) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
@@ -523,7 +524,7 @@ priv fn dssh_spawn_start_daemon(
     let q_bin = ssh_shell_quote(spec.binary_path)
     let q_sha = ssh_shell_quote(if !spec.fingerprint_sha.is_empty() { spec.fingerprint_sha } else { "blood-remote" })
     let force_flag = if spec.force_restart { "1" } else { "0" }
-    let script = "umask 077; ROOT=$q_root; SOCK=$q_sock; BIN=$q_bin; SHA=$q_sha; FORCE=$force_flag; if [ ! -x \"$$BIN\" ]; then CUR=\"$$ROOT/versions/current\"; if [ -f \"$$CUR\" ] && [ -x \"$$CUR\" ]; then BIN=\"$$CUR\"; elif [ -x \"$$CUR/yuki-server\" ]; then BIN=\"$$CUR/yuki-server\"; fi; fi; if [ ! -x \"$$BIN\" ]; then printf 'YUKI_START_ERR\\tmissing_binary\\n'; exit 1; fi; mkdir -p \"$$ROOT/blood\" \"$$ROOT/run\" && chmod 700 \"$$ROOT/blood\" \"$$ROOT/run\" || exit 1; if [ \"$$FORCE\" = 1 ] || [ ! -S \"$$SOCK\" ]; then OLD=$$(stat -c %d:%i:%z \"$$SOCK\" 2>/dev/null || true); [ \"$$FORCE\" = 1 ] && rm -f \"$$SOCK\" 2>/dev/null || true; (trap '' HUP; exec setsid env -i HOME=\"$$HOME\" USER=\"$$(id -un)\" SHELL=\"$$SHELL\" PATH=\"$$PATH\" \"$$BIN\" remote-daemon --root \"$$ROOT\" --socket \"$$SOCK\" --fingerprint \"$$SHA\" </dev/null >>\"$$ROOT/daemon.log\" 2>&1) & i=0; while [ \"$$i\" -lt 100 ]; do if [ -S \"$$SOCK\" ] && [ \"$$(stat -c %d:%i:%z \"$$SOCK\" 2>/dev/null || true)\" != \"$$OLD\" ]; then break; fi; sleep 0.05; i=$$((i + 1)); done; fi; if [ -S \"$$SOCK\" ]; then printf 'YUKI_START_OK\\t%s\\n' \"$$BIN\"; else printf 'YUKI_START_ERR\\tsocket_timeout\\n'; exit 1; fi"
+    let script = "umask 077; ROOT=$q_root; SOCK=$q_sock; BIN=$q_bin; SHA=$q_sha; FORCE=$force_flag; if [ ! -x \"$$BIN\" ]; then CUR=\"$$ROOT/versions/current\"; if [ -f \"$$CUR\" ] && [ -x \"$$CUR\" ]; then BIN=\"$$CUR\"; elif [ -x \"$$CUR/yuki-server\" ]; then BIN=\"$$CUR/yuki-server\"; fi; fi; if [ ! -x \"$$BIN\" ]; then printf 'YUKI_START_ERR\\tmissing_binary\\n'; exit 1; fi; mkdir -p \"$$ROOT/blood\" \"$$ROOT/run\" && chmod 700 \"$$ROOT/blood\" \"$$ROOT/run\" || exit 1; if [ \"$$FORCE\" = 1 ] || [ ! -S \"$$SOCK\" ]; then OLD=$$(stat -c %d:%i:%z \"$$SOCK\" 2>/dev/null || true); [ \"$$FORCE\" = 1 ] && rm -f \"$$SOCK\" 2>/dev/null || true; (trap '' HUP; exec setsid env -i HOME=\"$$HOME\" USER=\"$$(id -un)\" SHELL=\"$$SHELL\" PATH=\"$$PATH\" $${YUKI_TEST_REMOTE_EXEC:+YUKI_TEST_REMOTE_EXEC=\"$$YUKI_TEST_REMOTE_EXEC\"} \"$$BIN\" remote-daemon --root \"$$ROOT\" --socket \"$$SOCK\" --fingerprint \"$$SHA\" </dev/null >>\"$$ROOT/daemon.log\" 2>&1) & i=0; while [ \"$$i\" -lt 100 ]; do if [ -S \"$$SOCK\" ] && [ \"$$(stat -c %d:%i:%z \"$$SOCK\" 2>/dev/null || true)\" != \"$$OLD\" ]; then break; fi; sleep 0.05; i=$$((i + 1)); done; fi; if [ -S \"$$SOCK\" ]; then printf 'YUKI_START_OK\\t%s\\n' \"$$BIN\"; else printf 'YUKI_START_ERR\\tsocket_timeout\\n'; exit 1; fi"
     let cmd = std.sys.command(ssh_bin)
     for i in 0..base_args.len() { std.sys.arg(mut cmd, base_args[i]) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
@@ -771,42 +772,50 @@ priv fn dssh_finalize_connect(
         .Some(rh) if rh.pid > 0u64 => .Some(dssh_clone_remote_hello(rh)),
         _ => .None,
     }
-    let .Some(rh) = verified_hello else {
-        let said = if !m.is_blood_native {
-            "two-file JS remote channel unsupported on ${m.hs_os}/${m.hs_arch} (${m.fallback_reason})"
-        } else {
-            "remote Blood daemon did not start or answer framed hello with live pid"
-        }
-        let dep_fail = if !m.is_blood_native {
-            DsshFailure {
-                kind: "other",
-                text: "Yuki's native remote program does not support this host's platform yet, so no remote daemon could be started.",
-                next: "Use a Linux x86_64 glibc 2.34+ host or check Settings \u{203a} Logs for details.",
+    let direct_fallback = verified_hello.is_none() && remote_hello_opt.is_none() && m.allow_direct_ssh
+    let rh: DsshRemoteHello = match verified_hello {
+        .Some(v) => v,
+        .None if direct_fallback => DsshRemoteHello {
+            info: DsshRemoteInfo { version: SERVER_VERSION, node_version: "ssh-direct", platform: m.hs_os.clone(), arch: m.hs_arch.clone(), libc: m.fallback_libc.clone() },
+            pid: 0u64, conn_gen: 0u64, sha256: "", capabilities: [], home: m.hs_home.clone(), resources_json: .None,
+        },
+        .None => {
+            let said = if !m.is_blood_native {
+                "two-file JS remote channel unsupported on ${m.hs_os}/${m.hs_arch} (${m.fallback_reason})"
+            } else {
+                "remote Blood daemon did not start or answer framed hello with live pid"
             }
-        } else {
-            DsshFailure {
-                kind: "other",
-                text: "Remote Blood daemon failed to start or answer framed hello after deployment.",
-                next: "Check the deployed remote binary and retry connecting.",
+            let dep_fail = if !m.is_blood_native {
+                DsshFailure {
+                    kind: "other",
+                    text: "Yuki's native remote program does not support this host's platform yet, so no remote daemon could be started.",
+                    next: "Use a Linux x86_64 glibc 2.34+ host or check Settings \u{203a} Logs for details.",
+                }
+            } else {
+                DsshFailure {
+                    kind: "other",
+                    text: "Remote Blood daemon failed to start or answer framed hello after deployment.",
+                    next: "Check the deployed remote binary and retry connecting.",
+                }
             }
-        }
-        dssh_persist_program_meta(db, m.host_id, "failed", .Some(DsshFailure {
-            kind: dep_fail.kind.clone(), text: dep_fail.text.clone(), next: dep_fail.next.clone(),
-        }), said, "", now_ms)
-        let _ = dssh_apply_and_emit(
-            db, m.host_id, m.conn_gen,
-            DsshConnectionEvent {
-                status: "error", stage: .None, failure: .Some(dep_fail), remote: .None,
-                attempts: m.prior_attempts + 1i64, kept: false, machine_status: .Some("offline"),
-                machine_home: if !m.hs_home.is_empty() { .Some(m.hs_home.clone()) } else { .None },
-                machine_os: if !m.hs_os.is_empty() { .Some(m.hs_os.clone()) } else { .None },
-                pin_fingerprint: if !m.hs_fingerprint.is_empty() { .Some(m.hs_fingerprint.clone()) } else { .None },
-                log_line: "remote_deploy_failed ($said); fail-closed offline",
-            },
-            now_ms, mut out_events, mut out_dirty,
-        )
-        dssh_dispose_meta(move m, true)
-        return
+            dssh_persist_program_meta(db, m.host_id, "failed", .Some(DsshFailure {
+                kind: dep_fail.kind.clone(), text: dep_fail.text.clone(), next: dep_fail.next.clone(),
+            }), said, "", now_ms)
+            let _ = dssh_apply_and_emit(
+                db, m.host_id, m.conn_gen,
+                DsshConnectionEvent {
+                    status: "error", stage: .None, failure: .Some(dep_fail), remote: .None,
+                    attempts: m.prior_attempts + 1i64, kept: false, machine_status: .Some("offline"),
+                    machine_home: if !m.hs_home.is_empty() { .Some(m.hs_home.clone()) } else { .None },
+                    machine_os: if !m.hs_os.is_empty() { .Some(m.hs_os.clone()) } else { .None },
+                    pin_fingerprint: if !m.hs_fingerprint.is_empty() { .Some(m.hs_fingerprint.clone()) } else { .None },
+                    log_line: "remote_deploy_failed ($said); fail-closed offline",
+                },
+                now_ms, mut out_events, mut out_dirty,
+            )
+            dssh_dispose_meta(move m, true)
+            return
+        },
     }
 
     let program_status = if m.update_deferred { "update-pending" } else { "running" }
@@ -985,7 +994,7 @@ priv fn dssh_after_hello_attempt(
             }
             if dssh_spawn_start_daemon(m.ssh_bin, m.ssh_env, m.base_args, DsshStartDaemonSpec {
                 remote_root: m.remote_root.clone(), socket_path: m.socket_path.clone(),
-                binary_path: m.remote_bin_path.clone(), fingerprint_sha: "", force_restart: true,
+                binary_path: m.remote_bin_path.clone(), fingerprint_sha: "", force_restart: false,
             }) is .Ok(proc) {
                 return .Some(DsshConnectJob { meta: move m, phase: .RollbackStart, proc: move proc })
             }
@@ -1012,6 +1021,7 @@ priv fn dssh_start_connect_job_inner(
     isolated: bool,
     move askpass_opt_in: Option<DsshAskpassChannel>,
     deploy_bin_opt: Option<str>,
+    allow_direct_ssh: bool,
     sha_override_opt: Option<str>,
     remote_root_override: Option<str>,
     now_ms: i64,
@@ -1137,7 +1147,7 @@ priv fn dssh_start_connect_job_inner(
             ssh_bin: ssh_bin.clone(), ssh_env: ssh_env.clone(), config_dir: config_dir.clone(), cfg_opt: cfg_opt.clone(),
             keys: move keys, isolated_global_null: isolated, rec,
             base_args: direct_args, control_socket: ctrl_sock_opt, master_pid: master_pid_opt,
-            ready_clock, askpass: move askpass_opt, deploy_bin_opt: deploy_bin_opt.clone(),
+            ready_clock, askpass: move askpass_opt, deploy_bin_opt: deploy_bin_opt.clone(), allow_direct_ssh,
             sha_override_opt: sha_override_opt.clone(), remote_root_override: remote_root_override.clone(),
             hs_home: "", hs_os: "", hs_arch: "", hs_fingerprint: "",
             hs_has_git: false, is_blood_native: false, fallback_libc: .None, fallback_reason: "",
@@ -1194,10 +1204,10 @@ priv fn dssh_start_connect_job(
         .Some(rr) if !rr.trim().is_empty() && rr.trim().byte(0) == '/' => .Some(places_normalize_posix_abs(rr.trim())),
         _ => .None,
     }
-    let deploy_bin_opt: Option<str> = match std.sys.Env.var("YUKI_SSH_BLOOD_BIN") {
-        .Some(p) if !p.trim().is_empty() => .Some(p.trim()),
-        .Some(_) => .None,
-        .None => if std.os.target() is .Linux && std.os.host_cpu() is .X86_64 { dssh_self_is_yuki_server() } else { .None },
+    let (deploy_bin_opt, allow_direct_ssh): (Option<str>, bool) = match std.sys.Env.var("YUKI_SSH_BLOOD_BIN") {
+        .Some(p) if !p.trim().is_empty() => (.Some(p.trim()), false),
+        .Some(_) => (.None, true),
+        .None => (if std.os.target() is .Linux && std.os.host_cpu() is .X86_64 { dssh_self_is_yuki_server() } else { .None }, false),
     }
     let sha_override_opt: Option<str> = match std.sys.Env.var("YUKI_SSH_EXPECT_SHA256") {
         .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
@@ -1206,7 +1216,7 @@ priv fn dssh_start_connect_job(
     let askpass_opt = dssh_askpass_open(subs.data_dir, now_ms)
     dssh_start_connect_job_inner(
         db, mut subs, host_id, config_dir, ssh_bin, ssh_env, move keys, cfg_opt, isolated,
-        move askpass_opt, deploy_bin_opt, sha_override_opt, remote_root_override,
+        move askpass_opt, deploy_bin_opt, allow_direct_ssh, sha_override_opt, remote_root_override,
         now_ms, is_reconnect, delay_index, prior_attempts_in, mut out_events, mut out_dirty,
     )
 }
@@ -1250,7 +1260,7 @@ priv fn dssh_start_reconnect_job_no_env(
     let ssh_env = dssh_build_reconnect_env(rm.env_path, rm.env_home, rm.env_auth_sock)
     dssh_start_connect_job_inner(
         db, mut subs, host_id, rm.config_dir, rm.ssh_bin, ssh_env, move keys, cfg_opt, rm.isolated,
-        .None, deploy_bin_opt, .None, .None,
+        .None, deploy_bin_opt, false, .None, .None,
         now_ms, true, rm.delay_index, rm.attempts, mut out_events, mut out_dirty,
     )
 }
@@ -1287,7 +1297,7 @@ priv fn dssh_advance_job(
                 dssh_handle_attempt_failure(db, move m, .Timeout, dssh_failure_for_kind(.Timeout), [], "ControlMaster startup timed out", now_ms, mut out_events, mut out_dirty)
                 return .None
             }
-            if code != 0 {
+            if code != 0 && (code == 255 || !stderr.trim().is_empty()) {
                 let own_opt: Option<str> = if m.keys.own_file.is_empty() { .None } else { .Some(m.keys.own_file.clone()) }
                 let (kind, fail_info, off_files) = dssh_classify_failure_with_own(stderr, own_opt)
                 dssh_handle_attempt_failure(db, move m, kind, fail_info, off_files, "ControlMaster exited ($code)", now_ms, mut out_events, mut out_dirty)

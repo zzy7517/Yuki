@@ -329,7 +329,17 @@ pub fn session_native_child_recover_on_boot(
         if live_session_ids.contains(sid) {
             continue
         }
-        total += session_native_child_settle_persisted(db, sid, .Stopped, false, at_ms)?
+        let has_bg_live = {
+            let bq = db.prepare(
+                "SELECT 1 FROM session_native_child
+                 WHERE session_id = ?1 AND background = 1 AND no_terminal_event = 0
+                   AND status NOT IN ('completed', 'failed', 'stopped') LIMIT 1;",
+            )?
+            defer bq.finalize_quiet()
+            bq.bind_text(1, sid)?
+            bq.step()? is .Row
+        }
+        total += session_native_child_settle_persisted(db, sid, .Stopped, has_bg_live, at_ms)?
     }
     total
 }

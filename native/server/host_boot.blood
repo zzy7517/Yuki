@@ -881,6 +881,11 @@ pub fn host_boot_server(
             let scan_tasks = tick_jobs || (for ev in pending_events {
                 if ev.target == "tasks" { break true }
             } else { false })
+            if !stopping && (pending_events.len() > 0 || pending_dirty.len() > 0) {
+                let pre_evs = std.mem.take(mut pending_events)
+                let pre_dirty = std.mem.take(mut pending_dirty)
+                host_fanout_events(db, mut poll, mut runtime, mut conns, pre_evs, pre_dirty, false, meta.ws_max_outbox_bytes, now_ns, tick_wall_ms)
+            }
             if !stopping && (scan_tasks || !runtime.pending_schedules.is_empty() || !runtime.pending_replies.is_empty() || !runtime.cancelled_turns.is_empty()) {
                 if (try host_api_dispatch_ready(db, mut runtime, tick_wall_ms, scan_tasks)) is .Err(err) {
                     std.sys.Stdio.eprintln("dispatch: ${err.format()}")

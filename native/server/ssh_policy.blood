@@ -1677,8 +1677,8 @@ pub fn ssh_failure_of_drop(stderr: str) -> (SshFailureKind, str, str) {
 /// Typed gap error matching `apps/host/src/ssh/session-record.ts:GapError`.
 pub struct SshGapError {
     pub session_id: str
-    pub after_seq: u64
-    pub earliest_seq: Option<u64>
+    pub after_seq: i64
+    pub earliest_seq: Option<i64>
 }
 
 pub fn SshGapError.message(e: SshGapError) -> str {
@@ -1694,47 +1694,7 @@ pub fn ssh_is_session_record(json: str) -> bool {
     let cur = std.json.Cursor.new(bytes.view_of())
     let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
     let .Some(doc) = doc_opt else { return false }
-    if acp_json_kind_or_null(doc) != .Object { return false }
-    let .Some(sid) = acp_json_opt_str(doc, "sessionId") else { return false }
-    if sid.is_empty() { return false }
-    let .Some(ap) = acp_json_opt_field(doc, "agentPath") else { return false }
-    if acp_json_kind_or_null(ap) != .Array { return false }
-    let ap_iter = ap
-    loop {
-        let item = match try ap_iter.next_elem() {
-            .Ok(.Some(v)) => v,
-            .Ok(.None) => break,
-            .Err(_) => return false,
-        }
-        if acp_json_as_str_opt(item).is_none() { return false }
-        continue
-    }
-    if acp_json_opt_field(doc, "spanId") is .Some(sp) {
-        if acp_json_as_str_opt(sp).is_none() { return false }
-    }
-    let .Some(rec_at) = acp_json_opt_field(doc, "receivedAt") else { return false }
-    if acp_json_kind_or_null(rec_at) != .Number { return false }
-    let .Some(seq_i) = acp_json_opt_i64(doc, "seq") else { return false }
-    if seq_i < 0i64 { return false }
-    let .Some(body) = acp_json_opt_field(doc, "body") else { return false }
-    if acp_json_kind_or_null(body) != .Object { return false }
-    let .Some(kind) = acp_json_opt_str(doc, "kind") else { return false }
-    if kind == "frame" {
-        if acp_json_opt_str(body, "type").is_none() { return false }
-        let .Some(evs) = acp_json_opt_field(body, "events") else { return false }
-        return acp_json_kind_or_null(evs) == .Array
-    }
-    if kind == "request" {
-        if acp_json_opt_str(doc, "id").is_none() { return false }
-        if acp_json_opt_str(body, "kind").is_none() { return false }
-        let .Some(dir) = acp_json_opt_str(doc, "direction") else { return false }
-        return dir == "toApp" || dir == "toRuntime"
-    }
-    if kind == "response" {
-        if acp_json_opt_str(doc, "requestId").is_none() { return false }
-        return acp_json_opt_str(body, "kind").is_some()
-    }
-    false
+    ssh_is_session_record_cursor(doc)
 }
 
 /// Validates a POSIX path reported by a remote shell (`shell-output.ts:isReportedPath`):

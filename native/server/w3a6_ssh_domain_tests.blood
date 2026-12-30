@@ -1014,7 +1014,7 @@ test "W3A-6 M-025: inline Include splicing, token expansion, resolveConfigHost f
         assert ssh_is_session_record("{\"sessionId\":\"s1\",\"agentPath\":[],\"receivedAt\":1002,\"seq\":3,\"kind\":\"response\",\"requestId\":\"r1\",\"body\":{\"kind\":\"answer\"}}")
         assert !ssh_is_session_record("{\"sessionId\":\"\",\"agentPath\":[],\"receivedAt\":1000,\"seq\":1,\"kind\":\"frame\",\"body\":{\"type\":\"text\",\"events\":[]}}")
         assert !ssh_is_session_record("{\"sessionId\":\"s1\",\"agentPath\":[123],\"receivedAt\":1000,\"seq\":1,\"kind\":\"frame\",\"body\":{\"type\":\"text\",\"events\":[]}}")
-        let ge = SshGapError { session_id: "s1", after_seq: 5u64, earliest_seq: .Some(10u64) }
+        let ge = SshGapError { session_id: "s1", after_seq: 5i64, earliest_seq: .Some(10i64) }
         assert ge.message().contains("after seq 5") && ge.message().contains("earliest kept: 10")
     }
 }

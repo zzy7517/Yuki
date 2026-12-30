@@ -780,11 +780,18 @@ describe.skipIf(process.platform === "win32")(
         `#!/bin/sh
 for arg do cmd=$arg; done
 case "$cmd" in
-  *"/home/devbox-e2e/.yuki/devbox-hosts/sh-dbx-1/host.sock"*) ;;
+  *"yuki-devbox"*"offer"*)
+    exec curl -q -fsS --max-time 4 --noproxy '*' --unix-socket '${devboxDir}/host.sock' -X POST http://localhost/pair
+    ;;
+  *"yuki-devbox"*"pair"*)
+    exec curl -q -fsS --max-time 4 --noproxy '*' --unix-socket '${devboxDir}/host.sock' -X POST http://localhost/phone
+    ;;
+  *"/home/devbox-e2e/.yuki/devbox-hosts/sh-dbx-1/host.sock"*)
+    cmd=$(printf '%s' "$cmd" | sed 's|/home/devbox-e2e/.yuki/devbox-hosts/sh-dbx-1|${devboxDir}|')
+    exec sh -c "$cmd"
+    ;;
   *) exit 1 ;;
 esac
-cmd=$(printf '%s' "$cmd" | sed 's|/home/devbox-e2e/.yuki/devbox-hosts/sh-dbx-1|${devboxDir}|')
-exec sh -c "$cmd"
 `,
         { mode: 0o700 },
       );

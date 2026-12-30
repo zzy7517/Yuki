@@ -234,11 +234,11 @@ priv fn ssh_place_resolve(
     if fields.len() == 1u64 && (fields[0] == "f" || fields[0] == "n") {
         return .Ok(SshPlaceInfo { exists: fields[0] == "f", directory: false, real_path: .None, git_root: .None })
     }
-    if fields.len() != 3u64 || fields[0] != "d" || !ssh_is_reported_path(fields[1]) {
+    if fields.len() != 3u64 || fields[0] != "d" || !fields[1].starts_with("/") || fields[1].len() > 4096u64 {
         return .Err(ssh_place_invalid())
     }
     let root = fields[2]
-    if !root.is_empty() && (!ssh_is_reported_path(root) || (root != "/" && root != fields[1] && !fields[1].starts_with("$root/"))) {
+    if !root.is_empty() && (!root.starts_with("/") || root.len() > 4096u64 || (root != "/" && root != fields[1] && !fields[1].starts_with("$root/"))) {
         return .Err(ssh_place_invalid())
     }
     if !root.is_empty() && !domain_ssh_host_has_git(db, host.machine_id) {

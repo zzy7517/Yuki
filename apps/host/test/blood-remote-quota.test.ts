@@ -491,6 +491,7 @@ process.exit(1);
           HOME: localData,
           PATH: `${localBin}:/usr/bin:/bin`,
           OPENAI_API_KEY: "local-secret-must-never-leak",
+          YUKI_SSH_BLOOD_BIN: "",
         },
       });
       hosts.push(host);
@@ -842,6 +843,7 @@ child.on("exit", (code) => process.exit(code ?? 1));
           HOME: localData,
           PATH: `${localBin}:/usr/bin:/bin`,
           OPENAI_API_KEY: "local-key-isolated",
+          YUKI_SSH_BLOOD_BIN: "",
         },
       });
       hosts.push(host);

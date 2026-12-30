@@ -388,7 +388,7 @@ priv fn dssh_handle_connect(
     }
     // Idempotent when a connection attempt is already in flight OR the host is already connected
     // (preserving live SSH terminals by NEVER bumping `ssh_conn_gen`, M-024 / G24).
-    let already_connected = match try dssh_get_host(db, host_id) {
+    let already_connected = !dssh_has_dead_prior_host_pid(db) && match try dssh_get_host(db, host_id) {
         .Ok(.Some(h)) => match try dssh_get_connection(db, host_id, h.created_at) {
             .Ok(c) => c.status == "connected",
             .Err(_) => false,
@@ -1097,8 +1097,8 @@ priv fn dssh_parse_query_dispatch_replies(
                         if last_rec_seq > 0i64 && seq > last_rec_seq + 1i64 {
                             let gap = SshGapError {
                                 session_id: acp_json_opt_str(p_obj, "sessionId") ?? "",
-                                after_seq: last_rec_seq.to_u64(),
-                                earliest_seq: .Some(seq.to_u64()),
+                                after_seq: last_rec_seq,
+                                earliest_seq: .Some(seq),
                             }
                             let _ = gap.message()
                         }

@@ -9,6 +9,9 @@ const remote = mode === "ssh";
 const delayed =
   remote && process.argv.at(-1)?.includes("exec acp-extension-claude;");
 if (remote) {
+  if (process.argv.includes("-N")) {
+    process.exit(0);
+  }
   assert.deepEqual(process.argv.slice(-3, -1), ["--", "quota.invalid"]);
   if (process.argv.at(-1)?.includes("YUKI_HANDSHAKE") === true) {
     process.stdout.write(

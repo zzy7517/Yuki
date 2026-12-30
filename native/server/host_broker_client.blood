@@ -84,14 +84,6 @@ pub fn host_broker_resolve_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs 
             return .None
         }
     }
-    for key in ["YUKI_BLOOD_SERVER_BIN", "YUKI_TEST_SERVER_BIN"] {
-        if std.sys.Env.var(key) is .Some(p) {
-            let trimmed = p.trim()
-            if !trimmed.is_empty() && (try std.sys.Fs.exists(trimmed)) == .Ok(true) {
-                return .Some(trimmed)
-            }
-        }
-    }
     if std.sys.Env.arg(0) is .Some(arg0) {
         let base = match std.path.OsPath.from_str(arg0).file_name() {
             .Some(nb) => {
@@ -103,6 +95,22 @@ pub fn host_broker_resolve_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs 
         }
         if base.contains("yuki-server") && (try std.sys.Fs.exists(arg0)) == .Ok(true) {
             return .Some(arg0)
+        }
+    }
+    for key in ["YUKI_TEST_SERVER_BIN", "YUKI_BLOOD_SERVER_BIN"] {
+        if std.sys.Env.var(key) is .Some(p) {
+            let trimmed = p.trim()
+            let base = match std.path.OsPath.from_str(trimmed).file_name() {
+                .Some(nb) => {
+                    let b = std.bytes.Bytes.with_capacity(nb.len)
+                    b.push_bytes(nb)
+                    b.into_str_lossy()
+                },
+                .None => "",
+            }
+            if !trimmed.is_empty() && base.contains("yuki-server") && (try std.sys.Fs.exists(trimmed)) == .Ok(true) {
+                return .Some(trimmed)
+            }
         }
     }
     .None
@@ -1029,12 +1037,14 @@ pub fn host_broker_ensure_current_socket(
     }
     let gen_root = host_broker_gen_root(mgr.base_root, mgr.fingerprint)
     let sock = host_broker_resolve_socket_path(gen_root)
-    if host_broker_connect_socket(bin, sock, .Some(mgr.fingerprint.clone()), 1_500u64) is .Ok(conn) {
-        let pid = conn.broker_pid
-        host_broker_detach(move conn)
-        host_broker_ensure_agent_sock_link(gen_root)
-        host_broker_record_generation(mgr, gen_root, sock, pid, now_ms)
-        return .Ok(sock)
+    if (try std.sys.Fs.exists(sock)) == .Ok(true) {
+        if host_broker_connect_socket(bin, sock, .Some(mgr.fingerprint.clone()), 1_500u64) is .Ok(conn) {
+            let pid = conn.broker_pid
+            host_broker_detach(move conn)
+            host_broker_ensure_agent_sock_link(gen_root)
+            host_broker_record_generation(mgr, gen_root, sock, pid, now_ms)
+            return .Ok(sock)
+        }
     }
     let target_sock = BrokerPaths.for_root(gen_root).socket_path
     if std.os.UNIX_PATH_MAX > 0 && target_sock.len() > std.os.UNIX_PATH_MAX {
@@ -1072,12 +1082,14 @@ pub fn host_broker_ensure_current_socket(
     let target_sock = BrokerPaths.for_root(gen_root).socket_path
     let deadline = std.sys.Clock.now() + 5_000_000_000u64
     loop {
-        if host_broker_connect_socket(bin, target_sock, .Some(mgr.fingerprint.clone()), 1_000u64) is .Ok(conn) {
-            let pid = conn.broker_pid
-            host_broker_detach(move conn)
-            host_broker_ensure_agent_sock_link(gen_root)
-            host_broker_record_generation(mgr, gen_root, target_sock, pid, now_ms)
-            return .Ok(target_sock)
+        if (try std.sys.Fs.exists(target_sock)) == .Ok(true) {
+            if host_broker_connect_socket(bin, target_sock, .Some(mgr.fingerprint.clone()), 1_000u64) is .Ok(conn) {
+                let pid = conn.broker_pid
+                host_broker_detach(move conn)
+                host_broker_ensure_agent_sock_link(gen_root)
+                host_broker_record_generation(mgr, gen_root, target_sock, pid, now_ms)
+                return .Ok(target_sock)
+            }
         }
         if std.sys.Clock.now() >= deadline {
             return .Err("timed out waiting for detached broker socket '$target_sock'")

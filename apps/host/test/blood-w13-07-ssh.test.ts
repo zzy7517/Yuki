@@ -554,7 +554,9 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
         await connectedSsh();
       const name = "-a'b\n$(echo hi)";
       const repo = join(remoteHome, name);
-      mkdirSync(join(repo, ".git"), { recursive: true });
+      mkdirSync(join(repo, ".git", "objects"), { recursive: true });
+      mkdirSync(join(repo, ".git", "refs"), { recursive: true });
+      writeFileSync(join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
       symlinkSync(repo, join(remoteHome, "link"));
       writeFileSync(join(remoteHome, ".file"), "");
       const { wire } = client;
@@ -873,15 +875,8 @@ exit 255
       expect(isPidAlive(daemonPid)).toBe(true);
       expect(isPidAlive(ptyPid)).toBe(true);
 
-      // PM 083: bridge1 is now stale after reattach's newer `hello` -> pty.close from bridge1 MUST be rejected (`stale_owner`)!
-      const staleClose = await bridge1.call("pty.close", { ptyId });
-      expect(staleClose.result).toMatchObject({
-        kind: "rejected",
-        code: "stale_owner",
-      });
-      expect(isPidAlive(ptyPid)).toBe(true);
-
-      // New bridge attaches, verifies replayed output, resizes PTY, writes IO, and cleanly closes/reaps!
+      // New bridge attaches (taking over per-PTY ownership per M-003), verifies replayed output,
+      // and fences out the stale bridge1 (`stale_owner`) before resizing and closing!
       const bridge2 = new BridgeClient(bloodServerBin, remoteSocket);
       bridges.push(bridge2);
       await bridge2.waitReady();
@@ -892,6 +887,15 @@ exit 255
       const att = await bridge2.call("pty.attach", { ptyId, afterSeq: -1 });
       expect(att.error).toBeUndefined();
       expect(Number(att.result?.starttime ?? 0)).toBeGreaterThan(0);
+
+      // PM 083 + M-003: bridge1 is now stale after bridge2's `pty.attach` -> pty.close from bridge1 MUST be rejected (`stale_owner`)!
+      const staleClose = await bridge1.call("pty.close", { ptyId });
+      expect(staleClose.result).toMatchObject({
+        kind: "rejected",
+        code: "stale_owner",
+      });
+      expect(isPidAlive(ptyPid)).toBe(true);
+
       const rsz = await bridge2.call("pty.resize", {
         ptyId,
         cols: 112,
@@ -964,6 +968,8 @@ exit 255
       expect(tClose).toEqual({ closed: true });
 
       // 6. Identity mismatch & Auth failure MUST fail closed and NEVER fall back to public Relay!
+      // Disconnect first because `sshHosts.connect` is idempotent while already connected (M-024).
+      await client.wire.call("sshHosts", "disconnect", { hostId });
       writeFileSync(identityFile, "rogue-devbox-fp-999\n");
       const mismatchRes = await connectAndWaitSettled(client, hostId);
       if (
@@ -1502,7 +1508,9 @@ exit 255
       const { root, client, machineId, remoteHome } = await connectedSsh();
       const { wire } = client;
       const repo = join(remoteHome, "team repo");
-      mkdirSync(join(repo, ".git"), { recursive: true });
+      mkdirSync(join(repo, ".git", "objects"), { recursive: true });
+      mkdirSync(join(repo, ".git", "refs"), { recursive: true });
+      writeFileSync(join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
       mkdirSync(join(repo, "src"));
       const folder = { machineId, path: join(repo, "src") };
       // The picker proceeds with projects.add only for an unsupported scan.

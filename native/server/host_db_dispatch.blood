@@ -402,7 +402,9 @@ priv fn host_db_commit_live_turn_tx(
         .None => c.usage_seq,
     }
 
+    let need_turn_usage = true
     if c.batch is .Some(batch) {
+        need_turn_usage = batch.usage_deltas.is_empty()
         let ack = host_db_apply_commit_batch_tx(db, batch, c.task_run_id, c.at)?
         if !ack.ok {
             fail ServerError.Sqlite { code: 1, detail: ack.error ?? "applyCommitBatch failed" }
@@ -410,6 +412,13 @@ priv fn host_db_commit_live_turn_tx(
         seq_cursor = ack.committed_entry_seq
         if ack.committed_remote_seq is .Some(rs) && rs > final_remote_seq {
             final_remote_seq = rs
+        }
+        if final_remote_seq >= 0i64 {
+            let ru = db.prepare("UPDATE session SET remote_seq = CASE WHEN remote_seq IS NULL OR ?1 > remote_seq THEN ?1 ELSE remote_seq END WHERE id = ?2;")?
+            defer ru.finalize_quiet()
+            ru.bind_i64(1, final_remote_seq)?
+            ru.bind_text(2, c.session_id)?
+            let _ = ru.step()?
         }
         if host_sql_query_opt_i64_1(db, "SELECT usage_seq FROM session WHERE id = ?1;", c.session_id)? is .Some(u_seq) {
             if u_seq > final_usage_seq { final_usage_seq = u_seq }
@@ -449,7 +458,9 @@ priv fn host_db_commit_live_turn_tx(
             ins_a.bind_i64(5, c.at)?
             let _ = ins_a.step()?
         }
+    }
 
+    if need_turn_usage {
         // 4. `usage_turn` row (exact attribution for turns / task runs).
         let thread = if c.native_id.is_empty() { "root" } else { c.native_id.clone() }
         let run_attr = match c.task_run_id {
@@ -501,6 +512,9 @@ priv fn host_db_commit_live_turn_tx(
             u_stmt.bind_text(17, c.request_key)?
             let _ = u_stmt.step()?
         }
+    }
+
+    if c.batch.is_none() {
 
         // 6. Monotonic session cursors + charged_usage baseline.
         let is_stale = has_a

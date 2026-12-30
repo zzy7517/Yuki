@@ -1526,6 +1526,9 @@ pub fn host_api_reattach_remote_dispatches(
             remote_seq: init_rseq,
             usage_seq: init_useq,
             pending_commit: .None,
+            open_model_override: srow.model.clone(),
+            open_leader: false,
+            open_profile_id: rec.config_ref.profile_id.clone(),
         }
         if !replay_evs.is_empty() {
             // Keep only replayed events belonging to `rec.run_ref.turn_id` (starting at its TurnStarted

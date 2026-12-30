@@ -830,7 +830,12 @@ it.skipIf(!hasBloodBin)(
       dataDir,
       bloodServerBin,
       sqliteLib: resolveTestSqliteLib(),
-      env: { HOME: dataDir, PATH: dataDir, OPENAI_API_KEY: "must-stay-local" },
+      env: {
+        HOME: dataDir,
+        PATH: dataDir,
+        OPENAI_API_KEY: "must-stay-local",
+        YUKI_SSH_BLOOD_BIN: "",
+      },
     });
     hosts.push(host);
     const client = connectRealWire(host.wsUrl);

@@ -1104,13 +1104,16 @@ priv fn dssh_stop_master(
     master_pid_opt: Option<u64>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !socket.is_empty() {
-        if ssh_bin_opt is .Some(ssh_bin) && !ssh_bin.is_empty() {
-            let cmd = std.sys.command(ssh_bin)
-            let args = dssh_exit_args(cfg_opt, socket)
-            for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
-            let _ = dssh_run_captured(cmd, DSSH_MASTER_EXIT_TIMEOUT_MS)
+        let sock_exists = match try std.sys.Fs.lstat(socket) { .Ok(_) => true, .Err(_) => false }
+        if sock_exists {
+            if ssh_bin_opt is .Some(ssh_bin) && !ssh_bin.is_empty() {
+                let cmd = std.sys.command(ssh_bin)
+                let args = dssh_exit_args(cfg_opt, socket)
+                for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+                let _ = dssh_run_captured(cmd, DSSH_MASTER_EXIT_TIMEOUT_MS)
+            }
+            std.sys.Fs.remove(socket) ?? ()
         }
-        std.sys.Fs.remove(socket) ?? ()
     }
     if master_pid_opt is .Some(pid) && pid > 0u64 {
         std.sys.Process.kill(pid, std.os.SIGTERM) ?? ()

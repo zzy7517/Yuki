@@ -654,12 +654,6 @@ pub fn ssh_client_open_bridge(
 // Section 3: Host-Side `Mirror` (`#seqOffset` & Resync) & `SessionReplay`
 // ============================================================================
 
-pub struct SshGapError {
-    pub session_id: str
-    pub after_seq: i64
-    pub earliest_seq: Option<i64>
-}
-
 pub struct SshMirrorRecord {
     pub seq: i64
     pub kind: str
@@ -677,7 +671,7 @@ priv fn ssh_clone_mirror_record(r: SshMirrorRecord) -> SshMirrorRecord {
     }
 }
 
-pub fn ssh_is_session_record(cur: std.json.Cursor) -> bool {
+pub fn ssh_is_session_record_cursor(cur: std.json.Cursor) -> bool {
     if acp_json_kind_or_null(cur) != .Object { return false }
     let .Some(sid) = acp_json_opt_str(cur, "sessionId") else { return false }
     if sid.is_empty() { return false }
@@ -692,6 +686,9 @@ pub fn ssh_is_session_record(cur: std.json.Cursor) -> bool {
         let .Some(el) = acp_json_next_elem(mut iter) else { break }
         if acp_json_kind_or_null(el) != .Str { return false }
         continue
+    }
+    if acp_json_opt_field(cur, "spanId") is .Some(sp) {
+        if acp_json_as_str_opt(sp).is_none() { return false }
     }
     let .Some(ra) = acp_json_opt_field(cur, "receivedAt") else { return false }
     if acp_json_kind_or_null(ra) != .Number { return false }
@@ -895,7 +892,7 @@ priv fn ssh_ingest_replay_notifications(
                     let rcur = std.json.Cursor.new(rb.view_of())
                     if (try rcur.next_doc()) is .Ok(.Some(rdoc)) {
                         let rkind = acp_json_opt_str(rdoc, "kind") ?? "frame"
-                        if ssh_is_session_record(rdoc) || rkind == "frame" || rkind == "response" {
+                        if ssh_is_session_record_cursor(rdoc) || rkind == "frame" || rkind == "response" {
                             let _ = replay.on_record(client_id, session_id, seq, rkind, acp_json_opt_str(rdoc, "id"), acp_json_opt_str(rdoc, "requestId"), record_json)
                         }
                     }

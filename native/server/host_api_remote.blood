@@ -1702,6 +1702,9 @@ priv fn api_open_remote_session(
         remote_seq: init_rseq,
         usage_seq: init_useq,
         pending_commit: .None,
+        open_model_override: row.model.clone(),
+        open_leader: restricted,
+        open_profile_id: profile_id,
     }
     (move live, move init_events)
 }

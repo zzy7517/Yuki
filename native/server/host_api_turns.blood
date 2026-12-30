@@ -728,6 +728,7 @@ priv fn api_start_acp_turn(
                 }
                 return .Err { message: "a turn is already active on session '$sid'$note", problem_code: .Some("session_busy") }
             }
+            existing.conversation_id = match session_row.conversation_id { .Some(c) => .Some(c.clone()), .None => .None }
             existing.task_run_id = match task_run_id { .Some(id) => .Some(id.clone()), .None => .None }
             existing.schedule_id = match schedule_id { .Some(s) => .Some(s.clone()), .None => .None }
             existing.schedule_run_id = match schedule_run_id { .Some(r) => .Some(r.clone()), .None => .None }
@@ -895,7 +896,12 @@ priv fn api_start_acp_turn(
             let r: Result<Vec<DriverEvent>, ServerError> = if !images.is_empty() {
                 .Err(ServerError.InvalidArg { detail: "remote SSH sessions do not support inline image attachments yet" })
             } else {
-                let side: Vec<DriverEvent> = move open_side_evs
+                let side: Vec<DriverEvent> = []
+                for oev in move open_side_evs {
+                    if oev.payload is .CommandsUpdated { .. } || oev.payload is .TitleUpdated { .. } {
+                        side.push(move oev)
+                    }
+                }
                 let p1 = api_remote_build_prompt_params(bridge, RemotePromptBuildArgs {
                     dispatch_key: dispatch_key.clone(),
                     run_token: fence.turn.run_token.clone(),
@@ -1453,7 +1459,7 @@ priv fn api_run_reply(
                  WHERE e.conversation_id=c.id ORDER BY e.position LIMIT 1),
                 EXISTS(SELECT 1 FROM _conv_queued_edit_leases WHERE message_id=u.id AND expires_at>?2),
                 a.profile_id, a.system_role, a.updated_at, u.data,
-                COALESCE(pr.project_mode,'local')
+                COALESCE(pr.project_mode,'local'), COALESCE(c.own_context, 0)
          FROM message m JOIN message u ON u.id=m.reply_to_id AND u.conversation_id=m.conversation_id
          JOIN conversation c ON c.id=m.conversation_id
          LEFT JOIN participant p ON p.conversation_id=c.id AND p.agent_id=m.agent_id
@@ -1525,36 +1531,32 @@ priv fn api_run_reply(
             rt.default_cwd.clone()
         },
     }
-    if part_sid.is_none() {
+    let own_context = q.column_bool(19)
+    let session_conv_id: Option<str> = .Some(cid.clone())
+    if part_sid.is_none() && !own_context {
         if q.column_text_opt(4)? is .Some(pid) {
             if (try host_context_select_for_turn(db, aid, runtime, .Some(model.clone()), pid, .Some(cid.clone()), resolved_cwd, sid, [], at)) is .Ok((ctx_row, _, _, _)) {
                 sid = ctx_row.id
+                session_conv_id = ctx_row.conversation_id
             }
         }
+    } else if part_sid.is_some() && !own_context {
+        if (try host_db_get_session(db, sid)) is .Ok(.Some(ex)) && ex.conversation_id.is_none() { session_conv_id = .None }
     }
     let input = HostEnsureSessionInput {
-        session_id: sid.clone(), agent_id: .Some(aid.clone()), conversation_id: .Some(cid.clone()),
+        session_id: sid.clone(), agent_id: .Some(aid.clone()), conversation_id: session_conv_id,
         project_id: q.column_text_opt(4)?, task_id: .None, runtime: runtime.clone(),
-        cwd: resolved_cwd, model: model.clone(),
-        purpose: "chat", at,
+        cwd: resolved_cwd, model: model.clone(), purpose: "chat", at,
     }
     let session = match api_prepare_session(db, mut rt, input) {
         .Ok(row) => row,
         .Err(err) => return err,
     }
-    let run_ref = RunRef {
-        session_id: sid.clone(),
-        source: .Reply { reply_id: id.clone() },
-        turn_id: id.clone(),
-    }
+    session.conversation_id = .Some(cid.clone())
+    let run_ref = RunRef { session_id: sid.clone(), source: .Reply { reply_id: id.clone() }, turn_id: id.clone() }
     let config_ref = RuntimeConfigRef {
-        machine_id: owner_machine,
-        agent_id: aid.clone(),
-        runtime_id: runtime,
-        profile_id,
-        model,
-        role,
-        config_version,
+        machine_id: owner_machine, agent_id: aid.clone(), runtime_id: runtime,
+        profile_id, model, role, config_version,
     }
     db.with_transaction() {
         {
