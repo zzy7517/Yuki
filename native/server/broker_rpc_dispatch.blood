@@ -1714,9 +1714,10 @@ pub fn broker_tick_scheduled(mut state: BrokerState, now_ns: u64, now_ms: i64) -
 }
 
 /// Runs 1-second maintenance checks: forget dead+read sessions, unattended reaper, and idle exit.
-pub fn broker_maintenance_tick(mut state: BrokerState, now_ms: i64) needs { std.sys.Fs } {
+pub fn broker_maintenance_tick(mut state: BrokerState, now_ms: i64) needs { PtyFfi, std.sys.Fs } {
     state.last_now_ms = now_ms
     broker_expire_mcp_held(mut state, now_ms)
+    state.mcp_bridges.local_proxies.reap_exited()
     if state.stopping {
         return
     }

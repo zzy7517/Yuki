@@ -1379,3 +1379,137 @@ test "Gap 3: machine-library MCP catalog, corrupt SQLite fail-closed, 0600 UDS c
         assert resp_s.contains("\"secret\":\"xyz-secret-env\"")
     }
 }
+
+test "Verifier #1148 regressions: async admin install/upgrade poll status, LocalMcpProxyPool group kill + end_all cleanup, and runtime_models EOF exit race" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-v1148")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(
+            BrokerConfig.default_for(root, "fp-v1148"), move paths, std.os.current_pid(), now_ms, std.sys.Clock.now(),
+        )
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        let rt_ext = remote_rt_state_new()
+        let sched_ext = remote_sched_state_new(root)
+        let brw_ext = remote_brw_state_new(root, 60_000u64, 60_000u64)
+        let cli = BrokerClient.new(1u64, 88i32, now_ms)
+
+        // 1. P1 #2: async `runtime.admin` `upgrade`/`install` PTY tickets return `upgraded`/`installed`/`install_failed` on poll (never `logged_in`/`login_failed`).
+        let cases: Vec<(str, str, str, str)> = [
+            ("upgrade", "sleep 0.08; exit 0", "\"status\":\"upgraded\"", "logged_in"),
+            ("install", "sleep 0.08; exit 0", "\"status\":\"installed\"", "logged_in"),
+            ("install", "sleep 0.08; exit 1", "\"reason\":\"install_failed\"", "login_failed"),
+        ]
+        for ci in 0..cases.len() {
+            let (act, sh_cmd, want_sub, forbid_sub) = cases[ci]
+            let fb = host_str_bytes("/bin/sh")
+            let ab = std.bytes.Bytes.new()
+            ab.push_str("-c"); ab.push_byte(0u8)
+            ab.push_str(sh_cmd); ab.push_byte(0u8)
+            let cb = host_str_bytes(root)
+            let eb = std.bytes.Bytes.new()
+            let fd_out: Vec<i32> = [-1i32]
+            let pid_out: Vec<i32> = [0i32]
+            let rc = PtyFfi.spawn(fb.view_of(), ab.view_of(), cb.view_of(), eb.view_of(), 80u16, 24u16, mut fd_out.slice_mut(0, 1), mut pid_out.slice_mut(0, 1))
+            assert rc == 0i32 && fd_out[0] >= 0i32 && pid_out[0] > 0i32
+            let cstart = match sysmon_read_proc_stat(pid_out[0].to_u32()) { .Some(st) => st.id.starttime_ticks, .None => 0u64 }
+            let tid = "adm-v1148-$ci"
+            rt_ext.admin_tickets.insert(tid.clone(), DaAdminTicket {
+                ticket: tid.clone(), lock_key: da_admin_lock_key("claude", .None), machine_id: "remote", runtime: "claude",
+                profile_id: .None, action: act.clone(), owner_pid: std.os.current_pid().to_i64(),
+                master_fd: fd_out[0], child_pid: pid_out[0], child_start: cstart, job_id: .None,
+                url: .None, code: .None, instructions: .None, prompt_id: .None, prompt_kind: .None,
+                prompt_message: .None, prompt_seq: 0i64, output_tail: "", created_at: now_ms,
+                expires_at: now_ms + 60_000i64,
+            })
+            let final_frame = ""
+            for attempt in 0..40 {
+                let rs = w3b1b_dispatch_collect(
+                    mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+                    "{\"jsonrpc\":\"2.0\",\"id\":${100 + ci * 50 + attempt},\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"claude\",\"request\":{\"action\":\"poll\",\"ticket\":\"$tid\"}}}",
+                )?
+                assert !rs.is_empty()
+                if !rs[0].contains("\"kind\":\"pending\"") {
+                    final_frame = rs[0].clone()
+                    break
+                }
+            }
+            assert final_frame.contains(want_sub)
+            assert !final_frame.contains(forbid_sub)
+        }
+
+        // 2. P1 #3: LocalMcpProxyPool.end_for_host kills blocked proxy process group immediately, and end_all() cleans all remaining `.alive`/`.sock` files + groups.
+        let run_dir = std.path.join(tmp.path(), "run")
+        let pid1_file = std.path.join(tmp.path(), "proxy1.pid")
+        let pid2_file = std.path.join(tmp.path(), "proxy2.pid")
+        let fake_p1 = std.path.join(tmp.path(), "fake-proxy-1")
+        let fake_p2 = std.path.join(tmp.path(), "fake-proxy-2")
+        for pair in [(fake_p1.clone(), pid1_file.clone()), (fake_p2.clone(), pid2_file.clone())] {
+            let (ppath, pfile) = pair
+            w3b1b_write_exec_script(ppath, "#!/bin/sh\necho $$$$ > '$pfile'\nsock=\"\"\nwhile [ $$# -gt 0 ]; do\n  case \"$$1\" in --local-proxy-socket) sock=\"$$2\"; shift 2 ;; *) shift ;; esac\ndone\nread _cfg\nexec python3 - \"$$sock\" <<'PY'\nimport json, os, socket, sys, time\nsock_path = sys.argv[1]\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nos.umask(0o177)\ns.bind(sock_path)\nos.chmod(sock_path, 0o600)\ns.listen(4)\nprint(json.dumps({\"ready\": True, \"socket\": sock_path}), flush=True)\ntime.sleep(30)\nPY\n")?
+        }
+
+        let spec = BrokerMcpServerSpec {
+            name: "blocked-http", is_http: true, command: "", args: [],
+            url: "http://127.0.0.1:9/mcp", env: Map.new(), headers: Map.new(),
+        }
+        let bridges = BrokerMcpBridges.new(5_000u64)
+        let .Ok(p1) = bridges.local_proxies.start_proxies("host-p1", fake_p1, run_dir, std.os.current_pid(), [spec.clone()]) else { assert false; return }
+        let .Ok(p2) = bridges.local_proxies.start_proxies("host-p2", fake_p2, run_dir, std.os.current_pid(), [spec]) else { assert false; return }
+        let sock1 = p1[0].args[2].clone()
+        let alive1 = "$sock1.alive"
+        let sock2 = p2[0].args[2].clone()
+        let alive2 = "$sock2.alive"
+        assert (try std.sys.Fs.lstat(alive1)).is_ok()
+        assert (try std.sys.Fs.lstat(alive2)).is_ok()
+        let pid1 = (std.sys.Fs.read_text(pid1_file)?.trim().parse_u64() ?? 0u64).to_u32()
+        let pid2 = (std.sys.Fs.read_text(pid2_file)?.trim().parse_u64() ?? 0u64).to_u32()
+        assert pid1 > 1u32 && pid2 > 1u32
+
+        // Even though fake_p1 ignores `.alive` removal (simulating a 60s blocked HTTP call), end_session kills its group immediately!
+        let _ = bridges.end_session(bridges.bridge_ids_for_host("host-p1"), .Some("disposed"))
+        assert (try std.sys.Fs.lstat(sock1)).is_err()
+        assert (try std.sys.Fs.lstat(alive1)).is_err()
+        let poll_r = std.sys.Poll.open()?
+        let evs_r: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+        let dl1 = std.sys.Clock.now() + 1_500_000_000u64
+        while !pid_is_gone(pid1) && std.sys.Clock.now() < dl1 {
+            bridges.local_proxies.reap_exited()
+            let _ = try { std.sys.Poll.wait(mut poll_r, mut evs_r, .Some(10_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+        }
+        assert pid_is_gone(pid1)
+
+        // Daemon shutdown `end_all()` tears down remaining host-p2 `.alive` + `.sock` + process group!
+        bridges.local_proxies.end_all()
+        assert (try std.sys.Fs.lstat(sock2)).is_err()
+        assert (try std.sys.Fs.lstat(alive2)).is_err()
+        assert !bridges.local_proxies.has_host("host-p2")
+        let dl2 = std.sys.Clock.now() + 1_500_000_000u64
+        while !pid_is_gone(pid2) && std.sys.Clock.now() < dl2 {
+            bridges.local_proxies.reap_exited()
+            let _ = try { std.sys.Poll.wait(mut poll_r, mut evs_r, .Some(10_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+        }
+        std.sys.Poll.close(mut poll_r) ?? ()
+        assert pid_is_gone(pid2)
+
+        // 3. P2 #4: CLI closing stdout BEFORE exiting non-zero must NOT be treated as `status: "ok"`.
+        let fake_oc = std.path.join(tmp.path(), "fake-opencode-eof-fail")
+        w3b1b_write_exec_script(fake_oc, "#!/bin/sh\nexec 1>&-\nsleep 0.06\necho 'auth failed' >&2\nexit 1\n")?
+        let .Some(mjob) = model_remote_probe_start("opencode", fake_oc, .None, "k-eof", ["PATH=/usr/bin:/bin"], 2_000u64) else {
+            assert false; return
+        }
+        let mres_opt = model_remote_probe_wait_bounded(mut mjob, 2_000u64)
+        let RemoteModelProbe { child: mchild, .. } = move mjob
+        mchild.abort()
+        let .Some(mres) = mres_opt else {
+            assert false; return
+        }
+        assert mres.status != "ok"
+    }
+}

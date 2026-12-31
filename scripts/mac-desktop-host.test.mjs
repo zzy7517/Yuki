@@ -443,6 +443,56 @@ test("embedRemoteBloodBinaries stages verified ELF targets with 0644 mode and SH
     /header does not match target linux-arm64-gnu/u,
   );
 
+  // Thin Mach-O cputype must match darwin-arm64 / darwin-x86_64; universal fat matches both.
+  const machOThinArm64 = Buffer.alloc(64);
+  machOThinArm64.write("cffaedfe", 0, "hex");
+  machOThinArm64.writeUInt32LE(16_777_228, 4);
+  const machOThinX64 = Buffer.alloc(64);
+  machOThinX64.write("cffaedfe", 0, "hex");
+  machOThinX64.writeUInt32LE(16_777_223, 4);
+  const machOFatBoth = Buffer.alloc(64);
+  machOFatBoth.write("cafebabe", 0, "hex");
+  machOFatBoth.writeUInt32BE(2, 4);
+  machOFatBoth.writeUInt32BE(16_777_223, 8);
+  machOFatBoth.writeUInt32BE(16_777_228, 28);
+
+  const wrongMachOSrc = join(dir, "wrong-macho");
+  mkdirSync(join(wrongMachOSrc, "darwin-arm64"), { recursive: true });
+  writeFileSync(
+    join(wrongMachOSrc, "darwin-arm64", REMOTE_BIN_NAME),
+    machOThinX64,
+  );
+  assert.throws(
+    () =>
+      embedRemoteBloodBinaries({
+        sourceRemoteBinsDir: wrongMachOSrc,
+        stagedHostDir: join(dir, "host-wrong-macho"),
+        root: repoRoot,
+      }),
+    /header does not match target darwin-arm64/u,
+  );
+
+  const validMachOSrc = join(dir, "valid-macho");
+  mkdirSync(join(validMachOSrc, "darwin-arm64"), { recursive: true });
+  mkdirSync(join(validMachOSrc, "darwin-x86_64"), { recursive: true });
+  writeFileSync(
+    join(validMachOSrc, "darwin-arm64", REMOTE_BIN_NAME),
+    machOThinArm64,
+  );
+  writeFileSync(
+    join(validMachOSrc, "darwin-x86_64", REMOTE_BIN_NAME),
+    machOFatBoth,
+  );
+  const stagedMachO = embedRemoteBloodBinaries({
+    sourceRemoteBinsDir: validMachOSrc,
+    stagedHostDir: join(dir, "host-valid-macho"),
+    root: repoRoot,
+  });
+  assert.deepEqual(Object.keys(stagedMachO.manifest.targets).toSorted(), [
+    "darwin-arm64",
+    "darwin-x86_64",
+  ]);
+
   // Malformed manifest JSON is rejected.
   writeFileSync(join(layout.remoteBins, REMOTE_BINS_MANIFEST), "{bad");
   assert.throws(() => assertEmbeddedRemoteBins(layout.host), /not valid JSON/u);

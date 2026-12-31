@@ -38,10 +38,11 @@ pub struct LocalMcpProxyEntry {
 
 pub struct LocalMcpProxyPool {
     priv entries: Vec<LocalMcpProxyEntry>
+    priv reap_pids: Vec<i32>
 }
 
 pub fn LocalMcpProxyPool.new() -> LocalMcpProxyPool {
-    LocalMcpProxyPool { entries: [] }
+    LocalMcpProxyPool { entries: [], reap_pids: [] }
 }
 
 pub fn LocalMcpProxyPool.has_host(p: LocalMcpProxyPool, host_id: str) -> bool {
@@ -64,20 +65,66 @@ priv fn local_mcp_unlink_verified(path: str, expected_id: std.sys.FileId, socket
     }
 }
 
+priv fn local_mcp_teardown_entry(entry: LocalMcpProxyEntry) -> Option<i32> needs { PtyFfi, std.sys.Fs } {
+    local_mcp_unlink_verified(entry.alive_path, entry.alive_id, false)
+    local_mcp_unlink_verified(entry.sock_path, entry.sock_id, true)
+    if entry.child_pid > 1u32 {
+        let same_proc = match (entry.child_starttime, sysmon_read_proc_stat(entry.child_pid)) {
+            (.Some(exp_st), .Some(st)) => st.id.starttime_ticks == exp_st,
+            (.None, .Some(_)) => true,
+            _ => false,
+        }
+        if same_proc {
+            let cpid = entry.child_pid.to_i32()
+            let _ = PtyFfi.kill_group(cpid, PTY_SIG_TERM)
+            let _ = PtyFfi.kill_group(cpid, PTY_SIG_KILL)
+            let oc: Vec<i32> = [0]
+            let os: Vec<i32> = [0]
+            if PtyFfi.try_wait(cpid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+                return .Some(cpid)
+            }
+        }
+    }
+    .None
+}
+
+/// Non-blockingly reaps any recently killed local MCP proxy children so long-running
+/// daemons never leave zombie processes behind.
+pub fn LocalMcpProxyPool.reap_exited(mut p: LocalMcpProxyPool) needs { PtyFfi } {
+    if p.reap_pids.is_empty() { return }
+    let kept: Vec<i32> = []
+    let oc: Vec<i32> = [0]
+    let os: Vec<i32> = [0]
+    for pid in move std.mem.take(mut p.reap_pids) {
+        if PtyFfi.try_wait(pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+            kept.push(pid)
+        }
+    }
+    p.reap_pids = move kept
+}
+
 /// Tears down all local UDS proxies associated with `host_id`:
-/// unlinks each proxy's verified `0600` alive sentinel (triggering immediate proxy
-/// group self-termination within <= 25ms) and unlinks each verified `0600` socket (PM 040).
-pub fn LocalMcpProxyPool.end_for_host(mut p: LocalMcpProxyPool, host_id: str) needs { std.sys.Fs } {
+/// unlinks verified `0600` alive sentinel & socket (PM 040) and terminates the
+/// verified `(pid, starttime_ticks)` proxy process group immediately (PM 141/146).
+pub fn LocalMcpProxyPool.end_for_host(mut p: LocalMcpProxyPool, host_id: str) needs { PtyFfi, std.sys.Fs } {
     let kept: Vec<LocalMcpProxyEntry> = []
     for entry in move std.mem.take(mut p.entries) {
         if entry.host_id == host_id {
-            local_mcp_unlink_verified(entry.alive_path, entry.alive_id, false)
-            local_mcp_unlink_verified(entry.sock_path, entry.sock_id, true)
+            if local_mcp_teardown_entry(entry) is .Some(pid) { p.reap_pids.push(pid) }
         } else {
             kept.push(move entry)
         }
     }
     p.entries = move kept
+    p.reap_exited()
+}
+
+/// Tears down every remaining local UDS proxy across all hosts (daemon shutdown).
+pub fn LocalMcpProxyPool.end_all(mut p: LocalMcpProxyPool) needs { PtyFfi, std.sys.Fs } {
+    for entry in move std.mem.take(mut p.entries) {
+        if local_mcp_teardown_entry(entry) is .Some(pid) { p.reap_pids.push(pid) }
+    }
+    p.reap_exited()
 }
 
 priv fn local_mcp_encode_proxy_config_json(spec: BrokerMcpServerSpec) -> str {
@@ -210,7 +257,8 @@ pub fn LocalMcpProxyPool.start_proxies(
             if err_buf.len() < 4096u64 {
                 let _ = try { child.read_stderr_within(mut err_buf, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
             }
-            if std.sys.Clock.now() >= deadline_ns {
+            let now_ns = std.sys.Clock.now()
+            if now_ns >= deadline_ns {
                 break
             }
             match try decode_line_frame(out_buf, 65_536u64) {
@@ -224,7 +272,7 @@ pub fn LocalMcpProxyPool.start_proxies(
                     break
                 },
                 .Ok(.Incomplete) => {
-                    let rem = deadline_ns - std.sys.Clock.now()
+                    let rem = deadline_ns - now_ns
                     let step = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
                     let got: i64 = try {
                         child.read_stdout_within(mut out_buf, step)?.to_i64()

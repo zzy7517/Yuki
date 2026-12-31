@@ -36,7 +36,7 @@ priv fn w3a2_poll_until_session(
     mut remote: RemoteDaemonExt,
     session_id: str,
     timeout_ns: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll } fails { std.sys.IoError } {
+) needs { PtyFfi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
     let deadline = std.sys.Clock.now() + timeout_ns

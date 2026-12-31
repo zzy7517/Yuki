@@ -741,12 +741,11 @@ pub fn model_remote_probe_step(mut job: RemoteModelProbe) -> Option<ModelProbeOu
             std.sys.IoError { .. } => 0u64,
         }
         if got == 0u64 {
-            model_remote_drain_stderr(mut job.child, mut job.stderr_buf)
-            let exit_ok = match try job.child.try_wait() {
+            let exit_ok = match try job.child.wait_within(200_000_000u64) {
                 .Ok(.Some(.Code { code: 0u8 })) => true,
-                .Ok(.None) => true,
                 _ => false,
             }
+            model_remote_drain_stderr(mut job.child, mut job.stderr_buf)
             let out_s = job.output.clone().into_str_lossy()
             let err_s = job.stderr_buf.clone().into_str_lossy()
             if job.runtime == "cursor" {

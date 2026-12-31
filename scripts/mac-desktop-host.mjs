@@ -400,9 +400,63 @@ export function deployHost(root, dest) {
   assertBloodRuntime(dest);
 }
 
+const MACH_O_CPU_ARM64 = 16_777_228; // 0x0100000c (CPU_TYPE_ARM64)
+const MACH_O_CPU_X86_64 = 16_777_223; // 0x01000007 (CPU_TYPE_X86_64)
+
+function expectedMachOCpuType(triple) {
+  if (triple === "darwin-arm64") {
+    return MACH_O_CPU_ARM64;
+  }
+  if (triple === "darwin-x86_64") {
+    return MACH_O_CPU_X86_64;
+  }
+  return 0;
+}
+
+function matchesMachOTripleHeader(header, fileSize, triple) {
+  const expectedCpu = expectedMachOCpuType(triple);
+  if (expectedCpu === 0 || header.length < 8 || fileSize < 8) {
+    return false;
+  }
+  const magic = header.toString("hex", 0, 4);
+  if (magic === "cffaedfe") {
+    return header.readUInt32LE(4) === expectedCpu;
+  }
+  if (magic === "feedfacf") {
+    return header.readUInt32BE(4) === expectedCpu;
+  }
+  const format = UNIVERSAL_MACH_O_MAGICS.get(magic);
+  if (!format) {
+    return false;
+  }
+  const archCount = format.littleEndian
+    ? header.readUInt32LE(4)
+    : header.readUInt32BE(4);
+  if (
+    archCount < 1 ||
+    archCount > 32 ||
+    fileSize < 8 + archCount * format.entrySize
+  ) {
+    return false;
+  }
+  for (let i = 0; i < archCount; i += 1) {
+    const offset = 8 + i * format.entrySize;
+    if (offset + 4 > header.length) {
+      break;
+    }
+    const cpu = format.littleEndian
+      ? header.readUInt32LE(offset)
+      : header.readUInt32BE(offset);
+    if (cpu === expectedCpu) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function matchesRemoteTripleHeader(header, fileSize, triple) {
   if (triple.startsWith("darwin-")) {
-    return isMachOHeader(header, fileSize);
+    return matchesMachOTripleHeader(header, fileSize, triple);
   }
   if (!triple.startsWith("linux-") || header.length < 20 || fileSize < 20) {
     return false;
@@ -432,7 +486,7 @@ function isMatchingRemoteBinary(filePath, triple) {
       return false;
     }
     fd = openSync(filePath, "r");
-    const buf = Buffer.alloc(Math.min(20, stats.size));
+    const buf = Buffer.alloc(Math.min(512, stats.size));
     const bytesRead = readSync(fd, buf, 0, buf.length, 0);
     return matchesRemoteTripleHeader(
       buf.subarray(0, bytesRead),

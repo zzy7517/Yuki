@@ -587,7 +587,8 @@ priv fn remote_brw_evict_lru_victim(
     mut client: BrokerClient,
     scope_filter: Option<str>,
     protect_id: Option<str>,
-) -> bool {
+    now_ms: i64,
+) -> bool needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
     let victim_idx: Option<u64> = .None
     let oldest_at: i64 = 9_223_372_036_854_775_807i64
     for i in 0..brw.tabs.len() {
@@ -602,12 +603,26 @@ priv fn remote_brw_evict_lru_victim(
     }
     let .Some(vidx) = victim_idx else { return false }
     let victim_id = brw.tabs[vidx].browser_id.clone()
+    let was_comp_backed = brw.tabs[vidx].companion_backed
+    if was_comp_backed {
+        let cw = std.json.Writer.with_capacity(128)
+        cw.begin_object()
+        cw.field_str("kind", "close")
+        cw.field_str("browserId", victim_id)
+        cw.field_str("reason", "evicted_lru")
+        cw.end_object()
+        let _ = remote_brw_comp_roundtrip(mut brw, cw.finish(), 10_000u64, now_ms)
+    }
     let kept: Vec<RemoteBrwTab> = []
     for tab in move std.mem.take(mut brw.tabs) {
         if tab.browser_id != victim_id { kept.push(move tab) }
     }
     brw.tabs = move kept
+    remote_brw_comp_sync_active_tabs(mut brw, now_ms)
     remote_brw_notify_closed_active(mut state, mut client, victim_id, "evicted_lru", .None)
+    if was_comp_backed {
+        remote_brw_drain_comp_events_active(mut state, mut brw, mut client, now_ms)
+    }
     true
 }
 
@@ -617,18 +632,19 @@ priv fn remote_brw_enforce_tab_quotas(
     mut client: BrokerClient,
     scope: str,
     protect_id: Option<str>,
-) -> Result<(), str> {
+    now_ms: i64,
+) -> Result<(), str> needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
     let scope_count: u64 = 0
     for i in 0..brw.tabs.len() {
         if brw.tabs[i].scope == scope { scope_count += 1 }
     }
     if scope_count >= brw.max_tabs_per_scope {
-        if !remote_brw_evict_lru_victim(mut state, mut brw, mut client, .Some(scope.clone()), protect_id) {
+        if !remote_brw_evict_lru_victim(mut state, mut brw, mut client, .Some(scope.clone()), protect_id, now_ms) {
             return .Err("Scope '$scope' reached maximum open tabs (${brw.max_tabs_per_scope}).")
         }
     }
     if brw.tabs.len() >= brw.max_total_tabs {
-        if !remote_brw_evict_lru_victim(mut state, mut brw, mut client, .None, protect_id) {
+        if !remote_brw_evict_lru_victim(mut state, mut brw, mut client, .None, protect_id, now_ms) {
             return .Err("Remote browser node reached maximum open tabs (${brw.max_total_tabs}).")
         }
     }
@@ -848,7 +864,7 @@ priv fn remote_brw_handle_open(
     }
 
     // Enforce per-scope & global tab quotas with LRU eviction of idle viewerless tabs.
-    if remote_brw_enforce_tab_quotas(mut state, mut brw, mut client, scope, .None) is .Err(msg) {
+    if remote_brw_enforce_tab_quotas(mut state, mut brw, mut client, scope, .None, now_ms) is .Err(msg) {
         remote_send_error(mut state, mut client, req_id, BROKER_ERR_BROWSER_LIMIT_REACHED, msg, .None)
         return
     }
@@ -1332,7 +1348,7 @@ priv fn remote_brw_handle_command(
         let p_prof_name = brw.tabs[tidx].profile_name.clone()
         let p_ws_root = brw.tabs[tidx].workspace_root.clone()
         let p_viewport = brw.tabs[tidx].viewport
-        if remote_brw_enforce_tab_quotas(mut state, mut brw, mut client, p_scope, .Some(bid.clone())) is .Err(msg) {
+        if remote_brw_enforce_tab_quotas(mut state, mut brw, mut client, p_scope, .Some(bid.clone()), now_ms) is .Err(msg) {
             remote_send_error(mut state, mut client, req_id, BROKER_ERR_BROWSER_LIMIT_REACHED, msg, .None)
             return
         }

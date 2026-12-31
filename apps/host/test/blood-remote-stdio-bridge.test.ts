@@ -17,6 +17,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   encodeFrame,
@@ -31,7 +32,7 @@ import {
 } from "@yuki/remote-protocol";
 import { expectPresent } from "../../../test/expect-present";
 
-const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
+const repoRoot = fileURLToPath(new URL("../../..", import.meta.url)).replace(
   /\/$/u,
   "",
 );

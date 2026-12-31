@@ -358,7 +358,7 @@ pub fn BrokerMcpBridges.end_session(
     mut m: BrokerMcpBridges,
     ids: Vec<str>,
     reason: Option<str>,
-) -> Vec<BrokerMcpNotify> needs { std.sys.Fs } {
+) -> Vec<BrokerMcpNotify> needs { PtyFfi, std.sys.Fs } {
     let out: Vec<BrokerMcpNotify> = []
     let ended_hosts: Vec<str> = []
     for i in 0..ids.len() {

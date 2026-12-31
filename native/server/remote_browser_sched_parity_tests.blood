@@ -692,3 +692,54 @@ test "Gap 4: non-interactive single-turn ACP schedule completes cleanly and abor
         assert saw_perm_abort
     }
 }
+
+test "Verifier #1148 P2 #5: browser LRU eviction sends companion close and syncs active tabs" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-brw-lru")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cmd_log = std.path.join(tmp.path(), "companion-cmds.log")
+        let seq_file = std.path.join(tmp.path(), "seq.txt")
+        let agent_path = std.path.join(root, "browser-agent.mjs")
+        let mock_sh = "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"ready\",\"registration\":{\"label\":\"LruMock\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\"]}}'\nn=0\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$$line\" >> '$cmd_log'\n  case \"$$line\" in *'\"type\":\"shutdown\"'*) exit 0 ;; esac\n  cid=$$(printf '%s' \"$$line\" | sed -n 's/.*\"commandId\":\"\\([^\"]*\\)\".*/\\1/p')\n  case \"$$line\" in\n    *'\"kind\":\"open\"'*)\n      n=$$((n + 1))\n      printf '%s' \"$$n\" > '$seq_file'\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"browserId\":\"comp-lru-%s\",\"mode\":\"managed\",\"startedAt\":1,\"state\":{\"browserId\":\"comp-lru-%s\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://example.com/%s\",\"title\":\"Tab %s\",\"loading\":false,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"updatedAt\":2}}}\\n' \"$$cid\" \"$$n\" \"$$n\" \"$$n\" \"$$n\"\n      ;;\n    *'\"kind\":\"close\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"closed\":true}}\\n' \"$$cid\"\n      ;;\n    *)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"ok\":true}}\\n' \"$$cid\"\n      ;;\n  esac\ndone\n"
+        rbsp_write_exec(agent_path, mock_sh)?
+
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(
+            BrokerConfig.default_for(root, "fp-brw-lru"), move paths, 5009u32, now_ms, std.sys.Clock.now(),
+        )
+        let brw = remote_brw_state_new(root, 60_000u64, 60_000u64)
+        brw.max_tabs_per_scope = 1u64
+        let cli = BrokerClient.new(50u64, 501i32, now_ms)
+
+        let r1 = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 1i64, "browser.open",
+            "{\"scope\":\"sc-lru\",\"url\":\"https://example.com/1\"}", now_ms,
+        )?
+        assert r1[0].contains("\"browserId\":\"comp-lru-1\"")
+
+        // Opening a second tab in the same scope exceeds `max_tabs_per_scope = 1`, triggering LRU eviction of `comp-lru-1`!
+        let r2 = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 2i64, "browser.open",
+            "{\"scope\":\"sc-lru\",\"url\":\"https://example.com/2\"}", now_ms + 50i64,
+        )?
+        let saw_evicted_notify = false
+        for i in 0..r2.len() {
+            if r2[i].contains("\"method\":\"browser.closed\"")
+                && r2[i].contains("\"browserId\":\"comp-lru-1\"")
+                && r2[i].contains("\"reason\":\"evicted_lru\"") {
+                saw_evicted_notify = true
+            }
+        }
+        assert saw_evicted_notify
+        assert brw.tabs.len() == 1u64 && brw.tabs[0].browser_id == "comp-lru-2"
+
+        remote_brw_shutdown(mut state, mut brw)
+        let logged = std.sys.Fs.read_text(cmd_log)?
+        assert logged.contains("\"kind\":\"close\"")
+        assert logged.contains("\"browserId\":\"comp-lru-1\"")
+        assert logged.contains("\"reason\":\"evicted_lru\"")
+    }
+}

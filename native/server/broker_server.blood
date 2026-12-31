@@ -606,10 +606,13 @@ pub fn broker_run_server(
     drivers.shutdown_all(mut state.driver_registry)
     let sids = state.sessions.keys()
     for i in 0..sids.len() {
+        let bids = state.mcp_bridges.bridge_ids_for_host(sids[i])
+        if !bids.is_empty() { let _ = state.mcp_bridges.end_session(bids, .Some("shutdown")) }
         if state.sessions.remove(sids[i]) is .Some(s) {
             s.ring.forget()
         }
     }
+    state.mcp_bridges.local_proxies.end_all()
 
     match move sig_watcher_opt {
         .Some(sw) => std.sys.Signals.close(move sw) ?? (),

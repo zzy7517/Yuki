@@ -377,12 +377,13 @@ priv fn broker_load_runtime_library_mcp_specs(
         if err_buf.len() < 4096u64 {
             let _ = try { child.read_stderr_within(mut err_buf, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
         }
-        if std.sys.Clock.now() >= deadline_ns {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
             child.abort()
             return .Err("machine library catalog reader timed out")
         }
         if !eof {
-            let rem = deadline_ns - std.sys.Clock.now()
+            let rem = deadline_ns - now_ns
             let step = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
             let got: i64 = try {
                 child.read_stdout_within(mut out_buf, step)?.to_i64()
@@ -1207,7 +1208,7 @@ priv fn broker_release_pending_start_slot(mut state: BrokerState, host_id: str) 
 }
 
 /// Releases start-slot bookkeeping after an in-flight ACP open was aborted due to client disconnect.
-pub fn broker_cancel_pending_acp_open(mut state: BrokerState, meta: BrokerPendingAcpMeta) needs { std.sys.Fs } {
+pub fn broker_cancel_pending_acp_open(mut state: BrokerState, meta: BrokerPendingAcpMeta) needs { PtyFfi, std.sys.Fs } {
     broker_release_pending_start_slot(mut state, meta.host_id)
     let bids = state.mcp_bridges.bridge_ids_for_host(meta.host_id)
     if !bids.is_empty() {
@@ -1221,7 +1222,7 @@ pub fn broker_fail_pending_acp_open(
     mut state: BrokerState,
     meta: BrokerPendingAcpMeta,
     err_msg: str,
-) needs { std.sys.Fs } {
+) needs { PtyFfi, std.sys.Fs } {
     broker_release_pending_start_slot(mut state, meta.host_id)
     let bids = state.mcp_bridges.bridge_ids_for_host(meta.host_id)
     if !bids.is_empty() {
@@ -1254,7 +1255,7 @@ pub fn broker_complete_pending_acp_open(
     move meta: BrokerPendingAcpMeta,
     move acp_cli: AcpClient,
     init_events: Vec<DriverEvent>,
-) needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+) needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
     broker_release_pending_start_slot(mut state, meta.host_id)
     let client = match state.clients.remove(meta.client_fd) {
         .Some(c) if !c.closed && c.id == meta.client_id => move c,

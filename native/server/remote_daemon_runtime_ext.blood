@@ -136,12 +136,13 @@ priv fn remote_rt_run_bounded_io(
         if err_buf.len() < 16_384u64 {
             let _ = try { child.read_stderr_within(mut err_buf, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
         }
-        if std.sys.Clock.now() >= deadline_ns {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
             child.abort()
             return .Err(("timeout", "process timed out"))
         }
         if !out_eof {
-            let rem = deadline_ns - std.sys.Clock.now()
+            let rem = deadline_ns - now_ns
             let step = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
             let got: i64 = try {
                 child.read_stdout_within(mut out_buf, step)?.to_i64()
@@ -925,9 +926,17 @@ pub fn remote_rt_handle_admin(
             if t.master_fd >= 0i32 { let _ = PtyFfi.close_fd(t.master_fd) }
             da_admin_delete_ticket_file(state.config.root, t.ticket)
             if exit_code == 0i32 {
-                remote_send_result(mut state, mut client, req_id, "{\"kind\":\"done\",\"status\":\"logged_in\"}")
+                let done_st = if t.action == "upgrade" {
+                    "upgraded"
+                } else if t.action == "install" {
+                    "installed"
+                } else {
+                    "logged_in"
+                }
+                remote_send_result(mut state, mut client, req_id, "{\"kind\":\"done\",\"status\":\"$done_st\"}")
             } else {
-                remote_send_result(mut state, mut client, req_id, "{\"kind\":\"failed\",\"reason\":\"login_failed\"}")
+                let fail_r = if t.action == "install" || t.action == "upgrade" { "install_failed" } else { "login_failed" }
+                remote_send_result(mut state, mut client, req_id, "{\"kind\":\"failed\",\"reason\":\"$fail_r\"}")
             }
             return
         }

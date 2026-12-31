@@ -1507,7 +1507,7 @@ pub fn broker_dispatch_next_hold(
 pub fn broker_poll_live_drivers(
     mut state: BrokerState,
     mut drivers: BrokerDrivers,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+) needs { PtyFfi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     // 0. Advance every pending non-blocking ACP `session.start` handshake in parallel.
     // Client disconnects abort & reap immediately without publishing (Postmortem 095);
     // deadlines are strictly enforced per-open (Postmortem 168).
@@ -1628,7 +1628,7 @@ pub fn broker_maintenance_tick_with_drivers(
     mut drivers: BrokerDrivers,
     now_ms: i64,
     has_live_ptys: bool,
-) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> u64 needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let was_stopping = state.stopping
     let prev_reason = state.stop_reason.clone()
     broker_maintenance_tick(mut state, now_ms)
