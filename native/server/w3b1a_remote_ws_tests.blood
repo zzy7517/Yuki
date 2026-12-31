@@ -226,11 +226,22 @@ test "M-031: workspace.{status,diff,diffBatch,pullRequest,pullRequestDiff,pullRe
         std.sys.Fs.write(std.path.join(repo, "README.md"), std.bytes.of_str("hello world\nline modified\n"))?
         std.sys.Fs.write(std.path.join(repo, "new.txt"), std.bytes.of_str("brand new line\n"))?
 
-        // 1. workspace.status
+        // 1. workspace.status returns canonical `{"status": WorkspaceStatusView}` for both git and non-git roots
         let st_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace.status\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\"}}")?
-        assert dws_contains_substr(st_r, "\"isGit\":true")
+        let st_doc = std.json.Value.parse(st_r)?
+        assert st_doc.get("result")?.get("status")?.get("isGit")?.as_bool() == .Some(true)
         assert dws_contains_substr(st_r, "\"README.md\"")
         assert dws_contains_substr(st_r, "\"new.txt\"")
+        let nongit = std.path.join(root, "plain-dir")
+        std.sys.Fs.make_dir_all(nongit)?
+        let st_ng = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"workspace.status\",\"params\":{\"root\":${std.json.encode<str>(nongit)},\"scope\":\"s2\"}}")?
+        let st_ng_doc = std.json.Value.parse(st_ng)?
+        assert st_ng_doc.get("result")?.get("status")?.get("isGit")?.as_bool() == .Some(false)
+
+        // places.serve workspace search accepts client's `"references"` mode
+        let ws_refs_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"places.serve\",\"params\":{\"callId\":\"c-refs\",\"op\":{\"op\":\"workspace\",\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"search\":{\"query\":\"world\",\"mode\":\"references\"}}}}")?
+        assert dws_contains_substr(ws_refs_r, "\"ok\":true")
+        assert dws_contains_substr(ws_refs_r, "\"README.md\"")
 
         // 2. workspace.diff (modified + untracked)
         let d1 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace.diff\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"path\":\"README.md\"}}")?
@@ -849,5 +860,57 @@ test "W3B-1A #1044 regressions: pullRequestDiff pagination/drift/integrity & pul
         assert dws_contains_substr(det_gl, "\"Needs fix\"")
         assert dws_contains_substr(det_gl, "\"mergeReady\":false")
         assert dws_contains_substr(det_gl, "\"ciFailed\":true")
+    }
+}
+
+test "PM 248: remote workspace status envelope unwrap, legacy bare fallback, and primary machine alias normalization" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        // 1. Canonical `{"status":{...}}` unwraps cleanly.
+        let .Ok(wrapped) = dws_extract_remote_status_or_err("{\"status\":{\"isGit\":true,\"changes\":[]}}") else { assert false; return }
+        assert dws_contains_substr(wrapped, "\"isGit\":true") && !dws_contains_substr(wrapped, "\"status\"")
+
+        // 2. Legacy bare `{"isGit":...}` remains accepted during rolling daemon upgrades.
+        let .Ok(bare) = dws_extract_remote_status_or_err("{\"isGit\":false,\"changes\":[]}") else { assert false; return }
+        assert dws_contains_substr(bare, "\"isGit\":false")
+
+        // 3. Explicit error and malformed/missing replies MUST fail closed.
+        match dws_extract_remote_status_or_err("{\"error\":\"no_workspace\",\"detail\":\"gone\"}") {
+            .Err((code, msg)) => assert code == "no_workspace" && msg == "gone",
+            .Ok(_) => { assert false; return },
+        }
+        assert dws_extract_remote_status_or_err("{}") is .Err(("file_io", _))
+        assert dws_extract_remote_status_or_err("not-json") is .Err(("git_failed", _))
+
+        // 4. Primary machine alias (`"primary"` vs UUID primary_id vs NULL) MUST NOT trigger false `no_workspace`.
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm248-alias")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let repo = std.path.join(root, "local-repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db = SqliteDb.open(std.path.join(root, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        db.exec(
+            "PRAGMA foreign_keys = OFF;
+             DELETE FROM machine;
+             INSERT INTO machine(id,kind,name,status,created_at) VALUES('mach-local-uuid','primary','Mac','online',1);
+             INSERT INTO agent(id,name,instructions,persona,runtime,machine_id,created_at,updated_at) VALUES('ag-uuid','Codex','','','codex','mach-local-uuid',1,1),('ag-null','Claude','','','claude',NULL,1,1);
+             INSERT INTO project(id,project_mode,machine_id,name,created_at,updated_at) VALUES('p-alias','local','primary','Demo',1,1);
+             INSERT INTO directory(id,machine_id,path,git,created_at,updated_at) VALUES('d-alias','primary','$repo',0,1,1);
+             INSERT INTO project_directory(project_id,directory_id,position) VALUES('p-alias','d-alias',0);
+             INSERT INTO task(id,project_id,assignee_agent,title,description,status,workspace_mode,created_at,updated_at)
+               VALUES('t-alias-1','p-alias','ag-uuid','T1','','in_progress','local',1,1),
+                     ('t-alias-2','p-alias','ag-null','T2','','in_progress','local',1,1);",
+        )?
+        let rt = HostRuntimeState.new(false, .None, [], root, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let args1 = host_str_bytes("{\"taskId\":\"t-alias-1\",\"directoryId\":\"d-alias\"}")
+        let cur1 = std.json.Cursor.new(args1.view_of())
+        let .Ok(w1) = domain_workspace_where(db, rt, cur1) else { assert false; return }
+        assert w1.local && w1.path == repo
+        let args2 = host_str_bytes("{\"taskId\":\"t-alias-2\",\"directoryId\":\"d-alias\"}")
+        let cur2 = std.json.Cursor.new(args2.view_of())
+        let .Ok(w2) = domain_workspace_where(db, rt, cur2) else { assert false; return }
+        assert w2.local && w2.path == repo
     }
 }

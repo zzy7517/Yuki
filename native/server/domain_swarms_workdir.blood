@@ -384,10 +384,12 @@ pub fn domain_swarms_resolve_allowed_cwd(
     params_w.field_str("op", "resolve")
     params_w.field_str("path", cand_path)
     params_w.end_object()
-    let real_cand = match ssh_remote_machine_rpc(db, rt, machine_id, "places.serve", params_w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS, .None) {
-        .Ok((raw_res, _)) => {
-            match host_json_with_object(raw_res, { doc =>
-                acp_json_opt_str(doc, "realPath") ?? acp_json_opt_str(doc, "path") ?? ""
+    let real_cand = match dpl_remote_places_serve_raw(db, rt, machine_id, params_w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS) {
+        .Ok(val_res) => {
+            match host_json_with_object(val_res, { doc =>
+                let exists = acp_json_bool_or(doc, "exists", false)
+                let is_dir = acp_json_bool_or(doc, "directory", false)
+                if exists && is_dir { acp_json_opt_str(doc, "realPath") ?? acp_json_opt_str(doc, "path") ?? "" } else { "" }
             }) {
                 .Ok(v) => v,
                 .Err(_) => "",
@@ -527,7 +529,7 @@ priv fn dsw_remote_mkdir_segments(
         w.field_str("parent", cur)
         w.field_str("name", seg)
         w.end_object()
-        let _ = ssh_remote_machine_rpc(db, rt, machine_id, "places.serve", w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS, .None)
+        let _ = dpl_remote_places_serve_raw(db, rt, machine_id, w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS)
         cur = "$cur/$seg"
     }
     .Ok(cur)

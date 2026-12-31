@@ -136,3 +136,187 @@ test "Remote runtime config: session.start honors remote paths and rejects a rev
         assert remote_rt_prepare_session_start(state, remote, revoked_req.view_of()).is_err()
     }
 }
+
+test "Remote runtime config: session.start resolves bundled Lody adapter, customAcpCommand, and fails closed on missing or tampered adapter" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-rem-adp-start")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "remote-adp-fp")
+        let state = BrokerState.new(move cfg, move paths, std.os.current_pid(), host_now_ms(), std.sys.Clock.now())
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+
+        let plat = server_platform()
+        let arch = broker_arch_str()
+        let fake_codex = devrt_write_exec(root, "fake-codex", "#!/bin/sh\nexit 0\n")?
+        let fake_claude = devrt_write_exec(root, "fake-claude", "#!/bin/sh\nexit 0\n")?
+        let configs: Map<str, RemoteRuntimeConfig> = Map.new()
+        let cx_cfg = remote_rt_default_config("codex")
+        cx_cfg.explicit_cli_path = .Some(fake_codex.clone())
+        configs.insert("codex", move cx_cfg)
+        let cl_cfg = remote_rt_default_config("claude")
+        cl_cfg.explicit_cli_path = .Some(fake_claude.clone())
+        configs.insert("claude", move cl_cfg)
+        assert remote_rt_save_configs(root, configs).is_ok()
+
+        // Stage bundled Node under `<root>/runtimes/node-v24.22.3-<plat>-<arch>/bin/node` and verified adapters.
+        let node_dir = std.path.join(root, "runtimes/node-v24.22.3-${plat}-${arch}/bin")
+        std.sys.Fs.make_dir_all(node_dir)?
+        let bundled_node = std.path.join(node_dir, "node")
+        abt_make_fake_node(bundled_node, "v24.22.3")?
+
+        let cx_adp_dir = std.path.join(root, "adapters/codex/${ADAPTER_CODEX_VERSION}/dist")
+        let cl_adp_dir = std.path.join(root, "adapters/claude/${ADAPTER_CLAUDE_VERSION}/dist")
+        std.sys.Fs.make_dir_all(cx_adp_dir)?
+        std.sys.Fs.make_dir_all(cl_adp_dir)?
+        let entry_src = abt_make_acp_adapter_script("remote-ok", false)
+        let cx_entry = std.path.join(cx_adp_dir, "index.js")
+        let cl_entry = std.path.join(cl_adp_dir, "index.js")
+        std.sys.write_text(cx_entry, entry_src)?
+        std.sys.write_text(cl_entry, entry_src)?
+        std.sys.write_text(
+            std.path.join(root, "adapters/codex/${ADAPTER_CODEX_VERSION}/manifest.json"),
+            abt_manifest_json("codex", ADAPTER_CODEX_PACKAGE, ADAPTER_CODEX_VERSION, ADAPTER_CODEX_COMMIT, "dist/index.js", host_sha256_str(entry_src)),
+        )?
+        std.sys.write_text(
+            std.path.join(root, "adapters/claude/${ADAPTER_CLAUDE_VERSION}/manifest.json"),
+            abt_manifest_json("claude", ADAPTER_CLAUDE_PACKAGE, ADAPTER_CLAUDE_VERSION, ADAPTER_CLAUDE_COMMIT, "dist/index.js", host_sha256_str(entry_src)),
+        )?
+
+        // 1. Codex with omitted `acpCommand` resolves bundled Node + verified entrypoint + `CODEX_PATH`.
+        let cx_req = host_str_bytes("{\"params\":{\"runtimeId\":\"codex\",\"options\":{\"driverProtocol\":\"acp\"}}}")
+        let .Ok(.Some(cx_wire)) = remote_rt_prepare_session_start(state, remote, cx_req.view_of()) else { assert false; return }
+        let cx_doc = std.json.Value.parse(cx_wire.into_str_lossy())?
+        let cx_blood = cx_doc.get("params")?.get("blood")?
+        assert cx_blood.get("acpCommand")?.as_str() == .Some(bundled_node.clone())
+        let cx_args_json = std.json.encode<std.json.Value>(cx_blood.get("acpArgs")?)
+        assert cx_args_json.contains(cx_entry)
+        let cx_env_json = std.json.encode<std.json.Value>(cx_blood.get("envPairs")?)
+        assert cx_env_json.contains("CODEX_PATH=$fake_codex")
+
+        // 2. Claude with legacy bare `"acp-extension-claude"` upgrades to bundled Node + verified entrypoint + `CLAUDE_CODE_EXECUTABLE`.
+        let cl_req = host_str_bytes("{\"params\":{\"runtimeId\":\"claude\",\"options\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"acp-extension-claude\"}}}")
+        let .Ok(.Some(cl_wire)) = remote_rt_prepare_session_start(state, remote, cl_req.view_of()) else { assert false; return }
+        let cl_doc = std.json.Value.parse(cl_wire.into_str_lossy())?
+        let cl_blood = cl_doc.get("params")?.get("blood")?
+        assert cl_blood.get("acpCommand")?.as_str() == .Some(bundled_node.clone())
+        let cl_args_json = std.json.encode<std.json.Value>(cl_blood.get("acpArgs")?)
+        assert cl_args_json.contains(cl_entry)
+        let cl_env_json = std.json.encode<std.json.Value>(cl_blood.get("envPairs")?)
+        assert cl_env_json.contains("CLAUDE_CODE_EXECUTABLE=$fake_claude")
+
+        // 3. Explicit non-default caller `acpCommand` (e.g. test harness or `leader-acp`) is preserved!
+        let custom_caller = host_str_bytes("{\"params\":{\"runtimeId\":\"codex\",\"options\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/usr/local/bin/custom-leader\",\"acpArgs\":[\"leader-acp\"]}}}")
+        let .Ok(.Some(cust_wire)) = remote_rt_prepare_session_start(state, remote, custom_caller.view_of()) else { assert false; return }
+        let cust_doc = std.json.Value.parse(cust_wire.into_str_lossy())?
+        assert cust_doc.get("params")?.get("options")?.get("acpCommand")?.as_str() == .Some("/usr/local/bin/custom-leader")
+        assert (try { cust_doc.get("params")?.get("blood")?.get("acpCommand")? }).is_err()
+
+        // 4. Tampered bundle MUST fail closed (never fall back to PATH or bare binary).
+        std.sys.write_text(cx_entry, "tampered-remote-adapter")?
+        let tampered_res = remote_rt_prepare_session_start(state, remote, cx_req.view_of())
+        match tampered_res {
+            .Err((_, msg)) => assert msg.contains("digest mismatch") || msg.contains("SHA-256"),
+            .Ok(_) => { assert false; return },
+        }
+
+        // 5. Missing bundled Node MUST fail closed (never fall back to global PATH node).
+        std.sys.write_text(cx_entry, entry_src)?
+        std.sys.Fs.remove_tree(std.path.join(root, "runtimes"))?
+        let no_node_res = remote_rt_prepare_session_start(state, remote, cx_req.view_of())
+        match no_node_res {
+            .Err((_, msg)) => assert msg.contains("bundled Node") || msg.contains("JS runtime"),
+            .Ok(_) => { assert false; return },
+        }
+
+        // 6. Missing adapter bundle (and no `acp-extension-codex` on PATH) MUST fail closed with actionable error.
+        std.sys.Fs.remove_tree(std.path.join(root, "adapters"))?
+        let no_adp_res = remote_rt_prepare_session_start(state, remote, cx_req.view_of())
+        match no_adp_res {
+            .Err((_, msg)) => assert msg.contains("missing") && msg.contains("adapter"),
+            .Ok(_) => { assert false; return },
+        }
+
+        // 7. Remote `runtime-configs.json` `customAcpCommand` for `codex` overrides bundled adapter lookup cleanly.
+        let custom_adp = devrt_write_exec(root, "custom-codex-acp", "#!/bin/sh\nexit 0\n")?
+        let configs2: Map<str, RemoteRuntimeConfig> = Map.new()
+        let cx_cfg2 = remote_rt_default_config("codex")
+        cx_cfg2.explicit_cli_path = .Some(fake_codex)
+        cx_cfg2.custom_acp_command = .Some(custom_adp.clone())
+        cx_cfg2.custom_acp_args = ["--stdio"]
+        configs2.insert("codex", move cx_cfg2)
+        assert remote_rt_save_configs(root, configs2).is_ok()
+        let .Ok(.Some(ov_wire)) = remote_rt_prepare_session_start(state, remote, cx_req.view_of()) else { assert false; return }
+        let ov_doc = std.json.Value.parse(ov_wire.into_str_lossy())?
+        let ov_blood = ov_doc.get("params")?.get("blood")?
+        assert ov_blood.get("acpCommand")?.as_str() == .Some(custom_adp)
+        assert std.json.encode<std.json.Value>(ov_blood.get("acpArgs")?).contains("--stdio")
+
+        // 8. NativeAcpDirect runtimes (`opencode`, `antigravity`, `grok`, `vibe`) resolve in remote
+        //    augmented PATH (even when `acpCommand` is omitted or bare default), inject default args
+        //    (including empty `[]` for `vibe` and `GROK_PATH` for `grok`), and fail closed if missing.
+        let bin_dir = std.path.join(root, "remote-bin")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let fake_agy = devrt_write_exec(bin_dir, "agy", "#!/bin/sh\nexit 0\n")?
+        let fake_grok = devrt_write_exec(bin_dir, "grok", "#!/bin/sh\nexit 0\n")?
+        let fake_vibe = devrt_write_exec(bin_dir, "vibe-acp", "#!/bin/sh\nexit 0\n")?
+        let remote_with_path = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote_with_path) }
+        remote_with_path.login_env.overlay.insert("PATH", bin_dir.clone())
+
+        // Antigravity restricted Leader resolves `agy` + default args + `YUKI_LEADER=1` + `leaderEnforcement=verified`.
+        let agy_req = host_str_bytes("{\"params\":{\"runtimeId\":\"antigravity\",\"options\":{\"driverProtocol\":\"acp\",\"restricted\":true}}}")
+        let .Ok(.Some(agy_wire)) = remote_rt_prepare_session_start(state, remote_with_path, agy_req.view_of()) else { assert false; return }
+        let agy_doc = std.json.Value.parse(agy_wire.into_str_lossy())?
+        let agy_blood = agy_doc.get("params")?.get("blood")?
+        assert agy_blood.get("acpCommand")?.as_str() == .Some(fake_agy)
+        assert std.json.encode<std.json.Value>(agy_blood.get("acpArgs")?).contains("--process-per-session")
+        assert agy_blood.get("leaderEnforcement")?.as_str() == .Some("verified")
+        assert std.json.encode<std.json.Value>(agy_blood.get("envPairs")?).contains("YUKI_LEADER=1")
+
+        // Grok resolves `grok` + `["agent","--no-leader","stdio"]` + `GROK_PATH`.
+        let grok_req = host_str_bytes("{\"params\":{\"runtimeId\":\"grok\",\"options\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"grok\"}}}")
+        let .Ok(.Some(grok_wire)) = remote_rt_prepare_session_start(state, remote_with_path, grok_req.view_of()) else { assert false; return }
+        let grok_doc = std.json.Value.parse(grok_wire.into_str_lossy())?
+        let grok_blood = grok_doc.get("params")?.get("blood")?
+        assert grok_blood.get("acpCommand")?.as_str() == .Some(fake_grok.clone())
+        assert std.json.encode<std.json.Value>(grok_blood.get("acpArgs")?).contains("--no-leader")
+        assert std.json.encode<std.json.Value>(grok_blood.get("envPairs")?).contains("GROK_PATH=$fake_grok")
+
+        // Vibe resolves `vibe-acp` with empty default args `[]`.
+        let vibe_req = host_str_bytes("{\"params\":{\"runtimeId\":\"vibe\",\"options\":{\"driverProtocol\":\"acp\"}}}")
+        let .Ok(.Some(vibe_wire)) = remote_rt_prepare_session_start(state, remote_with_path, vibe_req.view_of()) else { assert false; return }
+        let vibe_doc = std.json.Value.parse(vibe_wire.into_str_lossy())?
+        let vibe_blood = vibe_doc.get("params")?.get("blood")?
+        assert vibe_blood.get("acpCommand")?.as_str() == .Some(fake_vibe)
+        assert std.json.encode<std.json.Value>(vibe_blood.get("acpArgs")?) == "[]"
+
+        // Restricted `leader-acp` for Codex resolves bare `args[2] == "codex"` to real remote `codex` path!
+        let fake_codex_leader = devrt_write_exec(bin_dir, "codex", "#!/bin/sh\nexit 0\n")?
+        let empty_cfgs: Map<str, RemoteRuntimeConfig> = Map.new()
+        assert remote_rt_save_configs(root, empty_cfgs).is_ok()
+        let leader_req = host_str_bytes("{\"params\":{\"runtimeId\":\"codex\",\"options\":{\"driverProtocol\":\"acp\",\"restricted\":true,\"acpCommand\":\"/opt/yuki-server\",\"acpArgs\":[\"leader-acp\",\"codex\",\"codex\",\"sess-l\",\"--disable\",\"shell_tool\"]}}}")
+        let .Ok(.Some(leader_wire)) = remote_rt_prepare_session_start(state, remote_with_path, leader_req.view_of()) else { assert false; return }
+        let leader_doc = std.json.Value.parse(leader_wire.into_str_lossy())?
+        let leader_blood = leader_doc.get("params")?.get("blood")?
+        assert std.json.encode<std.json.Value>(leader_blood.get("acpArgs")?).contains(fake_codex_leader)
+        assert std.json.encode<std.json.Value>(leader_blood.get("envPairs")?).contains("CODEX_PATH=$fake_codex_leader")
+
+        // Missing NativeAcpDirect CLI (`devin`), unsupported (`qwen`), and unconfigured bare `"acp"` fail closed!
+        let devin_req = host_str_bytes("{\"params\":{\"runtimeId\":\"devin\",\"options\":{\"driverProtocol\":\"acp\"}}}")
+        match remote_rt_prepare_session_start(state, remote_with_path, devin_req.view_of()) {
+            .Err((_, msg)) => assert msg.contains("missing CLI") && msg.contains("devin"),
+            .Ok(_) => { assert false; return },
+        }
+        let qwen_req = host_str_bytes("{\"params\":{\"runtimeId\":\"qwen\",\"options\":{\"driverProtocol\":\"acp\"}}}")
+        match remote_rt_prepare_session_start(state, remote_with_path, qwen_req.view_of()) {
+            .Err((_, msg)) => assert msg.contains("stream-json") || msg.contains("unsupported"),
+            .Ok(_) => { assert false; return },
+        }
+        let bare_acp_req = host_str_bytes("{\"params\":{\"runtimeId\":\"acp\",\"options\":{\"driverProtocol\":\"acp\"}}}")
+        assert remote_rt_prepare_session_start(state, remote_with_path, bare_acp_req.view_of()).is_err()
+    }
+}
