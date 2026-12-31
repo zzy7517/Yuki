@@ -165,7 +165,7 @@ test "W13-07 ssh_conn_gen fencing rejects stale callbacks (PM 083) and preserves
                 failure: .None,
                 remote: .Some(DsshRemoteInfo {
                     version: "0.1.0",
-                    node_version: "blood-0.0.25",
+                    node_version: "blood-0.0.28",
                     platform: "linux",
                     arch: "x86_64",
                     libc: .Some("glibc"),

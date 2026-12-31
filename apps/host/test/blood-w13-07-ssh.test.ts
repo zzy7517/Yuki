@@ -749,7 +749,7 @@ exit 255
       if (isRecord(connObj.remote)) {
         expect(connObj.remote.platform).toBe("linux");
         expect(connObj.remote.arch).toBe("x64");
-        expect(connObj.remote.nodeVersion).toBe("blood-0.0.25");
+        expect(connObj.remote.nodeVersion).toBe("blood-0.0.28");
       }
 
       // Verify atomic symlink + deployed binary + running remote-daemon socket + pinned fingerprint.

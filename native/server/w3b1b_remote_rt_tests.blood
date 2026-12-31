@@ -1224,7 +1224,7 @@ test "Gap 2: runtime.admin real PTY login/answer/cancel + logout + opencode prov
 
 test "Gap 3: machine-library MCP catalog, corrupt SQLite fail-closed, 0600 UDS credential-free proxy, HTTP/stdio forwarding & end_session cleanup" {
     provide { std.sys.Host, SqliteFfi, PtyFfi } {
-        let tmp = std.r#test.TempDir.with_prefix("ys-gap3-mcp")?
+        let tmp = std.r#test.TempDir.with_prefix("g3")?
         defer tmp.close_quiet()
         let root = std.path.join(tmp.path(), "daemon")
         let lib_dir = std.path.join(root, "library")
@@ -1307,7 +1307,7 @@ test "Gap 3: machine-library MCP catalog, corrupt SQLite fail-closed, 0600 UDS c
         w3b1b_write_exec_script(fake_proxy, "#!/bin/sh\necho \"$$*\" > '$argv_capture'\nsock=\"\"\nalive=\"\"\nwhile [ $$# -gt 0 ]; do\n  case \"$$1\" in\n    --local-proxy-socket) sock=\"$$2\"; shift 2 ;;\n    --alive-file) alive=\"$$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nread cfgline\nprintf '%s' \"$$cfgline\" > '$stdin_capture'\npython3 - \"$$sock\" \"$$alive\" <<'PY'\nimport json, os, socket, sys, time\nsock_path, alive_path = sys.argv[1], sys.argv[2]\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nos.umask(0o177)\ns.bind(sock_path)\nos.chmod(sock_path, 0o600)\ns.listen(4)\nprint(json.dumps({\"ready\": True, \"socket\": sock_path}), flush=True)\nwhile os.path.exists(alive_path):\n    time.sleep(0.02)\ns.close()\nPY\n")?
 
         let bridges = BrokerMcpBridges.new(5_000u64)
-        let run_dir = std.path.join(tmp.path(), "run")
+        let run_dir = std.path.join(tmp.path(), "r")
         let .Ok(proxied) = bridges.local_proxies.start_proxies(
             "host-vibe", fake_proxy, run_dir, std.os.current_pid(), loaded,
         ) else {
@@ -1382,7 +1382,7 @@ test "Gap 3: machine-library MCP catalog, corrupt SQLite fail-closed, 0600 UDS c
 
 test "Verifier #1148 regressions: async admin install/upgrade poll status, LocalMcpProxyPool group kill + end_all cleanup, and runtime_models EOF exit race" {
     provide { std.sys.Host, SqliteFfi, PtyFfi } {
-        let tmp = std.r#test.TempDir.with_prefix("ys-v1148")?
+        let tmp = std.r#test.TempDir.with_prefix("v1148")?
         defer tmp.close_quiet()
         let root = std.path.join(tmp.path(), "daemon")
         let paths = BrokerPaths.for_root(root)

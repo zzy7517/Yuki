@@ -26,7 +26,7 @@ priv fn sshp_make_mock_ssh(
 }
 
 priv fn sshp_write_hello_wire(path: str) needs { std.sys.Fs } fails { ServerError } {
-    let payload_str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.0-test\",\"node\":\"blood-0.0.25\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":4242,\"connGen\":7,\"home\":\"/remote\",\"capabilities\":[\"hello\",\"session.queryDispatch\"]}}"
+    let payload_str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.0-test\",\"node\":\"blood-0.0.28\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":4242,\"connGen\":7,\"home\":\"/remote\",\"capabilities\":[\"hello\",\"session.queryDispatch\"]}}"
     let payload = host_str_bytes(payload_str)
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("YUKI-REMOTE v1 READY\n")

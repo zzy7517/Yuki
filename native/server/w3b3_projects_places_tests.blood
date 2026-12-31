@@ -195,7 +195,7 @@ priv fn w3b3_mock_remote_daemon_py(remote_home: str) -> str {
     b.push_str("    if mid is None: continue\n")
     b.push_str("    if method == 'hello':\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{\n")
-    b.push_str("            'protocol':1,'sha256':SHA,'version':'1.0.0','node':'blood-0.0.25',\n")
+    b.push_str("            'protocol':1,'sha256':SHA,'version':'1.0.0','node':'blood-0.0.28',\n")
     b.push_str("            'platform':'linux','arch':'x64','libc':'glibc','pid':777,'connGen':1,\n")
     b.push_str("            'home':RHOME,'runtimes':['codex'],'capabilities':[\n")
     b.push_str("                'hello','status','places.serve','places.cancel','git.run','repos.scan','repos.root'\n")

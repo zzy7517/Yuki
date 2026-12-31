@@ -20,20 +20,60 @@ function allocate(api, length) {
   return ptr;
 }
 
-// Each call owns its allocation, even when a callback re-enters the runtime.
-// Large inputs get a disposable instance so they don't pin peak memory.
-function withBuffer(length, use) {
-  if (length > 2 ** 31 - 1) {
-    throw new RangeError("Blood buffer too large");
+// Blood 0.0.27+ permanently retires a freestanding wasm32 instance after any
+// trap; re-entering blood_free would re-trap and mask the original error.
+// Keep pooled withBuffer calls on a replaceable instance so a trap never
+// bricks subsequent calls or collides with fixed scratch allocations on shared.
+export function createBufferPool(createInstance) {
+  let pooled = null;
+
+  function retire(entry) {
+    entry.retired = true;
+    if (pooled === entry) {
+      pooled = null;
+    }
   }
-  const api = length > 1024 * 1024 ? instantiate() : shared;
-  const ptr = allocate(api, length);
-  try {
-    return use(api, ptr);
-  } finally {
-    api.blood_free(ptr, length);
+
+  // Each call owns its allocation, even when a callback re-enters the runtime.
+  // Large inputs get a disposable instance so they don't pin peak memory.
+  function withBuffer(length, use) {
+    if (length > 2 ** 31 - 1) {
+      throw new RangeError("Blood buffer too large");
+    }
+    let entry = null;
+    if (length > 1024 * 1024) {
+      entry = { api: createInstance(), retired: false };
+    } else {
+      pooled ??= { api: createInstance(), retired: false };
+      entry = pooled;
+    }
+    let ptr = 0;
+    try {
+      ptr = allocate(entry.api, length);
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) {
+        retire(entry);
+      }
+      throw error;
+    }
+    try {
+      return use(entry.api, ptr);
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) {
+        retire(entry);
+      }
+      throw error;
+    } finally {
+      if (!entry.retired) {
+        entry.api.blood_free(ptr, length);
+      }
+    }
   }
+
+  return { withBuffer };
 }
+
+const { withBuffer } = createBufferPool(instantiate);
 
 // Scanners keep their state and output before the UTF-16 input. Write
 // the optional second string in place to avoid concatenating search inputs.

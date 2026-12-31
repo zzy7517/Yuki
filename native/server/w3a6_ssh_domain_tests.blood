@@ -164,7 +164,7 @@ test "W3A-6 M-019: ControlMaster drop watcher, 9-rung reconnect ladder, stableMs
         w3a6_write_hello_wire_custom(
             std.path.join(ctrl_dir, "hello.wire"),
             "",
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.0\",\"node\":\"blood-0.0.25\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":5151,\"connGen\":2,\"sha256\":\"$fake_sha\",\"home\":\"$remote_home\",\"resources\":{\"cpuPct\":4.2,\"memUsedBytes\":1024},\"capabilities\":[\"hello\",\"session.queryDispatch\"]}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.0\",\"node\":\"blood-0.0.28\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":5151,\"connGen\":2,\"sha256\":\"$fake_sha\",\"home\":\"$remote_home\",\"resources\":{\"cpuPct\":4.2,\"memUsedBytes\":1024},\"capabilities\":[\"hello\",\"session.queryDispatch\"]}}",
         )?
         w3a6_make_master_mock_ssh(bin_dir, ctrl_dir, remote_home)?
 

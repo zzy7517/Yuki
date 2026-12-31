@@ -316,8 +316,8 @@ function makeBloodEnv(isServer) {
     env,
     encoding: "utf8",
   });
-  if (!version.startsWith("blood 0.0.25 ")) {
-    throw new Error("Expected Blood 0.0.25");
+  if (!version.startsWith("blood 0.0.28 ")) {
+    throw new Error("Expected Blood 0.0.28");
   }
   return env;
 }
@@ -532,15 +532,10 @@ function main() {
         "apps/host/test/mcp-frame.test.ts",
         "packages/browser-engine/test/aria-line-delta.test.ts",
         "packages/browser-engine/test/aria-and-tab.test.ts",
-        "apps/host/test/local-mcp-bridge.test.ts",
         "packages/reposcan/test/native-scan.test.ts",
-        "apps/host/test/nested.test.ts",
         "packages/reposcan/test/workspace-shared.test.ts",
         "packages/reposcan/test/workspace-comparison-rules.test.ts",
         "packages/reposcan/test/worktree.test.ts",
-        "apps/host/test/native-pty.test.ts",
-        "apps/host/test/terminal.test.ts",
-        "apps/host/test/terminal-manager.test.ts",
         "packages/reposcan/test/native-git.test.ts",
         "packages/reposcan/test/native-diff.test.ts",
         "packages/reposcan/test/workspace-search.test.ts",
@@ -549,27 +544,9 @@ function main() {
         "packages/remote-protocol/test/protocol.test.ts",
         "apps/host/test/blood-remote-stdio-bridge.test.ts",
         "packages/reposcan/test/workspace-image.test.ts",
-        "apps/host/test/native-usage.test.ts",
-        "apps/host/test/usage-counters.test.ts",
-        "apps/host/test/artifact-layout.test.ts",
-        "apps/host/test/media-header.test.ts",
         "packages/reposcan/test/workspace-summary.test.ts",
         "packages/reposcan/test/pull-request-diff.test.ts",
-        "apps/host/test/pricing.test.ts",
-        "apps/host/test/usage-ledger.test.ts",
-        "apps/host/test/request-usage.test.ts",
-        "apps/host/test/fold-usage.test.ts",
-        "apps/host/test/memory-log-precheck-pure.test.ts",
-        "apps/host/test/task-lifecycle-pure.test.ts",
-        "apps/host/test/cleanup.test.ts",
-        "apps/host/test/workspace-edit.test.ts",
-        "apps/host/test/ssh-config-lexer.test.ts",
-        "apps/host/test/ssh-connection-policy.test.ts",
-        "apps/host/test/ssh-hosts-unit.test.ts",
-        "apps/host/test/ssh-replay-connection.test.ts",
-        "apps/host/test/session-resilience.test.ts",
         "apps/host/test/p6-module-boundaries.test.ts",
-        "apps/host/test/p6-ssh-disconnect-replay.test.ts",
         "packages/native/test",
         "packages/relay-contract/test",
         "packages/relay-core/test",

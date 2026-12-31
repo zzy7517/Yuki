@@ -890,7 +890,7 @@ priv fn remote_hello_result_json(
     w.field_str("name", REMOTE_DAEMON_NAME)
     w.field_str("version", SERVER_VERSION)
     w.field_i64("protocol", BROKER_PROTOCOL)
-    w.field_str("node", "blood-0.0.25")
+    w.field_str("node", "blood-0.0.28")
     w.field_str("execPath", state.config.exec_path)
     w.field_str("bundle", "")
     w.field_str("sha256", state.config.fingerprint)
