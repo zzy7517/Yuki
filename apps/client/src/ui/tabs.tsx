@@ -314,6 +314,8 @@ export function Segmented<T extends string>(props: {
                 height: "100%",
                 minWidth: 0,
                 paddingHorizontal: props.paddingHorizontal ?? space[8],
+                // The toolbar provides the inset. ELY's default stroke adds 1pt per side.
+                ...(props.flush === true ? { borderWidth: 0 } : {}),
                 ...(active() ? glassControl(option().disabled === true) : {}),
               }}
             />

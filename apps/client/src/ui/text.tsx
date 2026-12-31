@@ -108,7 +108,9 @@ export function Icon(props: {
       }
     >
       {(glyph) => (
+        // Layout follows the requested size, even when ELY scales its 16pt canvas.
         <View
+          testID={props.testID}
           style={{
             width: size(),
             height: size(),
@@ -118,7 +120,6 @@ export function Icon(props: {
           }}
         >
           <ElyIcon
-            testID={props.testID}
             glyph={glyph()}
             label={
               props.accessibilityLabel === ""
