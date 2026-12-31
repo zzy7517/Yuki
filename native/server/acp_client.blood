@@ -1025,8 +1025,8 @@ pub fn AcpClient.cancel_and_reap(
         last_exit_code,
         last_signal,
         child,
-        stdout_buf: _,
-        next_rpc_id: _,
+        stdout_buf,
+        next_rpc_id,
         pending: _,
         active_turn_id,
     } = move client
@@ -1052,6 +1052,53 @@ pub fn AcpClient.cancel_and_reap(
     if !was_exited {
         if !machine.native_id.is_empty() {
             let _ = acp_try_send_cancel(mut child, machine.native_id)
+            let close_method: Option<str> = match machine.capabilities.selected_transport("close") {
+                .Some(tx) => .Some(tx.method),
+                .None => if machine.capabilities.features.contains("close") { .Some("session/close") } else { .None },
+            }
+            if close_method is .Some(method) {
+                let close_id_str = "$next_rpc_id"
+                let close_line = if method == "session/close" {
+                    acp_encode_session_close(next_rpc_id, machine.native_id)
+                } else {
+                    let sid_j = std.json.encode<str>(machine.native_id)
+                    acp_rpc(next_rpc_id, method, "{\"sessionId\":$sid_j}")
+                }
+                if acp_try_write_line(mut child, close_line) {
+                    let close_ms = if grace_ms > 0u64 && grace_ms < 150u64 { grace_ms } else { 150u64 }
+                    let deadline_ns = std.sys.Clock.now() + close_ms * 1_000_000u64
+                    let closed_ack = false
+                    while !closed_ack {
+                        let cur_ns = std.sys.Clock.now()
+                        if cur_ns >= deadline_ns { break }
+                        let rem_ns = deadline_ns - cur_ns
+                        let slice_ns = if rem_ns > 25_000_000u64 { 25_000_000u64 } else { rem_ns }
+                        let got: i64 = try {
+                            child.read_stdout_within(mut stdout_buf, slice_ns)?.to_i64()
+                        } catch {
+                            std.sys.IoError { kind: .TimedOut, .. } => -1,
+                            std.sys.IoError { .. } => 0,
+                        }
+                        loop {
+                            match try decode_line_frame(stdout_buf, ACP_MAX_LINE_BYTES) {
+                                .Ok(.Ready { line, consumed }) => {
+                                    stdout_buf.consume(consumed)
+                                    if (try acp_parse_frame(line)) is .Ok(.Response { id_raw, .. }) && id_raw == close_id_str {
+                                        closed_ack = true
+                                        break
+                                    }
+                                },
+                                .Ok(_) => break,
+                                .Err(_) => {
+                                    stdout_buf.clear()
+                                    break
+                                },
+                            }
+                        }
+                        if got == 0 { break }
+                    }
+                }
+            }
         }
         child.close_stdin()
         if child_pid > 0 {

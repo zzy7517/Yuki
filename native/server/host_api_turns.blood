@@ -207,11 +207,10 @@ priv fn api_process_driver_events(
         let at = if now_ms > 0 { now_ms } else if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
         let is_session_level = match ev.payload {
             .Exited { .. } | .ProtocolError { .. } | .CommandsUpdated { .. } | .TitleUpdated { .. } => true,
+            .Signal { name, .. } if name == "subagent" || name == "subagent_truncated" || name == "subagent_lost" || name == "session_metadata" => true,
             _ => false,
         }
-        if !is_session_level && !turn_fence_ok {
-            continue
-        }
+        if !is_session_level && !turn_fence_ok { continue }
         // Two-world bridge (`M-009`): feed EVERY DriverEvent through `SessionEngine` + live reply fold (`M-053`).
         let (_, ch_dirty, ext_title, upd_cmds) = sess.engine.on_driver_event(ev.clone(), at)
         let fold_changed = host_reply_fold_on_event(mut sess.reply_fold, ev.clone())
@@ -219,9 +218,7 @@ priv fn api_process_driver_events(
             let force_save = ev.payload is .ToolCallStarted { .. } || ev.payload is .ToolCallFinished { .. }
             host_api_persist_live_reply_paced(db, mut sess, force_save, at, mut out)
         }
-        if ch_dirty {
-            child_flusher.mark_dirty(sess.session_id, at)
-        }
+        if ch_dirty { child_flusher.mark_dirty(sess.session_id, at) }
         if ext_title is .Some(t) {
             if (try host_db_set_session_title(db, sess.session_id, t, true)) is .Err(_) { () }
         }
@@ -418,6 +415,8 @@ priv fn api_process_driver_events(
                 }
                 api_emit_for_session(sess, "chat:steer_receipt", data, at, mut out)
             },
+            .Signal { name, data } if name == "subagent" || name == "subagent_truncated" || name == "subagent_lost" =>
+                api_emit_for_session(sess, "session:subagent", data, at, mut out),
             .TurnEnded { turn_id, status, error } => {
                 if !(sess.active_turn_id is .Some(active) && active == turn_id) { continue }
                 let assistant_text = sess.active_assistant_text.into_str_lossy()

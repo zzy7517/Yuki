@@ -1016,3 +1016,200 @@ test "W3D-2 MCP Wire: host_api_build_session_mcp_server scopes all 8 domain suit
         assert host_mcp_memory_tools_enabled(db)
     }
 }
+
+priv fn w3d2_push_events(mut dst: Vec<DriverEvent>, move src: Vec<DriverEvent>) {
+    for e in move src { dst.push(move e) }
+}
+
+test "Lody Core 0.4.0 _lody/subagents/event and session_metadata.goal wire end-to-end across Host, SessionEngine, and Broker" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lody-sub")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3d2_setup_base_db(db, tmp.path())?
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES ('c-sub', 'proj-1', 'group', 'Sub', 'project', 100, 100);
+             INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, model, purpose, last_seq, created_at, updated_at, retired)
+               VALUES ('s-lody-sub', 'ag-alice', 'c-sub', 'proj-1', 'codex', 'nat-lody-1', '/tmp', 'gpt-5', 'chat', 0, 100, 100, 0);",
+        )?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        // Produce authentic Lody Core 0.4.0 DriverEvents through AcpSessionMachine!
+        let caps = acp_parse_initialize_result(
+            "{\"agentCapabilities\":{\"_meta\":{\"lody\":{\"subagentEvents\":{\"version\":1},\"goal\":{\"version\":1,\"actions\":[\"set\"]}}}}}",
+        )?
+        let machine = AcpSessionMachine.new("s-lody-sub", move caps)
+        let _ = machine.bind_native_id("nat-lody-1", .None, 100u64)?
+        let batch: Vec<DriverEvent> = []
+        let m_sub = "_lody/subagents/event"
+        w3d2_push_events(mut batch, machine.on_notification(
+            m_sub,
+            "{\"version\":1,\"sessionId\":\"nat-lody-1\",\"runId\":\"run-1\",\"type\":\"snapshot\",\"snapshot\":{\"state\":\"running\",\"name\":\"Researcher\",\"modelId\":\"gpt-5\",\"support\":{\"stream\":[\"text\",\"tool\"],\"progress\":true,\"outputRead\":\"live_tail\",\"cancel\":true}}}",
+            110u64,
+        )?)
+        w3d2_push_events(mut batch, machine.on_notification(
+            m_sub,
+            "{\"version\":1,\"sessionId\":\"nat-lody-1\",\"runId\":\"run-1\",\"type\":\"progress\",\"progress\":{\"summary\":\"Scanning repo\",\"lastToolName\":\"grep\",\"toolCallCount\":2}}",
+            120u64,
+        )?)
+        w3d2_push_events(mut batch, machine.on_notification(
+            m_sub,
+            "{\"version\":1,\"sessionId\":\"nat-lody-1\",\"runId\":\"run-1\",\"type\":\"output\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Found 3 hits\"}}}",
+            130u64,
+        )?)
+        w3d2_push_events(mut batch, machine.on_notification(
+            m_sub,
+            "{\"version\":1,\"sessionId\":\"nat-lody-1\",\"runId\":\"run-1\",\"type\":\"output\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-1\",\"title\":\"grep foo\",\"status\":\"in_progress\"}}",
+            140u64,
+        )?)
+        w3d2_push_events(mut batch, machine.on_notification(
+            m_sub,
+            "{\"version\":1,\"sessionId\":\"nat-lody-1\",\"runId\":\"run-1\",\"type\":\"output\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"ok\"}}]}}",
+            150u64,
+        )?)
+        // Oversized progress triggers `subagent_truncated`.
+        let big = std.bytes.Bytes.with_capacity(ACP_TOOL_PAYLOAD_CAP_BYTES + 64)
+        for _ in 0..(ACP_TOOL_PAYLOAD_CAP_BYTES + 32) { big.push_byte('x') }
+        let big_s = big.into_str_lossy()
+        w3d2_push_events(mut batch, machine.on_notification(
+            m_sub,
+            "{\"version\":1,\"sessionId\":\"nat-lody-1\",\"runId\":\"run-1\",\"type\":\"progress\",\"progress\":{\"summary\":\"$big_s\"}}",
+            160u64,
+        )?)
+        w3d2_push_events(mut batch, machine.on_notification(
+            m_sub,
+            "{\"version\":1,\"sessionId\":\"nat-lody-1\",\"runId\":\"run-1\",\"type\":\"snapshot\",\"snapshot\":{\"state\":\"completed\",\"summary\":\"Done researching\",\"support\":{\"stream\":[\"text\",\"tool\"],\"progress\":true,\"outputRead\":\"final_tail\",\"cancel\":false}}}",
+            170u64,
+        )?)
+        // Second subagent disconnects (`subagent_lost`).
+        w3d2_push_events(mut batch, machine.on_notification(
+            m_sub,
+            "{\"version\":1,\"sessionId\":\"nat-lody-1\",\"runId\":\"run-lost\",\"type\":\"snapshot\",\"snapshot\":{\"state\":\"running\",\"name\":\"Watcher\",\"support\":{\"stream\":[\"text\"],\"progress\":true,\"outputRead\":\"none\",\"cancel\":false}}}",
+            180u64,
+        )?)
+        let lost_evs: Vec<DriverEvent> = []
+        machine.disconnect_runs(190u64, mut lost_evs)
+        w3d2_push_events(mut batch, move lost_evs)
+        // `session_metadata.goal` update parity on standalone Host.
+        w3d2_push_events(mut batch, machine.on_notification(
+            "session/update",
+            "{\"sessionId\":\"nat-lody-1\",\"update\":{\"sessionUpdate\":\"session_info_update\",\"_meta\":{\"lody\":{\"goal\":{\"objective\":\"Ship 0.4.0\",\"status\":\"active\"}}}}}",
+            200u64,
+        )?)
+
+        // Clone batch for Broker verification too!
+        let broker_batch: Vec<DriverEvent> = []
+        for bi in 0..batch.len() { broker_batch.push(batch[bi].clone()) }
+
+        // 1. Standalone Host `api_process_driver_events` (even with `incoming_fence = .None` / idle session!).
+        let live = HostLiveSession {
+            session_id: "s-lody-sub", conversation_id: .Some("c-sub"), task_id: .None, task_run_id: .None,
+            schedule_id: .None, schedule_run_id: .None, agent_id: "ag-alice", provider: "codex", model: "gpt-5",
+            conn_gen: 1u64, active_dispatch_key: .None, active_fence: .None, driver_turn_fence: .None,
+            pending_dispatch_key: .None, pending_fence: .None, last_commit_ack_json: .None,
+            engine: SessionEngine.new(SessionEngineConfig {
+                identity: SessionIdentity { session_id: "s-lody-sub", native_id: "nat-lody-1", runtime: "codex", conn_gen: 1u64, instance_id: 1u64 },
+                purpose: .Chat, restricted: false,
+                capabilities: SessionCapabilities { steer: false, queue: true, withdraw: false, stop_task: false, resume: false, images: .Some(false), subagent_no_terminal: false },
+                model: "gpt-5", scope: .Solo, persisted_committed_seq: .Some(0i64), persisted_baseline: .None, charged_unknown: false, now_ms: 100i64,
+            }),
+            backend: .Closed, cli_lease_id: .None, active_turn_id: .None, active_user_text: "",
+            active_assistant_text: std.bytes.Bytes.new(), turn_input_tokens: 0, turn_output_tokens: 0,
+            cumulative_input_tokens: 0, cumulative_output_tokens: 0, remote_seq: 0, usage_seq: 0, pending_commit: .None,
+            open_model_override: .None, open_leader: false, open_profile_id: .None,
+        }
+        rt.sessions.push(move live)
+        let wire_out: Vec<HostWireOutboundEvent> = []
+        api_process_driver_events(
+            db, mut rt.sessions[0], .None, rt.writer_epoch, move batch, 210i64,
+            mut wire_out, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
+        )
+        let views = rt.sessions[0].engine.children.snapshot_views()
+        assert views.len() == 2u64
+        assert views[0].name == "Researcher" && views[0].status == .Completed
+        assert views[0].summary == .Some("Done researching")
+        assert views[0].output == .Some("Found 3 hits")
+        assert views[0].model == .Some("gpt-5")
+        assert views[0].step_count >= 5u64
+        assert views[1].name == "Watcher" && views[1].status == .Stopped
+        assert !rt.sessions[0].engine.children.has_active_work()
+        assert rt.sessions[0].engine.goal == .Some("Ship 0.4.0") && rt.sessions[0].engine.goal_status == .Some("active")
+        // Verify Wire `"session:subagent"` events were emitted for UI!
+        let sub_wire_count: u64 = 0u64
+        for wi in 0..wire_out.len() {
+            if wire_out[wi].target == "sessions.s-lody-sub" && wire_out[wi].name == "session:subagent" {
+                sub_wire_count += 1u64
+            }
+        }
+        assert sub_wire_count >= 8u64
+        // Verify child_flusher marked dirty and persists cleanly to SQLite!
+        let due = rt.child_flusher.take_due(1000i64)
+        assert due.len() == 1u64 && due[0] == "s-lody-sub"
+        let _ = session_native_child_save_all(db, "s-lody-sub", rt.sessions[0].engine.children, SESSION_MAX_NATIVE_CHILDREN)?
+        assert db.query_i64("SELECT COUNT(*) FROM session_native_child WHERE session_id='s-lody-sub';")? == 2i64
+
+        // Clear goal via `session_metadata` with `goal: null`.
+        let clear_evs = machine.on_notification(
+            "session/update",
+            "{\"sessionId\":\"nat-lody-1\",\"update\":{\"sessionUpdate\":\"session_info_update\",\"_meta\":{\"lody\":{\"goal\":null}}}}",
+            220u64,
+        )?
+        api_process_driver_events(
+            db, mut rt.sessions[0], .None, rt.writer_epoch, move clear_evs, 220i64,
+            mut wire_out, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
+        )
+        assert rt.sessions[0].engine.goal.is_none()
+
+        // 2. Broker path (`broker_ingest_driver_events` -> `eng.children` + `session.nativeChildrenUpdated`).
+        let bdir = std.path.join(tmp.path(), "broker-sub")
+        std.sys.Fs.make_dir_all(bdir)?
+        let bcfg = BrokerConfig.default_for(bdir, "fp-lody-sub")
+        let bpaths = BrokerPaths.for_root(bdir)
+        broker_ensure_dirs(bpaths)?
+        let bnow = host_now_ms()
+        let bstate = BrokerState.new(move bcfg, move bpaths, 44441u32, bnow, std.sys.Clock.now())
+        let bring = BrokerRing.new(bstate.config.retain_bytes, .None, 0, bstate.config.segment_bytes)
+        let _ = bring.push(0, "{\"seq\":0}")
+        let beng = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity { session_id: "s-lody-sub", native_id: "nat-lody-1", runtime: "codex", conn_gen: 1u64, instance_id: 1u64 },
+            purpose: .Chat, restricted: false,
+            capabilities: SessionCapabilities { steer: false, queue: true, withdraw: false, stop_task: false, resume: false, images: .Some(false), subagent_no_terminal: false },
+            model: "gpt-5", scope: .Solo, persisted_committed_seq: .Some(0i64), persisted_baseline: .None, charged_unknown: false, now_ms: bnow,
+        })
+        let bsess = BrokerSession {
+            session_id: "nat-lody-1", host_id: "s-lody-sub", runtime_id: "codex", driver_kind: .Acp,
+            cwd: .Some(tmp.path()), profile_id: .None, restricted: false, additional_directories: [],
+            rust_signature: "off", started_at_ms: bnow, next_seq: 1, next_req_seq: 1, ring: bring, ops: [],
+            pending_requests: Map.new(), gaps: Map.new(), running: false, goal: .None, dead: false,
+            died_at_ms: .None, reason: .None, quiet_since_ms: .None, read_to: 0, acp_child: .None,
+            engine: .Some(move beng), pending_final_end: .None, in_flight_final: false,
+        }
+        bstate.sessions.insert("nat-lody-1", move bsess)
+        let bcli = BrokerClient.new(1, 301, bnow)
+        bcli.conn_gen = 1u64
+        bcli.kind = "host"
+        bcli.attached.insert("nat-lody-1", 0)
+        bstate.clients.insert(301, move bcli)
+        broker_ingest_driver_events(mut bstate, "nat-lody-1", broker_batch)
+        let .Some(bs_after) = bstate.sessions.remove("nat-lody-1") else { assert false; return }
+        let .Some(beng_after) = move bs_after.engine else { assert false; return }
+        let bviews = beng_after.children.snapshot_views()
+        assert bviews.len() == 2u64
+        assert bviews[0].name == "Researcher" && bviews[0].status == .Completed
+        assert bviews[1].name == "Watcher" && bviews[1].status == .Stopped
+        let saw_children_notify = false
+        if bstate.clients.remove(301) is .Some(c301) {
+            let frames = test_drain_outbox_frames(mut c301)?
+            for fi in 0..frames.len() {
+                let fp = frames[fi].payload.clone().into_str_lossy()
+                if test_frame_method(frames[fi]) == "session.nativeChildrenUpdated" && fp.contains("Done researching") {
+                    saw_children_notify = true
+                }
+            }
+        }
+        assert saw_children_notify
+    }
+}
