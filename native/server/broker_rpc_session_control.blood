@@ -28,7 +28,7 @@ priv fn broker_handle_session_control(
     params: std.json.Cursor,
     now_ms: i64,
     now_ns: u64,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if state.stopping {
         broker_send_error(
             mut state,

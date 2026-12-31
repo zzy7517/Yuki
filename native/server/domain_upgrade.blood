@@ -1055,28 +1055,46 @@ priv fn upg_collect_busy(db: SqliteDb, rt: HostRuntimeState) -> Vec<UpgBusyItem>
     out
 }
 
-priv fn upg_remote_build_sha(checkout_dir: str) -> Option<str> needs { std.sys.Fs } {
-    if checkout_dir.is_empty() { return .None }
-    let (_, rem_dir) = upg_dirs_of(checkout_dir)
-    let meta_path = std.path.join(rem_dir, "yuki-remote.meta.json")
-    let raw_bytes = match try std.sys.Fs.read(meta_path) {
-        .Ok(b) if b.len() > 0u64 && b.len() <= 65_536u64 => b,
-        _ => return .None,
+priv fn upg_remote_binary_sha(
+    bin_cfg: SshRemoteBinConfig,
+    remote_platform: Option<str>,
+    remote_arch: Option<str>,
+    remote_libc: Option<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    let raw_os = match remote_platform {
+        .Some(p) if !p.trim().is_empty() => p.trim(),
+        _ => server_platform(),
     }
-    let buf = std.bytes.Bytes.with_capacity(raw_bytes.len())
-    buf.push_bytes(raw_bytes.slice(0, raw_bytes.len()))
-    let cur = std.json.Cursor.new(buf.view_of())
-    let .Ok(.Some(doc)) = try cur.next_doc() else { return .None }
-    match acp_json_opt_str(doc, "sha256") {
-        .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone()),
-        _ => .None,
+    let norm_os = ssh_normalize_remote_os(raw_os)
+    if norm_os.is_empty() { return .None }
+    let raw_arch = match remote_arch {
+        .Some(a) if !a.trim().is_empty() => a.trim(),
+        _ => broker_arch_str(),
+    }
+    let norm_arch = ssh_normalize_remote_arch(raw_arch)
+    if norm_arch.is_empty() { return .None }
+    let triple = if norm_os == "darwin" {
+        "darwin-$norm_arch"
+    } else if remote_libc == .Some("musl") {
+        "linux-$norm_arch-musl"
+    } else {
+        "linux-$norm_arch-gnu"
+    }
+    match ssh_remote_bin_resolve(bin_cfg, SshRemoteBinQuery {
+        os: norm_os,
+        arch: norm_arch,
+        triple,
+        host_label: "upgrade",
+    }) {
+        .Ok(res) => .Some(res.sha256),
+        .Err(_) => .None,
     }
 }
 
 priv fn upg_remote_standing(
     conn_status: Option<str>,
     program_status: Option<str>,
-    remote_version: Option<str>,
+    remote_sha: Option<str>,
     build_sha: Option<str>,
 ) -> str {
     if conn_status != .Some("connected") {
@@ -1085,7 +1103,7 @@ priv fn upg_remote_standing(
     let .Some(ps) = program_status else { return "offline" }
     if ps == "failed" || ps.is_empty() { return "offline" }
     if ps == "update-pending" { return "pending" }
-    if build_sha is .Some(b) && remote_version is .Some(v) && !b.is_empty() && v == b {
+    if build_sha is .Some(b) && remote_sha is .Some(v) && !b.is_empty() && ssh_sha256_hex_eq(v, b) {
         return "current"
     }
     "older"
@@ -1093,17 +1111,21 @@ priv fn upg_remote_standing(
 
 priv fn upg_collect_remotes(
     db: SqliteDb,
-    checkout_dir: str,
-) -> Vec<UpgRemoteItem> needs { SqliteFfi, std.sys.Fs } {
+    data_dir: str,
+) -> Vec<UpgRemoteItem> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let out: Vec<UpgRemoteItem> = []
-    let build_sha = upg_remote_build_sha(checkout_dir)
+    let bin_cfg = ssh_remote_bin_capture_config(data_dir)
     let rres: Result<(), ServerError> = try {
         let s = db.prepare(
             "SELECT sh.machine_id,
                     COALESCE(NULLIF(sh.label, ''), m.name, sh.host) AS display_name,
                     sc.status,
                     sc.remote_version,
-                    r.deploy_meta_json
+                    r.deploy_meta_json,
+                    r.remote_meta_json,
+                    sc.remote_platform,
+                    sc.remote_arch,
+                    sc.remote_libc
              FROM ssh_host sh
              LEFT JOIN machine m ON m.id = sh.machine_id
              LEFT JOIN ssh_connection sc ON sc.host_id = sh.id
@@ -1116,20 +1138,34 @@ priv fn upg_collect_remotes(
             let machine_id = s.column_text(0)?
             let display_name = s.column_text(1)?
             let conn_status = s.column_text_opt(2)?
-            let mut_ver = s.column_text_opt(3)?
+            let rem_ver = s.column_text_opt(3)?
             let dep_raw = s.column_text_opt(4)?
+            let meta_raw = s.column_text_opt(5)?
+            let rem_plat = s.column_text_opt(6)?
+            let rem_arch = s.column_text_opt(7)?
+            let rem_libc = s.column_text_opt(8)?
             let prog_status: Option<str> = .None
+            let remote_sha: Option<str> = .None
             if dep_raw is .Some(raw) && !raw.is_empty() {
                 let b = host_str_bytes(raw)
                 let cur = std.json.Cursor.new(b.view_of())
                 if (try cur.next_doc()) is .Ok(.Some(doc)) {
                     prog_status = acp_json_opt_str(doc, "programStatus")
-                    if mut_ver.is_none() {
-                        mut_ver = acp_json_opt_str(doc, "sha256")
-                    }
+                    remote_sha = acp_json_opt_str(doc, "sha256")
                 }
             }
-            let standing = upg_remote_standing(conn_status, prog_status, mut_ver, build_sha)
+            if remote_sha.is_none() && meta_raw is .Some(mraw) && !mraw.is_empty() {
+                let mb = host_str_bytes(mraw)
+                let mcur = std.json.Cursor.new(mb.view_of())
+                if (try mcur.next_doc()) is .Ok(.Some(mdoc)) {
+                    remote_sha = acp_json_opt_str(mdoc, "sha256")
+                }
+            }
+            if remote_sha.is_none() && rem_ver is .Some(rv) && ssh_sha256_hex_eq(rv, rv) {
+                remote_sha = .Some(rv)
+            }
+            let build_sha = upg_remote_binary_sha(bin_cfg, rem_plat, rem_arch, rem_libc)
+            let standing = upg_remote_standing(conn_status, prog_status, remote_sha, build_sha)
             out.push(UpgRemoteItem {
                 machine_id,
                 name: display_name,
@@ -1182,7 +1218,7 @@ priv fn upg_evaluate_check(
     }
 
     let busy = upg_collect_busy(db, rt)
-    let remotes = upg_collect_remotes(db, checkout_dir)
+    let remotes = upg_collect_remotes(db, data_dir)
     let branch_opt = upg_git_branch_of(checkout_dir)
 
     let .Some(br) = branch_opt else {

@@ -9,10 +9,10 @@
  * - `--compare [--rounds 2] [--sessions 1] [--acp]`: round-interleaved Node vs Blood-OAR
  *   (and optional Blood-ACP) comparison. Build "node scripts/native.mjs server:build" first.
  *
- * Exercises REAL Yuki Host (`apps/host/src/host.ts`), LocalDaemon (`apps/host/src/local-daemon`),
- * SessionBroker (`@yuki/remote/daemon` or compiled Blood `yuki-server broker`), SQLite store,
- * MCP HTTP-to-stdio bridge, and WebSocket Wire client (`@yuki/client-transport`) against an
- * offline deterministic mock agent running in an isolated temporary directory.
+ * Historical N0/N3 paired benchmark harness: originally exercised the retired Node Host
+ * (`host.ts` / `local-daemon`) against compiled Blood (`yuki-server broker` / `yuki-server host`),
+ * SQLite store, MCP HTTP-to-stdio bridge, and WebSocket Wire client (`@yuki/client-transport`)
+ * against an offline deterministic mock agent running in an isolated temporary directory.
  *
  * Guarantees:
  * - Never touches live `~/.yuki` (all `YUKI_*`, `SSH_*`, and agent config env vars are stripped;

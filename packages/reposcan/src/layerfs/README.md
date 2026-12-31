@@ -12,6 +12,6 @@
 
 执行机把设置、记录和快照保存在 `worktrees/.layerfs/` 下，Worker 仍在原任务路径工作。选择引擎、保存失败和清理规则见[任务设计](../../../../docs/subsystems/tasks.md#layerfs-工作空间)。
 
-- [客户端设置](../../../../apps/client/src/pages/settings/layerfs-panel.tsx) · [主机操作](../../../../apps/host/src/product.ts) · [远端服务](../../../../apps/remote/src/daemon/services.ts)
+- [客户端设置](../../../../apps/client/src/pages/settings/layerfs-panel.tsx) · [原生工作区服务](../../../../native/server/remote_daemon_workspace.blood)
 - [安装说明](../../../../docs/layerfs-install.md) · [构建与分发](../../../../docs/layerfs-release.md) · [打包脚本](../../../../scripts/layerfs-package.mjs)
 - [工作空间测试](../../test/layerfs.test.ts) · [安装测试](../../test/layerfs-install.test.ts)

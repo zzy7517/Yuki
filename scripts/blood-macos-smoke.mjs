@@ -4,7 +4,7 @@
  * verification smoke script for the native Blood `yuki-server` binary.
  *
  * Verifies:
- *  1. Toolchain & runtime prerequisites (`blood 0.0.25`, `clang`, `sqlite3` /
+ *  1. Toolchain & runtime prerequisites (`blood 0.0.28`, `clang`, `sqlite3` /
  *     `libsqlite3` >= 3.38.0, `node >= 24`, `pnpm`) with actionable install hints.
  *  2. Native Blood server type-check, dead-code lint, and release build via
  *     `scripts/native.mjs` (`BLOOD_CPU=apple-m1` automatically on darwin/arm64).
@@ -33,7 +33,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve as resolvePath } from "node:path";
 import process from "node:process";
 
-export const EXPECTED_BLOOD_VERSION_PREFIX = "blood 0.0.25 ";
+export const EXPECTED_BLOOD_VERSION_PREFIX = "blood 0.0.28 ";
 export const MIN_NODE_MAJOR = 24;
 export const MIN_SQLITE_VERSION = "3.38.0";
 
@@ -373,7 +373,7 @@ export function checkPrerequisites({
     });
   }
 
-  // 4. blood 0.0.25
+  // 4. blood 0.0.28
   const bloodRes = execCommand("blood", ["--version"], env);
   if (
     bloodRes.ok &&
@@ -392,7 +392,7 @@ export function checkPrerequisites({
       detail: bloodRes.ok
         ? `Unexpected blood version: ${bloodRes.stdout} (expected ${EXPECTED_BLOOD_VERSION_PREFIX.trim()})`
         : bloodRes.stderr || "blood not found on PATH",
-      hint: "Install Blood 0.0.25 and ensure `blood` is on PATH (see docs/blood-server-migration.md#setup).",
+      hint: "Install Blood 0.0.28 and ensure `blood` is on PATH (see docs/blood-server-migration.md#setup).",
     });
   }
 
@@ -1172,7 +1172,7 @@ export async function runStandaloneHostSmoke({
     );
     if (
       wire.hello?.protocolVersion !== 1 ||
-      ops.length !== 292 ||
+      ops.length !== 325 ||
       !opNames.includes("relay.status")
     ) {
       throw new Error(

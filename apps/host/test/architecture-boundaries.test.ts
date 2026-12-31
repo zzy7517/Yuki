@@ -112,11 +112,7 @@ function appImports(file: string, contents: string): string[] {
       ? path.posix.normalize(path.posix.join(path.posix.dirname(file), name))
       : name.replace(/^@yuki\//u, "apps/");
     const dest = /^apps\/([^/]+)/u.exec(target)?.[1];
-    const privateApp =
-      dest !== undefined &&
-      dest !== app &&
-      apps.has(dest) &&
-      !(app === "host" && publicEntries.has(name));
+    const privateApp = dest !== undefined && dest !== app && apps.has(dest);
     const navigationUsesPage =
       file.startsWith("apps/client/src/navigation/") &&
       target.startsWith("apps/client/src/pages/");
@@ -133,7 +129,7 @@ function appImports(file: string, contents: string): string[] {
       const bindings = clause?.namedBindings;
       check(
         n.moduleSpecifier,
-        clause?.isTypeOnly === true ||
+        clause?.phaseModifier === ts.SyntaxKind.TypeKeyword ||
           (!clause?.name &&
             bindings !== undefined &&
             ts.isNamedImports(bindings) &&
@@ -171,18 +167,17 @@ function appImports(file: string, contents: string): string[] {
 }
 
 const apps = new Set(readdirSync("apps"));
-const publicEntries = new Set(
-  ["remote"].flatMap((dir) => {
-    const { name, exports }: { name: string; exports: Record<string, string> } =
-      JSON.parse(readFileSync(`apps/${dir}/package.json`, "utf8"));
-    return Object.keys(exports).map((key) => name + key.slice(1));
-  }),
-);
+
+test("retired apps/remote, apps/relay, and scripts/remote.mjs stay deleted", () => {
+  expect(existsSync("apps/remote")).toBe(false);
+  expect(existsSync("apps/relay")).toBe(false);
+  expect(existsSync("scripts/remote.mjs")).toBe(false);
+});
 
 test("cross-app guard checks type imports, re-exports and lazy imports", () => {
   expect(
     appImports(
-      "apps/remote/src/test.ts",
+      "apps/client/src/test.ts",
       `
     import type { X } from "../../host/src/product";
     export { x } from "../../host/src/store";
@@ -193,19 +188,7 @@ test("cross-app guard checks type imports, re-exports and lazy imports", () => {
     ).map((x) => x.split(" ")[1]),
   ).toEqual(["type", "value", "value", "type", "type", "value"]);
   expect(
-    appImports(
-      "apps/host/src/test.ts",
-      'import { runDaemon } from "@yuki/remote/daemon"',
-    ),
-  ).toEqual([]);
-  expect(
-    appImports(
-      "apps/host/src/test.ts",
-      'import "@yuki/remote/src/daemon/daemon"',
-    ),
-  ).toHaveLength(1);
-  expect(
-    appImports("packages/runtimes/src/test.ts", 'import "@yuki/remote/daemon"'),
+    appImports("packages/runtimes/src/test.ts", 'import "@yuki/host/src/main"'),
   ).toHaveLength(1);
 });
 

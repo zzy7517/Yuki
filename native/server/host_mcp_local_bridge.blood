@@ -1,0 +1,945 @@
+namespace yuki_server
+
+// ============================================================================
+// Gap 3: Credential-Free Private `0600` Local UDS MCP Proxy Pool & Worker
+// (`native/server/host_mcp_local_bridge.blood`)
+//
+// Port of `packages/mcp-bridge/src/local-bridge.ts`:
+// - Keeps MCP `env` and HTTP `headers` strictly inside a dedicated
+//   `yuki-server mcp --local-proxy-socket <sock> --parent-pid <pid> --alive-file <f>`
+//   worker (secrets passed ONLY over stdin pipe then closed; zero secrets in argv,
+//   ps, /proc/<pid>/cmdline, or runtime MCP config files).
+// - Listens on a `0600` AF_UNIX socket inside `0700` `run_dir` with
+//   `SO_PEERCRED`/`LOCAL_PEERCRED` UID verification.
+// - Supports non-blocking `stdio` child proxying and `http`/`sse` JSON-RPC
+//   forwarding (`Accept: application/json, text/event-stream`, `Mcp-Session-Id`).
+// - Verified `(dev, ino)` (`FileId`) socket & sentinel unlink (PM 040) plus
+//   `(pid, starttime_ticks)` target process group cleanup (PM 141/146), wired
+//   directly into `BrokerMcpBridges.end_session`.
+// ============================================================================
+
+pub const LOCAL_MCP_PROXY_SENTINEL_PREFIX: str = "__local_proxy__:"
+
+priv const LOCAL_PROXY_READY_TIMEOUT_MS: u64 = 5_000u64
+priv const LOCAL_PROXY_HTTP_TIMEOUT_MS: u64 = 60_000u64
+priv const LOCAL_PROXY_TOKEN_LISTENER: u64 = 1u64
+priv const LOCAL_PROXY_TOKEN_SIGNAL: u64 = 2u64
+
+pub struct LocalMcpProxyEntry {
+    pub host_id: str
+    pub name: str
+    pub child_pid: u32
+    pub child_starttime: Option<u64>
+    pub sock_path: str
+    pub sock_id: std.sys.FileId
+    pub alive_path: str
+    pub alive_id: std.sys.FileId
+}
+
+@derive(Copy)
+priv struct LocalMcpPendingKill {
+    pid: i32
+    grace_left: u32
+}
+
+pub struct LocalMcpProxyPool {
+    priv entries: Vec<LocalMcpProxyEntry>
+    priv pending_kills: Vec<LocalMcpPendingKill>
+    priv reap_pids: Vec<i32>
+}
+
+pub fn LocalMcpProxyPool.new() -> LocalMcpProxyPool {
+    LocalMcpProxyPool { entries: [], pending_kills: [], reap_pids: [] }
+}
+
+pub fn LocalMcpProxyPool.has_host(p: LocalMcpProxyPool, host_id: str) -> bool {
+    for i in 0..p.entries.len() {
+        if p.entries[i].host_id == host_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn local_mcp_unlink_verified(path: str, expected_id: std.sys.FileId, socket_only: bool) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+        if st.kind == .Symlink { return }
+        let fid_opt = if socket_only { broker_socket_id(st) } else { st.file_id() }
+        if fid_opt == .Some(expected_id) {
+            std.sys.Fs.remove(path) ?? ()
+        }
+    }
+}
+
+priv fn local_mcp_pid_matches(pid: u32, expected_start: Option<u64>) -> bool needs { PtyFfi, std.sys.Fs } {
+    match (expected_start, sysmon_read_proc_stat(pid)) {
+        (.Some(exp_st), .Some(st)) => st.id.starttime_ticks == exp_st,
+        (.None, .Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// Unlinks verified sentinel & socket and sends `SIGTERM` to the verified proxy group.
+/// Returns `.Some(cpid)` if the child is still alive (caller grants a bounded grace before `SIGKILL`).
+priv fn local_mcp_teardown_entry(entry: LocalMcpProxyEntry) -> Option<i32> needs { PtyFfi, std.sys.Fs } {
+    local_mcp_unlink_verified(entry.alive_path, entry.alive_id, false)
+    local_mcp_unlink_verified(entry.sock_path, entry.sock_id, true)
+    if entry.child_pid > 1u32 && local_mcp_pid_matches(entry.child_pid, entry.child_starttime) {
+        let cpid = entry.child_pid.to_i32()
+        let oc: Vec<i32> = [0]
+        let os: Vec<i32> = [0]
+        let _ = PtyFfi.kill_group(cpid, PTY_SIG_TERM)
+        if PtyFfi.try_wait(cpid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+            return .Some(cpid)
+        }
+    }
+    .None
+}
+
+/// Non-blockingly reaps exited local MCP proxy children and escalates stubborn
+/// proxies to `SIGKILL` only after their post-`SIGTERM` grace ticks elapse.
+pub fn LocalMcpProxyPool.reap_exited(mut p: LocalMcpProxyPool) needs { PtyFfi } {
+    let oc: Vec<i32> = [0]
+    let os: Vec<i32> = [0]
+    if !p.pending_kills.is_empty() {
+        let still_grace: Vec<LocalMcpPendingKill> = []
+        for pk in move std.mem.take(mut p.pending_kills) {
+            if PtyFfi.try_wait(pk.pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) != 0i32 {
+                continue
+            }
+            if pk.grace_left > 1u32 {
+                still_grace.push(LocalMcpPendingKill { pid: pk.pid, grace_left: pk.grace_left - 1u32 })
+            } else {
+                // Still an un-reaped direct child (`try_wait == 0`), so PID cannot have been recycled.
+                let _ = PtyFfi.kill_group(pk.pid, PTY_SIG_KILL)
+                if PtyFfi.try_wait(pk.pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+                    p.reap_pids.push(pk.pid)
+                }
+            }
+        }
+        p.pending_kills = move still_grace
+    }
+    if p.reap_pids.is_empty() { return }
+    let kept: Vec<i32> = []
+    for pid in move std.mem.take(mut p.reap_pids) {
+        if PtyFfi.try_wait(pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+            kept.push(pid)
+        }
+    }
+    p.reap_pids = move kept
+}
+
+/// Tears down all local UDS proxies associated with `host_id`:
+/// unlinks verified `0600` alive sentinel & socket (PM 040), sends `SIGTERM` to the
+/// verified `(pid, starttime_ticks)` proxy group (PM 141/146), and defers `SIGKILL`
+/// escalation so stdio MCP proxies can cleanly terminate their child process groups.
+pub fn LocalMcpProxyPool.end_for_host(mut p: LocalMcpProxyPool, host_id: str) needs { PtyFfi, std.sys.Fs } {
+    let kept: Vec<LocalMcpProxyEntry> = []
+    for entry in move std.mem.take(mut p.entries) {
+        if entry.host_id == host_id {
+            if local_mcp_teardown_entry(entry) is .Some(pid) {
+                p.pending_kills.push(LocalMcpPendingKill { pid, grace_left: 8u32 })
+            }
+        } else {
+            kept.push(move entry)
+        }
+    }
+    p.entries = move kept
+    p.reap_exited()
+}
+
+/// Tears down every remaining local UDS proxy across all hosts (daemon shutdown)
+/// with a bounded ~250ms grace between `SIGTERM` and `SIGKILL` so stdio MCP children exit cleanly.
+pub fn LocalMcpProxyPool.end_all(mut p: LocalMcpProxyPool) needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
+    for entry in move std.mem.take(mut p.entries) {
+        if local_mcp_teardown_entry(entry) is .Some(pid) {
+            p.pending_kills.push(LocalMcpPendingKill { pid, grace_left: 1u32 })
+        }
+    }
+    let oc: Vec<i32> = [0]
+    let os: Vec<i32> = [0]
+    if !p.pending_kills.is_empty() {
+        let grace_dl = std.sys.Clock.now() + 250_000_000u64
+        while !p.pending_kills.is_empty() && std.sys.Clock.now() < grace_dl {
+            let alive: Vec<LocalMcpPendingKill> = []
+            for pk in move std.mem.take(mut p.pending_kills) {
+                if PtyFfi.try_wait(pk.pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+                    alive.push(pk)
+                }
+            }
+            p.pending_kills = move alive
+            if !p.pending_kills.is_empty() {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
+        for pk in move std.mem.take(mut p.pending_kills) {
+            if PtyFfi.try_wait(pk.pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+                let _ = PtyFfi.kill_group(pk.pid, PTY_SIG_KILL)
+                if PtyFfi.try_wait(pk.pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+                    p.reap_pids.push(pk.pid)
+                }
+            }
+        }
+    }
+    p.reap_exited()
+}
+
+priv fn local_mcp_encode_proxy_config_json(spec: BrokerMcpServerSpec) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("name", spec.name)
+    w.field_str("transport", if spec.is_http { "http" } else { "stdio" })
+    if !spec.command.is_empty() { w.field_str("command", spec.command) }
+    if !spec.args.is_empty() { host_json_write_str_array(mut w, "args", spec.args) }
+    if !spec.url.is_empty() { w.field_str("url", spec.url) }
+    w.key("env")
+    w.begin_object()
+    spec.env.for_each { k, v => w.field_str(k, v) }
+    w.end_object()
+    w.key("headers")
+    w.begin_object()
+    spec.headers.for_each { k, v => w.field_str(k, v) }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn local_mcp_alloc_sock_path(run_dir: str, idx: u64) -> str needs { std.sys.Random } {
+    let tok = host_random_id("", 16u64) ?? "tok$idx"
+    let cand = std.path.join(run_dir, "lmcp-$tok-$idx.sock")
+    if cand.len() < 100u64 {
+        return cand
+    }
+    let short_tok = if tok.len() > 8u64 { host_str_slice(tok, 0u64, 8u64) } else { tok }
+    std.path.join(run_dir, "l-$short_tok-$idx.sock")
+}
+
+/// Spawns one private `0600` UDS proxy worker per entry in `servers`, passing
+/// credentials ONLY over stdin (then closing stdin), and returns credential-free
+/// stdio shim specs (`yuki-server mcp --local-socket <sock>`).
+pub fn LocalMcpProxyPool.start_proxies(
+    mut p: LocalMcpProxyPool,
+    host_id: str,
+    exec_path: str,
+    run_dir: str,
+    parent_pid: u32,
+    servers: Vec<BrokerMcpServerSpec>,
+) -> Result<Vec<BrokerMcpServerSpec>, str> needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    if servers.is_empty() {
+        return .Ok([])
+    }
+    if exec_path.is_empty() {
+        return .Err("local MCP proxy requires broker exec_path")
+    }
+    if (try broker_ensure_private_dir(run_dir)) is .Err(err) {
+        return .Err("failed ensuring private run_dir: ${err.format()}")
+    }
+
+    let out_specs: Vec<BrokerMcpServerSpec> = Vec.with_capacity(servers.len())
+    for i in 0..servers.len() {
+        let s = servers[i]
+        let sock_path = local_mcp_alloc_sock_path(run_dir, i)
+        if sock_path.len() >= 104u64 {
+            p.end_for_host(host_id)
+            return .Err("local MCP proxy socket path exceeds sun_path limit")
+        }
+        let alive_path = "$sock_path.alive"
+        if mcli_write_file_mode(alive_path, std.bytes.of_str("1"), 384u32) is .Err((_, em)) {
+            p.end_for_host(host_id)
+            return .Err("failed creating proxy sentinel file: $em")
+        }
+        let alive_id = match try std.sys.Fs.lstat(alive_path) {
+            .Ok(ast) if ast.kind == .File => match ast.file_id() {
+                .Some(id) => id,
+                .None => {
+                    std.sys.Fs.remove(alive_path) ?? ()
+                    p.end_for_host(host_id)
+                    return .Err("proxy sentinel file_id unavailable")
+                },
+            },
+            _ => {
+                std.sys.Fs.remove(alive_path) ?? ()
+                p.end_for_host(host_id)
+                return .Err("failed statting proxy sentinel file")
+            },
+        }
+
+        let cmd = std.sys.command(exec_path)
+        std.sys.arg(mut cmd, "mcp")
+        std.sys.arg(mut cmd, "--local-proxy-socket")
+        std.sys.arg(mut cmd, sock_path)
+        std.sys.arg(mut cmd, "--parent-pid")
+        std.sys.arg(mut cmd, "$parent_pid")
+        std.sys.arg(mut cmd, "--alive-file")
+        std.sys.arg(mut cmd, alive_path)
+        let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        }) {
+            .Ok(c) => move c,
+            .Err(err) => {
+                local_mcp_unlink_verified(alive_path, alive_id, false)
+                p.end_for_host(host_id)
+                return .Err("failed spawning local MCP proxy for ${s.name}: ${err.kind.message()}")
+            },
+        }
+
+        // Write secret config over stdin pipe and immediately close stdin.
+        let cfg_line = "${local_mcp_encode_proxy_config_json(s)}\n"
+        let cfg_bytes = host_str_bytes(cfg_line)
+        let write_ok = try {
+            child.write_all(cfg_bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        child.close_stdin()
+        if !write_ok {
+            child.abort()
+            local_mcp_unlink_verified(alive_path, alive_id, false)
+            p.end_for_host(host_id)
+            return .Err("failed delivering config to local MCP proxy for ${s.name}")
+        }
+
+        // Wait boundedly for the proxy's JSON readiness line on stdout.
+        let out_buf = std.bytes.Bytes.with_capacity(256)
+        let err_buf = std.bytes.Bytes.with_capacity(256)
+        let deadline_ns = std.sys.Clock.now() + LOCAL_PROXY_READY_TIMEOUT_MS * 1_000_000u64
+        let ready_ok = false
+        loop {
+            if err_buf.len() < 4096u64 {
+                let _ = try { child.read_stderr_within(mut err_buf, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            }
+            let now_ns = std.sys.Clock.now()
+            if now_ns >= deadline_ns {
+                break
+            }
+            match try decode_line_frame(out_buf, 65_536u64) {
+                .Ok(.Ready { line, consumed }) => {
+                    out_buf.consume(consumed)
+                    let lb = host_str_bytes(line)
+                    let lc = std.json.Cursor.new(lb.view_of())
+                    if (try lc.next_doc()) is .Ok(.Some(doc)) && acp_json_bool_or(doc, "ready", false) {
+                        ready_ok = true
+                    }
+                    break
+                },
+                .Ok(.Incomplete) => {
+                    let rem = deadline_ns - now_ns
+                    let step = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+                    let got: i64 = try {
+                        child.read_stdout_within(mut out_buf, step)?.to_i64()
+                    } catch {
+                        std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                        std.sys.IoError { .. } => 0i64,
+                    }
+                    if got == 0i64 { break }
+                },
+                .Err(_) => break,
+            }
+        }
+        if !ready_ok {
+            let err_txt = err_buf.into_str_lossy().trim()
+            child.abort()
+            local_mcp_unlink_verified(alive_path, alive_id, false)
+            p.end_for_host(host_id)
+            return .Err("local MCP proxy for ${s.name} did not become ready: $err_txt")
+        }
+
+        // Verify socket mode == 0600 and record FileId + (pid, starttime_ticks).
+        let sock_id = match try std.sys.Fs.lstat(sock_path) {
+            .Ok(st) if st.kind != .Symlink && (st.mode & 511u16) == 384u16 => match broker_socket_id(st) {
+                .Some(id) => id,
+                .None => {
+                    child.abort()
+                    local_mcp_unlink_verified(alive_path, alive_id, false)
+                    p.end_for_host(host_id)
+                    return .Err("local MCP proxy socket for ${s.name} missing FileId")
+                },
+            },
+            _ => {
+                child.abort()
+                local_mcp_unlink_verified(alive_path, alive_id, false)
+                p.end_for_host(host_id)
+                return .Err("local MCP proxy socket for ${s.name} failed 0600 verification")
+            },
+        }
+        let cpid = child.pid()
+        let cstart: Option<u64> = match sysmon_read_proc_stat(cpid) {
+            .Some(ps) => .Some(ps.id.starttime_ticks),
+            .None => .None,
+        }
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => (),
+            .Err(err) => {
+                let std.sys.IoDetachError { child: leftover, .. } = move err
+                leftover.abort()
+                local_mcp_unlink_verified(alive_path, alive_id, false)
+                local_mcp_unlink_verified(sock_path, sock_id, true)
+                p.end_for_host(host_id)
+                return .Err("failed detaching local MCP proxy for ${s.name}")
+            },
+        }
+        p.entries.push(LocalMcpProxyEntry {
+            host_id: host_id.clone(),
+            name: s.name.clone(),
+            child_pid: cpid,
+            child_starttime: cstart,
+            sock_path: sock_path.clone(),
+            sock_id,
+            alive_path,
+            alive_id,
+        })
+        out_specs.push(BrokerMcpServerSpec {
+            name: s.name.clone(),
+            is_http: false,
+            command: exec_path.clone(),
+            args: ["mcp", "--local-socket", sock_path],
+            url: "",
+            env: Map.new(),
+            headers: Map.new(),
+        })
+    }
+    .Ok(out_specs)
+}
+
+// ============================================================================
+// Machine Library Catalog Dump Helper (`yuki-server mcp --dump-library-catalog`)
+// ============================================================================
+
+/// Loads enabled MCP server specs from `<db_path>` for `runtime_id` (fail closed on corrupt SQLite).
+pub fn host_mcp_load_library_catalog_specs(
+    db_path: str,
+    runtime_id: str,
+) -> Result<Vec<BrokerMcpServerSpec>, str> needs { SqliteFfi, std.sys.Fs } {
+    match try std.sys.Fs.lstat(db_path) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok([]),
+        .Err(err) => return .Err("failed checking machine library catalog: ${err.kind.message()}"),
+        .Ok(st) if st.kind != .File => return .Err("machine library catalog path is not a regular file"),
+        .Ok(_) => (),
+    }
+    let db = match try SqliteDb.open_readonly(db_path, 3000) {
+        .Ok(d) => d,
+        .Err(err) => return .Err("corrupt or unreadable machine library catalog: ${err.format()}"),
+    }
+    defer db.close_quiet()
+    let has_tbl: i64 = match try db.query_i64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'lib_mcp_servers';",
+    ) {
+        .Ok(n) => n,
+        .Err(err) => return .Err("corrupt machine library catalog: ${err.format()}"),
+    }
+    if has_tbl == 0i64 {
+        return .Ok([])
+    }
+    let out: Vec<BrokerMcpServerSpec> = []
+    let target_tag = "runtime:$runtime_id"
+    match try {
+        let s = db.prepare(
+            "SELECT name, transport, command, args_json, env_json, url, headers_json, targets_json
+             FROM lib_mcp_servers WHERE enabled != 0 ORDER BY name ASC;",
+        )?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            let name = s.column_text(0)?
+            let transport = host_ascii_lower(s.column_text(1)?.trim())
+            let command = s.column_text_opt(2)? ?? ""
+            let args = broker_decode_json_str_vec(s.column_text(3)?)
+            let env = broker_decode_kv_json_map(s.column_text(4)?)
+            let url = s.column_text_opt(5)? ?? ""
+            let headers = broker_decode_kv_json_map(s.column_text(6)?)
+            let targets = broker_decode_json_str_vec(s.column_text(7)?)
+            if !targets.is_empty() && !host_vec_contains_str(targets, target_tag) && !host_vec_contains_str(targets, "all") {
+                continue
+            }
+            let is_http = transport == "http" || transport == "sse"
+            if is_http && url.is_empty() { continue }
+            if !is_http && command.is_empty() { continue }
+            out.push(BrokerMcpServerSpec { name, is_http, command, args, url, env, headers })
+        }
+    } {
+        .Ok(_) => .Ok(out),
+        .Err(err) => .Err("failed reading machine library MCP catalog: ${err.format()}"),
+    }
+}
+
+pub fn host_mcp_dump_library_catalog_cli(
+    db_path: str,
+    runtime_id: str,
+) -> u8 needs { SqliteFfi, std.sys.Fs, std.sys.Stdio } {
+    match host_mcp_load_library_catalog_specs(db_path, runtime_id) {
+        .Ok(specs) => {
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_array()
+            for i in 0..specs.len() {
+                w.raw(local_mcp_encode_proxy_config_json(specs[i])) ?? ()
+            }
+            w.end_array()
+            host_stdio_write_line(w.finish())
+            0u8
+        },
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("yuki-server mcp --dump-library-catalog: $msg")
+            1u8
+        },
+    }
+}
+
+// ============================================================================
+// Worker: `yuki-server mcp --local-proxy-socket <sock> --parent-pid <pid>`
+// ============================================================================
+
+pub struct LocalProxyConfig {
+    pub name: str
+    pub transport: str
+    pub command: str
+    pub args: Vec<str>
+    pub url: str
+    pub env: Map<str, str>
+    pub headers: Vec<(str, str)>
+}
+
+priv fn local_proxy_read_stdin_config() -> Option<LocalProxyConfig> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if buf.len() > 1_048_576u64 { return .None }
+        if (try decode_line_frame(buf, 1_048_576u64)) is .Ok(.Ready { line, .. }) {
+            let lb = host_str_bytes(line)
+            let cur = std.json.Cursor.new(lb.view_of())
+            let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
+            let env: Map<str, str> = Map.new()
+            if acp_json_opt_field(doc, "env") is .Some(ev) && acp_json_kind_or_null(ev) == .Object {
+                let it = ev
+                loop {
+                    let .Some(f) = (it.next_field() ?? .None) else { break }
+                    let k = f.key_str() ?? ""
+                    if !k.is_empty() {
+                        if acp_json_as_str_opt(f.value) is .Some(v) { env.insert(k, v) }
+                    }
+                }
+            }
+            let headers: Vec<(str, str)> = []
+            if acp_json_opt_field(doc, "headers") is .Some(hv) && acp_json_kind_or_null(hv) == .Object {
+                let it = hv
+                loop {
+                    let .Some(f) = (it.next_field() ?? .None) else { break }
+                    let k = f.key_str() ?? ""
+                    if !k.is_empty() {
+                        if acp_json_as_str_opt(f.value) is .Some(v) { headers.push((k, v)) }
+                    }
+                }
+            }
+            return .Some(LocalProxyConfig {
+                name: acp_json_opt_str(doc, "name") ?? "mcp",
+                transport: acp_json_opt_str(doc, "transport") ?? "stdio",
+                command: acp_json_opt_str(doc, "command") ?? "",
+                args: broker_parse_str_array_opt(doc, "args"),
+                url: acp_json_opt_str(doc, "url") ?? "",
+                env,
+                headers,
+            })
+        }
+        let got = try { std.sys.Stdio.read_in_max(mut buf, 16_384u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 {
+            if buf.len() == 0u64 { return .None }
+            buf.push_byte('\n')
+        }
+    }
+}
+
+priv fn local_proxy_still_alive(parent_pid: u32, alive_file: str) -> bool needs { PtyFfi, std.sys.Fs } {
+    if !alive_file.is_empty() {
+        if (try std.sys.Fs.lstat(alive_file)) is .Err(_) {
+            return false
+        }
+    }
+    if parent_pid > 1u32 {
+        let ppid = PtyFfi.getppid()
+        if ppid > 0i32 && ppid.to_u32() != parent_pid {
+            return false
+        }
+    }
+    true
+}
+
+priv fn local_proxy_write_all_fd(fd: i32, data: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let at: u64 = 0u64
+    let tries: u64 = 0u64
+    while at < data.len() {
+        match host_fd_write(fd, data, at) {
+            .Done { n } => {
+                at += n
+                tries = 0u64
+            },
+            .WouldBlock => {
+                tries += 1u64
+                if tries > 200u64 { return false }
+                std.sys.Clock.sleep(std.time.millis(5))
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn local_proxy_serve_stdio_conn(
+    cfd: i32,
+    cfg: LocalProxyConfig,
+    parent_pid: u32,
+    alive_file: str,
+    max_line_bytes: u64,
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let merged = login_env_current_map()
+    cfg.env.for_each { k, v => merged.insert(k.clone(), v.clone()) }
+    let cmd = std.sys.command(cfg.command)
+    for i in 0..cfg.args.len() { std.sys.arg(mut cmd, cfg.args[i]) }
+    cmd.env = .Some(remote_rt_map_to_pairs(merged))
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(_) => return,
+    }
+    let cpid = child.pid()
+    let cstart: Option<u64> = match sysmon_read_proc_stat(cpid) {
+        .Some(ps) => .Some(ps.id.starttime_ticks),
+        .None => .None,
+    }
+    let in_buf = std.bytes.Bytes.with_capacity(4096)
+    let out_buf = std.bytes.Bytes.with_capacity(4096)
+    let peer_eof = false
+    let child_eof = false
+    let stdin_closed = false
+
+    while !child_eof && local_proxy_still_alive(parent_pid, alive_file) {
+        let progressed = false
+        if !peer_eof {
+            match host_fd_read(cfd, mut in_buf) {
+                .Done { n } if n > 0u64 => progressed = true,
+                .Eof => peer_eof = true,
+                .Err { .. } => break,
+                _ => (),
+            }
+        }
+        loop {
+            match try decode_line_frame(in_buf, max_line_bytes) {
+                .Ok(.Ready { line, consumed }) => {
+                    in_buf.consume(consumed)
+                    let payload = host_str_bytes("$line\n")
+                    if (try child.write_all(payload.view_of())) is .Err(_) {
+                        child_eof = true
+                        break
+                    }
+                    progressed = true
+                },
+                .Ok(.Incomplete) => break,
+                .Err(_) => {
+                    peer_eof = true
+                    break
+                },
+            }
+        }
+        if peer_eof && !stdin_closed {
+            if in_buf.len() > 0u64 {
+                let tail = host_str_bytes("${in_buf.into_str_lossy()}\n")
+                in_buf = std.bytes.Bytes.new()
+                if (try child.write_all(tail.view_of())) is .Err(_) {
+                    child_eof = true
+                }
+            }
+            child.close_stdin()
+            stdin_closed = true
+        }
+        let got: i64 = try {
+            child.read_stdout_within(mut out_buf, 0u64)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+            std.sys.IoError { .. } => 0i64,
+        }
+        if got == 0i64 {
+            child_eof = true
+        } else if got > 0i64 {
+            progressed = true
+        }
+        if out_buf.len() > 0u64 {
+            if !local_proxy_write_all_fd(cfd, out_buf) {
+                break
+            }
+            out_buf.clear()
+        }
+        if !progressed {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+
+    if cpid > 1u32 {
+        let pid_ok = match cstart {
+            .Some(es) => match sysmon_read_proc_stat(cpid) { .Some(ps) => ps.id.starttime_ticks == es, .None => false },
+            .None => true,
+        }
+        if pid_ok {
+            let _ = PtyFfi.kill_group(cpid.to_i32(), PTY_SIG_TERM)
+            let _ = PtyFfi.kill_group(cpid.to_i32(), PTY_SIG_KILL)
+        }
+    }
+    child.abort()
+}
+
+pub fn local_proxy_forward_http_line(
+    cfg: LocalProxyConfig,
+    line: str,
+    mut mcp_session_id: Option<str>,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let hdrs: Vec<(str, str)> = []
+    for i in 0..cfg.headers.len() {
+        hdrs.push((cfg.headers[i].0.clone(), cfg.headers[i].1.clone()))
+    }
+    hdrs.push(("Content-Type", "application/json"))
+    hdrs.push(("Accept", "application/json, text/event-stream"))
+    if mcp_session_id is .Some(sid) && !sid.is_empty() {
+        hdrs.push(("Mcp-Session-Id", sid.clone()))
+    }
+    let resp = match lib_http_request("POST", cfg.url, hdrs, .Some(line.clone()), LOCAL_PROXY_HTTP_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err((_, msg)) => {
+            return mcp_jsonrpc_error_lines(mcp_jsonrpc_ids_of(line), BROKER_ERR_BRIDGE_DISCONNECTED, msg)
+        },
+    }
+    if lib_http_header_get(resp.headers, "mcp-session-id") is .Some(nsid) && !nsid.trim().is_empty() {
+        mcp_session_id = .Some(nsid.trim())
+    }
+    if resp.status == 202u16 || resp.status == 204u16 || resp.body.trim().is_empty() {
+        return []
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return mcp_jsonrpc_error_lines(
+            mcp_jsonrpc_ids_of(line),
+            BROKER_ERR_BRIDGE_DISCONNECTED,
+            "MCP server HTTP ${resp.status}",
+        )
+    }
+    let ctype = host_ascii_lower(lib_http_header_get(resp.headers, "content-type") ?? "")
+    let out: Vec<str> = []
+    if ctype.contains("text/event-stream") {
+        let (evs, _) = lib_mcp_sse_take_events("${resp.body}\n\n")
+        for i in 0..evs.len() {
+            let d = evs[i].data.trim()
+            if !d.is_empty() { out.push(d) }
+        }
+        return out
+    }
+    let body_trimmed = resp.body.trim()
+    if !body_trimmed.is_empty() {
+        out.push(body_trimmed)
+    }
+    out
+}
+
+priv fn local_proxy_serve_http_conn(
+    cfd: i32,
+    cfg: LocalProxyConfig,
+    parent_pid: u32,
+    alive_file: str,
+    max_line_bytes: u64,
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let mcp_session_id: Option<str> = .None
+    let peer_eof = false
+    while local_proxy_still_alive(parent_pid, alive_file) {
+        if !peer_eof {
+            match host_fd_read(cfd, mut inbox) {
+                .Done { .. } => (),
+                .WouldBlock => std.sys.Clock.sleep(std.time.millis(5)),
+                .Eof => peer_eof = true,
+                .Err { .. } => break,
+            }
+        }
+        let had_line = false
+        loop {
+            match try decode_line_frame(inbox, max_line_bytes) {
+                .Ok(.Ready { line, consumed }) => {
+                    inbox.consume(consumed)
+                    let trimmed = line.trim()
+                    if trimmed.is_empty() { continue }
+                    had_line = true
+                    let reply_lines = local_proxy_forward_http_line(cfg, trimmed, mut mcp_session_id)
+                    for i in 0..reply_lines.len() {
+                        let rb = host_str_bytes("${reply_lines[i]}\n")
+                        if !local_proxy_write_all_fd(cfd, rb) { return }
+                    }
+                },
+                .Ok(.Incomplete) => break,
+                .Err(_) => return,
+            }
+        }
+        if peer_eof {
+            if inbox.len() > 0u64 {
+                let tail = inbox.into_str_lossy().trim()
+                if !tail.is_empty() {
+                    let reply_lines = local_proxy_forward_http_line(cfg, tail, mut mcp_session_id)
+                    for i in 0..reply_lines.len() {
+                        let rb = host_str_bytes("${reply_lines[i]}\n")
+                        let _ = local_proxy_write_all_fd(cfd, rb)
+                    }
+                }
+            }
+            break
+        }
+        if !had_line && inbox.len() == 0u64 {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+}
+
+/// Entrypoint for `yuki-server mcp --local-proxy-socket <sock> --parent-pid <pid> [--alive-file <f>]`.
+pub fn host_mcp_run_local_proxy_server(
+    socket_path: str,
+    parent_pid: u32,
+    alive_file: str,
+    max_line_bytes: u64,
+) -> u8 needs {
+    PtyFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    std.sys.Process.ignore_sigpipe()
+    if socket_path.is_empty() {
+        std.sys.Stdio.eprintln("yuki-server mcp: --local-proxy-socket requires a socket path")
+        return 2u8
+    }
+    let .Some(cfg) = local_proxy_read_stdin_config() else {
+        std.sys.Stdio.eprintln("yuki-server mcp: missing or invalid local proxy config on stdin")
+        return 1u8
+    }
+    let expected_uid = std.os.current_euid() ?? 0u32
+    let listener = match try std.sys.Unix.listen_with_mode(socket_path, 32, 384u32) {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("yuki-server mcp: listen_with_mode failed: ${err.kind.message()}")
+            return 1u8
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Fs.remove(socket_path) ?? ()
+        return 1u8
+    }
+    let listener_raw = std.os.into_raw(move listener)
+    let sock_id = match try std.sys.Fs.lstat(socket_path) {
+        .Ok(s) if s.kind != .Symlink && (s.mode & 511u16) == 384u16 => match broker_socket_id(s) {
+            .Some(id) => id,
+            .None => {
+                host_fd_close(listener_raw)
+                std.sys.Fs.remove(socket_path) ?? ()
+                return 1u8
+            },
+        },
+        _ => {
+            host_fd_close(listener_raw)
+            std.sys.Fs.remove(socket_path) ?? ()
+            std.sys.Stdio.eprintln("yuki-server mcp: socket failed 0600 check")
+            return 1u8
+        },
+    }
+    defer {
+        host_fd_close(listener_raw)
+        local_mcp_unlink_verified(socket_path, sock_id, true)
+    }
+
+    let rw = std.json.Writer.with_capacity(160)
+    rw.begin_object()
+    rw.field_bool("ready", true)
+    rw.field_str("socket", socket_path)
+    rw.end_object()
+    host_stdio_write_line(rw.finish())
+
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return 1u8,
+    }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    if (try std.sys.Poll.register(mut poll, listener_raw, std.sys.Token { raw: LOCAL_PROXY_TOKEN_LISTENER }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        return 1u8
+    }
+    let sig_opt: Option<std.sys.SignalWatcher> = try {
+        let sw = std.sys.Signals.open([.Term, .Int])?
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            std.sys.Poll.register(mut poll, sfd.raw_fd(), std.sys.Token { raw: LOCAL_PROXY_TOKEN_SIGNAL }, std.sys.Interest.of(.Readable)) ?? ()
+        }
+        .Some(move sw)
+    } catch { std.sys.IoError { .. } => .None }
+    defer {
+        match move sig_opt {
+            .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+            .None => (),
+        }
+    }
+
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let done = false
+    while !done {
+        if !local_proxy_still_alive(parent_pid, alive_file) {
+            break
+        }
+        ready.clear()
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(25_000_000u64))?
+            true
+        } catch {
+            err => err.is_interrupted(),
+        }
+        if !waited { break }
+        for i in 0..ready.len() {
+            if ready[i].token.raw == LOCAL_PROXY_TOKEN_SIGNAL {
+                done = true
+                break
+            }
+            if ready[i].token.raw != LOCAL_PROXY_TOKEN_LISTENER { continue }
+            loop {
+                let l = std.os.from_raw(listener_raw)
+                let acc: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept_nonblocking(l)?)
+                } catch { std.sys.IoError { .. } => .None }
+                let _ = std.os.into_raw(move l)
+                let .Some(cfd_owned) = acc else { break }
+                let peer_ok = try {
+                    let peer = std.sys.Unix.peer(cfd_owned)?
+                    peer.uid() == expected_uid
+                } catch { std.sys.IoError { .. } => false }
+                if !peer_ok {
+                    std.sys.Net.close_quiet(move cfd_owned)
+                    continue
+                }
+                if (try std.sys.Net.set_nonblocking(cfd_owned, true)) is .Err(_) {
+                    std.sys.Net.close_quiet(move cfd_owned)
+                    continue
+                }
+                let cfd = std.os.into_raw(move cfd_owned)
+                if cfg.transport == "stdio" {
+                    local_proxy_serve_stdio_conn(cfd, cfg, parent_pid, alive_file, max_line_bytes)
+                } else {
+                    local_proxy_serve_http_conn(cfd, cfg, parent_pid, alive_file, max_line_bytes)
+                }
+                host_fd_close(cfd)
+            }
+        }
+    }
+    0u8
+}

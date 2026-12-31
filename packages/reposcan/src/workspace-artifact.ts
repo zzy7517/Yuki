@@ -1,6 +1,6 @@
 /**
  * Single source of truth for safe workspace artifact I/O shared by `apps/host` (local) and
- * `apps/remote` (SSH daemon).
+ * `yuki-server remote-daemon` (SSH daemon).
  *
  * Security invariants enforced identically on every machine:
  * - Relative path validation via `validWorkspacePath` (blocks `..`, `.git`, absolute paths, NUL).

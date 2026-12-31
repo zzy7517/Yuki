@@ -70,6 +70,10 @@ pub struct HostSubsystemsState {
     priv magpie_probes: Vec<MagpieProbe>
     priv quota_probes: Vec<DsubProbe>
     priv ssh_connects: Vec<DsshConnectJob>
+    pub ssh_exe_path: Option<str>
+    pub ssh_exe_dir: Option<str>
+    pub ssh_remote_root_override: Option<str>
+    pub ssh_remote_bin_overrides: Map<str, str>
     pub plugin_cmd: Option<str>
     pub plugin_args: Vec<str>
 }
@@ -102,6 +106,10 @@ pub fn HostSubsystemsState.new(
         magpie_probes: [],
         quota_probes: [],
         ssh_connects: [],
+        ssh_exe_path: .None,
+        ssh_exe_dir: .None,
+        ssh_remote_root_override: .None,
+        ssh_remote_bin_overrides: Map.new(),
         plugin_cmd: match plugin_cmd {
             .Some(c) => .Some(c.clone()),
             .None => .None,
@@ -112,6 +120,22 @@ pub fn HostSubsystemsState.new(
 
 pub fn HostSubsystemsState.has_active_ptys(subs: HostSubsystemsState) -> bool {
     !subs.ptys.is_empty()
+}
+
+/// Captures `SshRemoteBinConfig` (`exe_path`, `exe_dir`, overrides) and `YUKI_SSH_REMOTE_ROOT`
+/// once at host startup so env-free SSH reconnects work on macOS and Linux even before first connect.
+pub fn host_subsystems_capture_ssh_config(
+    mut subs: HostSubsystemsState,
+) needs { std.sys.Env, std.sys.Fs } {
+    let bin_cfg = ssh_remote_bin_capture_config(subs.data_dir)
+    subs.ssh_exe_path = match bin_cfg.exe_path { .Some(p) => .Some(p.clone()), .None => .None }
+    subs.ssh_exe_dir = match bin_cfg.exe_dir { .Some(d) => .Some(d.clone()), .None => .None }
+    subs.ssh_remote_bin_overrides = Map.new()
+    bin_cfg.overrides.for_each { k, v => subs.ssh_remote_bin_overrides.insert(k.clone(), v.clone()) }
+    subs.ssh_remote_root_override = match std.sys.Env.var("YUKI_SSH_REMOTE_ROOT") {
+        .Some(rr) if !rr.trim().is_empty() && rr.trim().byte(0) == '/' => .Some(places_normalize_posix_abs(rr.trim())),
+        _ => .None,
+    }
 }
 
 priv fn subs_parse_bounded_u64(

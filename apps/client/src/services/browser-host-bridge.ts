@@ -4,7 +4,7 @@
  * Explicitly opt-in (defaults to `enabled: false`). When enabled by the user on a desktop
  * platform, spawns the local Node 24 `@yuki/browser-engine` companion process over stdio,
  * registers this desktop as a `"client"` `BrowserNode` on the connected Yuki host (working
- * identically over direct `/ws` and E2EE `apps/relay`), tunnels reverse commands and ack-gated
+ * identically over direct `/ws` and E2EE Relay), tunnels reverse commands and ack-gated
  * events, and automatically unregisters + terminates managed Chromium on toggle-off, disconnect,
  * host switch, or app exit.
  */

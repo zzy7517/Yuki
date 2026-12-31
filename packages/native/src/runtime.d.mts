@@ -1,5 +1,19 @@
 import type { Buffer } from "node:buffer";
 
+export interface BloodWasmBufferApi {
+  readonly blood_alloc: (length: number, align: number) => number;
+  readonly blood_free: (ptr: number, length: number) => void;
+}
+
+export function createBufferPool<T extends BloodWasmBufferApi>(
+  createInstance: () => T,
+): {
+  readonly withBuffer: <R>(
+    length: number,
+    use: (api: T, ptr: number) => R,
+  ) => R;
+};
+
 export function searchLines(
   lines: readonly string[],
   query: string,

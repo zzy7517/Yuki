@@ -1,7 +1,7 @@
 Package {
     name: "yuki_server"
     entry: "yuki_server.main"
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
     ffi: Ffi {
         symbols: ["yuki_sqlite_*", "yuki_pty_*", "yuki_tls_*"]
         common: Link {

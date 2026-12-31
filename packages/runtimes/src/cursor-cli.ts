@@ -418,7 +418,7 @@ class Live {
     // `--trust` is not one of the bypass flags: it is what lets `-p` run in a workspace the CLI has
     // not seen before, so it is passed whatever the permission mode. The other three are the
     // bypass, and `inherit` means the CLI's own configuration decides instead
-    // (`apps/remote/src/daemon/permissions.ts`).
+    // (`yuki-server remote-daemon` permission policies).
     const args = [
       "-p",
       "--output-format",

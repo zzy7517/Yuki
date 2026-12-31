@@ -73,7 +73,7 @@ priv fn w3a5_mock_daemon_py() -> str {
     b.push_str("        continue\n")
     b.push_str("    if method == 'hello':\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{\n")
-    b.push_str("            'protocol':1,'sha256':SHA,'version':'1.0.0','node':'blood-0.0.25',\n")
+    b.push_str("            'protocol':1,'sha256':SHA,'version':'1.0.0','node':'blood-0.0.28',\n")
     b.push_str("            'platform':'linux','arch':'x64','libc':'glibc','pid':4242,'connGen':7,\n")
     b.push_str("            'home':'/home/dev','runtimes':['codex'],'capabilities':[\n")
     b.push_str("                'hello','status','places.serve','machine.resources','session.attach',\n")

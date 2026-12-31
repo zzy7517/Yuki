@@ -2,7 +2,7 @@
  * Local Yuki runtime contract types & pure helpers decoupled from legacy OAR packages.
  *
  * Every type here is structurally identical to the wire/runtime contract shared across
- * `@yuki/runtimes`, `@yuki/host`, and `@yuki/remote` so callers never need to import
+ * `@yuki/runtimes` and `@yuki/host` so callers never need to import
  * legacy runtime packages when no legacy runtime execution is involved.
  */
 

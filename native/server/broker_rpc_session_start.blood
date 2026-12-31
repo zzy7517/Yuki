@@ -279,6 +279,185 @@ priv fn broker_merge_open_options_mcp(base_open_options: str, servers_json: str)
     w.finish()
 }
 
+priv fn broker_can_bridge_local_stdio(runtime_id: str) -> bool {
+    runtime_id == "antigravity" || runtime_id == "devin" || runtime_id == "vibe"
+}
+
+priv fn broker_parse_kv_pairs_map(pairs: Vec<str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        if host_str_find_byte(p, '=', 0u64) is .Some(eq) && eq > 0u64 {
+            out.insert(host_str_slice(p, 0u64, eq), host_str_slice(p, eq + 1u64, p.len()))
+        }
+    }
+    out
+}
+
+pub fn broker_decode_json_str_vec(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = host_str_bytes(if raw.is_empty() { "[]" } else { raw })
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(arr)) = (try cur.next_doc()) else { return out }
+    if acp_json_kind_or_null(arr) != .Array { return out }
+    let it = arr
+    loop {
+        let .Some(el) = acp_json_next_elem(mut it) else { break }
+        if acp_json_as_str_opt(el) is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+pub fn broker_decode_kv_json_map(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let b = host_str_bytes(if raw.is_empty() { "[]" } else { raw })
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return out }
+    let k = acp_json_kind_or_null(doc)
+    if k == .Array {
+        let it = doc
+        loop {
+            let .Some(el) = acp_json_next_elem(mut it) else { break }
+            let key = acp_json_opt_str(el, "key") ?? (acp_json_opt_str(el, "k") ?? "")
+            let val = acp_json_opt_str(el, "value") ?? (acp_json_opt_str(el, "v") ?? "")
+            if !key.is_empty() { out.insert(key, val) }
+        }
+    } else if k == .Object {
+        let it = doc
+        loop {
+            let .Some(f) = (it.next_field() ?? .None) else { break }
+            let key = f.key_str() ?? ""
+            if !key.is_empty() {
+                if acp_json_as_str_opt(f.value) is .Some(v) { out.insert(key, v) }
+            }
+        }
+    }
+    out
+}
+
+/// Loads enabled machine-library MCP servers from `<root>/library/catalog.sqlite`
+/// (`NotFound` -> `[]`; corrupt SQLite -> fail closed `.Err`).
+priv fn broker_load_runtime_library_mcp_specs(
+    exec_path: str,
+    root: str,
+    runtime_id: str,
+) -> Result<Vec<BrokerMcpServerSpec>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let db_path = std.path.join(std.path.join(root, "library"), "catalog.sqlite")
+    match try std.sys.Fs.lstat(db_path) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok([]),
+        .Err(err) => return .Err("failed checking machine library catalog: ${err.kind.message()}"),
+        .Ok(st) if st.kind != .File => return .Err("machine library catalog path is not a regular file"),
+        .Ok(_) => (),
+    }
+    if exec_path.is_empty() {
+        return .Err("cannot read machine library catalog without broker exec_path")
+    }
+    let cmd = std.sys.command(exec_path)
+    std.sys.arg(mut cmd, "mcp")
+    std.sys.arg(mut cmd, "--dump-library-catalog")
+    std.sys.arg(mut cmd, db_path)
+    std.sys.arg(mut cmd, "--runtime")
+    std.sys.arg(mut cmd, runtime_id)
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(err) => return .Err("failed spawning machine library reader: ${err.kind.message()}"),
+    }
+    let out_buf = std.bytes.Bytes.with_capacity(4096)
+    let err_buf = std.bytes.Bytes.with_capacity(512)
+    let deadline_ns = std.sys.Clock.now() + 3_000_000_000u64
+    let eof = false
+    loop {
+        if err_buf.len() < 4096u64 {
+            let _ = try { child.read_stderr_within(mut err_buf, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            child.abort()
+            return .Err("machine library catalog reader timed out")
+        }
+        if !eof {
+            let rem = deadline_ns - now_ns
+            let step = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+            let got: i64 = try {
+                child.read_stdout_within(mut out_buf, step)?.to_i64()
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                std.sys.IoError { .. } => 0i64,
+            }
+            if out_buf.len() > 2_097_152u64 {
+                child.abort()
+                return .Err("machine library catalog exceeded 2 MiB limit")
+            }
+            if got == 0i64 { eof = true }
+        }
+        if eof {
+            if (try child.try_wait()) is .Ok(.Some(st)) {
+                let _ = try { child.read_stderr_within(mut err_buf, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                child.abort()
+                if !(st is .Code { code: 0u8 }) {
+                    let msg = err_buf.into_str_lossy().trim()
+                    return .Err(if msg.is_empty() { "corrupt or unreadable machine library catalog" } else { msg })
+                }
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+    let raw = out_buf.into_str_lossy().trim()
+    let b = host_str_bytes(if raw.is_empty() { "[]" } else { raw })
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(arr)) = (try cur.next_doc()) else {
+        return .Err("invalid machine library catalog JSON")
+    }
+    if acp_json_kind_or_null(arr) != .Array {
+        return .Err("invalid machine library catalog JSON")
+    }
+    let out: Vec<BrokerMcpServerSpec> = []
+    let it = arr
+    loop {
+        let .Some(el) = acp_json_next_elem(mut it) else { break }
+        if acp_json_kind_or_null(el) != .Object { continue }
+        let name = acp_json_opt_str(el, "name") ?? ""
+        if name.is_empty() { continue }
+        let tr = acp_json_opt_str(el, "transport") ?? "stdio"
+        let is_http = tr == "http" || tr == "sse"
+        let command = acp_json_opt_str(el, "command") ?? ""
+        let args = broker_parse_str_array_opt(el, "args")
+        let url = acp_json_opt_str(el, "url") ?? ""
+        let env: Map<str, str> = Map.new()
+        if acp_json_opt_field(el, "env") is .Some(ev) && acp_json_kind_or_null(ev) == .Object {
+            let ec = ev
+            loop {
+                let .Some(f) = (ec.next_field() ?? .None) else { break }
+                let k = f.key_str() ?? ""
+                if !k.is_empty() {
+                    if acp_json_as_str_opt(f.value) is .Some(v) { env.insert(k, v) }
+                }
+            }
+        }
+        let headers: Map<str, str> = Map.new()
+        if acp_json_opt_field(el, "headers") is .Some(hv) && acp_json_kind_or_null(hv) == .Object {
+            let hc = hv
+            loop {
+                let .Some(f) = (hc.next_field() ?? .None) else { break }
+                let k = f.key_str() ?? ""
+                if !k.is_empty() {
+                    if acp_json_as_str_opt(f.value) is .Some(v) { headers.insert(k, v) }
+                }
+            }
+        }
+        out.push(BrokerMcpServerSpec { name, is_http, command, args, url, env, headers })
+    }
+    .Ok(out)
+}
+
 priv fn broker_session_purpose_from_str(raw: Option<str>) -> SessionPurpose {
     match raw {
         .Some(s) if s == "task" => .Task,
@@ -406,6 +585,9 @@ priv fn broker_handle_session_start(
     let env_pairs: Vec<str> = []
     let env_pairs_err: Option<str> = .None
     let leader_enforcement: Option<str> = .None
+    let runtime_library = acp_json_bool_or(params, "runtimeLibrary", false)
+    let is_remote_daemon = false
+    let login_overlay_pairs: Vec<str> = []
     let given_mcp_specs: Vec<BrokerMcpServerSpec> = []
     let mcp_bridge_refs: Vec<BrokerMcpServerRef> = match broker_parse_mcp_bridges(params) {
         .Ok(list) => list,
@@ -488,6 +670,13 @@ priv fn broker_handle_session_start(
                 if bopts.bool_or("hasProfileEnv", false)? {
                     has_profile_env = true
                 }
+                if bopts.bool_or("remoteDaemon", false)? {
+                    is_remote_daemon = true
+                }
+                let b_login_overlay = broker_parse_str_array_opt(bopts, "loginOverlayPairs")
+                if !b_login_overlay.is_empty() {
+                    login_overlay_pairs = move b_login_overlay
+                }
                 match broker_parse_strict_str_array(bopts, "envPairs") {
                     .Ok(.Some(b_env_pairs)) => env_pairs = move b_env_pairs,
                     .Ok(.None) => (),
@@ -548,19 +737,94 @@ priv fn broker_handle_session_start(
         return
     }
 
-    // Validate MCP server selection & Leader isolation (`permissions.ts`), and register
-    // host MCP bridges BEFORE spawning the runtime so CLI startup probes succeed.
+    // Validate MCP server selection & Leader isolation (`permissions.ts`), load
+    // machine-library MCP catalog when `runtimeLibrary == true && !restricted`,
+    // start credential-free `0600` local UDS proxies for `local` servers, and
+    // register host MCP bridges BEFORE spawning the runtime.
+    let catalog_mcp_specs: Vec<BrokerMcpServerSpec> = if runtime_library && !restricted {
+        match broker_load_runtime_library_mcp_specs(state.config.exec_path, state.paths.root, runtime_id) {
+            .Ok(specs) => specs,
+            .Err(emsg) => {
+                broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                    code: BROKER_ERR_RUNTIME_ERROR, message: emsg, data_json: .None,
+                })
+                return
+            },
+        }
+    } else {
+        []
+    }
+    let login_overlay = broker_parse_kv_pairs_map(login_overlay_pairs)
+    let can_bridge_local_stdio = broker_can_bridge_local_stdio(runtime_id)
+    let host_build = !is_remote_daemon
     let bridged_specs = broker_host_mcp_server_specs(state.config.exec_path, state.config.root, mcp_bridge_refs)
     let selected_mcp = broker_select_mcp_servers(
         given_mcp_specs,
-        [],
+        catalog_mcp_specs,
         BrokerMcpSelectOptions {
             is_leader: restricted,
-            host_build: true,
-            can_bridge_local_stdio: false,
+            host_build,
+            can_bridge_local_stdio,
         },
-        Map.new(),
+        login_overlay,
     )
+    let local_to_bridge: Vec<BrokerMcpServerSpec> = selected_mcp.local
+    for di in 0..selected_mcp.direct.len() {
+        let d = selected_mcp.direct[di]
+        if d.is_http && d.headers.len() > 0u64 {
+            local_to_bridge.push(BrokerMcpServerSpec {
+                name: d.name.clone(),
+                is_http: d.is_http,
+                command: d.command.clone(),
+                args: d.args.clone(),
+                url: d.url.clone(),
+                env: d.env.clone(),
+                headers: d.headers.clone(),
+            })
+        } else {
+            bridged_specs.push(BrokerMcpServerSpec {
+                name: d.name.clone(),
+                is_http: d.is_http,
+                command: d.command.clone(),
+                args: d.args.clone(),
+                url: d.url.clone(),
+                env: d.env.clone(),
+                headers: d.headers.clone(),
+            })
+        }
+    }
+    let started_local_proxies = false
+    if !local_to_bridge.is_empty() {
+        match state.mcp_bridges.local_proxies.start_proxies(
+            host_id,
+            state.config.exec_path,
+            state.paths.run_dir,
+            state.pid,
+            local_to_bridge,
+        ) {
+            .Ok(proxy_specs) => {
+                started_local_proxies = true
+                for pi in 0..proxy_specs.len() {
+                    let ps = proxy_specs[pi]
+                    bridged_specs.push(BrokerMcpServerSpec {
+                        name: ps.name.clone(),
+                        is_http: ps.is_http,
+                        command: ps.command.clone(),
+                        args: ps.args.clone(),
+                        url: ps.url.clone(),
+                        env: ps.env.clone(),
+                        headers: ps.headers.clone(),
+                    })
+                }
+            },
+            .Err(emsg) => {
+                broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                    code: BROKER_ERR_RUNTIME_ERROR, message: emsg, data_json: .None,
+                })
+                return
+            },
+        }
+    }
     let final_mcp_specs: Vec<BrokerMcpServerSpec> = match broker_machine_mcp_options(
         restricted,
         selected_mcp.given,
@@ -568,6 +832,9 @@ priv fn broker_handle_session_start(
     ) {
         .Ok(specs) => specs,
         .Err(emsg) => {
+            if started_local_proxies {
+                state.mcp_bridges.local_proxies.end_for_host(host_id)
+            }
             broker_send_error(mut state, mut client, req_id, BrokerRpcError {
                 code: BROKER_ERR_BAD_REQUEST, message: emsg, data_json: .None,
             })
@@ -578,6 +845,9 @@ priv fn broker_handle_session_start(
         state.mcp_bridges.register(host_id, client.fd, client.id, mcp_bridge_refs)
     } else {
         []
+    }
+    if started_local_proxies {
+        registered_bridge_ids.push("$LOCAL_MCP_PROXY_SENTINEL_PREFIX$host_id")
     }
 
     // =========================================================================
@@ -785,6 +1055,10 @@ priv fn broker_handle_session_start(
         .None => false,
     }
     if dup_live {
+        if !registered_bridge_ids.is_empty() {
+            let end_n = state.mcp_bridges.end_session(registered_bridge_ids, .None)
+            broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+        }
         broker_send_error(
             mut state,
             mut client,
@@ -938,7 +1212,7 @@ priv fn broker_release_pending_start_slot(mut state: BrokerState, host_id: str) 
 }
 
 /// Releases start-slot bookkeeping after an in-flight ACP open was aborted due to client disconnect.
-pub fn broker_cancel_pending_acp_open(mut state: BrokerState, meta: BrokerPendingAcpMeta) {
+pub fn broker_cancel_pending_acp_open(mut state: BrokerState, meta: BrokerPendingAcpMeta) needs { PtyFfi, std.sys.Fs } {
     broker_release_pending_start_slot(mut state, meta.host_id)
     let bids = state.mcp_bridges.bridge_ids_for_host(meta.host_id)
     if !bids.is_empty() {
@@ -952,7 +1226,7 @@ pub fn broker_fail_pending_acp_open(
     mut state: BrokerState,
     meta: BrokerPendingAcpMeta,
     err_msg: str,
-) needs { std.sys.Fs } {
+) needs { PtyFfi, std.sys.Fs } {
     broker_release_pending_start_slot(mut state, meta.host_id)
     let bids = state.mcp_bridges.bridge_ids_for_host(meta.host_id)
     if !bids.is_empty() {
@@ -985,17 +1259,27 @@ pub fn broker_complete_pending_acp_open(
     move meta: BrokerPendingAcpMeta,
     move acp_cli: AcpClient,
     init_events: Vec<DriverEvent>,
-) needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+) needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
     broker_release_pending_start_slot(mut state, meta.host_id)
     let client = match state.clients.remove(meta.client_fd) {
         .Some(c) if !c.closed && c.id == meta.client_id => move c,
         .Some(other) => {
             state.clients.insert(meta.client_fd, move other)
             let _ = acp_cli.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
+            let drop_bids = state.mcp_bridges.bridge_ids_for_host(meta.host_id)
+            if !drop_bids.is_empty() {
+                let end_n = state.mcp_bridges.end_session(drop_bids, .None)
+                broker_deliver_mcp_notifies(mut state, end_n)
+            }
             return
         },
         .None => {
             let _ = acp_cli.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
+            let drop_bids = state.mcp_bridges.bridge_ids_for_host(meta.host_id)
+            if !drop_bids.is_empty() {
+                let end_n = state.mcp_bridges.end_session(drop_bids, .None)
+                broker_deliver_mcp_notifies(mut state, end_n)
+            }
             return
         },
     }
@@ -1007,6 +1291,11 @@ pub fn broker_complete_pending_acp_open(
     }
     if dup_live_acp {
         let _ = acp_cli.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
+        let dup_bids = state.mcp_bridges.bridge_ids_for_host(meta.host_id)
+        if !dup_bids.is_empty() {
+            let end_n = state.mcp_bridges.end_session(dup_bids, .None)
+            broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+        }
         broker_send_error(
             mut state,
             mut client,

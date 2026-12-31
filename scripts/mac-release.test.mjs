@@ -11,7 +11,13 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { hostLayout } from "./mac-desktop-host.mjs";
+import {
+  REMOTE_BINS_MANIFEST,
+  REMOTE_BIN_NAME,
+  assertEmbeddedRemoteBins,
+  embedRemoteBloodBinaries,
+  hostLayout,
+} from "./mac-desktop-host.mjs";
 import { releaseConfig } from "./mac-release-config.mjs";
 import {
   NODE_RUNTIME_ENTITLEMENTS,
@@ -292,5 +298,89 @@ test("resolveOptions validates smoke and Developer ID release environments", (t)
         },
       }),
     /Developer ID Application/u,
+  );
+});
+
+test("resignBundle refreshes remote-bins/manifest.json after codesign mutates darwin-* Mach-O payloads and before sealing Yuki.app", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-release-resign-remote-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const bundle = join(dir, "build", "Yuki.app");
+  const layout = hostLayout(join(bundle, "Contents", "Resources"));
+  const armNode = layout.node("arm64");
+  const x64Node = layout.node("x64");
+  for (const file of [armNode, x64Node]) {
+    mkdirSync(resolve(file, ".."), { recursive: true });
+    writeFileSync(file, MACH_O_64_LE);
+  }
+
+  const srcBins = join(dir, "remote-bins-src");
+  const darwinArm64 = Buffer.alloc(64);
+  darwinArm64.write("cffaedfe", 0, "hex");
+  darwinArm64.writeUInt32LE(16_777_228, 4);
+  const linuxX64 = Buffer.alloc(64);
+  Buffer.from("7f454c4602010100", "hex").copy(linuxX64, 0);
+  linuxX64.writeUInt16LE(62, 18);
+  mkdirSync(join(srcBins, "darwin-arm64"), { recursive: true });
+  mkdirSync(join(srcBins, "linux-x86_64-gnu"), { recursive: true });
+  writeFileSync(join(srcBins, "darwin-arm64", REMOTE_BIN_NAME), darwinArm64);
+  writeFileSync(join(srcBins, "linux-x86_64-gnu", REMOTE_BIN_NAME), linuxX64);
+
+  const initial = embedRemoteBloodBinaries({
+    sourceRemoteBinsDir: srcBins,
+    stagedHostDir: layout.host,
+    root,
+  });
+
+  const identity = "Developer ID Application: Example Corp (TEAM123456)";
+  const signedTargets = [];
+  let manifestValidBeforeOuterSeal = false;
+  resignBundle({
+    bundle,
+    identity,
+    entitlementsDir: dir,
+    exec: (cmd, ...args) => {
+      assert.equal(cmd, "codesign");
+      const target = args.at(-1);
+      signedTargets.push(target);
+      if (target === bundle) {
+        // Manifest MUST already match post-signed darwin binaries before outer bundle seal!
+        assertEmbeddedRemoteBins(layout.host, { requireRemoteBins: true });
+        manifestValidBeforeOuterSeal = true;
+      } else {
+        // Simulate real codesign appending a code signature blob to Mach-O files.
+        const current = readFileSync(target);
+        writeFileSync(
+          target,
+          Buffer.concat([current, Buffer.from("CODESIGN-BLOB")]),
+        );
+      }
+    },
+  });
+
+  const darwinBin = join(layout.remoteBins, "darwin-arm64", REMOTE_BIN_NAME);
+  const linuxBin = join(layout.remoteBins, "linux-x86_64-gnu", REMOTE_BIN_NAME);
+  assert.equal(signedTargets.includes(darwinBin), true);
+  assert.equal(signedTargets.includes(linuxBin), false);
+  assert.equal(signedTargets.at(-1), bundle);
+  assert.equal(manifestValidBeforeOuterSeal, true);
+
+  // Post-sign verification passes and reflects the mutated darwin binary size & sha256.
+  assertEmbeddedRemoteBins(layout.host, { requireRemoteBins: true });
+  const updated = JSON.parse(
+    readFileSync(join(layout.remoteBins, REMOTE_BINS_MANIFEST), "utf8"),
+  );
+  assert.equal(
+    updated.targets["darwin-arm64"].size,
+    darwinArm64.length + "CODESIGN-BLOB".length,
+  );
+  assert.notEqual(
+    updated.targets["darwin-arm64"].sha256,
+    initial.manifest.targets["darwin-arm64"].sha256,
+  );
+  assert.deepEqual(
+    updated.targets["linux-x86_64-gnu"],
+    initial.manifest.targets["linux-x86_64-gnu"],
   );
 });

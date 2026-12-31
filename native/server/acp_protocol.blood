@@ -708,7 +708,7 @@ pub fn acp_encode_initialize(id: u64, protocol_version: u64) -> str {
     out.push_u64(id)
     out.push_str(",\"method\":\"initialize\",\"params\":{\"protocolVersion\":")
     out.push_u64(protocol_version)
-    out.push_str(",\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":true,\"elicitation\":{\"form\":{}},\"_meta\":$ACP_CLIENT_META},\"clientInfo\":{\"name\":\"yuki-server\",\"version\":")
+    out.push_str(",\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false,\"elicitation\":{\"form\":{}},\"_meta\":$ACP_CLIENT_META},\"clientInfo\":{\"name\":\"yuki-server\",\"version\":")
     out.push_str(std.json.encode<str>(SERVER_VERSION))
     out.push_str("}}}")
     out.into_str_lossy()
@@ -798,6 +798,17 @@ pub fn acp_encode_session_prompt_blocks(
 pub fn acp_encode_session_cancel(native_session_id: str) -> str {
     let out = std.bytes.Bytes.with_capacity(128)
     out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":")
+    out.push_str(std.json.encode<str>(native_session_id))
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Encodes ACP `session/close` request (sent only when negotiated via `closeSession` / `sessionCapabilities.close`).
+pub fn acp_encode_session_close(id: u64, native_session_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"session/close\",\"params\":{\"sessionId\":")
     out.push_str(std.json.encode<str>(native_session_id))
     out.push_str("}}")
     out.into_str_lossy()
@@ -1186,7 +1197,7 @@ priv fn acp_merge_subagent_summary_payload(summary_raw: str, subagent_meta: Opti
     }
 }
 
-priv fn acp_extract_content_text(c: std.json.Cursor) -> Option<str> {
+pub fn acp_extract_content_text(c: std.json.Cursor) -> Option<str> {
     let kind = acp_json_kind_or_null(c)
     if kind == .Str {
         return acp_json_as_str_opt(c)

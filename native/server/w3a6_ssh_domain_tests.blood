@@ -164,7 +164,7 @@ test "W3A-6 M-019: ControlMaster drop watcher, 9-rung reconnect ladder, stableMs
         w3a6_write_hello_wire_custom(
             std.path.join(ctrl_dir, "hello.wire"),
             "",
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.0\",\"node\":\"blood-0.0.25\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":5151,\"connGen\":2,\"sha256\":\"$fake_sha\",\"home\":\"$remote_home\",\"resources\":{\"cpuPct\":4.2,\"memUsedBytes\":1024},\"capabilities\":[\"hello\",\"session.queryDispatch\"]}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.0\",\"node\":\"blood-0.0.28\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":5151,\"connGen\":2,\"sha256\":\"$fake_sha\",\"home\":\"$remote_home\",\"resources\":{\"cpuPct\":4.2,\"memUsedBytes\":1024},\"capabilities\":[\"hello\",\"session.queryDispatch\"]}}",
         )?
         w3a6_make_master_mock_ssh(bin_dir, ctrl_dir, remote_home)?
 
@@ -566,7 +566,7 @@ test "W3A-6 M-021: private 0600 known_hosts, StrictHostKeyChecking mapping & non
         let .Some(rec) = dssh_get_host(db, hid)? else { assert false; return }
 
         // Seed existing `programStatus` in `deploy_meta_json` and verify `KnownHosts` cache preserves it!
-        dssh_persist_program_meta(db, hid, "running", .None, "", "/remote/yuki-server", now)
+        dssh_persist_program_meta(db, hid, "running", .None, "", "/remote/yuki-server", "", now)
         let k1 = dssh_resolve_host_keys(db, .Some(mock_ssh.clone()), rec, cfg_dir, .None, tmp.path(), .None, now)
         assert k1.own_file == own_path
         assert k1.files.len() >= 2u64
@@ -590,10 +590,10 @@ test "W3A-6 M-021: private 0600 known_hosts, StrictHostKeyChecking mapping & non
 }
 
 // ============================================================================
-// M-022: Fail-Closed `.TwoFileJs` & Unverified Daemon (NEVER Fabricate Online)
+// M-022: Fail-Closed Missing Cross-Arch Binary & Unverified Daemon (NEVER Fabricate Online)
 // ============================================================================
 
-test "W3A-6 M-022: TwoFileJs and daemonPid=0 fail closed offline with remote_deploy_failed" {
+test "W3A-6 M-022: missing darwin-arm64 binary and daemonPid=0 fail closed offline with remote_deploy_failed" {
     provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("m22")?
         defer tmp.close_quiet()
@@ -615,7 +615,7 @@ test "W3A-6 M-022: TwoFileJs and daemonPid=0 fail closed offline with remote_dep
         std.sys.Fs.create_dir(cfg_dir)?
         std.sys.Fs.create_dir(remote_home)?
 
-        // Case 1: macOS arm64 -> negotiates `.TwoFileJs` -> MUST fail closed offline!
+        // Case 1: macOS arm64 with no local darwin-arm64 binary -> MUST fail closed offline with actionable error!
         std.sys.write_text(std.path.join(ctrl_dir, "os"), "Darwin")?
         std.sys.write_text(std.path.join(ctrl_dir, "arch"), "arm64")?
         std.sys.write_text(std.path.join(ctrl_dir, "ldd"), "")?
@@ -638,6 +638,8 @@ test "W3A-6 M-022: TwoFileJs and daemonPid=0 fail closed offline with remote_dep
         assert view1.contains("\"program\":{\"status\":\"failed\"")
         let dm1 = host_sql_query_opt_text_1(db, "SELECT deploy_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid)? ?? ""
         assert dm1.contains("\"code\":\"remote_deploy_failed\"")
+        assert dm1.contains("darwin-arm64")
+        assert dm1.contains("YUKI_SSH_BLOOD_BIN_DARWIN_ARM64")
 
         // Case 2: Linux x86_64 glibc 2.39, but remote daemon hello returns `pid: 0` -> MUST ALSO fail closed!
         std.sys.write_text(std.path.join(ctrl_dir, "os"), "Linux")?
@@ -1176,5 +1178,141 @@ test "W3A-6 M-026: port:null, ssh:// decode, HH:MM:SS, 5s cache, ssh_places git 
         let big_res = dssh_run_captured(big_cmd, 5_000u64)
         assert big_res is .Err(msg) && host_starts_with(msg, "output_overflow")
         let _ = mid
+    }
+}
+
+test "Track3 PartB: live SSH connect deploys darwin-arm64 cache binary, glibc<2.34 musl fallback & env-free reconnect" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-xarch")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        rt.subs.data_dir = tmp.path()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_700_000_000_000i64
+        let caller = CallerContext.local(1u64, now)
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let ctrl_dir = std.path.join(tmp.path(), "ctrl")
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        let remote_home = std.path.join(tmp.path(), "remote-home")
+        std.sys.Fs.create_dir(bin_dir)?
+        std.sys.Fs.create_dir(ctrl_dir)?
+        std.sys.Fs.create_dir(cfg_dir)?
+        std.sys.Fs.create_dir(remote_home)?
+
+        // Install verified Mach-O 64 `darwin-arm64` AND static ELF64 `linux-x86_64-musl` into `<data_dir>/remote-bin/`.
+        let rb_base = std.path.join(tmp.path(), "remote-bin")
+        let mac_dir = std.path.join(rb_base, "darwin-arm64")
+        let musl_dir = std.path.join(rb_base, "linux-x86_64-musl")
+        std.sys.Fs.create_dir_mode(rb_base, 448u32)?
+        std.sys.Fs.create_dir_mode(mac_dir, 448u32)?
+        std.sys.Fs.create_dir_mode(musl_dir, 448u32)?
+        let mac_bytes = t3_make_macho64_bytes(0x0100_000Cu32, "mac-arm64-live")
+        let musl_bytes = t3_make_elf_bytes(0x003Eu16, "linux-x64-musl-live")
+        let mac_sha = host_sha256_hex(mac_bytes.view_of())
+        let musl_sha = host_sha256_hex(musl_bytes.view_of())
+        t3_write_bytes_mode(std.path.join(mac_dir, "yuki-server"), mac_bytes.view_of(), 448u32)?
+        std.sys.write_text(std.path.join(mac_dir, "yuki-server.sha256"), "$mac_sha\n")?
+        t3_write_bytes_mode(std.path.join(musl_dir, "yuki-server"), musl_bytes.view_of(), 448u32)?
+        std.sys.write_text(std.path.join(musl_dir, "yuki-server.sha256"), "$musl_sha\n")?
+
+        w3a6_make_master_mock_ssh(bin_dir, ctrl_dir, remote_home)?
+
+        // 1. macOS arm64 host connects using `<data_dir>/remote-bin/darwin-arm64/yuki-server`!
+        std.sys.write_text(std.path.join(ctrl_dir, "os"), "Darwin")?
+        std.sys.write_text(std.path.join(ctrl_dir, "arch"), "arm64")?
+        std.sys.write_text(std.path.join(ctrl_dir, "ldd"), "")?
+        std.sys.write_text(std.path.join(ctrl_dir, "deploy.sha"), mac_sha)?
+        w3a6_write_hello_wire_custom(
+            std.path.join(ctrl_dir, "hello.wire"),
+            "",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"$SERVER_VERSION\",\"node\":\"blood\",\"platform\":\"darwin\",\"arch\":\"arm64\",\"libc\":\"darwin\",\"pid\":7171,\"connGen\":1,\"sha256\":\"$mac_sha\",\"home\":\"$remote_home\",\"capabilities\":[\"hello\"]}}",
+        )?
+        let (hid_mac, mid_mac) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"Mac Studio\",\"host\":\"dev@macstudio.lab\"}", now)?
+        let _ = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", std.path.join(remote_home, ".yuki-remote"))
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid_mac\"}", caller, cfg_dir, now,
+            )
+        }
+        let _ = w3a6_poll_until_idle(db, mut rt, now)
+        assert dssh_get_connection(db, hid_mac, now)?.status == "connected"
+        assert (host_sql_query_opt_text_1(db, "SELECT status FROM machine WHERE id = ?1;", mid_mac)? ?? "") == "online"
+        // P1 #4: `dssh_finalize_connect` persists `rh.sha256` into `deploy_meta_json` & `remote_meta_json`!
+        let mac_dep_meta = host_sql_query_opt_text_1(db, "SELECT deploy_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid_mac)? ?? ""
+        let mac_rem_meta = host_sql_query_opt_text_1(db, "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid_mac)? ?? ""
+        assert mac_dep_meta.contains("\"sha256\":\"$mac_sha\"")
+        assert mac_rem_meta.contains("\"sha256\":\"$mac_sha\"")
+
+        // 2. Old Linux glibc 2.31 host falls back to static `linux-x86_64-musl` binary and connects!
+        std.sys.write_text(std.path.join(ctrl_dir, "os"), "Linux")?
+        std.sys.write_text(std.path.join(ctrl_dir, "arch"), "x86_64")?
+        std.sys.write_text(std.path.join(ctrl_dir, "ldd"), "ldd (GNU libc) 2.31")?
+        std.sys.write_text(std.path.join(ctrl_dir, "deploy.sha"), musl_sha)?
+        w3a6_write_hello_wire_custom(
+            std.path.join(ctrl_dir, "hello.wire"),
+            "",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"$SERVER_VERSION\",\"node\":\"blood\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"musl\",\"pid\":7272,\"connGen\":1,\"sha256\":\"$musl_sha\",\"home\":\"$remote_home\",\"capabilities\":[\"hello\"]}}",
+        )?
+        let (hid_musl, _) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"Legacy Linux\",\"host\":\"dev@oldlinux.lab\"}", now + 20i64)?
+        let _ = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", std.path.join(remote_home, ".yuki-remote"))
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid_musl\"}", caller, cfg_dir, now + 20i64,
+            )
+        }
+        let _ = w3a6_poll_until_idle(db, mut rt, now + 20i64)
+        assert dssh_get_connection(db, hid_musl, now + 20i64)?.status == "connected"
+
+        // 3. P2 #6: `host_subsystems_capture_ssh_config` captures `exe_dir`/`overrides`/`remote_root_override`
+        //    at boot BEFORE any interactive connect, and `dssh_start_reconnect_job_no_env` uses them env-free!
+        let custom_rroot = std.path.join(remote_home, "custom-boot-root")
+        let fresh_subs = HostSubsystemsState.new(rt.subs.data_dir, rt.subs.default_cwd, .None, [])
+        defer { host_subsystems_shutdown_all(move fresh_subs) }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", custom_rroot)
+            std.sys.Env.Test.set("YUKI_SSH_BLOOD_BIN_LINUX_X86_64", std.path.join(musl_dir, "yuki-server"))
+            host_subsystems_capture_ssh_config(mut fresh_subs)
+        }
+        assert fresh_subs.ssh_remote_root_override == .Some(custom_rroot.clone())
+        assert fresh_subs.ssh_remote_bin_overrides.lookup("YUKI_SSH_BLOOD_BIN_LINUX_X86_64").is_some()
+        let evs_r: Vec<HostWireOutboundEvent> = []
+        let dirty_r: Vec<str> = []
+        let started = dssh_start_reconnect_job_no_env(
+            db, mut fresh_subs, hid_musl,
+            DsshReconnectMeta {
+                next_retry_at_ms: now + 100i64,
+                delay_index: 0u32,
+                attempts: 1i64,
+                config_dir: cfg_dir,
+                ssh_bin: std.path.join(bin_dir, "ssh"),
+                env_path: "$bin_dir:/usr/bin:/bin",
+                env_home: remote_home,
+                env_auth_sock: "",
+                isolated: false,
+            },
+            now + 100i64, mut evs_r, mut dirty_r,
+        )
+        assert started
+        assert !fresh_subs.ssh_connects.is_empty()
+        assert fresh_subs.ssh_connects[0].meta.remote_root_override == .Some(custom_rroot.clone())
+        let poll_r_evs: Vec<HostWireOutboundEvent> = []
+        let poll_r_dirty: Vec<str> = []
+        let spoll = std.sys.Poll.open()?
+        let sevs: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+        for _ in 0..400 {
+            domain_ssh_poll(db, mut fresh_subs, now + 100i64, mut poll_r_evs, mut poll_r_dirty)
+            if fresh_subs.ssh_connects.is_empty() { break }
+            let _ = try { std.sys.Poll.wait(mut spoll, mut sevs, .Some(10_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+        }
+        std.sys.Poll.close(mut spoll) ?? ()
+        assert dssh_get_connection(db, hid_musl, now + 100i64)?.status == "connected"
+        let rmeta_after = host_sql_query_opt_text_1(db, "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid_musl)? ?? ""
+        assert rmeta_after.contains(custom_rroot)
     }
 }

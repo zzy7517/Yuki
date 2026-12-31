@@ -607,9 +607,12 @@ pub fn broker_run_server(
     let sids = state.sessions.keys()
     for i in 0..sids.len() {
         if state.sessions.remove(sids[i]) is .Some(s) {
+            let bids = state.mcp_bridges.bridge_ids_for_host(s.host_id)
+            if !bids.is_empty() { let _ = state.mcp_bridges.end_session(bids, .Some("shutdown")) }
             s.ring.forget()
         }
     }
+    state.mcp_bridges.local_proxies.end_all()
 
     match move sig_watcher_opt {
         .Some(sw) => std.sys.Signals.close(move sw) ?? (),

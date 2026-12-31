@@ -94,7 +94,7 @@ pub fn AdapterSessionRole.as_str(r: AdapterSessionRole) -> str {
 pub enum AdapterDeploymentTarget {
     DesktopBundle { resources_dir: str, arch: str }
     StandaloneLinuxService { service_root: str, arch: str }
-    SshRemoteCache { cache_root: str, platform: str, arch: str, legacy_remote_dir: Option<str> }
+    SshRemoteCache { cache_root: str, platform: str, arch: str }
     ExplicitBundleDir { bundle_dir: str, node_bin: Option<str>, blood_server_bin: Option<str> }
 }
 
@@ -133,7 +133,7 @@ pub struct AdapterManifestEntry {
     pub min_node_major: u64
 }
 
-/// Result of locating a bundled LodyAI Adapter (or verified 2-file legacy SSH fallback).
+/// Result of locating a bundled LodyAI Adapter.
 pub enum AdapterBundleResolution {
     BundledReady {
         manifest: AdapterManifestEntry
@@ -141,13 +141,6 @@ pub enum AdapterBundleResolution {
         entrypoint_path: str
         js_runtime_path: str
         js_runtime_version: Option<str>
-    }
-    LegacyTwoFileFallback {
-        meta_path: str
-        program_path: str
-        relay_path: str
-        program_sha256: str
-        relay_sha256: str
     }
 }
 
@@ -243,6 +236,10 @@ pub struct AdapterLaunchRequest {
     pub vendor_cli_path: Option<str>
     pub blood_server_bin: Option<str>
     pub resume_native_id: Option<str>
+    pub fork_native_id: Option<str>
+    pub fork_turn_id: Option<str>
+    pub origin_project_path: Option<str>
+    pub config_option_values_json: Option<str>
     pub inherited_env: Vec<str>
     pub deployment: AdapterDeploymentTarget
     pub verify_node_version: bool
@@ -272,11 +269,14 @@ pub struct AdapterLaunchConfig {
     pub leader_enforcement_verified: bool
     pub lody_extensions: bool
     pub resume_native_id: Option<str>
+    pub fork_native_id: Option<str>
+    pub fork_turn_id: Option<str>
+    pub origin_project_path: Option<str>
+    pub config_option_values_json: Option<str>
     pub bundle_version: Option<str>
     pub bundle_sha256: Option<str>
     pub js_runtime_path: Option<str>
     pub vendor_cli_path: Option<str>
-    pub legacy_two_file: bool
 }
 
 // ============================================================================
@@ -1229,83 +1229,6 @@ priv fn ab_probe_node_version(node_bin: str) -> Result<(u64, str), AdapterError>
     .Ok((major, text))
 }
 
-/// Verifies the legacy SSH 2-file remote bundle (`yuki-remote.meta.json`, `yuki-remote.cjs`,
-/// `yuki-remote-relay.cjs`) with SHA-256 and symlink checks (matching `scripts/mac-desktop-host.mjs`).
-pub fn adapter_verify_legacy_two_file(
-    legacy_dir: str,
-) -> Result<AdapterBundleResolution, AdapterError> needs { std.sys.Fs } {
-    let clean_dir = ab_strip_trailing_slashes(legacy_dir)
-    if !ab_is_safe_abs_dir(clean_dir) {
-        return .Err(.MissingBundle {
-            runtime: "ssh-legacy",
-            detail: "legacy remote directory must be a safe absolute path",
-        })
-    }
-    if ab_has_symlink_under(clean_dir, "yuki-remote.meta.json") {
-        return .Err(.SymlinkBlocked {
-            path: std.path.join(clean_dir, "yuki-remote.meta.json"),
-            detail: "legacy remote metadata must not be a symlink",
-        })
-    }
-    let meta_path = std.path.join(clean_dir, "yuki-remote.meta.json")
-    let meta_bytes = match ab_read_file_bounded(meta_path, ADAPTER_MAX_MANIFEST_BYTES) {
-        .Ok(b) => move b,
-        .Err(msg) => {
-            return .Err(.MissingBundle {
-                runtime: "ssh-legacy",
-                detail: msg,
-            })
-        },
-    }
-    let cur = std.json.Cursor.new(meta_bytes.view_of())
-    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
-    let .Some(doc) = doc_opt else {
-        return .Err(.InvalidManifest {
-            runtime: "ssh-legacy",
-            detail: "yuki-remote.meta.json is not valid JSON",
-        })
-    }
-    let prog_sha = acp_json_opt_str(doc, "sha256") ?? ""
-    if !ab_is_lower_hex(prog_sha, 64) {
-        return .Err(.InvalidManifest {
-            runtime: "ssh-legacy",
-            detail: "yuki-remote.meta.json has invalid program sha256",
-        })
-    }
-    let .Some(relay_obj) = acp_json_opt_field(doc, "relay") else {
-        return .Err(.InvalidManifest {
-            runtime: "ssh-legacy",
-            detail: "yuki-remote.meta.json missing relay metadata",
-        })
-    }
-    let relay_sha = acp_json_opt_str(relay_obj, "sha256") ?? ""
-    if !ab_is_lower_hex(relay_sha, 64) {
-        return .Err(.InvalidManifest {
-            runtime: "ssh-legacy",
-            detail: "yuki-remote.meta.json has invalid relay sha256",
-        })
-    }
-    let program_path = ab_read_verified_artifact(AbArtifactCheck {
-        root: clean_dir.clone(),
-        rel: "yuki-remote.cjs",
-        expected_sha256: prog_sha.clone(),
-        runtime: "ssh-legacy",
-    })?
-    let relay_path = ab_read_verified_artifact(AbArtifactCheck {
-        root: clean_dir,
-        rel: "yuki-remote-relay.cjs",
-        expected_sha256: relay_sha.clone(),
-        runtime: "ssh-legacy",
-    })?
-    .Ok(.LegacyTwoFileFallback {
-        meta_path,
-        program_path,
-        relay_path,
-        program_sha256: prog_sha,
-        relay_sha256: relay_sha,
-    })
-}
-
 priv fn ab_find_first_exec(candidates: Vec<str>) -> Option<str> needs { std.sys.Fs } {
     for i in 0..candidates.len() {
         let p = candidates[i]
@@ -1336,8 +1259,8 @@ priv fn ab_locate_manifest_file(
 }
 
 /// Locates and verifies a standalone LodyAI Adapter bundle and compatible bundled JS runtime
-/// across Desktop bundle, Standalone Linux service, SSH remote cache (with 2-file legacy
-/// fallback), or explicit bundle dir — NEVER falling back to global PATH node/npm.
+/// across Desktop bundle, Standalone Linux service, SSH remote cache, or explicit bundle dir
+/// — NEVER falling back to global PATH node/npm.
 pub fn adapter_locate_bundle(
     runtime: str,
     target: AdapterDeploymentTarget,
@@ -1348,7 +1271,6 @@ pub fn adapter_locate_bundle(
     let layout_root = ""
     let bundle_roots: Vec<str> = []
     let node_candidates: Vec<str> = []
-    let legacy_fallback_dir: Option<str> = .None
 
     match target {
         .DesktopBundle { resources_dir, arch } => {
@@ -1367,7 +1289,7 @@ pub fn adapter_locate_bundle(
             node_candidates.push(std.path.join(root, "node/bin/node"))
             node_candidates.push(std.path.join(root, "bin/node"))
         },
-        .SshRemoteCache { cache_root, platform, arch, legacy_remote_dir } => {
+        .SshRemoteCache { cache_root, platform, arch } => {
             let root = ab_strip_trailing_slashes(cache_root)
             layout_root = root.clone()
             let norm_arch = ab_norm_arch(arch)
@@ -1379,10 +1301,6 @@ pub fn adapter_locate_bundle(
             bundle_roots.push(adapters_dir)
             node_candidates.push(std.path.join(std.path.join(std.path.join(root, "node"), plat_arch), "bin/node"))
             node_candidates.push(std.path.join(std.path.join(std.path.join(root, "runtime"), plat_arch), "bin/node"))
-            legacy_fallback_dir = match legacy_remote_dir {
-                .Some(d) => .Some(d.clone()),
-                .None => .None,
-            }
         },
         .ExplicitBundleDir { bundle_dir, node_bin, .. } => {
             let root = ab_strip_trailing_slashes(bundle_dir)
@@ -1398,10 +1316,6 @@ pub fn adapter_locate_bundle(
 
     let manifest_found = ab_locate_manifest_file(runtime, bundle_roots)
     let .Some((bundle_root, manifest_path)) = manifest_found else {
-        // SSH remote targets fall back to the verified 2-file legacy channel if configured.
-        if legacy_fallback_dir is .Some(legacy_dir) && !legacy_dir.is_empty() {
-            return adapter_verify_legacy_two_file(legacy_dir)
-        }
         return .Err(.MissingBundle {
             runtime: runtime.clone(),
             detail: "no adapter manifest.json found in configured deployment layout",
@@ -1520,15 +1434,10 @@ pub fn adapter_locate_deployment_from_env(
         }
     }
     if std.sys.Env.var("YUKI_REMOTE_CACHE_DIR") is .Some(cdir) && !cdir.trim().is_empty() {
-        let legacy: Option<str> = match std.sys.Env.var("YUKI_LEGACY_REMOTE_DIR") {
-            .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
-            _ => .None,
-        }
         return .SshRemoteCache {
             cache_root: cdir.trim(),
             platform: server_platform(),
             arch: broker_arch_str(),
-            legacy_remote_dir: legacy,
         }
     }
     if std.sys.Env.var("YUKI_SERVICE_ROOT") is .Some(sroot) && !sroot.trim().is_empty() {
@@ -1543,7 +1452,6 @@ pub fn adapter_locate_deployment_from_env(
             cache_root: cache,
             platform: server_platform(),
             arch: broker_arch_str(),
-            legacy_remote_dir: .None,
         }
     }
     .StandaloneLinuxService {

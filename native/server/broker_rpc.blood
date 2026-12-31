@@ -1236,7 +1236,7 @@ priv fn broker_hello_result_json(state: BrokerState, conn_gen: u64) -> str {
     w.field_str("version", SERVER_VERSION)
     w.field_i64("protocol", BROKER_PROTOCOL)
     w.field_str("oar", "blood-native")
-    w.field_str("node", "blood-0.0.25")
+    w.field_str("node", "blood-0.0.28")
     w.field_str("execPath", state.config.exec_path)
     w.field_str("bundle", "")
     w.field_str("sha256", state.config.fingerprint)

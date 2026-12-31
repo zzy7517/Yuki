@@ -2,7 +2,7 @@
  * Single source of truth for where each built-in runtime keeps its native MCP server
  * configuration and user-wide skills directory.
  *
- * Shared by `apps/host` and `apps/remote` so discovery, native MCP syncing, and skill symlink
+ * Shared across host library utilities so discovery, native MCP syncing, and skill symlink
  * placement all agree on paths, config formats, and `~/.agents/skills` sharing rules.
  * Paths and formats are verified against each runtime's own loader and Magpie's target table.
  */

@@ -90,7 +90,7 @@ priv fn w3b8_mock_schedule_daemon_py(caps_json: str, endpoint: str, busy_guard: 
     b.push_str("    if mid is None: continue\n")
     b.push_str("    if method == 'hello':\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{\n")
-    b.push_str("            'protocol':1,'sha256':SHA,'version':'1.0.0','node':'blood-0.0.25',\n")
+    b.push_str("            'protocol':1,'sha256':SHA,'version':'1.0.0','node':'blood-0.0.28',\n")
     b.push_str("            'platform':'linux','arch':'x64','libc':'glibc','pid':4321,'connGen':9,\n")
     b.push_str("            'home':'/home/dev','runtimes':['claude'],'capabilities':CAPS\n")
     b.push_str("        }})\n")

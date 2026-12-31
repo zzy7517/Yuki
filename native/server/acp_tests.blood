@@ -1053,3 +1053,133 @@ test "ACP public results redact decoded keys and preserve non-secret JSON types"
     let safe = acp_public_json(std.json.Cursor.new(raw))
     assert safe == "{\"nested\":[{\"api_key\":\"[REDACTED]\",\"accessToken\":\"[REDACTED]\"}],\"inputTokens\":3,\"ok\":true,\"costUSD\":null}"
 }
+
+test "ACP initialize advertises terminal:false truthfully and rejects unhandled terminal/* requests" {
+    let init_wire = acp_encode_initialize(1u64, ACP_CLIENT_PROTOCOL_VERSION)
+    assert init_wire.contains("\"terminal\":false")
+    assert !init_wire.contains("\"terminal\":true")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-term-truth")?
+        defer tmp.close_quiet()
+        let log_path = std.path.join(tmp.path(), "init.log")
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' "$line" >> "$YUKI_TEST_LOG"
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"term-sess-1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":"t-1","method":"terminal/create","params":{"command":"echo hi"}}\n'
+      IFS= read -r resp
+      case "$resp" in
+        *'-32601'*)
+          printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+          exit 0
+          ;;
+      esac
+      exit 9
+      ;;
+  esac
+done
+"#
+        let reg = DriverRegistry.new()
+        let req = acp_test_base_req("host-term-truth", tmp.path())
+        req.env_pairs = ["YUKI_TEST_LOG=$log_path"]
+        let (cli, _) = AcpClient.spawn(mut reg, req, "/bin/sh", ["-c", script], 5000)?
+        let p_res = try cli.start_prompt("turn-term", "check")
+        if p_res is .Err(err) {
+            let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 100)
+            fail err
+        }
+        let saw_done = false
+        let deadline = std.sys.Clock.now() + 4_000_000_000u64
+        while !saw_done && std.sys.Clock.now() < deadline {
+            let evs = cli.poll_events(40)
+            for i in 0..evs.len() {
+                if evs[i].payload is .TurnEnded { status: "completed", .. } { saw_done = true }
+            }
+        }
+        assert saw_done
+        let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "disposed", 100)
+        let logged = std.sys.Fs.read_text(log_path)?
+        assert logged.contains("\"terminal\":false")
+        assert !logged.contains("\"terminal\":true")
+    }
+}
+
+priv fn acp_test_close_script(caps_json: str) -> str {
+    let sb = std.bytes.Bytes.with_capacity(768)
+    sb.push_str(r#"trap '' TERM
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$YUKI_CLOSE_LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":"#)
+    sb.push_str(caps_json)
+    sb.push_str(r#"}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"close-sess-1"}}\n'
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+exit 0
+"#)
+    sb.into_str_lossy()
+}
+
+test "AcpClient sends bounded session/close on teardown iff negotiated" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-close")?
+        defer tmp.close_quiet()
+
+        // 1. Standard stable `closeSession: true` -> MUST send `session/close` with sessionId before exit.
+        let log_yes = std.path.join(tmp.path(), "close-yes.log")
+        let reg1 = DriverRegistry.new()
+        let req1 = acp_test_base_req("host-close-yes", tmp.path())
+        req1.env_pairs = ["YUKI_CLOSE_LOG=$log_yes"]
+        let (cli1, _) = AcpClient.spawn(mut reg1, req1, "/bin/sh", ["-c", acp_test_close_script("{\"closeSession\":true}")], 5000)?
+        assert cli1.machine.capabilities.selected_transport("close") is .Some(_)
+        let (r1, _) = AcpClient.cancel_and_reap(move cli1, mut reg1, "disposed", 150)
+        assert !r1.orphan_risk
+        let txt1 = std.sys.Fs.read_text(log_yes)?
+        assert txt1.contains("\"method\":\"session/close\"")
+        assert txt1.contains("\"sessionId\":\"close-sess-1\"")
+
+        // 2. Standard experimental `sessionCapabilities.close: {}` when enabled -> MUST send `session/close`.
+        let log_exp = std.path.join(tmp.path(), "close-exp.log")
+        let reg2 = DriverRegistry.new()
+        let req2 = acp_test_base_req("host-close-exp", tmp.path())
+        req2.open_options = "{\"enableStandardExperimental\":true}"
+        req2.env_pairs = ["YUKI_CLOSE_LOG=$log_exp"]
+        let (cli2, _) = AcpClient.spawn(mut reg2, req2, "/bin/sh", ["-c", acp_test_close_script("{\"sessionCapabilities\":{\"close\":{}}}")], 5000)?
+        assert cli2.machine.capabilities.selected_transport("close") is .Some(_)
+        let (r2, _) = AcpClient.cancel_and_reap(move cli2, mut reg2, "disposed", 150)
+        assert !r2.orphan_risk
+        let txt2 = std.sys.Fs.read_text(log_exp)?
+        assert txt2.contains("\"method\":\"session/close\"")
+
+        // 3. Unnegotiated (`closeSession: false`) -> MUST NOT send `session/close`.
+        let log_no = std.path.join(tmp.path(), "close-no.log")
+        let reg3 = DriverRegistry.new()
+        let req3 = acp_test_base_req("host-close-no", tmp.path())
+        req3.env_pairs = ["YUKI_CLOSE_LOG=$log_no"]
+        let (cli3, _) = AcpClient.spawn(mut reg3, req3, "/bin/sh", ["-c", acp_test_close_script("{\"closeSession\":false}")], 5000)?
+        assert cli3.machine.capabilities.selected_transport("close").is_none()
+        let (r3, _) = AcpClient.cancel_and_reap(move cli3, mut reg3, "disposed", 150)
+        assert !r3.orphan_risk
+        let txt3 = std.sys.Fs.read_text(log_no)?
+        assert txt3.contains("\"method\":\"session/cancel\"")
+        assert !txt3.contains("\"method\":\"session/close\"")
+    }
+}

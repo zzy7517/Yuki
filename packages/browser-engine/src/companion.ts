@@ -3,7 +3,7 @@
  *
  * Wraps the shared `@yuki/browser-engine` `BrowserNodeRunner` (`allowUpload: false`) and
  * `@yuki/client-contracts` `parseBrowserHostCommand`, speaking line-delimited JSON over stdio so
- * the desktop client can tunnel it over `/ws` or E2EE `apps/relay` without exposing tokens or
+ * the desktop client can tunnel it over `/ws` or E2EE Relay without exposing tokens or
  * opening local ports.
  */
 import {
@@ -84,7 +84,7 @@ export interface BrowserHostCompanionOptions {
 export interface BrowserHostCompanion {
   /** Probe local Chrome/Chromium availability and build the `browserHost.register` payload. */
   probeRegistration(): Promise<BrowserHostArgs["register"]>;
-  /** Execute one reverse command sent by a remote Yuki host over `/ws` or `apps/relay`. */
+  /** Execute one reverse command sent by a remote Yuki host over `/ws` or Relay. */
   handleCommand(command: BrowserHostCommand): Promise<BrowserHostCommandResult>;
   /** Tear down managed Chromium processes and release all resources (never kills attached Chrome). */
   dispose(): Promise<void>;

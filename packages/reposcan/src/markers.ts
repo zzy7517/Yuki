@@ -17,7 +17,7 @@
  *
  * A package of its own, with the scan of a folder (`scan.ts`), because two programs read the
  * same markers by the same rules: the host on its own machine (`apps/host/src/git.ts`), and the
- * remote program on a machine reached over ssh (`apps/remote`).
+ * remote daemon on a machine reached over ssh (`yuki-server remote-daemon`).
  */
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { realpath } from "node:fs/promises";

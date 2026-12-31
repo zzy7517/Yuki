@@ -35,7 +35,7 @@
  *
  * A package of its own (`packages/reposcan`) because two programs scan by these rules: the host
  * on its own machine (`projects.scanNested`), and the remote program on a machine reached over
- * ssh (`apps/remote`, `repos.scan`).
+ * ssh (`yuki-server remote-daemon`, `repos.scan`).
  */
 import type { NestedRepository, NestedScan } from "@yuki/client-contracts";
 import { readdir } from "node:fs/promises";

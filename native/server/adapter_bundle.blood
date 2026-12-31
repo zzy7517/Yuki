@@ -615,6 +615,28 @@ pub fn adapter_build_launch_config(
         .Some(m) if !m.trim().is_empty() => .Some(ab_strip_model_prefix(req.runtime_id, m.trim())),
         _ => .None,
     }
+    let fork_native_opt: Option<str> = match req.fork_native_id {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
+        _ => .None,
+    }
+    let fork_turn_opt: Option<str> = match req.fork_turn_id {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
+        _ => .None,
+    }
+    let origin_project_opt: Option<str> = match req.origin_project_path {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
+        _ => .None,
+    }
+    let config_values_opt: Option<str> = match req.config_option_values_json {
+        .Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim()
+            if acp_json_kind_or_null(std.json.Cursor.new(trimmed)) != .Object {
+                return .Err(.InvalidLaunchConfig { detail: "config_option_values_json must be a JSON object" })
+            }
+            .Some(trimmed)
+        },
+        _ => .None,
+    }
 
     // ------------------------------------------------------------------------
     // Path 1: Restricted Leader (PM 196 — fail closed, never unrestricted!)
@@ -685,11 +707,14 @@ pub fn adapter_build_launch_config(
                 leader_enforcement_verified: true,
                 lody_extensions: false,
                 resume_native_id: req.resume_native_id,
+                fork_native_id: fork_native_opt,
+                fork_turn_id: fork_turn_opt,
+                origin_project_path: origin_project_opt,
+                config_option_values_json: config_values_opt,
                 bundle_version: .None,
                 bundle_sha256: .None,
                 js_runtime_path: .None,
                 vendor_cli_path: .Some(cli_path),
-                legacy_two_file: false,
             })
         }
         // Antigravity restricted Leader requires explicit verification attestation.
@@ -741,11 +766,14 @@ pub fn adapter_build_launch_config(
             leader_enforcement_verified: true,
             lody_extensions: false,
             resume_native_id: req.resume_native_id,
+            fork_native_id: fork_native_opt,
+            fork_turn_id: fork_turn_opt,
+            origin_project_path: origin_project_opt,
+            config_option_values_json: config_values_opt,
             bundle_version: .None,
             bundle_sha256: .None,
             js_runtime_path: .None,
             vendor_cli_path: .Some(agy_bin),
-            legacy_two_file: false,
         })
     }
 
@@ -792,11 +820,14 @@ pub fn adapter_build_launch_config(
             leader_enforcement_verified: false,
             lody_extensions: entry.lody_extensions,
             resume_native_id: req.resume_native_id,
+            fork_native_id: fork_native_opt,
+            fork_turn_id: fork_turn_opt,
+            origin_project_path: origin_project_opt,
+            config_option_values_json: config_values_opt,
             bundle_version: .None,
             bundle_sha256: .None,
             js_runtime_path: .None,
             vendor_cli_path: req.vendor_cli_path,
-            legacy_two_file: false,
         })
     }
 
@@ -858,48 +889,14 @@ pub fn adapter_build_launch_config(
                         leader_enforcement_verified: false,
                         lody_extensions: true,
                         resume_native_id: req.resume_native_id,
+                        fork_native_id: fork_native_opt,
+                        fork_turn_id: fork_turn_opt,
+                        origin_project_path: origin_project_opt,
+                        config_option_values_json: config_values_opt,
                         bundle_version: .Some(manifest.version),
                         bundle_sha256: .Some(manifest.artifact_sha256),
                         js_runtime_path: .Some(js_runtime_path),
                         vendor_cli_path: .Some(cli_path),
-                        legacy_two_file: false,
-                    })
-                },
-                .LegacyTwoFileFallback { program_path, program_sha256, .. } => {
-                    let (env_pairs, has_profile_env, verified_home) = adapter_build_minimal_env(
-                        req.runtime_id,
-                        req.inherited_env,
-                        profile_home_opt,
-                        managed_root_opt,
-                        .Standard,
-                        .Some(cli_path.clone()),
-                    )?
-                    .Ok(AdapterLaunchConfig {
-                        machine_id: req.machine_id,
-                        runtime_id: req.runtime_id,
-                        transport: .BundledLodyAdapter,
-                        launch_kind: req.launch_kind,
-                        role: .Standard,
-                        executable: program_path,
-                        argv: [],
-                        cwd: clean_cwd,
-                        additional_dirs: clean_add_dirs,
-                        env_pairs,
-                        has_profile_env,
-                        profile_home: verified_home,
-                        model: normalized_model,
-                        effort: effort_opt,
-                        system_prompt: req.system_prompt,
-                        tools: effective_tools,
-                        restricted: false,
-                        leader_enforcement_verified: false,
-                        lody_extensions: false,
-                        resume_native_id: req.resume_native_id,
-                        bundle_version: .Some("legacy-2file"),
-                        bundle_sha256: .Some(program_sha256),
-                        js_runtime_path: .None,
-                        vendor_cli_path: .Some(cli_path),
-                        legacy_two_file: true,
                     })
                 },
             }
@@ -949,11 +946,14 @@ pub fn adapter_build_launch_config(
                 leader_enforcement_verified: false,
                 lody_extensions: false,
                 resume_native_id: req.resume_native_id,
+                fork_native_id: fork_native_opt,
+                fork_turn_id: fork_turn_opt,
+                origin_project_path: origin_project_opt,
+                config_option_values_json: config_values_opt,
                 bundle_version: .None,
                 bundle_sha256: .None,
                 js_runtime_path: .None,
                 vendor_cli_path: .Some(cli_path),
-                legacy_two_file: false,
             })
         },
         .CustomAcp => {
@@ -979,6 +979,19 @@ pub fn AdapterLaunchConfig.to_driver_open_request(
 ) -> DriverOpenRequest {
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
+    if cfg.fork_native_id is .Some(v) && !v.is_empty() {
+        w.field_str("forkNativeId", v)
+    }
+    if cfg.fork_turn_id is .Some(v) && !v.is_empty() {
+        w.field_str("forkTurnId", v)
+    }
+    if cfg.origin_project_path is .Some(v) && !v.is_empty() {
+        w.field_str("originProjectPath", v)
+    }
+    if cfg.config_option_values_json is .Some(raw) && !raw.is_empty()
+        && acp_json_kind_or_null(std.json.Cursor.new(raw)) == .Object {
+        w.field_raw("configOptionValues", raw) ?? ()
+    }
     w.key("mcpServers")
     w.begin_array()
     for i in 0..cfg.tools.len() {
@@ -1084,7 +1097,6 @@ pub fn AdapterLaunchConfig.to_diagnostic_json(cfg: AdapterLaunchConfig) -> str {
     w.field_bool("restricted", cfg.restricted)
     w.field_bool("leaderEnforcementVerified", cfg.leader_enforcement_verified)
     w.field_bool("lodyExtensions", cfg.lody_extensions)
-    w.field_bool("legacyTwoFile", cfg.legacy_two_file)
     match cfg.bundle_version {
         .Some(v) => w.field_str("bundleVersion", v),
         .None => w.field_null("bundleVersion"),
@@ -1162,7 +1174,6 @@ pub fn adapter_runtime_admin_check(
                         ("missing_vendor_cli", latest, true)
                     }
                 },
-                .Ok(.LegacyTwoFileFallback { .. }) => ("legacy-2file", latest, false),
                 .Err(err) => (err.code(), latest, true),
             }
         },
@@ -1219,6 +1230,10 @@ pub fn adapter_launch_request(
         vendor_cli_path: .None,
         blood_server_bin: .None,
         resume_native_id: .None,
+        fork_native_id: .None,
+        fork_turn_id: .None,
+        origin_project_path: .None,
+        config_option_values_json: .None,
         inherited_env: inherited,
         deployment,
         verify_node_version: true,
@@ -1252,11 +1267,7 @@ pub fn adapter_runtime_admin_plan(
         .Ok(cfg) => {
             let open_req = cfg.to_driver_open_request("plan-probe")
             let diag = cfg.to_diagnostic_json()
-            let source = if cfg.legacy_two_file {
-                "legacy-remote-2file"
-            } else {
-                cfg.transport.as_str()
-            }
+            let source = cfg.transport.as_str()
             steps.push("Verified ${entry.label} via $source (${open_req.runtime_id}, lodyExtensions=${cfg.lody_extensions}).")
             if cfg.bundle_version is .Some(bv) {
                 steps.push("Pinned adapter bundle version $bv (core $ADAPTER_CORE_VERSION@$ADAPTER_CORE_COMMIT/$ADAPTER_CORE_LICENSE, node $ADAPTER_NODE_PINNED_VERSION).")

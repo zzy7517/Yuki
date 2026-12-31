@@ -20,6 +20,7 @@ on:
       - "packages/reposcan/src/**"
       - "packages/reposcan/test/native-*.test.ts"
       - "packages/reposcan/test/workspace-comparison-rules.test.ts"
+      - "packages/reposcan/test/workspace-image.test.ts"
       - "packages/reposcan/test/workspace-search.test.ts"
       - "packages/reposcan/test/worktree.test.ts"
       - "packages/client-contracts/src/workspace-search.ts"
@@ -30,10 +31,6 @@ on:
       - "apps/host/src/plugins/**"
       - "apps/host/test/mcp-frame.test.ts"
       - "apps/host/test/p6-module-boundaries.test.ts"
-      - "apps/remote/test/protocol.test.ts"
-      - "apps/remote/test/workspace-image.test.ts"
-      - "apps/remote/src/monitor/**"
-      - "apps/remote/test/native-sysmon.test.ts"
 
 permissions:
   contents: read
@@ -70,13 +67,12 @@ jobs:
           packages/reposcan/test/native-scan.test.ts
           packages/reposcan/test/workspace-comparison-rules.test.ts
           packages/reposcan/test/worktree.test.ts
-          apps/remote/test/native-sysmon.test.ts apps/remote/test/monitor.test.ts
           packages/reposcan/test/native-git.test.ts
           packages/reposcan/test/native-diff.test.ts
           packages/reposcan/test/workspace-search.test.ts
           packages/client-contracts/test/task-workspace.test.ts
           packages/remote-protocol/test/frames.test.ts
-          apps/remote/test/protocol.test.ts
-          apps/remote/test/workspace-image.test.ts
+          packages/remote-protocol/test/protocol.test.ts
+          packages/reposcan/test/workspace-image.test.ts
           apps/host/test/p6-module-boundaries.test.ts
           packages/relay-core/test apps/relay-cloudflare/test

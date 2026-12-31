@@ -2,7 +2,7 @@
  * Shared JSON-RPC 2.0 stdio <-> HTTP framing, batch ID extraction, bounded line
  * buffering, and timeout-guarded HTTP forwarding used across local MCP shims
  * (`local-bridge.ts`, `local-shim.mjs`) and SSH remote MCP bridges
- * (`ssh/runtimes.ts`, `apps/remote/src/mcp-shim.ts`).
+ * (`ssh/runtimes.ts`, `yuki-server mcp`).
  */
 
 import { eventPayloads } from "@yuki/native";

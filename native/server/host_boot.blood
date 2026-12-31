@@ -465,6 +465,7 @@ pub fn host_boot_server(
     runtime.worktrees_dir = meta.worktrees_dir.clone()
     runtime.child_env = child_env_sanitized
     runtime.pending_replies = queued_replies
+    host_subsystems_capture_ssh_config(mut runtime.subs)
     if (try host_api_reattach_remote_dispatches(db, mut runtime, boot_now_ms)) is .Err(err) {
         std.sys.Stdio.eprintln("remote dispatch reattach: ${err.format()}")
     }

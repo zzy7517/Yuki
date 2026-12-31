@@ -343,7 +343,7 @@ function mockExecOk(cmd) {
   if (cmd === "blood") {
     return {
       ok: true,
-      stdout: "blood 0.0.25 (store vintage #e480e909)",
+      stdout: "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
       stderr: "",
     };
   }
@@ -481,7 +481,7 @@ test("end-to-end --allow-linux --skip-build smoke against compiled yuki-server i
   assert.match(res.stdout, /PASS\s+broker-smoke/u);
   assert.match(
     res.stdout,
-    /PASS\s+standalone-host\s+\d+ms\s+engine=blood .*ws_hello_ops=292 relay\.status=disabled sigterm=0/u,
+    /PASS\s+standalone-host\s+\d+ms\s+engine=blood .*ws_hello_ops=325 relay\.status=disabled sigterm=0/u,
   );
   assert.match(res.stdout, /YUKI_BROKER_BACKEND=blood pnpm dev/u);
 });
