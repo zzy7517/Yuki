@@ -5,13 +5,24 @@
  * host does its registration at runtime and a client cannot import it.
  */
 import type { AgentArgs } from "../src/agent-requests";
-import type { NewTaskInput, TaskArgs } from "../src/operations";
+import type {
+  NewTaskInput,
+  OperationArgs,
+  OperationResults,
+  TaskArgs,
+} from "../src/operations";
 import type { TaskDraftEdits, TaskResults } from "../src/task-requests";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { OPERATION_ACTIONS } from "../src/index";
+import {
+  OPERATION_ACTIONS,
+  type AgentRuntimeConfigView,
+  type AgentRuntimeInfo,
+  type AgentRuntimeSource,
+  type AgentRuntimeTransport,
+} from "../src/index";
 import { hostRegistrationSources } from "./host-registration-sources";
 
 /** `op(wire, "<target>", "<action>"`, with whatever the wire is called there. */
@@ -294,4 +305,55 @@ it("declares tasks.enableSwarm and tasks.stop while keeping executionMode off Ne
   expect(stopWorkersCheck).toEqual(["api"]);
   expect(badCreate.title).toBe("Direct swarm");
   expect(badDraftEdit.title).toBe("Edited draft");
+});
+
+it("declares agents.configureRuntime and enriched AgentRuntimeInfo connection metadata", () => {
+  expect(OPERATION_ACTIONS.agents).toContain("configureRuntime");
+
+  const overrideArgs: OperationArgs["agents"]["configureRuntime"] = {
+    machineId: "primary",
+    runtime: "claude",
+    explicitCliPath: "/opt/bin/claude",
+    reuseLocalCli: true,
+    autoInstall: false,
+  };
+  const customAcpArgs: OperationArgs["agents"]["configureRuntime"] = {
+    runtime: "acp.deepseek",
+    label: "DeepSeek ACP",
+    customAcpCommand: "/usr/local/bin/deepseek-acp",
+    customAcpArgs: ["--acp", "--stdio"],
+    testOnly: true,
+  };
+  const removeArgs: OperationArgs["agents"]["configureRuntime"] = {
+    machineId: null,
+    runtime: "acp.deepseek",
+    remove: true,
+  };
+  const transport: AgentRuntimeTransport = "bundled-lody-adapter";
+  const source: AgentRuntimeSource = "detected_local";
+  const config: AgentRuntimeConfigView = {
+    explicitCliPath: null,
+    detectedLocalPath: "/usr/local/bin/claude",
+    reuseLocalCli: false,
+    autoInstall: false,
+  };
+  const info: AgentRuntimeInfo = {
+    id: "claude",
+    label: "Claude Code",
+    status: "error",
+    errorCode: "local_cli_unapproved",
+    transport,
+    source,
+    config,
+    models: [],
+  };
+  const result: OperationResults["agents"]["configureRuntime"] = {
+    runtime: info,
+    removed: false,
+  };
+
+  expect(overrideArgs.reuseLocalCli).toBe(true);
+  expect(customAcpArgs.testOnly).toBe(true);
+  expect(removeArgs.remove).toBe(true);
+  expect(result.runtime.errorCode).toBe("local_cli_unapproved");
 });
