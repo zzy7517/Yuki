@@ -654,8 +654,7 @@ priv fn broker_handle_session_start(
                 if bopts.opt_str("acpCommand")? is .Some(v) {
                     acp_command = .Some(v)
                 }
-                let b_acp_args = broker_parse_str_array_opt(bopts, "acpArgs")
-                if !b_acp_args.is_empty() {
+                if broker_parse_strict_str_array(bopts, "acpArgs") is .Ok(.Some(b_acp_args)) {
                     acp_args = move b_acp_args
                 }
                 if bopts.opt_str("resumeNativeId")? is .Some(v) {

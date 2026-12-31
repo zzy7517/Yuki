@@ -1419,7 +1419,7 @@ pub fn remote_rt_resolve_cli_with_config(
     aug.insert("PATH", remote_rt_augment_path(cur_path, home))
     let pairs = remote_rt_map_to_pairs(aug)
 
-    if runtime_id.starts_with("acp.") {
+    if runtime_id == "acp" || runtime_id.starts_with("acp.") {
         let .Some(cfg) = cfg_opt else { return (.None, .None, "", .None) }
         let .Some(cmd) = cfg.custom_acp_command else { return (.None, .None, "", .None) }
         return match remote_rt_resolve_exec_in_env(cmd, pairs) {

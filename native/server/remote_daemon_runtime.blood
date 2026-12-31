@@ -1340,6 +1340,7 @@ pub fn remote_rt_prepare_session_start(
     let driver_proto: Option<str> = .None
     let has_acp_cmd = false
     let caller_acp_cmd: Option<str> = .None
+    let caller_acp_args: Vec<str> = []
     let cwd = ""
     let restricted = false
     let has_explicit_leader_enforcement = false
@@ -1353,6 +1354,7 @@ pub fn remote_rt_prepare_session_start(
             has_acp_cmd = true
             caller_acp_cmd = .Some(ac)
         }
+        caller_acp_args = broker_parse_str_array_opt(opts, "acpArgs")
         if acp_json_opt_str(opts, "cwd") is .Some(c) { cwd = c }
         if acp_json_bool_or(opts, "restricted", false) || acp_json_bool_or(opts, "leader", false) {
             restricted = true
@@ -1419,7 +1421,7 @@ pub fn remote_rt_prepare_session_start(
         {
             return .Err((BROKER_ERR_BAD_REQUEST, "local_cli_unapproved: $runtime_id"))
         }
-        if runtime_id.starts_with("acp.") || has_remote_custom_cmd {
+        if runtime_id == "acp" || runtime_id.starts_with("acp.") || has_remote_custom_cmd {
             let custom_cmd = rcfg.custom_acp_command ?? ""
             let aug_env = env_for_cfg.clone()
             let cur_p = aug_env.lookup("PATH") ?? ""
@@ -1445,7 +1447,7 @@ pub fn remote_rt_prepare_session_start(
             else if runtime_id == "grok" { config_locator_env.insert("GROK_PATH", resolved_cmd) }
         }
     }
-    if !has_acp_cmd && runtime_id.starts_with("acp.") {
+    if !has_acp_cmd && (runtime_id == "acp" || runtime_id.starts_with("acp.")) {
         return .Err((BROKER_ERR_BAD_REQUEST, "Custom ACP runtime '$runtime_id' is not configured"))
     }
     let is_acp = match driver_proto {
@@ -1461,78 +1463,123 @@ pub fn remote_rt_prepare_session_start(
         return .Ok(.None)
     }
 
-    // Managed BundledLodyAdapter resolution (`codex`, `claude`) on the execution machine:
-    // resolves vendor CLI (`CODEX_PATH` / `CLAUDE_CODE_EXECUTABLE`) and verified bundled adapter
-    // (`<remoteRoot>/adapters/<runtime>/<version>/` + bundled Node) when caller did not pass an
-    // explicit non-default override (e.g. `--acp-cmd` test harness or restricted `leader-acp`).
-    let needs_managed_adapter = !restricted
-        && inject_acp_cmd.is_none()
-        && mcli_is_managed_vendor_runtime(runtime_id)
-        && match caller_acp_cmd {
-            .None => true,
-            .Some(c) => remote_rt_is_bare_managed_adapter_cmd(runtime_id, c),
-        }
-    if needs_managed_adapter {
-        let .Some(entry) = item_opt else {
-            return .Err((BROKER_ERR_UNKNOWN_RUNTIME, "unknown runtime '$runtime_id'"))
-        }
-        let (cli_opt, _, _, cli_err) = remote_rt_resolve_cli_with_config(
-            runtime_id, .Some(entry.clone()), cfg_opt, env_for_cfg, home_for_cfg,
-        )
-        let .Some(cli_path) = cli_opt else {
-            if cli_err == .Some("local_cli_unapproved") {
-                return .Err((BROKER_ERR_BAD_REQUEST, "local_cli_unapproved: $runtime_id"))
+    // Unified execution-machine resolution across ALL catalog runtimes (`BundledLodyAdapter`,
+    // `NativeAcpDirect`, `Unsupported`, and restricted `leader-acp`) when caller did not pass
+    // an explicit non-default override (e.g. Host `--acp-cmd` test harness).
+    if inject_acp_cmd.is_none() && item_opt is .Some(entry) {
+        if entry.transport == .Unsupported {
+            if caller_acp_cmd.is_none() {
+                let reason = entry.unsupported_reason ?? "Runtime '$runtime_id' is unsupported on this remote machine"
+                return .Err((BROKER_ERR_BAD_REQUEST, reason))
             }
-            return .Err((
-                BROKER_ERR_RUNTIME_ERROR,
-                "missing vendor CLI '${entry.primary_cmd}' for '$runtime_id' on remote machine. Next step: install '${entry.primary_cmd}' or configure its path in Settings.",
-            ))
-        }
-        if runtime_id == "claude" {
-            config_locator_env.insert("CLAUDE_CODE_EXECUTABLE", cli_path)
-        } else if runtime_id == "codex" {
-            config_locator_env.insert("CODEX_PATH", cli_path)
-        }
-
-        let deployment = adapter_locate_deployment_from_env("remote", state.config.root)
-        match adapter_locate_bundle(
-            runtime_id,
-            deployment,
-            entry.pinned_version,
-            entry.pinned_commit,
-            true,
-        ) {
-            .Ok(.BundledReady { entrypoint_path, js_runtime_path, .. }) => {
-                inject_acp_cmd = .Some(js_runtime_path)
-                inject_acp_args = .Some([entrypoint_path])
-                has_acp_cmd = true
-            },
-            .Err(.MissingBundle { .. }) => {
-                let adapter_bin = remote_rt_managed_adapter_bin_name(runtime_id)
-                let aug_env = env_for_cfg.clone()
-                let cur_p = aug_env.lookup("PATH") ?? ""
-                aug_env.insert("PATH", remote_rt_augment_path(cur_p, home_for_cfg))
-                if remote_rt_resolve_exec_in_env(adapter_bin, remote_rt_map_to_pairs(aug_env)) is .Some(found_bin) {
-                    inject_acp_cmd = .Some(found_bin)
-                    inject_acp_args = .Some([])
-                    has_acp_cmd = true
-                } else {
+        } else if restricted && (runtime_id == "codex" || runtime_id == "claude") {
+            // Resolve bare `leader-acp <rt> <rt> ...` CLI arg[2] in the remote augmented login PATH.
+            if caller_acp_args.len() >= 4u64 && caller_acp_args[0] == "leader-acp" && caller_acp_args[2] == runtime_id {
+                let (cli_opt, _, _, cli_err) = remote_rt_resolve_cli_with_config(
+                    runtime_id, .Some(entry.clone()), cfg_opt, env_for_cfg, home_for_cfg,
+                )
+                let .Some(cli_path) = cli_opt else {
+                    if cli_err == .Some("local_cli_unapproved") {
+                        return .Err((BROKER_ERR_BAD_REQUEST, "local_cli_unapproved: $runtime_id"))
+                    }
                     return .Err((
                         BROKER_ERR_RUNTIME_ERROR,
-                        "missing adapter bundle for '$runtime_id': no verified bundle under '${state.config.root}/adapters/$runtime_id' and '$adapter_bin' not found on remote PATH. Next step: deploy a verified Lody adapter bundle or configure a custom ACP command for '$runtime_id' on this remote machine.",
+                        "missing vendor CLI '${entry.primary_cmd}' for '$runtime_id' on remote machine. Next step: install '${entry.primary_cmd}' or configure its path in Settings.",
                     ))
                 }
-            },
-            .Err(.MissingJsRuntime { detail }) => {
-                let plat_arch = "${server_platform()}-${broker_arch_str()}"
-                return .Err((
-                    BROKER_ERR_RUNTIME_ERROR,
-                    "compatible bundled JS runtime missing for '$runtime_id': $detail (expected Node.js >= 20 under '${state.config.root}/node/$plat_arch/bin/node' or '${state.config.root}/runtimes/'). Next step: stage a compatible Node.js runtime under '${state.config.root}' or configure a custom ACP command for '$runtime_id'.",
-                ))
-            },
-            .Err(err) => {
-                return .Err((BROKER_ERR_RUNTIME_ERROR, err.message()))
-            },
+                let updated_args = caller_acp_args.clone()
+                updated_args[2] = cli_path.clone()
+                inject_acp_args = .Some(move updated_args)
+                if runtime_id == "claude" { config_locator_env.insert("CLAUDE_CODE_EXECUTABLE", cli_path) }
+                else { config_locator_env.insert("CODEX_PATH", cli_path) }
+            }
+        } else if entry.transport == .NativeAcpDirect {
+            let caller_is_default = match caller_acp_cmd {
+                .None => true,
+                .Some(c) => c == entry.primary_cmd || (!entry.alt_cmd.is_empty() && c == entry.alt_cmd),
+            }
+            if caller_is_default {
+                let (cli_opt, _, _, cli_err) = remote_rt_resolve_cli_with_config(
+                    runtime_id, .Some(entry.clone()), cfg_opt, env_for_cfg, home_for_cfg,
+                )
+                let .Some(cli_path) = cli_opt else {
+                    let detail = if cli_err == .Some("invalid_cli_path") {
+                        "Configured executable for '$runtime_id' was not found on remote machine"
+                    } else {
+                        "missing CLI '${entry.primary_cmd}' for '$runtime_id' on remote machine. Next step: install '${entry.primary_cmd}' or configure its path in Settings."
+                    }
+                    return .Err((BROKER_ERR_RUNTIME_ERROR, detail))
+                }
+                inject_acp_cmd = .Some(cli_path.clone())
+                inject_acp_args = .Some(entry.default_args.clone())
+                has_acp_cmd = true
+                if runtime_id == "grok" { config_locator_env.insert("GROK_PATH", cli_path) }
+            }
+        } else if !restricted && entry.transport == .BundledLodyAdapter {
+            let caller_is_default = match caller_acp_cmd {
+                .None => true,
+                .Some(c) => remote_rt_is_bare_managed_adapter_cmd(runtime_id, c),
+            }
+            if caller_is_default {
+                let (cli_opt, _, _, cli_err) = remote_rt_resolve_cli_with_config(
+                    runtime_id, .Some(entry.clone()), cfg_opt, env_for_cfg, home_for_cfg,
+                )
+                let .Some(cli_path) = cli_opt else {
+                    if cli_err == .Some("local_cli_unapproved") {
+                        return .Err((BROKER_ERR_BAD_REQUEST, "local_cli_unapproved: $runtime_id"))
+                    }
+                    return .Err((
+                        BROKER_ERR_RUNTIME_ERROR,
+                        "missing vendor CLI '${entry.primary_cmd}' for '$runtime_id' on remote machine. Next step: install '${entry.primary_cmd}' or configure its path in Settings.",
+                    ))
+                }
+                if runtime_id == "claude" {
+                    config_locator_env.insert("CLAUDE_CODE_EXECUTABLE", cli_path)
+                } else if runtime_id == "codex" {
+                    config_locator_env.insert("CODEX_PATH", cli_path)
+                }
+
+                let deployment = adapter_locate_deployment_from_env("remote", state.config.root)
+                match adapter_locate_bundle(
+                    runtime_id,
+                    deployment,
+                    entry.pinned_version,
+                    entry.pinned_commit,
+                    true,
+                ) {
+                    .Ok(.BundledReady { entrypoint_path, js_runtime_path, .. }) => {
+                        inject_acp_cmd = .Some(js_runtime_path)
+                        inject_acp_args = .Some([entrypoint_path])
+                        has_acp_cmd = true
+                    },
+                    .Err(.MissingBundle { .. }) => {
+                        let adapter_bin = remote_rt_managed_adapter_bin_name(runtime_id)
+                        let aug_env = env_for_cfg.clone()
+                        let cur_p = aug_env.lookup("PATH") ?? ""
+                        aug_env.insert("PATH", remote_rt_augment_path(cur_p, home_for_cfg))
+                        if remote_rt_resolve_exec_in_env(adapter_bin, remote_rt_map_to_pairs(aug_env)) is .Some(found_bin) {
+                            inject_acp_cmd = .Some(found_bin)
+                            inject_acp_args = .Some([])
+                            has_acp_cmd = true
+                        } else {
+                            return .Err((
+                                BROKER_ERR_RUNTIME_ERROR,
+                                "missing adapter bundle for '$runtime_id': no verified bundle under '${state.config.root}/adapters/$runtime_id' and '$adapter_bin' not found on remote PATH. Next step: deploy a verified Lody adapter bundle or configure a custom ACP command for '$runtime_id' on this remote machine.",
+                            ))
+                        }
+                    },
+                    .Err(.MissingJsRuntime { detail }) => {
+                        let plat_arch = "${server_platform()}-${broker_arch_str()}"
+                        return .Err((
+                            BROKER_ERR_RUNTIME_ERROR,
+                            "compatible bundled JS runtime missing for '$runtime_id': $detail (expected Node.js >= 20 under '${state.config.root}/node/$plat_arch/bin/node' or '${state.config.root}/runtimes/'). Next step: stage a compatible Node.js runtime under '${state.config.root}' or configure a custom ACP command for '$runtime_id'.",
+                        ))
+                    },
+                    .Err(err) => {
+                        return .Err((BROKER_ERR_RUNTIME_ERROR, err.message()))
+                    },
+                }
+            }
         }
     }
 
@@ -1623,6 +1670,7 @@ pub fn remote_rt_prepare_session_start(
         || !config_locator_env.is_empty()
         || !remote.login_env.overlay.is_empty()
         || inject_acp_cmd.is_some()
+        || inject_acp_args.is_some()
         || acp_json_bool_or(params, "runtimeLibrary", false)
 
     if !needs_env_rewrite && !set_leader_verified {

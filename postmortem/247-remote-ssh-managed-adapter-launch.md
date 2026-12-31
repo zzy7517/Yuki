@@ -15,8 +15,8 @@ Mac 本机 Blood Host 连接远端 Linux SSH 主机并启动 Codex 会话时，`
 ## 修复
 
 - [adapter_bundle_catalog.blood](../native/server/adapter_bundle_catalog.blood) 修正 `adapter_locate_deployment_from_env("remote", root)` 直接指向 `root`，`.SshRemoteCache` 增补 `<root>/runtimes/node-*-<platform>-<arch>/bin/node`（仍严格防软链、验主版本、不回退全局 PATH `node`），并新增离线校验本机 adapter 载荷的 `adapter_locate_local_bundle_payload`。
-- [host_api_remote.blood](../native/server/host_api_remote.blood) 取消对 `codex`/`claude` 硬编码裸 `acp-extension-*`，在 `session.start` 前按 SHA-256 原子同步本机已校验的 adapter 包到远端 `<remoteRoot>/adapters/<runtime>/<version>/`（仅在旧版守护进程未声明 `runtime.managedAdapter` 时兼容传旧名）。
-- [remote_daemon_runtime.blood](../native/server/remote_daemon_runtime.blood) 声明 `runtime.managedAdapter`，在远端统一解析 `customAcpCommand`、宿主 CLI（`CODEX_PATH`/`CLAUDE_CODE_EXECUTABLE`）与随包 adapter + 托管 Node；仅当缺失 adapter 包时检查远端 PATH 上的 `acp-extension-*`，篡改或缺少托管 Node 立即失败关闭。
+- [host_api_remote.blood](../native/server/host_api_remote.blood) 取消对 `codex`/`claude` 及全部 7 个原生 ACP 运行时（`opencode`/`antigravity`/`grok`/`vibe`/`codebuddy`/`devin`/`kimi`）与 `acp` 的裸命令硬编码，复用 [host_ssh_client.blood](../native/server/host_ssh_client.blood) 传输原语仅在新建会话时按 SHA-256 原子同步本机已校验的 adapter 包到远端 `<remoteRoot>/adapters/<runtime>/<version>/`（仅在旧版守护进程未声明 `runtime.managedAdapter` 时兼容传旧名），同时修复 `antigravity` 受限 Leader 丢失 `restricted: true` 与不支持运行时的明确报错。
+- [remote_daemon_runtime.blood](../native/server/remote_daemon_runtime.blood) 声明 `runtime.managedAdapter`，在执行机统一解析 `customAcpCommand`（含裸 `acp`）、受限 `leader-acp` 的 CLI 绝对路径、原生直连 ACP 的远端增强 PATH 绝对路径与默认参数，以及 `codex`/`claude` 的宿主 CLI（`CODEX_PATH`/`CLAUDE_CODE_EXECUTABLE`）与随包 adapter + 托管 Node；仅当缺失 adapter 包时检查远端 PATH 上的 `acp-extension-*`，篡改或缺少托管 Node 立即失败关闭。
 
 ## 记住什么
 

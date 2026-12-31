@@ -773,9 +773,9 @@ priv struct AbArtifactCheck {
     runtime: str
 }
 
-priv fn ab_read_verified_artifact(
+priv fn ab_load_verified_artifact(
     chk: AbArtifactCheck,
-) -> Result<str, AdapterError> needs { std.sys.Fs } {
+) -> Result<(str, std.bytes.Bytes), AdapterError> needs { std.sys.Fs } {
     let root = chk.root
     let rel = chk.rel
     let expected_sha256 = chk.expected_sha256
@@ -837,6 +837,13 @@ priv fn ab_read_verified_artifact(
             actual: actual_sha,
         })
     }
+    .Ok((full, move bytes))
+}
+
+priv fn ab_read_verified_artifact(
+    chk: AbArtifactCheck,
+) -> Result<str, AdapterError> needs { std.sys.Fs } {
+    let (full, _) = ab_load_verified_artifact(chk)?
     .Ok(full)
 }
 
@@ -1601,28 +1608,12 @@ pub fn adapter_locate_local_bundle_payload(
         entry.pinned_commit,
     )?
 
-    let entrypoint_full = ab_read_verified_artifact(AbArtifactCheck {
+    let (_, entrypoint_bytes) = ab_load_verified_artifact(AbArtifactCheck {
         root: bundle_root.clone(),
         rel: manifest.entrypoint_rel.clone(),
         expected_sha256: manifest.artifact_sha256.clone(),
         runtime: runtime.clone(),
     })?
-    let entrypoint_bytes = match ab_read_file_bounded(entrypoint_full, ADAPTER_MAX_ARTIFACT_BYTES) {
-        .Ok(b) => move b,
-        .Err(msg) => {
-            return .Err(.MissingBundle {
-                runtime: runtime.clone(),
-                detail: msg,
-            })
-        },
-    }
-    if host_sha256_hex(entrypoint_bytes.view_of()) != manifest.artifact_sha256 {
-        return .Err(.DigestMismatch {
-            runtime: runtime.clone(),
-            expected: manifest.artifact_sha256.clone(),
-            actual: host_sha256_hex(entrypoint_bytes.view_of()),
-        })
-    }
 
     .Ok(.Some(AdapterLocalBundlePayload {
         manifest,

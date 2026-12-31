@@ -384,7 +384,7 @@ pub fn domain_swarms_resolve_allowed_cwd(
     params_w.field_str("op", "resolve")
     params_w.field_str("path", cand_path)
     params_w.end_object()
-    let real_cand = match dsw_remote_places_serve(db, rt, machine_id, params_w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS) {
+    let real_cand = match dpl_remote_places_serve_raw(db, rt, machine_id, params_w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS) {
         .Ok(val_res) => {
             match host_json_with_object(val_res, { doc =>
                 let exists = acp_json_bool_or(doc, "exists", false)
@@ -513,40 +513,6 @@ priv fn dsw_canonical_compare(raw: str, is_primary: bool) -> str needs { std.sys
     dsw_strip_trailing_slashes(resolved)
 }
 
-priv fn dsw_remote_places_serve(
-    db: SqliteDb,
-    rt: HostRuntimeState,
-    machine_id: str,
-    op_json: str,
-    timeout_ms: u64,
-) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let call_id = "sw-${host_now_ms()}"
-    let params = "{\"callId\":${std.json.encode<str>(call_id)},\"op\":$op_json}"
-    let (raw_reply, _) = ssh_remote_machine_rpc(db, rt, machine_id, "places.serve", params, timeout_ms, .Some("places.serve"))?
-    let rb = host_str_bytes(raw_reply)
-    let rcur = std.json.Cursor.new(rb.view_of())
-    let rdoc = match host_json_parse_object(mut rcur) {
-        .Ok(d) => d,
-        .Err(_) => return .Err(("other", "Invalid remote places.serve response")),
-    }
-    if acp_json_bool_or(rdoc, "ok", false) {
-        match dpl_json_extract_raw_field(raw_reply, "value") {
-            .Some(v) => .Ok(v),
-            .None => .Err(("other", "Missing value in remote places.serve reply")),
-        }
-    } else {
-        let code = match acp_json_opt_field(rdoc, "failure") {
-            .Some(f) => acp_json_opt_str(f, "code") ?? "other",
-            .None => "other",
-        }
-        let detail = match acp_json_opt_field(rdoc, "failure") {
-            .Some(f) => acp_json_opt_str(f, "detail") ?? "Remote place operation failed",
-            .None => "Remote place operation failed",
-        }
-        .Err((code, detail))
-    }
-}
-
 priv fn dsw_remote_mkdir_segments(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -563,7 +529,7 @@ priv fn dsw_remote_mkdir_segments(
         w.field_str("parent", cur)
         w.field_str("name", seg)
         w.end_object()
-        let _ = dsw_remote_places_serve(db, rt, machine_id, w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS)
+        let _ = dpl_remote_places_serve_raw(db, rt, machine_id, w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS)
         cur = "$cur/$seg"
     }
     .Ok(cur)

@@ -1582,16 +1582,17 @@ pub fn ssh_build_transfer_script(remote_word: str, byte_len: u64, sha256: str, s
     if stage_id.is_empty() || host_str_has_nul(stage_id) { return .Err("Invalid transfer stage id") }
     let q_fence = ssh_shell_quote(SSH_TRANSFER_FENCE)
     .Ok(
-        "printf '%s\\n' $q_fence\nf=$remote_word\nd=\"$$(dirname \"$$f\")\"\nmkdir -p \"$$d\" && chmod 700 \"$$d\" || exit 1\numask 077\nstage=\"$$d/.yuki-transfer-$stage_id\"\nmkdir -m 700 \"$$stage\" || exit 1\ntrap 'rm -rf \"$$stage\"' EXIT\ntrap 'exit 1' HUP INT TERM\ncat > \"$$stage/file\" && chmod 600 \"$$stage/file\" || exit 1\nif command -v sha256sum >/dev/null 2>&1; then\n  got=\"$$(sha256sum < \"$$stage/file\" | cut -d' ' -f1)\"\n  expected=\"$sha256\"\nelif command -v shasum >/dev/null 2>&1; then\n  got=\"$$(shasum -a 256 < \"$$stage/file\" | cut -d' ' -f1)\"\n  expected=\"$sha256\"\nelse\n  got=\"bytes=$$(wc -c < \"$$stage/file\" | tr -d '[:space:]')\"\n  expected=\"bytes=$byte_len\"\nfi\n[ \"$$got\" = \"$$expected\" ] || { printf 'wrong %s\\n' \"$$got\"; exit 1; }\n[ ! -d \"$$f\" ] && mv -f \"$$stage/file\" \"$$f\" || exit 1\nprintf '%s\\n' \"$$got\"\nprintf '%s\\n' \"$$f\"",
+        "printf '%s\\n' $q_fence\nf=$remote_word\nd=\"$$(dirname \"$$f\")\"\nmkdir -p \"$$d\" && chmod 700 \"$$d\" || exit 1\numask 077\nstage=\"$$d/.yuki-transfer-$stage_id\"\nmkdir -m 700 \"$$stage\" || exit 1\ntrap 'rm -rf \"$$stage\"' EXIT\ntrap 'exit 1' HUP INT TERM\ncat > \"$$stage/file\" && chmod 600 \"$$stage/file\" || exit 1\nif command -v sha256sum >/dev/null 2>&1; then\n  got=\"$$(sha256sum < \"$$stage/file\" | cut -d' ' -f1)\"\n  expected=\"$sha256\"\nelif command -v shasum >/dev/null 2>&1; then\n  got=\"$$(shasum -a 256 < \"$$stage/file\" | cut -d' ' -f1)\"\n  expected=\"$sha256\"\nelse\n  got=\"bytes=$$(wc -c < \"$$stage/file\" | tr -d '[:space:]')\"\n  expected=\"bytes=$byte_len\"\nfi\n[ \"$$got\" = \"$$expected\" ] || { printf 'wrong %s\\n' \"$$got\"; exit 1; }\n[ ! -L \"$$f\" ] && [ ! -d \"$$f\" ] && mv -f \"$$stage/file\" \"$$f\" || exit 1\nprintf '%s\\n' \"$$got\"\nprintf '%s\\n' \"$$f\"",
     )
 }
 
-priv fn ssh_run_script_with_stdin(
-    spec: HostRemoteSshSpec, script: str, stdin_opt: Option<[u8]>, timeout_ms: u64,
+pub fn ssh_run_script_with_stdin_env(
+    spec: HostRemoteSshSpec, ssh_env: Vec<str>, script: str, stdin_opt: Option<[u8]>, timeout_ms: u64,
 ) -> Result<(i32, str, str), str> needs { std.sys.Process, std.sys.Clock } {
     let cmd = std.sys.command(spec.ssh_bin)
     for i in 0..spec.base_args.len() { std.sys.arg(mut cmd, spec.base_args[i]) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
+    if !ssh_env.is_empty() { cmd.env = .Some(ssh_env.clone()) }
     let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: if stdin_opt.is_some() { .Pipe } else { .Null }, stdout: .Capture, stderr: .Capture,
         own_group: true, reset_sigpipe: true, detached: false,
@@ -1646,12 +1647,12 @@ priv fn ssh_run_script_with_stdin(
     .Ok((code, out_str, err_str))
 }
 
-priv fn ssh_upload_verified_bytes(
-    spec: HostRemoteSshSpec, remote_word: str, bytes: [u8], sha256: str, timeout_ms: u64, label: str,
+pub fn ssh_upload_verified_bytes_env(
+    spec: HostRemoteSshSpec, ssh_env: Vec<str>, remote_word: str, bytes: [u8], sha256: str, timeout_ms: u64, label: str,
 ) -> Result<str, str> needs { std.sys.Random, std.sys.Process, std.sys.Clock } {
     let stage_id = match try host_random_id("", 12u64) { .Ok(id) => id, .Err(e) => return .Err(e.format()) }
     let script = match ssh_build_transfer_script(remote_word, bytes.len, sha256, stage_id) { .Ok(s) => s, .Err(e) => return .Err(e) }
-    let (code, stdout, stderr) = match ssh_run_script_with_stdin(spec, script, .Some(bytes), timeout_ms) { .Ok(r) => r, .Err(e) => return .Err(e) }
+    let (code, stdout, stderr) = match ssh_run_script_with_stdin_env(spec, ssh_env, script, .Some(bytes), timeout_ms) { .Ok(r) => r, .Err(e) => return .Err(e) }
     let lines = ssh_after_fence(stdout) ?? []
     let said = if !lines.is_empty() { lines[0] } else { "" }
     let final_path = if lines.len() > 1u64 { lines[lines.len() - 1u64] } else { "" }
@@ -1668,12 +1669,12 @@ pub fn ssh_put_bytes(
 ) -> Result<str, str> needs { std.sys.Random, std.sys.Process, std.sys.Clock } {
     let remote_word = match ssh_remote_path(remote_rel_parts) { .Ok(w) => w, .Err(e) => return .Err(e) }
     let look_script = ssh_build_same_size_script(remote_word, bytes.len)
-    if ssh_run_script_with_stdin(spec, look_script, .None, 30_000u64) is .Ok((code, stdout, _)) && code == 0i32 {
+    if ssh_run_script_with_stdin_env(spec, [], look_script, .None, 30_000u64) is .Ok((code, stdout, _)) && code == 0i32 {
         if ssh_after_fence(stdout) is .Some(lines) && !lines.is_empty() && lines[0] != "absent" {
             return .Ok(lines[0].clone())
         }
     }
-    ssh_upload_verified_bytes(spec, remote_word, bytes, host_sha256_hex(bytes), transfer_timeout_ms, "remote putBytes")
+    ssh_upload_verified_bytes_env(spec, [], remote_word, bytes, host_sha256_hex(bytes), transfer_timeout_ms, "remote putBytes")
 }
 
 pub fn ssh_send_layer_package(
@@ -1689,7 +1690,7 @@ pub fn ssh_send_layer_package(
     if buf.len() == 0u64 || buf.len() > SSH_TRANSFER_MAX_LAYER_BYTES { return .Err("Invalid LayerFS package size (${buf.len()})") }
     if host_sha256_hex(buf.view_of()) != digest { return .Err("LayerFS package local SHA-256 mismatch") }
     let remote_word = match ssh_remote_path(["tools", "layerfs", filename]) { .Ok(w) => w, .Err(e) => return .Err(e) }
-    ssh_upload_verified_bytes(spec, remote_word, buf.view_of(), digest, transfer_timeout_ms, "LayerFS")
+    ssh_upload_verified_bytes_env(spec, [], remote_word, buf.view_of(), digest, transfer_timeout_ms, "LayerFS")
 }
 
 // ============================================================================

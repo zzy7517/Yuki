@@ -612,7 +612,7 @@ describe.skipIf(!hasBloodBin)(
 
         const wtRow = db
           .prepare(
-            "SELECT path, branch FROM task_workspace WHERE task_id=? AND position=0",
+            "SELECT path, branch, base_commit FROM task_workspace WHERE task_id=? AND position=0",
           )
           .get(wtTaskId);
         const wtPath =
@@ -621,10 +621,15 @@ describe.skipIf(!hasBloodBin)(
           isRecord(wtRow) && typeof wtRow.branch === "string"
             ? wtRow.branch
             : "";
+        const wtBaseCommit =
+          isRecord(wtRow) && typeof wtRow.base_commit === "string"
+            ? wtRow.base_commit
+            : "";
         expect(wtPath).not.toBe("");
         expect(wtPath).not.toBe(remoteRepo);
         expect(existsSync(wtPath)).toBe(true);
         expect(wtBranch.startsWith("yuki/")).toBe(true);
+        expect(wtBaseCommit).toMatch(/^[0-9a-f]{40}$/u);
 
         const wtStatus = await wireCall(client, "taskWorkspace", "status", {
           taskId: wtTaskId,

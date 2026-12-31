@@ -254,5 +254,69 @@ test "Remote runtime config: session.start resolves bundled Lody adapter, custom
         let ov_blood = ov_doc.get("params")?.get("blood")?
         assert ov_blood.get("acpCommand")?.as_str() == .Some(custom_adp)
         assert std.json.encode<std.json.Value>(ov_blood.get("acpArgs")?).contains("--stdio")
+
+        // 8. NativeAcpDirect runtimes (`opencode`, `antigravity`, `grok`, `vibe`) resolve in remote
+        //    augmented PATH (even when `acpCommand` is omitted or bare default), inject default args
+        //    (including empty `[]` for `vibe` and `GROK_PATH` for `grok`), and fail closed if missing.
+        let bin_dir = std.path.join(root, "remote-bin")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let fake_agy = devrt_write_exec(bin_dir, "agy", "#!/bin/sh\nexit 0\n")?
+        let fake_grok = devrt_write_exec(bin_dir, "grok", "#!/bin/sh\nexit 0\n")?
+        let fake_vibe = devrt_write_exec(bin_dir, "vibe-acp", "#!/bin/sh\nexit 0\n")?
+        let remote_with_path = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote_with_path) }
+        remote_with_path.login_env.overlay.insert("PATH", bin_dir.clone())
+
+        // Antigravity restricted Leader resolves `agy` + default args + `YUKI_LEADER=1` + `leaderEnforcement=verified`.
+        let agy_req = host_str_bytes("{\"params\":{\"runtimeId\":\"antigravity\",\"options\":{\"driverProtocol\":\"acp\",\"restricted\":true}}}")
+        let .Ok(.Some(agy_wire)) = remote_rt_prepare_session_start(state, remote_with_path, agy_req.view_of()) else { assert false; return }
+        let agy_doc = std.json.Value.parse(agy_wire.into_str_lossy())?
+        let agy_blood = agy_doc.get("params")?.get("blood")?
+        assert agy_blood.get("acpCommand")?.as_str() == .Some(fake_agy)
+        assert std.json.encode<std.json.Value>(agy_blood.get("acpArgs")?).contains("--process-per-session")
+        assert agy_blood.get("leaderEnforcement")?.as_str() == .Some("verified")
+        assert std.json.encode<std.json.Value>(agy_blood.get("envPairs")?).contains("YUKI_LEADER=1")
+
+        // Grok resolves `grok` + `["agent","--no-leader","stdio"]` + `GROK_PATH`.
+        let grok_req = host_str_bytes("{\"params\":{\"runtimeId\":\"grok\",\"options\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"grok\"}}}")
+        let .Ok(.Some(grok_wire)) = remote_rt_prepare_session_start(state, remote_with_path, grok_req.view_of()) else { assert false; return }
+        let grok_doc = std.json.Value.parse(grok_wire.into_str_lossy())?
+        let grok_blood = grok_doc.get("params")?.get("blood")?
+        assert grok_blood.get("acpCommand")?.as_str() == .Some(fake_grok.clone())
+        assert std.json.encode<std.json.Value>(grok_blood.get("acpArgs")?).contains("--no-leader")
+        assert std.json.encode<std.json.Value>(grok_blood.get("envPairs")?).contains("GROK_PATH=$fake_grok")
+
+        // Vibe resolves `vibe-acp` with empty default args `[]`.
+        let vibe_req = host_str_bytes("{\"params\":{\"runtimeId\":\"vibe\",\"options\":{\"driverProtocol\":\"acp\"}}}")
+        let .Ok(.Some(vibe_wire)) = remote_rt_prepare_session_start(state, remote_with_path, vibe_req.view_of()) else { assert false; return }
+        let vibe_doc = std.json.Value.parse(vibe_wire.into_str_lossy())?
+        let vibe_blood = vibe_doc.get("params")?.get("blood")?
+        assert vibe_blood.get("acpCommand")?.as_str() == .Some(fake_vibe)
+        assert std.json.encode<std.json.Value>(vibe_blood.get("acpArgs")?) == "[]"
+
+        // Restricted `leader-acp` for Codex resolves bare `args[2] == "codex"` to real remote `codex` path!
+        let fake_codex_leader = devrt_write_exec(bin_dir, "codex", "#!/bin/sh\nexit 0\n")?
+        let empty_cfgs: Map<str, RemoteRuntimeConfig> = Map.new()
+        assert remote_rt_save_configs(root, empty_cfgs).is_ok()
+        let leader_req = host_str_bytes("{\"params\":{\"runtimeId\":\"codex\",\"options\":{\"driverProtocol\":\"acp\",\"restricted\":true,\"acpCommand\":\"/opt/yuki-server\",\"acpArgs\":[\"leader-acp\",\"codex\",\"codex\",\"sess-l\",\"--disable\",\"shell_tool\"]}}}")
+        let .Ok(.Some(leader_wire)) = remote_rt_prepare_session_start(state, remote_with_path, leader_req.view_of()) else { assert false; return }
+        let leader_doc = std.json.Value.parse(leader_wire.into_str_lossy())?
+        let leader_blood = leader_doc.get("params")?.get("blood")?
+        assert std.json.encode<std.json.Value>(leader_blood.get("acpArgs")?).contains(fake_codex_leader)
+        assert std.json.encode<std.json.Value>(leader_blood.get("envPairs")?).contains("CODEX_PATH=$fake_codex_leader")
+
+        // Missing NativeAcpDirect CLI (`devin`), unsupported (`qwen`), and unconfigured bare `"acp"` fail closed!
+        let devin_req = host_str_bytes("{\"params\":{\"runtimeId\":\"devin\",\"options\":{\"driverProtocol\":\"acp\"}}}")
+        match remote_rt_prepare_session_start(state, remote_with_path, devin_req.view_of()) {
+            .Err((_, msg)) => assert msg.contains("missing CLI") && msg.contains("devin"),
+            .Ok(_) => { assert false; return },
+        }
+        let qwen_req = host_str_bytes("{\"params\":{\"runtimeId\":\"qwen\",\"options\":{\"driverProtocol\":\"acp\"}}}")
+        match remote_rt_prepare_session_start(state, remote_with_path, qwen_req.view_of()) {
+            .Err((_, msg)) => assert msg.contains("stream-json") || msg.contains("unsupported"),
+            .Ok(_) => { assert false; return },
+        }
+        let bare_acp_req = host_str_bytes("{\"params\":{\"runtimeId\":\"acp\",\"options\":{\"driverProtocol\":\"acp\"}}}")
+        assert remote_rt_prepare_session_start(state, remote_with_path, bare_acp_req.view_of()).is_err()
     }
 }

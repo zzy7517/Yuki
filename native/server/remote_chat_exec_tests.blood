@@ -402,6 +402,23 @@ test "P0 remote launch resolution (zero local data_dir leak), answerInput connGe
         // 4. Path-traversal profile ID fails closed.
         assert api_resolve_remote_launch("codex", empty_cfg, spec, .Some("../escape"), false, "sess-bad") is .Err(_)
 
+        // 4b. NativeAcpDirect runtimes (`opencode`, `antigravity`, `grok`, `vibe`, `codebuddy`, `devin`, `kimi`)
+        //     and bare `"acp"` delegate executable resolution to the remote execution machine;
+        //     restricted `antigravity` Leader preserves `restricted: true` + `YUKI_LEADER=1`;
+        //     unsupported runtimes (`qwen`, `pi`) and non-leader runtimes fail closed!
+        for rt_id in ["opencode", "antigravity", "grok", "vibe", "codebuddy", "devin", "kimi", "acp"] {
+            let .Ok(plan) = api_resolve_remote_launch(rt_id, empty_cfg, spec, .None, false, "sess-rt") else { assert false; return }
+            assert plan.executable.is_none() && plan.args.is_empty() && !plan.restricted
+        }
+        let .Ok(agy_leader) = api_resolve_remote_launch("antigravity", empty_cfg, spec, .None, true, "sess-agy-l") else { assert false; return }
+        assert agy_leader.executable.is_none() && agy_leader.restricted
+        assert host_vec_contains_str(agy_leader.env_pairs, "YUKI_LEADER=1")
+        assert api_resolve_remote_launch("opencode", empty_cfg, spec, .None, true, "sess-bad-l") is .Err(_)
+        match api_resolve_remote_launch("qwen", empty_cfg, spec, .None, false, "sess-qwen") {
+            .Err(msg) => assert msg.contains("stream-json") || msg.contains("unsupported"),
+            .Ok(_) => { assert false; return },
+        }
+
         // 5. `HostRemoteBridge.pending_events` preserves interleaved streaming/TurnEnded notifications
         //    across `session.control` RPCs and drains them on `api_remote_poll_events`, AND
         //    `api_remote_build_answer_input_params` carries updated `connGen` across retries.

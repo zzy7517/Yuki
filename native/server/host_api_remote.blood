@@ -934,24 +934,38 @@ priv fn api_resolve_remote_launch(
         has_profile_env = true
     }
 
-    if restricted_leader && (runtime == "codex" || runtime == "claude") {
-        let cli_cmd = match cfg.explicit_cli_path {
-            .Some(bin) if !bin.trim().is_empty() => bin.trim(),
-            _ => runtime.clone(),
+    if restricted_leader {
+        if !domain_agents_can_lead(runtime) {
+            return .Err("Leader restrictions unavailable on $runtime. Choose Claude Code, Codex, or Antigravity.")
         }
-        let args: Vec<str> = ["leader-acp", runtime.clone(), cli_cmd, session_id.clone()]
-        let leader_args = if runtime == "codex" {
-            adapter_leader_codex_args()
-        } else {
-            adapter_leader_claude_args(false)
+        if runtime == "codex" || runtime == "claude" {
+            let cli_cmd = match cfg.explicit_cli_path {
+                .Some(bin) if !bin.trim().is_empty() => bin.trim(),
+                _ => runtime.clone(),
+            }
+            let args: Vec<str> = ["leader-acp", runtime.clone(), cli_cmd, session_id.clone()]
+            let leader_args = if runtime == "codex" {
+                adapter_leader_codex_args()
+            } else {
+                adapter_leader_claude_args(false)
+            }
+            for i in 0..leader_args.len() {
+                args.push(leader_args[i].clone())
+            }
+            env_pairs.push("$ADAPTER_LEADER_ENV_MARKER=1")
+            return .Ok(RemoteLaunchPlan {
+                executable: .Some(spec.binary_path.clone()),
+                args,
+                env_pairs,
+                has_profile_env,
+                restricted: true,
+            })
         }
-        for i in 0..leader_args.len() {
-            args.push(leader_args[i].clone())
-        }
+        // `antigravity` restricted Leader: execution machine resolves `agy` + default args + `YUKI_LEADER=1`.
         env_pairs.push("$ADAPTER_LEADER_ENV_MARKER=1")
         return .Ok(RemoteLaunchPlan {
-            executable: .Some(spec.binary_path.clone()),
-            args,
+            executable: .None,
+            args: [],
             env_pairs,
             has_profile_env,
             restricted: true,
@@ -968,38 +982,45 @@ priv fn api_resolve_remote_launch(
         })
     }
 
-    // A custom command lives on the execution machine. Let session.start resolve it.
-    if da_is_valid_acp_slug(runtime) {
+    // Custom ACP commands (`acp` / `acp.<slug>`) live on the execution machine; let `session.start` resolve them.
+    if runtime == "acp" || da_is_valid_acp_slug(runtime) {
         return .Ok(RemoteLaunchPlan {
             executable: .None, args: [], env_pairs, has_profile_env, restricted: false,
         })
     }
 
     if adapter_catalog_lookup(runtime) is .Some(entry) {
+        if entry.transport == .Unsupported {
+            let reason = entry.unsupported_reason ?? "runtime '$runtime' is unsupported on Blood remote execution"
+            return .Err(reason)
+        }
         if entry.transport == .NativeAcpDirect {
-            let bin = match cfg.explicit_cli_path {
-                .Some(b) if !b.trim().is_empty() => b.trim(),
-                _ => entry.primary_cmd.clone(),
+            // If Host DB has an explicit CLI path override, forward it; otherwise let the execution
+            // machine resolve the real binary in its augmented login PATH (incl. alt_cmd & runtime-configs.json).
+            let explicit_bin: Option<str> = match cfg.explicit_cli_path {
+                .Some(b) if !b.trim().is_empty() => .Some(b.trim()),
+                _ => .None,
             }
+            let args = if explicit_bin.is_some() { entry.default_args.clone() } else { [] }
             return .Ok(RemoteLaunchPlan {
-                executable: .Some(bin),
-                args: entry.default_args.clone(),
+                executable: explicit_bin,
+                args,
                 env_pairs,
                 has_profile_env,
                 restricted: false,
             })
         }
-    }
-    if runtime == "codex" || runtime == "claude" {
-        // Bundled adapter + JS runtime (or remote PATH adapter) lives on the execution machine;
-        // let remote-daemon `session.start` resolve it after Host syncs any local verified bundle.
-        return .Ok(RemoteLaunchPlan {
-            executable: .None,
-            args: [],
-            env_pairs,
-            has_profile_env,
-            restricted: false,
-        })
+        if entry.transport == .BundledLodyAdapter {
+            // Bundled adapter + JS runtime (or remote PATH adapter) lives on the execution machine;
+            // let remote-daemon `session.start` resolve it after Host syncs any local verified bundle.
+            return .Ok(RemoteLaunchPlan {
+                executable: .None,
+                args: [],
+                env_pairs,
+                has_profile_env,
+                restricted: false,
+            })
+        }
     }
     if cfg.explicit_cli_path is .Some(bin) && !bin.trim().is_empty() {
         return .Ok(RemoteLaunchPlan {
@@ -1130,108 +1151,10 @@ priv fn api_remote_safe_adapter_rel(rel: str) -> bool {
     true
 }
 
-priv fn api_remote_run_ssh_stdin_env(
-    spec: HostRemoteSshSpec,
-    ssh_env: Vec<str>,
-    script: str,
-    stdin_opt: Option<[u8]>,
-    timeout_ms: u64,
-) -> Result<(i32, str, str), str> needs { std.sys.Process, std.sys.Clock } {
-    let cmd = std.sys.command(spec.ssh_bin)
-    for i in 0..spec.base_args.len() { std.sys.arg(mut cmd, spec.base_args[i]) }
-    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
-    if !ssh_env.is_empty() { cmd.env = .Some(ssh_env.clone()) }
-    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: if stdin_opt.is_some() { .Pipe } else { .Null },
-        stdout: .Capture,
-        stderr: .Capture,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: false,
-    }) {
-        .Ok(c) => move c,
-        .Err(err) => return .Err("failed to spawn ssh adapter sync: ${err.kind.message()}"),
-    }
-    let child_pid = child.pid()
-    let write_err: Option<str> = if stdin_opt is .Some(bytes) {
-        let werr: Option<str> = match try child.write_all(bytes) {
-            .Ok(_) => .None,
-            .Err(err) => .Some(err.kind.message()),
-        }
-        child.close_stdin()
-        werr
-    } else { .None }
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-    let out_buf = std.bytes.Bytes.with_capacity(256)
-    let err_buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
-    let scratch = std.bytes.Bytes.with_capacity(1024)
-    let exit_code: Option<i32> = .None
-    let eof_out = false
-    loop {
-        ssh_drain_child_stderr(mut child, mut err_buf)
-        if !eof_out {
-            let now_ns = std.sys.Clock.now()
-            let rem = if deadline > now_ns { deadline - now_ns } else { 0u64 }
-            let got = ssh_read_stdout_slice(mut child, mut scratch, if rem > 50_000_000u64 { 50_000_000u64 } else { rem })
-            if got > 0i64 { out_buf.push_bytes(scratch.view_of()) } else if got == 0i64 { eof_out = true }
-        }
-        if (try child.try_wait()) is .Ok(.Some(status)) {
-            exit_code = .Some(match status {
-                .Code { code } => code.to_i32(),
-                .Signal { number } => -(number.to_i32()),
-                _ => -1i32,
-            })
-            for _ in 0..8 {
-                let n = ssh_read_stdout_slice(mut child, mut scratch, 0u64)
-                if n <= 0i64 { break }
-                out_buf.push_bytes(scratch.view_of())
-            }
-            ssh_drain_child_stderr(mut child, mut err_buf)
-            break
-        }
-        if std.sys.Clock.now() >= deadline {
-            child.abort()
-            let _ = wait_pid_gone(child_pid, 500)
-            return .Err("SSH adapter sync timed out after ${timeout_ms}ms")
-        }
-    }
-    child.abort()
-    let _ = wait_pid_gone(child_pid, 200)
-    let code = exit_code ?? -1i32
-    let out_str = out_buf.into_str_lossy()
-    let err_str = err_buf.redacted_text()
-    if write_err is .Some(werr) && (code == 0i32 || (out_str.is_empty() && err_str.is_empty())) {
-        return .Err("failed writing adapter bytes: $werr")
-    }
-    .Ok((code, out_str, err_str))
-}
-
-priv fn api_remote_upload_adapter_file(
-    spec: HostRemoteSshSpec,
-    ssh_env: Vec<str>,
-    remote_abs_path: str,
-    bytes: [u8],
-    sha256: str,
-    timeout_ms: u64,
-) -> Result<(), str> needs { std.sys.Random, std.sys.Process, std.sys.Clock } {
-    if !ssh_valid_sha256_hex(sha256) { return .Err("invalid adapter digest") }
-    let stage_id = match try host_random_id("", 12u64) { .Ok(id) => id, .Err(e) => return .Err(e.format()) }
-    let q_target = ssh_shell_quote(remote_abs_path)
-    let q_fence = ssh_shell_quote(SSH_TRANSFER_FENCE)
-    let script = "printf '%s\\n' $q_fence\nf=$q_target\nd=\"$$(dirname \"$$f\")\"\nmkdir -p \"$$d\" && chmod 700 \"$$d\" || exit 1\numask 077\nstage=\"$$d/.yuki-adapter-$stage_id\"\nmkdir -m 700 \"$$stage\" || exit 1\ntrap 'rm -rf \"$$stage\"' EXIT\ntrap 'exit 1' HUP INT TERM\ncat > \"$$stage/file\" && chmod 600 \"$$stage/file\" || exit 1\nif command -v sha256sum >/dev/null 2>&1; then\n  got=\"$$(sha256sum < \"$$stage/file\" | cut -d' ' -f1)\"\nelif command -v shasum >/dev/null 2>&1; then\n  got=\"$$(shasum -a 256 < \"$$stage/file\" | cut -d' ' -f1)\"\nelse\n  printf 'no_sha256\\n'; exit 1\nfi\n[ \"$$got\" = \"$sha256\" ] || { printf 'wrong %s\\n' \"$$got\"; exit 1; }\n[ ! -L \"$$f\" ] && [ ! -d \"$$f\" ] && mv -f \"$$stage/file\" \"$$f\" || exit 1\nprintf '%s\\n' \"$$got\""
-    let (code, stdout, stderr) = api_remote_run_ssh_stdin_env(spec, ssh_env, script, .Some(bytes), timeout_ms)?
-    let lines = ssh_after_fence(stdout) ?? []
-    let said = if !lines.is_empty() { lines[0] } else { "" }
-    if code != 0i32 || said != sha256 {
-        let detail = if !stderr.is_empty() { stderr } else if !said.is_empty() { said } else { "code=$code" }
-        return .Err("remote adapter file sync failed: $detail")
-    }
-    .Ok(())
-}
-
 /// Ensures a locally verified LodyAI adapter bundle (`entrypoint` + `manifest.json`) is present
 /// under `<spec.remote_root>/adapters/<runtime>/<version>/` with matching SHA-256 digests.
-/// Fast no-op when already deployed; uploads entrypoint before manifest.json atomically.
+/// Fast no-op when already deployed; uploads entrypoint before manifest.json atomically via
+/// shared `ssh_run_script_with_stdin_env` / `ssh_upload_verified_bytes_env`.
 priv fn api_remote_sync_adapter_bundle(
     spec: HostRemoteSshSpec,
     ssh_env: Vec<str>,
@@ -1254,13 +1177,13 @@ priv fn api_remote_sync_adapter_bundle(
     let q_man = ssh_shell_quote(manifest_path)
     let q_fence = ssh_shell_quote(SSH_TRANSFER_FENCE)
     let check_script = "printf '%s\\n' $q_fence\nENT=$q_ent\nMAN=$q_man\nhash_f() { if command -v sha256sum >/dev/null 2>&1; then sha256sum < \"$$1\" | cut -d' ' -f1; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 < \"$$1\" | cut -d' ' -f1; else echo ''; fi; }\nif [ -f \"$$ENT\" ] && [ ! -L \"$$ENT\" ] && [ -f \"$$MAN\" ] && [ ! -L \"$$MAN\" ] && [ \"$$(hash_f \"$$ENT\")\" = \"$entry_sha\" ] && [ \"$$(hash_f \"$$MAN\")\" = \"$manifest_sha\" ]; then printf 'present\\n'; else printf 'absent\\n'; fi"
-    if api_remote_run_ssh_stdin_env(spec, ssh_env, check_script, .None, 15_000u64) is .Ok((0i32, out, _)) {
+    if ssh_run_script_with_stdin_env(spec, ssh_env, check_script, .None, 15_000u64) is .Ok((0i32, out, _)) {
         if ssh_after_fence(out) is .Some(lines) && !lines.is_empty() && lines[0] == "present" {
             return .Ok(())
         }
     }
-    api_remote_upload_adapter_file(spec, ssh_env, entry_path, payload.entrypoint_bytes.view_of(), entry_sha, timeout_ms)?
-    api_remote_upload_adapter_file(spec, ssh_env, manifest_path, payload.manifest_bytes.view_of(), manifest_sha, timeout_ms)?
+    let _ = ssh_upload_verified_bytes_env(spec, ssh_env, q_ent, payload.entrypoint_bytes.view_of(), entry_sha, timeout_ms, "adapter entrypoint")?
+    let _ = ssh_upload_verified_bytes_env(spec, ssh_env, q_man, payload.manifest_bytes.view_of(), manifest_sha, timeout_ms, "adapter manifest")?
     .Ok(())
 }
 
@@ -1325,20 +1248,6 @@ priv fn api_open_remote_session(
     let env_pairs = launch_plan.env_pairs
     let has_profile_env = launch_plan.has_profile_env
     let restricted = launch_plan.restricted
-
-    // For managed BundledLodyAdapter runtimes (`codex`, `claude`), if Host has a locally verified
-    // platform-independent adapter bundle, sync it offline & atomically to `<remoteRoot>/adapters/<rt>/<ver>/`.
-    if rt.default_acp_cmd.is_none() && !restricted && acp_cmd.is_none() && mcli_is_managed_vendor_runtime(row.runtime) {
-        match adapter_locate_local_bundle_payload(row.runtime, rt.subs.data_dir, rt.subs.ssh_exe_dir) {
-            .Ok(.Some(payload)) => {
-                if api_remote_sync_adapter_bundle(spec, ssh_env, payload, 60_000u64) is .Err(detail) {
-                    fail ServerError.Process { detail: "failed syncing '${row.runtime}' adapter bundle to remote machine '${remote.machine_id}': $detail" }
-                }
-            },
-            .Ok(.None) => (),
-            .Err(aerr) => fail ServerError.InvalidArg { detail: aerr.message() },
-        }
-    }
 
     // Optional staged remote transfers / MCP bridge config carried in `ssh_host_runtime.remote_meta_json`.
     let mcp_bridge = SshMcpBridge.new()
@@ -1467,6 +1376,27 @@ priv fn api_open_remote_session(
     }
 
     if !attached_ok {
+        // Only sync local verified LodyAI adapter bundles when starting a fresh remote session
+        // (zero extra SSH calls on reattach!).
+        let has_remote_resolver = client.has_capability("runtime.managedAdapter")
+        if rt.default_acp_cmd.is_none() && !restricted && acp_cmd.is_none() && has_remote_resolver && mcli_is_managed_vendor_runtime(row.runtime) {
+            match adapter_locate_local_bundle_payload(row.runtime, rt.subs.data_dir, rt.subs.ssh_exe_dir) {
+                .Ok(.Some(payload)) => {
+                    if api_remote_sync_adapter_bundle(spec, ssh_env, payload, 60_000u64) is .Err(detail) {
+                        mcp_bridge.forget_session(row.id)
+                        client.close()
+                        fail ServerError.Process { detail: "failed syncing '${row.runtime}' adapter bundle to remote machine '${remote.machine_id}': $detail" }
+                    }
+                },
+                .Ok(.None) => (),
+                .Err(aerr) => {
+                    mcp_bridge.forget_session(row.id)
+                    client.close()
+                    fail ServerError.InvalidArg { detail: aerr.message() }
+                },
+            }
+        }
+
         last_remote_seq = -1i64
         pending_final_batch_seq = .None
         pending_final_turn_id = .None
@@ -1488,17 +1418,23 @@ priv fn api_open_remote_session(
         sw.field_str("purpose", if purpose == .Task { "task" } else { "chat" })
         sw.field_str("driverProtocol", "acp")
         if restricted { sw.field_bool("restricted", true) }
-        let effective_acp_cmd: Option<str> = match acp_cmd {
-            .Some(cmd) => .Some(cmd),
-            .None => if !restricted && mcli_is_managed_vendor_runtime(row.runtime) && !client.has_capability("runtime.managedAdapter") {
-                .Some(remote_rt_managed_adapter_bin_name(row.runtime))
+        let (effective_acp_cmd, effective_acp_args): (Option<str>, Vec<str>) = match acp_cmd {
+            .Some(cmd) => (.Some(cmd), acp_args.clone()),
+            .None => if !has_remote_resolver {
+                if !restricted && mcli_is_managed_vendor_runtime(row.runtime) {
+                    (.Some(remote_rt_managed_adapter_bin_name(row.runtime)), [])
+                } else if adapter_catalog_lookup(row.runtime) is .Some(entry) && entry.transport == .NativeAcpDirect {
+                    (.Some(entry.primary_cmd.clone()), entry.default_args.clone())
+                } else {
+                    (.None, [])
+                }
             } else {
-                .None
+                (.None, [])
             },
         }
         if effective_acp_cmd is .Some(cmd) {
             sw.field_str("acpCommand", cmd)
-            host_json_write_str_array(mut sw, "acpArgs", acp_args)
+            host_json_write_str_array(mut sw, "acpArgs", effective_acp_args)
         }
         sw.field_u64("timeoutMs", 10_000u64)
         sw.end_object()

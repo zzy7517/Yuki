@@ -896,6 +896,7 @@ pub fn task_checkout_remote(db: SqliteDb, rt: HostRuntimeState, tid: str) -> str
                 }
                 let remote_cwd = acp_json_opt_str(rdoc, "cwd") ?? acp_json_opt_str(rdoc, "path") ?? ""
                 let remote_branch = acp_json_opt_str(rdoc, "branch") ?? allocated_branch.clone()
+                let remote_commit = acp_json_opt_str(rdoc, "commit") ?? ""
                 if !checkout_is_safe_posix_abs(remote_cwd) || !ws_is_valid_branch_ref(remote_branch) {
                     fail ServerError.Process { detail: "Invalid remote worktree.create path or branch" }
                 }
@@ -905,13 +906,15 @@ pub fn task_checkout_remote(db: SqliteDb, rt: HostRuntimeState, tid: str) -> str
                          branch = ?3,
                          allocated_branch = CASE WHEN path IS NULL THEN ?3 ELSE allocated_branch END,
                          base_ref = CASE WHEN path IS NULL THEN ?4 ELSE base_ref END,
+                         base_commit = CASE WHEN path IS NULL AND ?10 <> '' THEN ?10 ELSE base_commit END,
                          base_sync = json_object(
                            'status', 'remote_worktree',
                            'machineId', ?5,
                            'hostFingerprint', ?6,
                            'ownerHostId', ?7,
                            'sshConnGen', ?8,
-                           'baseRef', ?4
+                           'baseRef', ?4,
+                           'startCommit', ?10
                          )
                      WHERE task_id = ?1 AND directory_id = ?9 AND (path IS NULL OR path = ?2)
                        AND NOT EXISTS(SELECT 1 FROM task_workspace WHERE task_id <> ?1 AND path = ?2);",
@@ -926,6 +929,7 @@ pub fn task_checkout_remote(db: SqliteDb, rt: HostRuntimeState, tid: str) -> str
                 write.bind_text(7, owner_host_id)?
                 write.bind_i64(8, ssh_conn_gen.to_i64())?
                 write.bind_text(9, entry.directory_id)?
+                write.bind_text(10, remote_commit)?
                 db.with_transaction() {
                     let _ = write.step()?
                     if db.query_i64("SELECT changes();")? != 1 {
