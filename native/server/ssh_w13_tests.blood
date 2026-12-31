@@ -1537,3 +1537,27 @@ test "remote_daemon paths derive isolated sibling state dir when --socket is giv
     assert p2.socket_path == "/tmp/yuki-custom/r.sock"
     assert p2.root == "/tmp/yuki-root"
 }
+
+test "remote_daemon pins a linked private root and keeps its socket address" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ssh-root")?
+        defer tmp.close_quiet()
+        let link = std.path.join(tmp.path(), ".yuki-remote")
+        let storage = std.path.join(tmp.path(), "storage")
+        std.sys.Fs.create_dir_mode(storage, BROKER_DIR_MODE)?
+        std.sys.Fs.symlink("storage", link)?
+        let alias = Option.Some(link.clone())
+        let paths = remote_server_paths(alias, .None)?
+        assert paths.root == std.sys.Fs.resolve(storage)?
+        assert paths.socket_path == BrokerPaths.for_root(link).socket_path
+
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink("missing", link)?
+        assert (try remote_server_paths(alias, .None)).is_err()
+        assert remote_rt_save_configs(paths.root, Map.new()).is_ok()
+        assert std.sys.Fs.exists(remote_rt_configs_path(storage))?
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink(remote_rt_configs_path(storage), link)?
+        assert (try remote_server_paths(alias, .None)).is_err()
+    }
+}

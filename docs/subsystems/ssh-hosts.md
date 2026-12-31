@@ -27,7 +27,9 @@ SSH 远端执行已统一到原生 Blood `yuki-server remote-daemon`（含 `--st
 
 [连接路由](../../native/server/host_ssh_client_route.blood)统一核对连接代次、私有 known_hosts、控制套接字和程序指纹。探测和聊天遇到 `no-daemon` 可请求启动，只有取得启动锁的 [broker_check_address](../../native/server/broker_lock.blood) 能核对并清理失效套接字。
 
-[远端配置](../../native/server/domain_runtime_profiles_assets.blood)保存在远端根目录的 `runtime-configs.json`。读写均限制为 1 MiB，拒绝符号链接、损坏条目与重复键，更新失败保留原文件。SSH 上未设置复用偏好的旧配置沿用登录环境。显式关闭 Claude 或 Codex 的 `reuseLocalCli` 后，缺少指定路径时不执行 PATH 上的程序。指定的路径无效时直接报错。
+[远端守护进程](../../native/server/remote_daemon.blood)允许 `~/.yuki-remote` 或 `--root` 通过软链接放到数据盘。启动时解析链接，确认目标是当前用户拥有的私有目录（`0700` 或更严格），用解析后的路径读写状态。套接字保留原地址。见[复盘 246](../../postmortem/246-remote-session-linked-root.md)。
+
+[远端配置](../../native/server/domain_runtime_profiles_assets.blood)保存在远端根目录的 `runtime-configs.json`。配置文件本身不能是软链接。读写均限制为 1 MiB，拒绝损坏条目与重复键，更新失败保留原文件。SSH 上未设置复用偏好的旧配置沿用登录环境。显式关闭 Claude 或 Codex 的 `reuseLocalCli` 后，缺少指定路径时不执行 PATH 上的程序。指定的路径无效时直接报错。
 
 [远端会话启动](../../native/server/remote_daemon_runtime.blood)在执行机解析自定义 ACP 的命令、参数和原生直连程序的路径。主机无需为新建的 `acp.<slug>` 再保存一份命令。[定向测试](../../native/server/runtime_config_tests.blood)覆盖配置损坏、体积限制、撤销授权和路径覆盖。
 

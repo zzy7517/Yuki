@@ -23,6 +23,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -351,7 +352,12 @@ describe.skipIf(!hasBloodBin)(
       const remoteHome = makeTempDir("yuki-p0-remhome-");
       const remoteRoot = join(remoteHome, ".yuki-remote");
       const remoteRepo = join(remoteHome, "devbox-repo");
-      mkdirSync(remoteRoot, { recursive: true });
+      if (runtime === "codex") {
+        // Devboxes can keep ~/.yuki-remote on a separate data volume.
+        symlinkSync(makeTempDir("yuki-p0-storage-"), remoteRoot, "dir");
+      } else {
+        mkdirSync(remoteRoot);
+      }
       mkdirSync(remoteRepo, { recursive: true });
       writeFileSync(join(remoteRepo, "README.md"), "# Remote Devbox\n", "utf8");
       const identityFile = join(remoteRoot, "machine-id");
@@ -550,15 +556,19 @@ process.stdout.write("echo:" + prompt + "\\n");
             ).includes("hello-from-devbox"),
           "remote chat reply delivered to Wire subscriber",
         );
-        await waitUntil(
-          () =>
-            db.prepare("SELECT status FROM message WHERE id=?").get(reply1Id)
-              ?.status === "done",
-          "remote chat reply committed in SQLite",
+        const firstReply = db.prepare(
+          "SELECT status, text FROM message WHERE id=?",
         );
-        expect(
-          db.prepare("SELECT text FROM message WHERE id=?").get(reply1Id)?.text,
-        ).toBe("working:hello-from-devbox");
+        await waitUntil(() => {
+          const reply = firstReply.get(reply1Id);
+          if (reply?.status === "failed") {
+            throw new Error(String(reply.text));
+          }
+          return reply?.status === "done";
+        }, "remote chat reply committed in SQLite");
+        expect(firstReply.get(reply1Id)?.text).toBe(
+          "working:hello-from-devbox",
+        );
         expect(
           Number(db.prepare("SELECT COUNT(*) AS n FROM usage").get()?.n ?? 0),
         ).toBeGreaterThanOrEqual(1);
