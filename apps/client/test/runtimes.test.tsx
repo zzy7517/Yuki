@@ -218,6 +218,24 @@ test("Settings -> Runtimes opens unified RuntimeConnectionDialog for built-in an
   await app.waitFor("text:spawn gemini --experimental-acp: exited with code 1");
   expect(app.shows("label:Edit in External agents")).toBe(false);
   expect(app.shows("label:Remove…")).toBe(true);
+  // Refreshing models inside an existing Custom ACP dialog updates shownModels & subtitle live.
+  await app.press("label:Refresh models >> nth=0");
+  await app.waitFor("text:Gemini 2.5 Pro");
+  expect(app.texts()).toContain("studio · Available");
+  await app.press("label:Close >> nth=0");
+
+  // Approving local CLI inside BuiltinDialogBody syncs BuiltinPathSection's reuseLocal toggle
+  // so saving the path afterward keeps `reuseLocalCli: true` instead of reverting to `false`.
+  await app.press("label:Grok Build, Local CLI detected");
+  await app.waitFor("label:Executable path");
+  await app.press("label:Use local CLI >> nth=0");
+  await app.waitFor("text:Grok Code");
+  await app.press("label:Save path");
+  await app.waitUntil(() =>
+    expectPresent(app.texts()[0]).includes(
+      'agents.configureRuntime {"runtime":"grok","explicitCliPath":null,"reuseLocalCli":true}',
+    ),
+  );
 });
 
 test("1-click Use local CLI approves local CLI and updates the row immediately", async () => {

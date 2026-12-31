@@ -1429,6 +1429,33 @@ test "Track2-3: composite ModelCatalog isolates prof-a vs prof-b and preserves c
             assert va3.get("status")?.as_str() == .Some("available")
             assert va3.get("models")?.len() == 2u64
             assert va3.get("models")?.at(0)?.get("id")?.as_str() == .Some("opus-a")
+
+            // 5. Fresh error with NO prior valid cache MUST emit `status: "error"`, `errorCode`,
+            //    and omit `canLead` (NEVER mask `HostModelCatalog.status == "error"` as `"available"`).
+            let res_err = agent_connect_resolve(db, rt.subs.data_dir, "primary", "claude")
+            let err_key = "primary|claude|prof-err|${res_err.source_version}"
+            model_catalog_record_outcome(
+                mut rt.subs,
+                err_key,
+                res_err.binary_path ?? "/tmp/fake-claude",
+                .Some("prof-err"),
+                res_err.source_version,
+                ModelProbeOutcome {
+                    status: "error",
+                    models_json: "[]",
+                    message: .Some("Model probe timed out"),
+                },
+                .None,
+            )
+            let err_cat: Option<HostModelCatalog> = match rt.subs.model_catalogs.get_view(err_key) {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None,
+            }
+            let err_json = ac_encode_runtime_info_with_probe(res_err, err_cat, .None)
+            let verr = std.json.Value.parse(err_json)?
+            assert verr.get("status")?.as_str() == .Some("error")
+            assert verr.get("errorCode")?.as_str() == .Some("probe_timeout")
+            assert !err_json.contains("\"canLead\"")
         }
     }
 }

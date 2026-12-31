@@ -856,11 +856,13 @@ priv fn remote_libc_str() -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Emits all remote-offered runtimes: all 16 remote catalog runtimes from `adapter_catalog_all()`
-/// (excluding host-only `"pi"`, matching `BUILDS.remote` in `packages/runtimes/src/offer.ts`)
+/// (excluding host-only `"pi"`, matching `BUILDS.remote` in `packages/runtimes/src/offer.ts`),
+/// any configured custom `acp.<slug>` runtimes from `<remoteRoot>/runtime-configs.json`,
 /// plus `"acp"`, `"blood-echo"`, and `"blood-script"`.
-pub fn remote_write_offered_runtimes(mut w: std.json.Writer) {
+pub fn remote_write_offered_runtimes(mut w: std.json.Writer, root: str) needs { std.sys.Fs } {
     let cat = adapter_catalog_all()
     let has_acp = false
+    let emitted: Vec<str> = []
     for i in 0..cat.len() {
         let id = cat[i].id
         if id == "pi" {
@@ -870,6 +872,19 @@ pub fn remote_write_offered_runtimes(mut w: std.json.Writer) {
             has_acp = true
         }
         w.str(id)
+        emitted.push(id.clone())
+    }
+    if !root.is_empty() {
+        if remote_rt_load_configs(root) is .Ok(configs) {
+            let ckeys = configs.keys()
+            for i in 0..ckeys.len() {
+                let cid = ckeys[i]
+                if cid.starts_with("acp.") && domain_agents_is_valid_runtime(cid) && !host_vec_contains_str(emitted, cid) {
+                    w.str(cid)
+                    emitted.push(cid.clone())
+                }
+            }
+        }
     }
     if !has_acp {
         w.str("acp")
@@ -942,7 +957,7 @@ priv fn remote_hello_result_json(
     w.end_array()
     w.key("runtimes")
     w.begin_array()
-    remote_write_offered_runtimes(mut w)
+    remote_write_offered_runtimes(mut w, state.config.root)
     w.end_array()
     w.key("loginShell")
     login_env_write_json(mut w, remote.login_env, false)
@@ -1117,7 +1132,7 @@ priv fn remote_status_result_json(
     w.end_array()
     w.key("runtimes")
     w.begin_array()
-    remote_write_offered_runtimes(mut w)
+    remote_write_offered_runtimes(mut w, state.config.root)
     w.end_array()
     w.end_object()
     w.finish()

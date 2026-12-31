@@ -178,19 +178,39 @@ function primary(
       detail: "Please sign in to view available models",
       models: [],
     },
-    {
-      id: "acp.gemini",
-      label: "Gemini CLI",
-      status: "error",
-      transport: "custom-acp",
-      source: "custom_acp",
-      config: {
-        customAcpCommand: "gemini",
-        customAcpArgs: ["--experimental-acp"],
-      },
-      detail: "spawn gemini --experimental-acp: exited with code 1",
-      models: [],
-    },
+    fresh
+      ? {
+          id: "acp.gemini",
+          label: "Gemini CLI",
+          status: "available",
+          transport: "custom-acp",
+          source: "custom_acp",
+          config: {
+            customAcpCommand: "gemini",
+            customAcpArgs: ["--experimental-acp"],
+          },
+          models: [
+            {
+              id: "gemini-2.5-pro",
+              name: "Gemini 2.5 Pro",
+              default: true,
+              efforts: [],
+            },
+          ],
+        }
+      : {
+          id: "acp.gemini",
+          label: "Gemini CLI",
+          status: "error",
+          transport: "custom-acp",
+          source: "custom_acp",
+          config: {
+            customAcpCommand: "gemini",
+            customAcpArgs: ["--experimental-acp"],
+          },
+          detail: "spawn gemini --experimental-acp: exited with code 1",
+          models: [],
+        },
     ...customs,
   ];
 }

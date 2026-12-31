@@ -255,6 +255,25 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
         let inv_qoder_res = devrt_extract_rpc_result(r_inv_qoder[0])
         assert inv_qoder_res.contains("\"kind\":\"missing\"")
 
+        // 0. Real `hello` includes configured `acp.remote-agent` in `runtimes` (`remote_write_offered_runtimes`).
+        let r_hello_after_cfg = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"hello\",\"params\":{}}",
+        )?
+        assert r_hello_after_cfg[0].contains("\"acp.remote-agent\"")
+
+        // 0b. Daemon `runtime.configure` rejects `remove: true` on built-ins and credential flags in `customAcpArgs`.
+        let r_rm_builtin = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"claude\",\"remove\":true}}",
+        )?
+        assert r_rm_builtin[0].contains("-32008") && r_rm_builtin[0].contains("cannot be removed")
+        let r_cred_arg = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"acp.remote-agent\",\"customAcpCommand\":$acp_enc,\"customAcpArgs\":[\"--token=sk-leak\"]}}",
+        )?
+        assert r_cred_arg[0].contains("-32008") && r_cred_arg[0].contains("credentials are forbidden")
+
         let r_inv_batch = w3b1b_dispatch_collect(
             mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"runtime.inventory\",\"params\":{\"batch\":true}}",
@@ -335,6 +354,9 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
         meta_w.field_str("configDir", ssh_cfg_dir)
         meta_w.field_u64("daemonPid", 5123u64)
         meta_w.field_u64("sshConnGen", 4u64)
+        // Seed stale connect-time `runtimes` (without `acp.remote-agent`) to prove `ids: true`
+        // queries the live daemon and discovers configured `acp.<slug>` custom runtimes.
+        host_json_write_str_array(mut meta_w, "runtimes", ["claude", "qoder"])
         meta_w.end_object()
 
         w3b2_seed_connected_ssh_machine(db, "mach-dev", "host-dev", fake_remote_home, meta_w.finish(), now_ms)?
@@ -343,14 +365,15 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
             std.sys.Env.Test.set("PATH", "$ssh_bin_dir:/usr/bin:/bin")
             std.sys.Env.Test.set("YUKI_SSH_CONFIG_DIR", ssh_cfg_dir)
 
-            // 1. `agents.runtimes` with `ids: true` auto-starts on initial `no-daemon` refusal
-            //    and filters out non-AgentRuntime internal IDs (`acp`, `blood-echo`, `blood-script`).
+            // 1. `agents.runtimes` with `ids: true` auto-starts on initial `no-daemon` refusal,
+            //    discovers configured `acp.remote-agent` beyond stale `meta.runtimes`, and
+            //    filters out non-AgentRuntime internal IDs (`acp`, `blood-echo`, `blood-script`).
             let .Some(.Ok { result_json: ids_json, .. }) = domain_agents_dispatch(
                 db, mut rt, "agents", "runtimes",
                 "{\"machineId\":\"mach-dev\",\"ids\":true}",
                 caller, now_ms + 1i64,
             ) else { assert false; return }
-            assert ids_json.contains("\"claude\"") && ids_json.contains("\"qoder\"")
+            assert ids_json.contains("\"claude\"") && ids_json.contains("\"qoder\"") && ids_json.contains("\"acp.remote-agent\"")
             assert !ids_json.contains("\"acp\"") && !ids_json.contains("\"blood-echo\"") && !ids_json.contains("\"blood-script\"")
             assert (std.sys.Fs.read_text(start_log)?).contains("started")
 
@@ -447,6 +470,39 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
             ) else { assert false; return }
             assert cfg_ok_json.contains("\"id\":\"acp.remote-agent\"") && cfg_ok_json.contains("\"ra-1\"") && cfg_ok_json.contains("\"transport\":\"custom-acp\"")
             assert cfg_evs.len() == 1
+            assert cfg_evs[0].name == "agent:runtime_configured"
+            // Built-in `remove: true` and credential flags in `customAcpArgs` are rejected on host.
+            assert da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new("{\"runtime\":\"claude\",\"remove\":true}"),
+                now_ms + 10i64,
+            ) is .Err { problem_code: .Some("invalid_args"), .. }
+            assert da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new("{\"runtime\":\"acp.remote-agent\",\"customAcpCommand\":$acp_enc,\"customAcpArgs\":[\"--api-key=sk-secret\"]}"),
+                now_ms + 10i64,
+            ) is .Err { problem_code: .Some("invalid_args"), .. }
+            // `customAcpCommand: null` and `""` enforce `runtime_in_use` when an active agent uses it.
+            db.exec("INSERT INTO agent (id, name, instructions, persona, runtime, model, machine_id, created_at, updated_at) VALUES ('ag-rem-use', 'RemAg', '', '', 'acp.remote-agent', 'ra-1', 'mach-dev', 1, 1);")?
+            assert da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new("{\"runtime\":\"acp.remote-agent\",\"customAcpCommand\":null}"),
+                now_ms + 10i64,
+            ) is .Err { problem_code: .Some("runtime_in_use"), .. }
+            assert da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new("{\"runtime\":\"acp.remote-agent\",\"customAcpCommand\":\"   \"}"),
+                now_ms + 10i64,
+            ) is .Err { problem_code: .Some("runtime_in_use"), .. }
+            db.exec("DELETE FROM agent WHERE id = 'ag-rem-use';")?
+            // Active `schedule` on `mach-dev` also blocks removal with `runtime_in_use`.
+            db.exec("INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, runtime_id, model, cron, timezone, isolation, archive_on_finish, status, next_run_at, created_by_kind, created_at, updated_at) VALUES ('sch-rem-use', 'RemSched', 'hi', 'proj-rem', 'dir-rem', 'mach-dev', 'acp.remote-agent', 'ra-1', '0 9 * * *', 'UTC', 'local', 0, 'active', 9999999999999, 'user', 1, 1);")?
+            assert da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new("{\"runtime\":\"acp.remote-agent\",\"remove\":true}"),
+                now_ms + 10i64,
+            ) is .Err { problem_code: .Some("runtime_in_use"), .. }
+            db.exec("DELETE FROM schedule WHERE id = 'sch-rem-use';")?
             // `testOnly: true` emits ZERO dirty events.
             let cfg_args_2 = "{\"runtime\":\"acp.remote-agent\",\"customAcpCommand\":$acp_enc,\"testOnly\":true}"
             let .Ok { events: test_evs, .. } = da_forward_remote_configure_runtime(

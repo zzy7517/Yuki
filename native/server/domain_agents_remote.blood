@@ -314,25 +314,37 @@ priv fn da_forward_remote_runtimes_impl(
     fresh: bool,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if ids_only {
-        if da_read_ssh_remote_meta(db, machine_id) is .Some(meta) {
-            let meta_rts = da_filter_valid_agent_runtimes(da_remote_meta_str_array(meta, "runtimes"))
-            if !meta_rts.is_empty() {
-                let w = std.json.Writer.with_capacity(256)
-                w.begin_object()
-                w.key("runtimes")
-                w.begin_array()
-                w.end_array()
-                host_json_write_str_array(mut w, "ids", meta_rts)
-                w.end_object()
-                return .Ok { result_json: w.finish(), events: [] }
-            }
-        }
         let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
             .Ok(pair) => move pair,
             .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
         }
         let (client, _) = move opened
-        let rts = da_filter_valid_agent_runtimes(client.hello.runtimes)
+        let raw_ids = client.hello.runtimes.clone()
+        if client.has_capability("runtime.inventory.batch") {
+            let bpw = std.json.Writer.with_capacity(64)
+            bpw.begin_object()
+            bpw.field_bool("batch", true)
+            bpw.field_bool("includeModels", false)
+            bpw.end_object()
+            if client.rpc_call("runtime.inventory", bpw.finish(), DA_REMOTE_INVENTORY_TIMEOUT_MS) is .Ok(raw) {
+                let rtrim = raw.trim()
+                if !rtrim.is_empty() && rtrim.byte(0) == '{' {
+                    let cur = std.json.Cursor.new(rtrim)
+                    if (try cur.next_doc()) is .Ok(.Some(doc)) {
+                        if acp_json_opt_field(doc, "runtimes") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+                            let iter = arr
+                            loop {
+                                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                                if acp_json_opt_str(el, "id") is .Some(eid) && !eid.trim().is_empty() {
+                                    raw_ids.push(eid.trim())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let rts = da_filter_valid_agent_runtimes(raw_ids)
         client.close()
         let w = std.json.Writer.with_capacity(256)
         w.begin_object()
@@ -491,19 +503,67 @@ pub fn da_forward_remote_configure_runtime(
     }
     let test_only = acp_json_bool_or(doc, "testOnly", false)
     let remove_flag = acp_json_bool_or(doc, "remove", false)
-    if remove_flag && !test_only && runtime_id.starts_with("acp.") {
+    let is_custom = runtime_id.starts_with("acp.")
+    if remove_flag && !is_custom {
+        return .Err {
+            message: "Built-in runtime '$runtime_id' cannot be removed",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let clears_custom_cmd = if is_custom {
+        match host_json_opt_nullable_str(doc, "customAcpCommand") {
+            .Ok(.Some(.None)) => true,
+            .Ok(.Some(.Some(s))) => s.trim().is_empty(),
+            .Ok(.None) => false,
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        }
+    } else {
+        false
+    }
+    if acp_json_opt_field(doc, "customAcpArgs") is .Some(af) {
+        let ak = acp_json_kind_or_null(af)
+        if ak == .Array {
+            let parsed_args: Vec<str> = []
+            let it = af
+            loop {
+                let .Some(el) = acp_json_next_elem(mut it) else { break }
+                let .Some(s) = acp_json_as_str_opt(el) else {
+                    return .Err { message: "customAcpArgs entries must be strings", problem_code: .Some("invalid_args") }
+                }
+                parsed_args.push(s)
+            }
+            if adapter_validate_argv_no_credentials(parsed_args) is .Err(aerr) {
+                return .Err { message: aerr.message(), problem_code: .Some("invalid_args") }
+            }
+        } else if ak != .Null {
+            return .Err { message: "customAcpArgs must be an array of strings or null", problem_code: .Some("invalid_args") }
+        }
+    }
+    let effective_remove = remove_flag || clears_custom_cmd
+    if effective_remove && !test_only && is_custom {
         let in_use: Result<bool, ServerError> = try {
-            let s = db.prepare("SELECT 1 FROM agent WHERE machine_id = ?1 AND runtime = ?2 AND deleted_at IS NULL LIMIT 1;")?
-            defer s.finalize_quiet()
-            s.bind_text(1, machine_id)?
-            s.bind_text(2, runtime_id)?
-            Result.Ok(s.step()? is .Row)
+            let used_by_agent: bool = {
+                let s = db.prepare("SELECT 1 FROM agent WHERE machine_id = ?1 AND runtime = ?2 AND deleted_at IS NULL LIMIT 1;")?
+                defer s.finalize_quiet()
+                s.bind_text(1, machine_id)?
+                s.bind_text(2, runtime_id)?
+                s.step()? is .Row
+            }
+            if used_by_agent {
+                Result.Ok(true)
+            } else {
+                let s2 = db.prepare("SELECT 1 FROM schedule WHERE machine_id = ?1 AND runtime_id = ?2 LIMIT 1;")?
+                defer s2.finalize_quiet()
+                s2.bind_text(1, machine_id)?
+                s2.bind_text(2, runtime_id)?
+                Result.Ok(s2.step()? is .Row)
+            }
         } catch {
             err => Result.Err(err),
         }
         match in_use {
             .Ok(true) => return .Err {
-                message: "Runtime '$runtime_id' is in use by an active agent on '$machine_id'",
+                message: "Runtime '$runtime_id' is in use by an active agent or schedule on '$machine_id'",
                 problem_code: .Some("runtime_in_use"),
             },
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -531,10 +591,13 @@ pub fn da_forward_remote_configure_runtime(
         "label", "explicitCliPath", "reuseLocalCli", "autoInstall",
         "customAcpCommand", "customAcpArgs", "remove", "testOnly",
     ]
-    for i in 0..forward_keys.len() {
-        let fk = forward_keys[i]
-        if acp_json_opt_field(doc, fk) is .Some(fv) {
-            if (try acp_cursor_raw_str(fv)) is .Ok(raw_v) && !raw_v.is_empty() {
+    let fobj = doc
+    loop {
+        let entry_opt = try { fobj.next_field()? } catch { std.json.Bad { .. } => .None }
+        let .Some(entry) = entry_opt else { break }
+        let fk = entry.key_str() ?? ""
+        if !fk.is_empty() && host_vec_contains_str(forward_keys, fk) {
+            if (try acp_cursor_raw_str(entry.value)) is .Ok(raw_v) && !raw_v.is_empty() {
                 pw.field_raw(fk, raw_v) ?? ()
             }
         }
@@ -576,7 +639,7 @@ pub fn da_forward_remote_configure_runtime(
             let evs: Vec<HostWireOutboundEvent> = if test_only {
                 []
             } else {
-                [HostWireOutboundEvent { target: "agents", name: "runtime:configured", data_json: norm_json, at_ms: now_ms }]
+                [HostWireOutboundEvent { target: "agents", name: "agent:runtime_configured", data_json: norm_json, at_ms: now_ms }]
             }
             .Ok { result_json: rw.finish(), events: move evs }
         },

@@ -184,12 +184,32 @@ function BuiltinPathSection(props: {
 }): JSX.Element {
   const host = useHost();
   const c = colors();
-  const pathDraft = signal(props.runtime.config?.explicitCliPath ?? "");
-  const reuseLocal = signal(props.runtime.config?.reuseLocalCli === true);
+  const initialPath = props.runtime.config?.explicitCliPath ?? "";
+  const initialReuse = props.runtime.config?.reuseLocalCli === true;
+  const pathDraft = signal(initialPath);
+  const reuseLocal = signal(initialReuse);
+  let syncedPath = initialPath;
+  let syncedReuse = initialReuse;
   const testing = signal(false);
   const saving = signal(false);
   const testResult = signal<AgentRuntimeInfo | undefined>();
   const errorMessage = signal("");
+
+  effect(() => {
+    const nextPath = props.runtime.config?.explicitCliPath ?? "";
+    const nextReuse = props.runtime.config?.reuseLocalCli === true;
+    if (nextReuse !== syncedReuse) {
+      syncedReuse = nextReuse;
+      reuseLocal.set(nextReuse);
+    }
+    if (nextPath !== syncedPath) {
+      const prevSynced = syncedPath;
+      syncedPath = nextPath;
+      if (pathDraft() === prevSynced) {
+        pathDraft.set(nextPath);
+      }
+    }
+  });
 
   const showLocalToggle = (): boolean =>
     props.runtime.id === "claude" ||
@@ -703,8 +723,20 @@ function CustomAcpDialogBody(props: {
     }
   }
 
+  const liveExisting = (): AgentRuntimeInfo | undefined => {
+    const existing = props.existing;
+    if (existing === undefined) {
+      return undefined;
+    }
+    return (
+      props.listing
+        .runtimes(props.machine)
+        ?.find((item) => item.id === existing.id) ?? existing
+    );
+  };
+
   const shownModels = (): AgentRuntimeInfo | undefined =>
-    testResult() ?? props.existing;
+    testResult() ?? liveExisting();
 
   return (
     <>
@@ -848,15 +880,15 @@ function CustomAcpDialogBody(props: {
 
           <If
             when={
-              props.existing?.detail !== undefined &&
-              props.existing.detail !== ""
+              liveExisting()?.detail !== undefined &&
+              liveExisting()?.detail !== ""
             }
           >
             <SettingGroup title={uiText("runtimeDiagnostics")}>
               <SettingCell style={{ padding: space[12] }}>
                 <Selectable>
                   <Label variant="small" tone="muted" mono>
-                    {props.existing?.detail}
+                    {liveExisting()?.detail}
                   </Label>
                 </Selectable>
               </SettingCell>
@@ -909,10 +941,10 @@ function CustomAcpDialogBody(props: {
         </If>
       </View>
 
-      <If when={confirmRemove() && props.existing !== undefined}>
+      <If when={confirmRemove() && liveExisting() !== undefined}>
         <ConfirmDialog
           title={uiText("runtimeRemoveCustomAcpTitle", {
-            name: props.existing?.label ?? props.existing?.id ?? "",
+            name: liveExisting()?.label ?? liveExisting()?.id ?? "",
           })}
           description={uiText("runtimeRemoveCustomAcpDescription", {
             machine: props.machine.name,
@@ -944,11 +976,6 @@ export function RuntimeConnectionDialog(
   props: RuntimeConnectionDialogProps,
 ): JSX.Element {
   const c = colors();
-  const title = (): string =>
-    props.mode.kind === "builtin"
-      ? props.mode.runtime.label
-      : (props.mode.existing?.label ?? uiText("runtimeAddCustomAcp"));
-
   const currentRuntime = (): AgentRuntimeInfo | undefined => {
     if (props.mode.kind === "builtin") {
       const id = props.mode.runtime.id;
@@ -957,8 +984,21 @@ export function RuntimeConnectionDialog(
         props.mode.runtime
       );
     }
-    return props.mode.existing;
+    const existing = props.mode.existing;
+    if (existing === undefined) {
+      return undefined;
+    }
+    return (
+      props.listing
+        .runtimes(props.machine)
+        ?.find((item) => item.id === existing.id) ?? existing
+    );
   };
+
+  const title = (): string =>
+    props.mode.kind === "builtin"
+      ? (currentRuntime()?.label ?? props.mode.runtime.label)
+      : (currentRuntime()?.label ?? uiText("runtimeAddCustomAcp"));
 
   const subtitle = (): string | undefined => {
     const info = currentRuntime();

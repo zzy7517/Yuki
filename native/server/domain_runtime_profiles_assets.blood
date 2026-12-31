@@ -1112,10 +1112,12 @@ priv fn da_check_remote_runtime_available(
             if host_vec_contains_str(meta_rts, runtime) {
                 return .Ok(())
             }
-            return .Err(.Err {
-                message: "that SSH host has no runtime '$runtime'",
-                problem_code: .Some("unknown_runtime"),
-            })
+            if !runtime.starts_with("acp.") {
+                return .Err(.Err {
+                    message: "that SSH host has no runtime '$runtime'",
+                    problem_code: .Some("unknown_runtime"),
+                })
+            }
         }
     }
     let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {

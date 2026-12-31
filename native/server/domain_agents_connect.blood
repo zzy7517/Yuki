@@ -1002,9 +1002,11 @@ pub fn ac_encode_runtime_info_with_probe(
             eff_models = cat.json.clone()
             eff_error_code = .None
         } else if cat.status == "error" {
+            eff_status = "error"
             eff_models = cat.json.clone()
-            if cat.error_code is .Some(ec) {
-                eff_error_code = .Some(ec.clone())
+            eff_error_code = match cat.error_code {
+                .Some(ec) => .Some(ec.clone()),
+                .None => .Some("probe_failed"),
             }
             if cat.detail is .Some(d) && !d.is_empty() {
                 eff_detail = .Some(d.clone())
