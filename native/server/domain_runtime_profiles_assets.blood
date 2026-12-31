@@ -1123,6 +1123,25 @@ priv fn da_check_remote_runtime_available(
     }
     let (client, _) = move opened
     let offered = host_vec_contains_str(client.hello.runtimes, runtime)
+    if !offered && runtime.starts_with("acp.") && client.has_capability("runtime.inventory") {
+        let pw = std.json.Writer.with_capacity(96)
+        pw.begin_object()
+        pw.field_str("runtimeId", runtime)
+        pw.end_object()
+        let ok_custom = match client.rpc_call("runtime.inventory", pw.finish(), 10_000u64) {
+            .Ok(raw) => {
+                let (avail, _, _) = da_parse_remote_inventory_status(raw)
+                avail || raw.contains("\"custom_acp\"")
+            },
+            .Err(_) => false,
+        }
+        client.close()
+        if ok_custom { return .Ok(()) }
+        return .Err(.Err {
+            message: "that SSH host has no runtime '$runtime'",
+            problem_code: .Some("unknown_runtime"),
+        })
+    }
     client.close()
     if !offered {
         return .Err(.Err {
@@ -1143,4 +1162,440 @@ priv fn da_forward_remote_runtimes(
     fresh: bool,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     da_forward_remote_runtimes_impl(db, rt, machine_id, ids_only, filter, fresh)
+}
+
+// ============================================================================
+// Remote Daemon `<remoteRoot>/runtime-configs.json` & Universal ACP Model Probe
+// ============================================================================
+
+priv const REMOTE_RT_CONFIGS_MAX_BYTES: u64 = 1_048_576u64
+
+pub struct RemoteRuntimeConfig {
+    pub runtime_id: str
+    pub label: Option<str>
+    pub explicit_cli_path: Option<str>
+    pub reuse_local_cli: bool
+    pub auto_install: bool
+    pub custom_acp_command: Option<str>
+    pub custom_acp_args: Vec<str>
+}
+
+pub fn remote_rt_augment_path(raw_path: str, home: str) -> str {
+    let parts: Vec<str> = []
+    for seg in raw_path.split(":") {
+        let t = seg.trim()
+        if !t.is_empty() && !host_vec_contains_str(parts, t) {
+            parts.push(t)
+        }
+    }
+    let extras: Vec<str> = []
+    if !home.is_empty() {
+        extras.push(std.path.join(std.path.join(home, ".local"), "bin"))
+        extras.push(std.path.join(home, "bin"))
+        extras.push(std.path.join(std.path.join(home, ".claude"), "local"))
+        extras.push(std.path.join(std.path.join(home, ".kimi-code"), "bin"))
+    }
+    extras.push("/opt/homebrew/bin")
+    extras.push("/usr/local/bin")
+    for i in 0..extras.len() {
+        if !host_vec_contains_str(parts, extras[i]) {
+            parts.push(extras[i].clone())
+        }
+    }
+    std.text.join(parts, ":")
+}
+
+pub fn remote_rt_configs_path(root_dir: str) -> str {
+    std.path.join(root_dir, "runtime-configs.json")
+}
+
+pub fn remote_rt_config_is_empty(cfg: RemoteRuntimeConfig) -> bool {
+    cfg.label.is_none()
+        && cfg.explicit_cli_path.is_none()
+        && !cfg.reuse_local_cli
+        && !cfg.auto_install
+        && cfg.custom_acp_command.is_none()
+        && cfg.custom_acp_args.is_empty()
+}
+
+pub fn remote_rt_load_configs(root_dir: str) -> Result<Map<str, RemoteRuntimeConfig>, str> needs { std.sys.Fs } {
+    let out: Map<str, RemoteRuntimeConfig> = Map.new()
+    if root_dir.is_empty() { return .Ok(out) }
+    if (try std.sys.Fs.lstat(root_dir)) is .Ok(rst) && rst.kind == .Symlink {
+        return .Err("Refusing symbolic link on remote root directory")
+    }
+    let path = remote_rt_configs_path(root_dir)
+    match try std.sys.Fs.lstat(path) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(out),
+        .Err(err) => return .Err("Failed to inspect runtime-configs.json: ${err.kind.message()}"),
+        .Ok(st) => {
+            if st.kind == .Symlink { return .Err("Refusing symbolic link on runtime-configs.json") }
+            if st.kind != .File { return .Err("runtime-configs.json is not a regular file") }
+            if st.len > REMOTE_RT_CONFIGS_MAX_BYTES { return .Err("runtime-configs.json exceeds size limit") }
+        },
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else {
+        return .Err("Failed to read runtime-configs.json")
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Ok(out) }
+    let cur = std.json.Cursor.new(trimmed)
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else {
+        return .Err("Corrupted runtime-configs.json")
+    }
+    if acp_json_kind_or_null(doc) != .Object {
+        return .Err("runtime-configs.json must be a JSON object")
+    }
+    let obj = doc
+    loop {
+        let .Some(f) = (obj.next_field() ?? .None) else { break }
+        let rid = (f.key_str() ?? "").trim()
+        if rid.is_empty() || !domain_agents_is_valid_runtime(rid) || acp_json_kind_or_null(f.value) != .Object {
+            continue
+        }
+        let v = f.value
+        let label_opt: Option<str> = match acp_json_opt_str(v, "label") {
+            .Some(s) if !s.trim().is_empty() && !host_str_has_nul(s) => .Some(s.trim()),
+            _ => .None,
+        }
+        let exp_opt: Option<str> = match acp_json_opt_str(v, "explicitCliPath") {
+            .Some(s) if !s.trim().is_empty() && !host_str_has_nul(s) => .Some(s.trim()),
+            _ => .None,
+        }
+        let cmd_opt: Option<str> = match acp_json_opt_str(v, "customAcpCommand") {
+            .Some(s) if !s.trim().is_empty() && !host_str_has_nul(s) => .Some(s.trim()),
+            _ => .None,
+        }
+        let args_raw = broker_parse_str_array_opt(v, "customAcpArgs")
+        let clean_args: Vec<str> = []
+        for ai in 0..args_raw.len() {
+            if !host_str_has_nul(args_raw[ai]) { clean_args.push(args_raw[ai].clone()) }
+        }
+        out.insert(rid.clone(), RemoteRuntimeConfig {
+            runtime_id: rid,
+            label: label_opt,
+            explicit_cli_path: exp_opt,
+            reuse_local_cli: acp_json_bool_or(v, "reuseLocalCli", false),
+            auto_install: acp_json_bool_or(v, "autoInstall", false),
+            custom_acp_command: cmd_opt,
+            custom_acp_args: move clean_args,
+        })
+    }
+    .Ok(out)
+}
+
+pub fn remote_rt_save_configs(
+    root_dir: str,
+    configs: Map<str, RemoteRuntimeConfig>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    if (try broker_ensure_private_dir(root_dir)) is .Err(err) {
+        return .Err(err.format())
+    }
+    let path = remote_rt_configs_path(root_dir)
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+        if st.kind == .Symlink { return .Err("Refusing symbolic link on runtime-configs.json") }
+        if st.kind != .File { return .Err("runtime-configs.json is not a regular file") }
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    let ks = configs.keys()
+    for i in 0..ks.len() {
+        let rid = ks[i]
+        let .Some(cfg) = configs.lookup(rid) else { continue }
+        if remote_rt_config_is_empty(cfg) { continue }
+        w.key(rid)
+        w.begin_object()
+        if cfg.label is .Some(l) { w.field_str("label", l) }
+        if cfg.explicit_cli_path is .Some(ep) { w.field_str("explicitCliPath", ep) }
+        if cfg.reuse_local_cli { w.field_bool("reuseLocalCli", true) }
+        if cfg.auto_install { w.field_bool("autoInstall", true) }
+        if cfg.custom_acp_command is .Some(cmd) { w.field_str("customAcpCommand", cmd) }
+        if !cfg.custom_acp_args.is_empty() { host_json_write_str_array(mut w, "customAcpArgs", cfg.custom_acp_args) }
+        w.end_object()
+    }
+    w.end_object()
+    let bytes = host_str_bytes(w.finish())
+    let tag = host_random_id("", 4u64) ?? "tmp"
+    let tmp = "$path.${std.os.current_pid()}.$tag.tmp"
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, BROKER_FILE_MODE) {
+        .Ok(f) => f,
+        .Err(err) => return .Err("Failed to create temp runtime-configs.json: ${err.kind.message()}"),
+    }
+    let werr: Option<str> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        .None
+    } catch {
+        err => .Some("Failed to write runtime-configs.json: ${err.kind.message()}"),
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    if werr is .Some(msg) {
+        std.sys.Fs.remove(tmp) ?? ()
+        return .Err(msg)
+    }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st2) && st2.kind == .Symlink {
+        std.sys.Fs.remove(tmp) ?? ()
+        return .Err("Refusing symbolic link on runtime-configs.json")
+    }
+    match try std.sys.Fs.rename(tmp, path) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => {
+            std.sys.Fs.remove(tmp) ?? ()
+            .Err("Failed to commit runtime-configs.json: ${err.kind.message()}")
+        },
+    }
+}
+
+pub fn remote_rt_resolve_exec_in_env(cmd: str, pairs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let t = cmd.trim()
+    if t.is_empty() || host_str_has_nul(t) { return .None }
+    if host_str_contains_byte(t, '/') {
+        return if places_is_exec_file(t) { .Some(t) } else { .None }
+    }
+    ab_find_in_inherited_path(t, pairs)
+}
+
+/// Resolves executable path, detected local path, source, and errorCode for any built-in
+/// or configured `acp.<slug>` runtime using augmented PATH and `<remoteRoot>/runtime-configs.json`.
+pub fn remote_rt_resolve_cli_with_config(
+    runtime_id: str,
+    item_opt: Option<AdapterRuntimeCatalogEntry>,
+    cfg_opt: Option<RemoteRuntimeConfig>,
+    env: Map<str, str>,
+    home: str,
+) -> (Option<str>, Option<str>, str, Option<str>) needs { std.sys.Fs } {
+    let aug = env.clone()
+    let cur_path = aug.lookup("PATH") ?? ""
+    aug.insert("PATH", remote_rt_augment_path(cur_path, home))
+    let pairs = remote_rt_map_to_pairs(aug)
+
+    if runtime_id.starts_with("acp.") {
+        let .Some(cfg) = cfg_opt else { return (.None, .None, "", .None) }
+        let .Some(cmd) = cfg.custom_acp_command else { return (.None, .None, "", .None) }
+        return match remote_rt_resolve_exec_in_env(cmd, pairs) {
+            .Some(p) => (.Some(p), .None, "custom_acp", .None),
+            .None => (.None, .None, "custom_acp", .Some("invalid_cli_path")),
+        }
+    }
+    let .Some(item) = item_opt else { return (.None, .None, "", .None) }
+    if item.transport == .Unsupported {
+        return (.None, .None, "", .None)
+    }
+    if cfg_opt is .Some(cfg) {
+        if cfg.explicit_cli_path is .Some(ep) && !ep.trim().is_empty() {
+            return match remote_rt_resolve_exec_in_env(ep, pairs) {
+                .Some(p) => (.Some(p), .None, "explicit_path", .None),
+                .None => (.None, .None, "explicit_path", .Some("invalid_cli_path")),
+            }
+        }
+    }
+    match ab_resolve_vendor_cli(item.id, item.primary_cmd, item.alt_cmd, .None, pairs) {
+        .Some(p) => (.Some(p.clone()), .Some(p), "local_existing", .None),
+        .None => (.None, .None, "", .None),
+    }
+}
+
+priv fn remote_rt_collect_acp_option_pairs(opts_cur: std.json.Cursor, mut out: Vec<(str, str)>) {
+    if acp_json_kind_or_null(opts_cur) != .Array { return }
+    let it = opts_cur
+    loop {
+        let .Some(el) = acp_json_next_elem(mut it) else { break }
+        if acp_json_kind_or_null(el) != .Object { continue }
+        if acp_json_opt_field(el, "options") is .Some(sub) && acp_json_kind_or_null(sub) == .Array {
+            remote_rt_collect_acp_option_pairs(sub, mut out)
+            continue
+        }
+        let val = (acp_json_opt_str(el, "value") ?? (acp_json_opt_str(el, "id") ?? "")).trim()
+        if val.is_empty() { continue }
+        let name = (acp_json_opt_str(el, "name") ?? val.clone()).trim()
+        out.push((val, if name.is_empty() { val.clone() } else { name }))
+    }
+}
+
+/// Parses ACP `session/new` `result` into canonical `AgentRuntimeModel[]` JSON,
+/// supporting `models.availableModels` and `configOptions` (`model` + `thought_level`/`reasoning_effort`).
+pub fn remote_rt_parse_acp_models(result: std.json.Cursor) -> str {
+    let efforts: Vec<str> = []
+    let cfg_models: Vec<(str, str)> = []
+    let cfg_default = ""
+    if acp_json_opt_field(result, "configOptions") is .Some(co) && acp_json_kind_or_null(co) == .Array {
+        let it = co
+        loop {
+            let .Some(opt) = acp_json_next_elem(mut it) else { break }
+            if acp_json_kind_or_null(opt) != .Object { continue }
+            let cat = host_ascii_lower(acp_json_opt_str(opt, "category") ?? "")
+            let oid = host_ascii_lower(acp_json_opt_str(opt, "id") ?? "")
+            if cat == "thought_level" || cat == "reasoning_effort" || oid == "thought_level" || oid == "reasoning_effort" {
+                if acp_json_opt_field(opt, "options") is .Some(oc) {
+                    let pairs: Vec<(str, str)> = []
+                    remote_rt_collect_acp_option_pairs(oc, mut pairs)
+                    for i in 0..pairs.len() {
+                        if !host_vec_contains_str(efforts, pairs[i].0) { efforts.push(pairs[i].0.clone()) }
+                    }
+                }
+            } else if cat == "model" || oid == "model" {
+                cfg_default = (acp_json_opt_str(opt, "currentValue") ?? "").trim()
+                if acp_json_opt_field(opt, "options") is .Some(oc) {
+                    remote_rt_collect_acp_option_pairs(oc, mut cfg_models)
+                }
+            }
+        }
+    }
+    let rows: Vec<(str, str, bool)> = []
+    let seen: Vec<str> = []
+    if acp_json_opt_field(result, "models") is .Some(mc) && acp_json_kind_or_null(mc) == .Object {
+        let def_id = (acp_json_opt_str(mc, "currentModelId") ?? "").trim()
+        if acp_json_opt_field(mc, "availableModels") is .Some(am) && acp_json_kind_or_null(am) == .Array {
+            let it = am
+            loop {
+                let .Some(el) = acp_json_next_elem(mut it) else { break }
+                if acp_json_kind_or_null(el) != .Object { continue }
+                let id = (acp_json_opt_str(el, "modelId") ?? (acp_json_opt_str(el, "id") ?? "")).trim()
+                if id.is_empty() || host_vec_contains_str(seen, id) { continue }
+                let name = (acp_json_opt_str(el, "name") ?? id.clone()).trim()
+                seen.push(id.clone())
+                rows.push((id.clone(), if name.is_empty() { id.clone() } else { name }, !def_id.is_empty() && id == def_id))
+            }
+        }
+    }
+    if rows.is_empty() {
+        for i in 0..cfg_models.len() {
+            let (id, name) = cfg_models[i]
+            if host_vec_contains_str(seen, id) { continue }
+            seen.push(id.clone())
+            rows.push((id.clone(), name.clone(), !cfg_default.is_empty() && id == cfg_default))
+        }
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    for i in 0..rows.len() {
+        let (id, name, is_def) = rows[i]
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_str("name", name)
+        w.field_bool("default", is_def)
+        host_json_write_str_array(mut w, "efforts", efforts)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn remote_rt_acp_probe_start(
+    root_dir: str,
+    runtime: str,
+    path: str,
+    acp_args: Vec<str>,
+    profile: Option<str>,
+    cache_key: str,
+    env_pairs: Vec<str>,
+    timeout_ms: u64,
+) -> Option<RemoteRtAcpProbe> needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let tag = host_random_id("acp-probe-", 6u64) ?? "acp-probe-${std.sys.Clock.now()}"
+    let probe_dir = std.path.join(std.path.join(root_dir, "tmp"), tag)
+    if (try std.sys.Fs.make_dir_all(probe_dir)) is .Err(_) {
+        return .None
+    }
+    let cmd = std.sys.command(path)
+    for i in 0..acp_args.len() { std.sys.arg(mut cmd, acp_args[i]) }
+    std.sys.in_dir(mut cmd, probe_dir)
+    cmd.env = .Some(env_pairs.clone())
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Capture,
+            own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove_tree(probe_dir) ?? ()
+            return .None
+        },
+    }
+    if !acp_try_write_line(mut child, acp_encode_initialize(1u64, 1u64)) {
+        child.abort()
+        std.sys.Fs.remove_tree(probe_dir) ?? ()
+        return .None
+    }
+    .Some(RemoteRtAcpProbe {
+        runtime: runtime.clone(),
+        path: path.clone(),
+        profile: profile.clone(),
+        cache_key: cache_key.clone(),
+        probe_dir,
+        child: move child,
+        output: std.bytes.Bytes.with_capacity(4096),
+        stderr_buf: std.bytes.Bytes.with_capacity(1024),
+        deadline: std.sys.Clock.now() + timeout_ms * 1_000_000u64,
+        stage: 1u8,
+    })
+}
+
+pub fn remote_rt_acp_probe_step(mut job: RemoteRtAcpProbe) -> Option<ModelProbeOutcome> needs { std.sys.Clock } {
+    if job.stderr_buf.len() < 65_536u64 {
+        let _ = try { job.child.read_stderr_within(mut job.stderr_buf, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+    }
+    if std.sys.Clock.now() >= job.deadline {
+        return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("ACP model probe timed out") })
+    }
+    for _ in 0..32 {
+        let line = match try decode_line_frame(job.output, 1_048_576) {
+            .Err(_) => return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Invalid ACP probe frame") }),
+            .Ok(.Ready { line, consumed }) => {
+                job.output.consume(consumed)
+                line
+            },
+            .Ok(.Incomplete) => {
+                let got = try { job.child.read_stdout_within(mut job.output, 0u64)? } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => return .None,
+                    std.sys.IoError { .. } => 0u64,
+                }
+                if got == 0u64 {
+                    let err_txt = job.stderr_buf.clone().into_str_lossy().trim()
+                    if model_is_unauth_text(err_txt) {
+                        return .Some(ModelProbeOutcome { status: "unauthenticated", models_json: "[]", message: .Some(err_txt) })
+                    }
+                    return .Some(ModelProbeOutcome {
+                        status: "unavailable",
+                        models_json: "[]",
+                        message: .Some(if err_txt.is_empty() { "ACP runtime exited before returning models" } else { err_txt }),
+                    })
+                }
+                continue
+            },
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.byte(0) != '{' { continue }
+        let doc = std.json.Cursor.new(trimmed)
+        let want_id: u64 = if job.stage == 1u8 { 1u64 } else { 2u64 }
+        if acp_json_opt_u64(doc, "id") != .Some(want_id) { continue }
+        if acp_json_opt_field(doc, "error") is .Some(err) && acp_json_kind_or_null(err) == .Object {
+            let code = acp_json_opt_i64(err, "code") ?? 0i64
+            let msg = acp_json_opt_str(err, "message") ?? "ACP probe error"
+            if code == -32_000i64 || model_is_unauth_text(msg) {
+                return .Some(ModelProbeOutcome { status: "unauthenticated", models_json: "[]", message: .Some(msg) })
+            }
+            return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some(msg) })
+        }
+        let .Some(res) = acp_json_opt_field(doc, "result") else {
+            return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("ACP probe missing result") })
+        }
+        if job.stage == 1u8 {
+            let w = std.json.Writer.with_capacity(192)
+            w.begin_object()
+            w.field_str("jsonrpc", "2.0")
+            w.field_u64("id", 2u64)
+            w.field_str("method", "session/new")
+            w.key("params"); w.begin_object()
+            w.field_str("cwd", job.probe_dir)
+            w.key("mcpServers"); w.begin_array(); w.end_array()
+            w.end_object(); w.end_object()
+            if !acp_try_write_line(mut job.child, w.finish()) {
+                return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Failed writing ACP session/new") })
+            }
+            job.stage = 2u8
+            continue
+        }
+        return .Some(ModelProbeOutcome { status: "ok", models_json: remote_rt_parse_acp_models(res), message: .None })
+    }
+    .None
 }
