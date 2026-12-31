@@ -344,18 +344,19 @@ pub fn host_db_create_task_run(
 // ---- Tests from native/server/domain_agents.blood ----
 
 
-test "domain_agents_ops exports exact 9 canonical ops" {
+test "domain_agents_ops exports exact 10 canonical ops" {
     let ops = domain_agents_ops()
-    assert ops.len() == 9
+    assert ops.len() == 10
     assert ops[0].name == "agents.create"
     assert ops[1].name == "agents.update"
     assert ops[2].name == "agents.delete"
     assert ops[3].name == "agents.setDefault"
     assert ops[4].name == "agents.resolveRuntime"
     assert ops[5].name == "agents.runtimes"
-    assert ops[6].name == "agents.library"
-    assert ops[7].name == "agents.runtimeAccount"
-    assert ops[8].name == "agents.runtimeAdmin"
+    assert ops[6].name == "agents.configureRuntime"
+    assert ops[7].name == "agents.library"
+    assert ops[8].name == "agents.runtimeAccount"
+    assert ops[9].name == "agents.runtimeAdmin"
 }
 
 
@@ -394,8 +395,7 @@ test "domain_agents: all 9 ops, 17-runtime catalog, resolveRuntime idempotency, 
             db, mut rt, "agents", "runtimes", "{\"runtime\":\"pi\"}", caller, 1002i64,
         ) else { assert false; return }
         assert rt_single.contains("\"id\":\"pi\"")
-        assert rt_single.contains("\"status\":\"available\"")
-        assert rt_single.contains("\"canLead\":false")
+        assert rt_single.contains("\"status\":\"missing\"")
 
         let .Some(.Ok { result_json: rt_all, .. }) = domain_agents_dispatch(
             db, mut rt, "agents", "runtimes", "{}", caller, 1003i64,

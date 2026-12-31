@@ -69,9 +69,9 @@ test "W3D1-1: canonical 325-op registry mounts layerfs, rustAcceleration, sshHos
         defer { let _ = host_api_shutdown_all(db, move rt) }
         let caller = CallerContext.local(1u64, now)
 
-        // Exact 325 canonical static ops with zero duplicates.
+        // Exact 326 canonical static ops with zero duplicates.
         let ops = host_registry_ops()
-        assert ops.len() == 325u64
+        assert ops.len() == 326u64
         let seen: Map<str, bool> = Map.new()
         for i in 0..ops.len() {
             assert ops[i].name == "${ops[i].target}.${ops[i].action}"
