@@ -37,19 +37,22 @@ interface TransportTrapExports {
   ) => number;
 }
 
+type AnyTrapExports = CoreTrapExports & FrameTrapExports & TransportTrapExports;
+
 declare const WebAssembly: {
   readonly Module: new (bytes: Uint8Array) => object;
-  readonly Instance: new (mod: object) => { readonly exports: CoreTrapExports };
+  readonly Instance: new (
+    mod: object,
+  ) => {
+    readonly exports: AnyTrapExports;
+  };
   readonly RuntimeError: new (message?: string) => Error;
 };
 
-type WasmInstanceCtor<T> = new (mod: object) => { readonly exports: T };
-
-function loadWasmFactory<T extends { readonly __wasm_call_ctors?: () => void }>(
+function loadWasmFactory(
   relPath: string,
   pattern: RegExp,
-  InstanceCtor: WasmInstanceCtor<T>,
-): () => T {
+): () => AnyTrapExports {
   const source = readFileSync(join(import.meta.dirname, relPath), "utf8");
   const payloadMatch = pattern.exec(source);
   expect(payloadMatch?.[1]).toBeDefined();
@@ -58,7 +61,7 @@ function loadWasmFactory<T extends { readonly __wasm_call_ctors?: () => void }>(
   );
   const compiled = new WebAssembly.Module(wasmBytes);
   return () => {
-    const api = new InstanceCtor(compiled).exports;
+    const api = new WebAssembly.Instance(compiled).exports;
     const { __wasm_call_ctors: initialize } = api;
     initialize?.();
     return api;
@@ -69,7 +72,6 @@ function loadCoreFactory(): () => CoreTrapExports {
   return loadWasmFactory(
     "../src/core.gen.mjs",
     /export const core =\s*"([^"]+)";/u,
-    WebAssembly.Instance,
   );
 }
 
@@ -262,14 +264,9 @@ it("retires and recreates the shared singleton and scratch views after a genuine
 });
 
 it("retires and recreates frame singleton and scratch buffers after a wasm trap", () => {
-  const frameCtor: WasmInstanceCtor<FrameTrapExports> = Reflect.get(
-    WebAssembly,
-    "Instance",
-  );
-  const instantiateFrame = loadWasmFactory(
+  const instantiateFrame: () => FrameTrapExports = loadWasmFactory(
     "../src/frame.gen.mjs",
     /export const frame =\s*"([^"]+)";/u,
-    frameCtor,
   );
 
   let created = 0;
@@ -330,14 +327,9 @@ it("retires and recreates frame singleton and scratch buffers after a wasm trap"
 });
 
 it("retires and recreates transport singleton after a wasm trap", () => {
-  const transportCtor: WasmInstanceCtor<TransportTrapExports> = Reflect.get(
-    WebAssembly,
-    "Instance",
-  );
-  const instantiateTransport = loadWasmFactory(
+  const instantiateTransport: () => TransportTrapExports = loadWasmFactory(
     "../src/transport.gen.mjs",
     /export const transport =\s*"([^"]+)";/u,
-    transportCtor,
   );
 
   let created = 0;

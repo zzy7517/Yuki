@@ -154,8 +154,8 @@ pub struct BrokerClient {
     pub pending_closed: Vec<BrokerPendingClosed>
     pub sent_records: u64
     pub acked: u64
-    unacked_sizes: Vec<u64>
-    unacked_head: u64
+    pub unacked_sizes: Vec<u64>
+    pub unacked_head: u64
     pub unacked_bytes: u64
     pub closed: bool
     pub peer_eof: bool

@@ -14,7 +14,7 @@
 
 ## 修复
 
-- 在 [host_ssh_client_spec.blood](../native/server/host_ssh_client_spec.blood) 与 [host_ssh_client.blood](../native/server/host_ssh_client.blood) 中统一 `ssh_remote_open_for_machine` 的连接路由：复用 `dssh_resolve_host_keys`（私有 `known_hosts` 优先）、`dssh_read_active_master_socket`（常驻 ControlMaster 复用）、净化后的 SSH 环境与 `sshBin` 回退，补齐 `versions/current` 文件/目录软链接兜底及 `no-daemon` 自动拉起。
+- 在 [host_ssh_client_route.blood](../native/server/host_ssh_client_route.blood) 与 [host_ssh_client.blood](../native/server/host_ssh_client.blood) 中统一 `ssh_remote_open_for_machine` 的连接路由：复用 `dssh_resolve_host_keys`（私有 `known_hosts` 优先）、`dssh_read_active_master_socket`（常驻 ControlMaster 复用）、净化后的 SSH 环境与 `sshBin` 回退，补齐 `versions/current` 文件/目录软链接兜底及 `no-daemon` 自动拉起。
 - 在 [domain_agents_remote.blood](../native/server/domain_agents_remote.blood) 中将远端 `Inventory` 与 `runtime.models` 规范化为客户端 `AgentRuntimeInfo` 契约，过滤非 `AgentRuntime` 内部运行时，在整体 45s 预算内仅对已安装且支持模型探测的运行时请求 `runtime.models`，并将 `-32004` 映射为 `unknown_runtime`；同步修复 `runtimeProfiles.runtimeStatus` 对 `installation.kind` 的解析。
 - 新增端到端回归 [dev_runtimes_probe_tests.blood](../native/server/dev_runtimes_probe_tests.blood)，直接消费真实 `remote_daemon_runtime.blood` 生成的 `hello`/`runtime.inventory`/`runtime.models` 帧并通过严格校验 `UserKnownHostsFile`、`ControlPath` 与 `no-daemon` 自恢复的 mock `ssh` 验收完整客户端契约。
 

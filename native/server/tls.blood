@@ -26,7 +26,7 @@ pub const TLS_ERR_CA_LOAD: i32 = -4
 pub const TLS_ERR_VERIFY: i32 = -6
 pub const TLS_ERR_CRYPTO_LOW_ORDER: i32 = -10
 
-shareable extern service TlsFfi {
+pub shareable extern service TlsFfi {
     fn init() -> i32 = "yuki_tls_init"
     fn version(mut out: [u8]) -> i32 = "yuki_tls_version"
     fn client_new(fd: i32, host: [u8], ca_file: [u8], mut out_conn: u64) -> i32 = "yuki_tls_client_new"
