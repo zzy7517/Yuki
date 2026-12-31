@@ -40,57 +40,28 @@ pub fn host_str_slice(s: str, start: u64, end: u64) -> str {
 
 /// Lowercases a single ASCII uppercase byte (`'A'..'Z'`); leaves all other bytes unchanged.
 pub fn host_ascii_lower_byte(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+    std.text.ascii_lower(b)
 }
 
 /// Returns a copy of `s` with ASCII uppercase letters `'A'..'Z'` folded to lowercase.
 /// Multi-byte UTF-8 sequences are preserved untouched.
 pub fn host_ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        out.push_byte(host_ascii_lower_byte(s.byte(i)))
-    }
-    out.into_str_lossy()
+    std.text.ascii_lower_str(s)
 }
 
 /// ASCII case-insensitive equality over two strings.
 pub fn host_eq_ci(a: str, b: str) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    for i in 0..a.len() {
-        if host_ascii_lower_byte(a.byte(i)) != host_ascii_lower_byte(b.byte(i)) {
-            return false
-        }
-    }
-    true
+    std.text.eq_ignore_ascii_case(a, b)
 }
 
 /// Returns `true` iff `s` begins with exact byte prefix `prefix`.
 pub fn host_starts_with(s: str, prefix: str) -> bool {
-    if s.len() < prefix.len() {
-        return false
-    }
-    for i in 0..prefix.len() {
-        if s.byte(i) != prefix.byte(i) {
-            return false
-        }
-    }
-    true
+    s.starts_with(prefix)
 }
 
 /// Returns `true` iff `s` ends with exact byte suffix `suffix`.
 pub fn host_ends_with(s: str, suffix: str) -> bool {
-    if s.len() < suffix.len() {
-        return false
-    }
-    let off = s.len() - suffix.len()
-    for i in 0..suffix.len() {
-        if s.byte(off + i) != suffix.byte(i) {
-            return false
-        }
-    }
-    true
+    s.ends_with(suffix)
 }
 
 /// Returns `true` iff `s` begins with ASCII case-insensitive prefix `prefix`.
@@ -99,7 +70,7 @@ pub fn host_starts_with_ci(s: str, prefix: str) -> bool {
         return false
     }
     for i in 0..prefix.len() {
-        if host_ascii_lower_byte(s.byte(i)) != host_ascii_lower_byte(prefix.byte(i)) {
+        if std.text.ascii_lower(s.byte(i)) != std.text.ascii_lower(prefix.byte(i)) {
             return false
         }
     }
@@ -111,12 +82,8 @@ pub fn host_str_find_byte(s: str, target: u8, from: u64) -> Option<u64> {
     if from >= s.len() {
         return .None
     }
-    for i in from..s.len() {
-        if s.byte(i) == target {
-            return .Some(i)
-        }
-    }
-    .None
+    let idx = std.bytes.find_byte(s, from, s.len(), target)
+    if idx < s.len() { .Some(idx) } else { .None }
 }
 
 /// Returns `true` iff `s` contains byte `target`.
@@ -140,24 +107,17 @@ pub fn host_trim_trailing_slash(path: str) -> str {
 
 /// Returns `true` iff `b` is an ASCII decimal digit (`'0'..'9'`).
 pub fn host_is_ascii_digit(b: u8) -> bool {
-    b >= '0' && b <= '9'
+    std.text.is_ascii_digit(b)
 }
 
 /// Encodes the low 4 bits of `v` as a lowercase ASCII hex byte (`'0'..'9'`, `'a'..'f'`).
 pub fn host_hex_nibble(v: u8) -> u8 {
-    let n = v & 15u8
-    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+    std.enc.hex_digit_lower(v.to_u64())
 }
 
 /// Encodes `data` as a lowercase hexadecimal string (2 ASCII chars per byte).
 pub fn host_hex_encode(data: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
-    for i in 0..data.len() {
-        let byte = data[i]
-        out.push_byte(host_hex_nibble((byte >> 4) & 15u8))
-        out.push_byte(host_hex_nibble(byte & 15u8))
-    }
-    out.into_str_lossy()
+    std.enc.hex_str(data)
 }
 
 // ============================================================================
@@ -166,12 +126,7 @@ pub fn host_hex_encode(data: [u8]) -> str {
 
 /// Returns `true` iff `items` contains an element equal to `needle`.
 pub fn host_vec_contains_str(items: Vec<str>, needle: str) -> bool {
-    for i in 0..items.len() {
-        if items[i] == needle {
-            return true
-        }
-    }
-    false
+    items.contains(needle)
 }
 
 /// Returns current wall-clock Unix epoch milliseconds.
@@ -192,7 +147,7 @@ pub fn host_random_id(
     } catch {
         err => fail ServerError.Io { context: "host_random_id", detail: "getentropy failed: ${err.code}" },
     }
-    let hex = host_hex_encode(raw.view_of())
+    let hex = std.enc.hex_str(raw)
     "$prefix$hex"
 }
 
@@ -273,8 +228,5 @@ pub fn host_fd_write(
 
 /// Writes a single NDJSON / text line terminated by `\n` to stdout.
 pub fn host_stdio_write_line(line: str) needs { std.sys.Stdio } {
-    let b = std.bytes.Bytes.with_capacity(line.len() + 1u64)
-    b.push_str(line)
-    b.push_byte('\n')
-    std.sys.Stdio.write_out(b.view_of()) ?? ()
+    std.sys.Stdio.write_out("$line\n") ?? ()
 }

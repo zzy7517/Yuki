@@ -112,30 +112,28 @@ pub fn broker_try_acquire_startup_lock(
     if init_rc != SQLITE_OK {
         fail ServerError.Sqlite { code: init_rc, detail: "failed to load libsqlite3 for startup lock" }
     }
-    let pbytes = broker_str_bytes(lock_path)
-    let out_db: Vec<u64> = [0]
+    let out_db: u64 = 0
     let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-    let rc = SqliteFfi.open(pbytes.view_of(), flags, mut out_db.slice_mut(0, 1))
+    let rc = SqliteFfi.open(lock_path, flags, mut out_db)
     if rc == BROKER_SQLITE_BUSY {
         return .None
     }
-    if rc != SQLITE_OK || out_db[0] == 0 {
+    if rc != SQLITE_OK || out_db == 0 {
         fail ServerError.Sqlite { code: rc, detail: "sqlite3_open_v2 failed for startup lock $lock_path" }
     }
-    let raw = out_db[0]
+    let raw = out_db
     let _ = SqliteFfi.busy_timeout(raw, 0)
-    let sql = broker_str_bytes("BEGIN EXCLUSIVE")
     let err_buf = std.bytes.Bytes.new()
     err_buf.resize(256, 0)
-    let err_len: Vec<u32> = [0]
-    let exec_rc = SqliteFfi.exec(raw, sql.view_of(), mut err_buf.slice_mut(0, 256), mut err_len.slice_mut(0, 1))
+    let err_len: u32 = 0
+    let exec_rc = SqliteFfi.exec(raw, "BEGIN EXCLUSIVE", mut err_buf.slice_mut(0, 256), mut err_len)
     if exec_rc == BROKER_SQLITE_BUSY {
         let _ = SqliteFfi.close(raw)
         return .None
     }
     if exec_rc != SQLITE_OK {
         let _ = SqliteFfi.close(raw)
-        let len = if err_len[0].to_u64() > 256 { 256 } else { err_len[0].to_u64() }
+        let len = if err_len.to_u64() > 256 { 256 } else { err_len.to_u64() }
         err_buf.truncate(len)
         let msg = err_buf.into_str_lossy()
         fail ServerError.Sqlite { code: exec_rc, detail: "startup lock BEGIN EXCLUSIVE failed: $msg" }
@@ -146,11 +144,10 @@ pub fn broker_try_acquire_startup_lock(
 /// Releases the OS-level startup lock cleanly.
 pub fn BrokerStartupLock.release(move lock: BrokerStartupLock) needs { SqliteFfi } {
     let BrokerStartupLock { raw_db } = move lock
-    let sql = broker_str_bytes("ROLLBACK")
     let err_buf = std.bytes.Bytes.new()
     err_buf.resize(64, 0)
-    let err_len: Vec<u32> = [0]
-    let _ = SqliteFfi.exec(raw_db, sql.view_of(), mut err_buf.slice_mut(0, 64), mut err_len.slice_mut(0, 1))
+    let err_len: u32 = 0
+    let _ = SqliteFfi.exec(raw_db, "ROLLBACK", mut err_buf.slice_mut(0, 64), mut err_len)
     let _ = SqliteFfi.close(raw_db)
 }
 

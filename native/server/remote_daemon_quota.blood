@@ -763,18 +763,17 @@ priv fn remote_run_stdio_bridge(
     std.sys.Stdio,
 } {
     std.sys.Process.ignore_sigpipe()
-    let sock_b = host_str_bytes(opts.socket_path)
-    let fd_out: Vec<i32> = [-1]
+    let fd_out: i32 = -1
     let connect_timeout = if opts.timeout_ms > 2_000_000_000u64 { 2_000_000_000i32 } else { opts.timeout_ms.to_i32() }
-    let conn_rc = PtyFfi.unix_connect_nb(sock_b.view_of(), connect_timeout, mut fd_out.slice_mut(0, 1))
-    if conn_rc != 0 || fd_out[0] < 0 {
+    let conn_rc = PtyFfi.unix_connect_nb(opts.socket_path, connect_timeout, mut fd_out)
+    if conn_rc != 0 || fd_out < 0 {
         if !opts.raw_mode {
             let why = remote_bridge_refused_reason(conn_rc)
             let _ = remote_write_stdout_str("$REMOTE_SENTINEL_REFUSED $why\n")
         }
         return 2u8
     }
-    let uds_raw = fd_out[0]
+    let uds_raw = fd_out
 
     let to_uds = std.bytes.Bytes.with_capacity(8192)
     let to_stdout = std.bytes.Bytes.with_capacity(8192)

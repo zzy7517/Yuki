@@ -342,27 +342,30 @@ pub fn host_acquire_exclusive_lock(
     if init_rc != SQLITE_OK {
         fail ServerError.Sqlite { code: init_rc, detail: "failed to initialize SQLite for host.lock" }
     }
-    let pbytes = host_str_bytes(lock_path)
-    let out_db: Vec<u64> = [0]
+    let out_db: u64 = 0
     let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-    let rc = SqliteFfi.open(pbytes.view_of(), flags, mut out_db.slice_mut(0, 1))
+    let rc = SqliteFfi.open(lock_path, flags, mut out_db)
     if rc == HOST_SQLITE_BUSY {
         fail ServerError.Sqlite {
             code: HOST_SQLITE_BUSY,
             detail: "Another Yuki host is using this data directory ($lock_path)",
         }
     }
-    if rc != SQLITE_OK || out_db[0] == 0 {
+    if rc != SQLITE_OK || out_db == 0 {
         fail ServerError.Sqlite { code: rc, detail: "failed to open host.lock at $lock_path" }
     }
-    let raw = out_db[0]
+    let raw = out_db
     let _ = SqliteFfi.busy_timeout(raw, 0)
     // In WAL mode BEGIN EXCLUSIVE still admits Node's shared read lease.
-    let sql = host_str_bytes("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;")
     let err_buf = std.bytes.Bytes.new()
     err_buf.resize(256, 0)
-    let err_len: Vec<u32> = [0]
-    let exec_rc = SqliteFfi.exec(raw, sql.view_of(), mut err_buf.slice_mut(0, 256), mut err_len.slice_mut(0, 1))
+    let err_len: u32 = 0
+    let exec_rc = SqliteFfi.exec(
+        raw,
+        "PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;",
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    )
     if exec_rc != SQLITE_OK {
         let _ = SqliteFfi.close(raw)
         if exec_rc == HOST_SQLITE_BUSY {
@@ -371,7 +374,7 @@ pub fn host_acquire_exclusive_lock(
                 detail: "Another Yuki host holds exclusive lock on $lock_path",
             }
         }
-        let n = if err_len[0].to_u64() > 256 { 256 } else { err_len[0].to_u64() }
+        let n = if err_len.to_u64() > 256 { 256 } else { err_len.to_u64() }
         err_buf.truncate(n)
         let msg = err_buf.into_str_lossy()
         fail ServerError.Sqlite { code: exec_rc, detail: "host.lock BEGIN EXCLUSIVE failed: $msg" }
@@ -382,11 +385,10 @@ pub fn host_acquire_exclusive_lock(
 /// Releases the exclusive `host.lock` cleanly.
 pub fn HostExclusiveLock.release(move lock: HostExclusiveLock) needs { SqliteFfi } {
     let HostExclusiveLock { raw_db, path: _ } = move lock
-    let sql = host_str_bytes("ROLLBACK")
     let err_buf = std.bytes.Bytes.new()
     err_buf.resize(64, 0)
-    let err_len: Vec<u32> = [0]
-    let _ = SqliteFfi.exec(raw_db, sql.view_of(), mut err_buf.slice_mut(0, 64), mut err_len.slice_mut(0, 1))
+    let err_len: u32 = 0
+    let _ = SqliteFfi.exec(raw_db, "ROLLBACK", mut err_buf.slice_mut(0, 64), mut err_len)
     let _ = SqliteFfi.close(raw_db)
 }
 
@@ -407,21 +409,19 @@ priv fn HostRoDb.open(path: str) -> HostRoDb needs { SqliteFfi } fails { ServerE
     if init_rc != SQLITE_OK {
         fail ServerError.Sqlite { code: init_rc, detail: "failed to load sqlite3" }
     }
-    let pbytes = host_str_bytes(path)
-    let out_db: Vec<u64> = [0]
-    let rc = SqliteFfi.open_readonly(pbytes.view_of(), 0, mut out_db.slice_mut(0, 1))
-    if rc != SQLITE_OK || out_db[0] == 0 {
+    let out_db: u64 = 0
+    let rc = SqliteFfi.open_readonly(path, 0, mut out_db)
+    if rc != SQLITE_OK || out_db == 0 {
         fail ServerError.Sqlite { code: rc, detail: "read-only open failed for $path" }
     }
-    let raw = out_db[0]
+    let raw = out_db
     let _ = SqliteFfi.busy_timeout(raw, 5000)
     let ro = HostRoDb { raw }
     // Pin integrity, FK, ledger and schema checks to a single read snapshot until close.
-    let q_sql = host_str_bytes("PRAGMA query_only = ON; BEGIN;")
     let ebuf = std.bytes.Bytes.new()
     ebuf.resize(256, 0)
-    let elen: Vec<u32> = [0]
-    let qrc = SqliteFfi.exec(ro.raw, q_sql.view_of(), mut ebuf.slice_mut(0, 256), mut elen.slice_mut(0, 1))
+    let elen: u32 = 0
+    let qrc = SqliteFfi.exec(ro.raw, "PRAGMA query_only = ON; BEGIN;", mut ebuf.slice_mut(0, 256), mut elen)
     if qrc != SQLITE_OK {
         let msg = host_ro_errmsg(ro.raw)
         ro.close_quiet()
@@ -436,14 +436,13 @@ priv fn HostRoDb.close_quiet(move db: HostRoDb) needs { SqliteFfi } {
 }
 
 priv fn HostRoDb.prepare(db: HostRoDb, sql: str) -> HostRoStmt needs { SqliteFfi } fails { ServerError } {
-    let sbytes = host_str_bytes(sql)
-    let out_stmt: Vec<u64> = [0]
-    let rc = SqliteFfi.prepare(db.raw, sbytes.view_of(), mut out_stmt.slice_mut(0, 1))
-    if rc != SQLITE_OK || out_stmt[0] == 0 {
+    let out_stmt: u64 = 0
+    let rc = SqliteFfi.prepare(db.raw, sql, mut out_stmt)
+    if rc != SQLITE_OK || out_stmt == 0 {
         let msg = host_ro_errmsg(db.raw)
         fail ServerError.Sqlite { code: rc, detail: "read-only prepare failed: $msg" }
     }
-    HostRoStmt { raw: out_stmt[0], db_raw: db.raw }
+    HostRoStmt { raw: out_stmt, db_raw: db.raw }
 }
 
 priv fn HostRoStmt.step(stmt: HostRoStmt) -> StepResult needs { SqliteFfi } fails { ServerError } {
