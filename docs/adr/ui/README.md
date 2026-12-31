@@ -4,8 +4,8 @@
 
 | 编号                                     | 决定                                                | 状态     |
 | ---------------------------------------- | --------------------------------------------------- | -------- |
-| [UI-ADR-0001](0001-component-library.md) | 通用控件采用 shadcn-nsh 的 TSX 包                   | Proposed |
-| [UI-ADR-0002](0002-chat-state.md)        | 聊天复用展示组件，Yuki 管理阅读位置、折叠和编辑状态 | Proposed |
+| [UI-ADR-0001](0001-component-library.md) | 通用控件采用 shadcn-nsh 的 TSX 包                   | Accepted |
+| [UI-ADR-0002](0002-chat-state.md)        | 聊天复用展示组件，Yuki 管理阅读位置、折叠和编辑状态 | Accepted |
 
 ## 哪些改动写在哪里
 

@@ -846,7 +846,11 @@ function ProjectTask(props: {
               role="button"
               accessibilityLabel={title()}
               accessibilityDescription={hintText()}
-              accessibilityState={{ selected: selected() }}
+              accessibilityState={{
+                selected: selected(),
+                // The library marks every trigger as expandable, including disabled menus.
+                ...(canPin() ? {} : { hasPopup: false, expanded: undefined }),
+              }}
               tooltip={hint(`${title()} · ${hintText()}`, c)}
               onPress={() => {
                 props.taskLinks?.open(props.task.id, "main");

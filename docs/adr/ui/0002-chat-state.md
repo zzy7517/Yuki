@@ -1,6 +1,6 @@
 # UI-ADR-0002 聊天复用展示组件，Yuki 管理阅读位置、折叠和编辑状态
 
-- 状态　Proposed
+- 状态　Accepted
 - 日期　2026-12-31
 - 相关　[组件接入](0001-component-library.md) · [任务与普通聊天](../0002-task-conversations.md) · [组件对照表](../../design/shadcn-nsh.md)
 

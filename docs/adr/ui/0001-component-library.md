@@ -1,6 +1,6 @@
 # UI-ADR-0001 通用控件采用 shadcn-nsh 的 TSX 包
 
-- 状态　Proposed
+- 状态　Accepted
 - 日期　2026-12-31
 - 相关　[设计规范 §10](../../DESIGN.md) · [组件对照表](../../design/shadcn-nsh.md) · [聊天状态](0002-chat-state.md)
 
