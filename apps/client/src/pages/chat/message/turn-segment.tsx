@@ -3,7 +3,9 @@ import type { RunBlock } from "@yuki/client-contracts";
 import { type JSX, computed, effect, untracked, View } from "nsh";
 import {
   colors,
-  Disclosure,
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
   space,
   Label,
   border,
@@ -44,8 +46,9 @@ export function TurnSegment(props: {
     }
   });
   return (
-    <Disclosure.Root
-      open={isOpen}
+    <TraceCollapsible
+      reveal={false}
+      open={isOpen()}
       onOpenChange={(open) => {
         props.onOpenChange(open);
         if (open) {
@@ -53,9 +56,9 @@ export function TurnSegment(props: {
         }
       }}
     >
-      <Disclosure.Trigger
-        label={uiText("turnSteps")}
-        hoverBackground={() => c().overlay}
+      <TraceCollapsibleTrigger
+        accessibilityLabel={uiText("turnSteps")}
+        hoverStyle={{ backgroundColor: c().overlay }}
         style={{
           alignSelf: "flex-start",
           minHeight: processRowHeight,
@@ -75,8 +78,8 @@ export function TurnSegment(props: {
             {uiText("processFailures", { count: failures() })}
           </Label>
         </If>
-      </Disclosure.Trigger>
-      <Disclosure.Content
+      </TraceCollapsibleTrigger>
+      <TraceCollapsibleContent
         style={{
           marginLeft: space[8],
           paddingLeft: space[12],
@@ -134,7 +137,7 @@ export function TurnSegment(props: {
             </Label>
           </If>
         </If>
-      </Disclosure.Content>
-    </Disclosure.Root>
+      </TraceCollapsibleContent>
+    </TraceCollapsible>
   );
 }

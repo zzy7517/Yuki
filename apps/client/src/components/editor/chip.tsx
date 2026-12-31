@@ -1,4 +1,5 @@
 import {
+  Attachment,
   Icon,
   colors,
   focusRing,
@@ -88,6 +89,12 @@ export function Chip(props: {
   const removable = (): boolean =>
     props.onRemove !== undefined &&
     (!canHover || hovered() || props.selected === true);
+  const attachmentState = (): "uploading" | "error" | "done" => {
+    if (props.tone === "red") {
+      return "error";
+    }
+    return props.progress !== undefined ? "uploading" : "done";
+  };
   const resolveBorderColor = (): string => {
     if (props.selected === true) {
       return c().ink;
@@ -98,7 +105,10 @@ export function Chip(props: {
     return props.tone === "warning" ? c().warning : c().strong;
   };
   return (
-    <View
+    <Attachment
+      size="sm"
+      state={attachmentState()}
+      progress={props.progress}
       copyText={props.copyText}
       onMouseEnter={() => {
         hovered.set(true);
@@ -108,6 +118,8 @@ export function Chip(props: {
       }}
       style={{
         ...row,
+        minWidth: 0,
+        paddingVertical: 0,
         gap: space[4],
         maxWidth:
           room() > 0
@@ -231,7 +243,7 @@ export function Chip(props: {
           />
         </View>
       </If>
-    </View>
+    </Attachment>
   );
 }
 

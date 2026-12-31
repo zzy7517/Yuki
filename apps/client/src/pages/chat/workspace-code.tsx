@@ -1,4 +1,5 @@
 import {
+  CodeEditor,
   type TextFace,
   colors,
   densityDefaults,
@@ -19,7 +20,6 @@ import {
   type JSX,
 } from "nsh";
 import {
-  Editor,
   type EditorDecoration,
   type EditorDefinitionRequest,
   type EditorPosition,
@@ -192,7 +192,7 @@ export function WorkspaceCode(props: {
   return (
     <Each of={[made()]}>
       {() => (
-        <Editor
+        <CodeEditor
           ref={(ref: EditorRef | null) => {
             if (ref === null || ref === editor) {
               return;
@@ -204,7 +204,7 @@ export function WorkspaceCode(props: {
           accessibilityLabel={props.label}
           value={text()}
           readOnly={!props.editable}
-          onChange={({ value }) => {
+          onValueChange={(value) => {
             known = value;
             props.onChange?.(value);
           }}
@@ -276,7 +276,15 @@ export function WorkspaceCode(props: {
           placeholder={uiText("workspaceEmptyFile")}
           decorations={marks()}
           styles={look()}
-          style={{ flex: 1, minWidth: 0, minHeight: 0, ...props.style }}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+            borderWidth: 0,
+            borderRadius: 0,
+            boxShadow: "none",
+            ...props.style,
+          }}
         />
       )}
     </Each>

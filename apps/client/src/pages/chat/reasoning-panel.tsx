@@ -7,7 +7,10 @@ import {
   control,
   space,
   weight,
-  Disclosure,
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
   ThinkingShimmer,
 } from "../../ui";
 import type { RunBlock } from "@yuki/client-contracts";
@@ -49,11 +52,15 @@ export function ReasoningPanel(props: {
     }),
   );
   return (
-    <View
+    <Trace
       testID={props.live() ? "process-window" : "process-earlier"}
       style={{ alignSelf: "stretch" }}
     >
-      <Disclosure.Root open={props.open} onOpenChange={props.onOpenChange}>
+      <TraceCollapsible
+        reveal={false}
+        open={props.open()}
+        onOpenChange={props.onOpenChange}
+      >
         <View
           style={{
             ...row,
@@ -62,10 +69,11 @@ export function ReasoningPanel(props: {
             justifyContent: "space-between",
           }}
         >
-          <Disclosure.Trigger
-            label={uiText("thinkingProcess")}
-            hoverBackground={() => c().overlay}
+          <TraceCollapsibleTrigger
+            accessibilityLabel={uiText("thinkingProcess")}
+            hoverStyle={{ backgroundColor: c().overlay }}
             style={{
+              alignSelf: "stretch",
               paddingLeft: space[2],
               paddingRight: space[8],
               flex: 1,
@@ -98,7 +106,7 @@ export function ReasoningPanel(props: {
                 {uiText("processFailures", { count: failures() })}
               </Label>
             </If>
-          </Disclosure.Trigger>
+          </TraceCollapsibleTrigger>
           <If when={props.live() && props.onSendNow}>
             <Button
               label={uiText("sendNow")}
@@ -141,11 +149,11 @@ export function ReasoningPanel(props: {
             />
           </If>
         </View>
-        <Disclosure.Content
+        <TraceCollapsibleContent
           style={{
             marginLeft: space[8],
             paddingLeft: space[12],
-            marginTop: space[4],
+            paddingTop: space[4],
             borderLeftWidth: border.hair,
             borderColor: c().border,
           }}
@@ -157,8 +165,8 @@ export function ReasoningPanel(props: {
               </Each>
             </View>
           </ProcessWindow>
-        </Disclosure.Content>
-      </Disclosure.Root>
-    </View>
+        </TraceCollapsibleContent>
+      </TraceCollapsible>
+    </Trace>
   );
 }

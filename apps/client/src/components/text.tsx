@@ -1,4 +1,5 @@
 import {
+  TextView,
   type TextFace,
   type TextVariant,
   colors,
@@ -10,11 +11,7 @@ import {
   weight,
 } from "../ui";
 
-import {
-  type TextViewDocument,
-  type TextViewSelectionEvent,
-  TextView,
-} from "nsh/base";
+import { type TextViewDocument, type TextViewSelectionEvent } from "nsh/base";
 
 import { computed, Text, type JSX } from "nsh";
 

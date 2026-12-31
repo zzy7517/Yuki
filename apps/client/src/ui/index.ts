@@ -1,3 +1,17 @@
+export { Attachment } from "shadcn-nsh/attachment";
+export { Bubble, BubbleContent } from "shadcn-nsh/bubble";
+export { Editor as CodeEditor } from "shadcn-nsh/editor";
+export { Terminal } from "shadcn-nsh/terminal";
+export { Marker } from "shadcn-nsh/marker";
+export { MessageActions } from "shadcn-nsh/message";
+export { RichEditor } from "shadcn-nsh/rich-editor";
+export { TextView } from "shadcn-nsh/text-view";
+export {
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
+} from "shadcn-nsh/trace";
 export { Kbd } from "shadcn-nsh/kbd";
 export { Badge, UnreadPill } from "./badge";
 export { StatusDot, dotSize } from "./status-dot";

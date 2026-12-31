@@ -1,3 +1,4 @@
+import { CodeBlock as Block, CodeBlockHeader } from "shadcn-nsh/code-block";
 import { computed, Scroll, signal, View, type JSX } from "nsh";
 import { colors, row } from "./theme";
 import { border, control, radius, space, weight } from "./tokens";
@@ -44,7 +45,8 @@ export function CodeBlock(props: {
   });
 
   return (
-    <View
+    <Block
+      size="sm"
       style={{
         borderWidth: border.hair,
         borderColor: c().border,
@@ -53,7 +55,7 @@ export function CodeBlock(props: {
         overflow: "hidden",
       }}
     >
-      <View
+      <CodeBlockHeader
         style={{
           ...row,
           gap: space[8],
@@ -87,7 +89,7 @@ export function CodeBlock(props: {
           tone="ghost"
           size={control.sm}
         />
-      </View>
+      </CodeBlockHeader>
       <Scroll
         style={{
           maxHeight: page() ? pageBlockHeight : blockHeight,
@@ -148,6 +150,6 @@ export function CodeBlock(props: {
           }}
         />
       </If>
-    </View>
+    </Block>
   );
 }

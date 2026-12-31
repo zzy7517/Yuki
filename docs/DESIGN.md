@@ -51,6 +51,7 @@
 | 动效                               | `ui/motion.ts` 的 `motion`，处处尊重 `reduceMotion()`                                                                                   | §12           |
 | 评审一屏                           | §12 末尾的清单                                                                                                                          | §12           |
 | 要和这份文档不一样                 | 先写进 §17 决定记录，再动代码                                                                                                           | §17           |
+| 组件接入、跨界面状态归属           | 在 [UI 架构决策](adr/ui/README.md) 中记录约定，§17 链接对应编号                                                                         | UI ADR、§17   |
 | 产品/主机行为的硬约束              | `docs/adr/` 里按编号写；§17 只留一行并链过去                                                                                            | ADR、§17      |
 
 ## 1. 产品前提
@@ -299,6 +300,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 [客户端配置](../apps/client/nsh.json)通过 [nsh.lock](../apps/client/nsh.lock) 固定 [shadcn-nsh v0.33.0](https://github.com/aningdev/shadcn-nsh/tree/v0.33.0)。`ui/` 按组件子路径导入 TSX，适配普通按钮、图标按钮、键帽、分隔线、静态卡片、普通徽标、加载指示、传输进度条、水平页签、表单分组、同步偏好开关、复选框、常规桌面搜索框和标准工具栏选择器。图标沿用 Yuki 的 Phosphor 路径。
 
 需要组合内容或特殊事件时在 `ui/` 扩展。例如带计数或关闭操作的页签、按住录音、输入法组字、须等待主机确认的开关、手机抽屉和带玻璃的弹层。页面只提供内容、状态和业务回调。内置日间和夜间颜色见 [theme.json](../apps/client/theme.json)，[applyClientTheme](../apps/client/src/components/theme.ts) 将本地配色或默认配色同步给 NSH 与组件库。
+
+聊天使用 [shadcn-nsh 的消息、编辑器和执行记录组件](design/shadcn-nsh.md)。用户气泡和操作栏保持 §5 的间距。思考内容单独折叠，打开执行记录时仍需再点一次才能查看。工作区编辑器和终端沿用当前标签页的空间与快捷键。
 
 **组件放在哪里**
 
@@ -614,7 +617,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 **2026-12-31 · 聊天阅读排版。** 参照 Lody 的对话页，将用户消息、流式回复、完成后的回复和公开执行说明统一为 14px 字号、24px 行高。深色模式下保留系统的笔画粗细，用更亮的颜色标出重点。舒适模式的正文上限改为 800px，保留用户选择的宽度档位和字体。见[正文样式](../apps/client/src/components/editor/look.ts)、[排版测试](../apps/client/test/text-view.test.tsx)和[消息间距测试](../apps/client/test/conversation-layout.test.tsx)。
 
-**2026-12-31 · 客户端改用 shadcn-nsh。** 通用组件从 TSX 包按需导入，移除自定义 Rust 模块。保留主题切换、原生玻璃材质和手机交互。
+**2026-12-31 · 客户端改用 shadcn-nsh。** 通用组件从 TSX 包按需导入，移除自定义 Rust 模块。保留主题切换、原生玻璃材质和手机交互。见[组件接入](adr/ui/0001-component-library.md)和[聊天状态归属](adr/ui/0002-chat-state.md)。
 
 **2026-12-31 · ELY shadcn 组件与 Liquid Glass。** 通过 NSH 的 Rust 模块接入官方 ELY 组件，适配范围见 §10。水平页签用下划线，分段切换有底轨，搜索图标常驻，选中卡片加浅底和实线。平台材质与回退见 §8。此次只改变客户端展示和控件反馈，主机能力、通信协议与数据格式不变。
 
