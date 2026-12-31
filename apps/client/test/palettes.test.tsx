@@ -48,8 +48,8 @@ test("the built-in pair keeps warm light surfaces and softens dark reading contr
   expect(luminance(night.foreground)).toBeLessThan(luminance(night.ink));
   expect(luminance(night.ink)).toBeLessThan(luminance(night.strongInk));
   expect(day.foreground).toBe(day.ink);
-  expect(day.chrome).toBe(day.surface);
-  expect(night.chrome).toMatch(/^#[0-9a-f]{8}$/iu);
+  expect(day.chrome).toBe(`${day.surface}a8`);
+  expect(night.chrome).toBe(`${night.surface}a8`);
   expect(luminance(night.canvas)).toBeLessThan(luminance(night.surface));
   for (const c of [day, night]) {
     for (const role of [
@@ -86,12 +86,14 @@ test("the built-in pair keeps warm light surfaces and softens dark reading contr
   }
 });
 
-test("text uses lighter smoothing only in dark mode", () => {
+test("prose keeps platform strokes while dark controls use lighter smoothing", () => {
   try {
     setColorScheme("dark");
     expect(textSmoothing()).toBe("antialiased");
+    expect(textSmoothing("prose")).toBe("auto");
     setColorScheme("light");
     expect(textSmoothing()).toBe("auto");
+    expect(textSmoothing("prose")).toBe("auto");
   } finally {
     setColorScheme("system");
   }

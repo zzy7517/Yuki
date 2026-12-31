@@ -17,7 +17,7 @@ test("one work log keeps notes with the tools and restores them in order", async
   expect(app.count("label:Thinking process")).toBe(1);
   expect(app.count(`text:${note}`)).toBe(0);
   expect(app.shows(answer)).toBe(true);
-  expect(app.spanStyle(`text:${answer}`).fontSize).toBe(15);
+  expect(app.spanStyle(`text:${answer}`).fontSize).toBe(14);
   await app.press("Finish");
   await app.waitFor("label:What this turn did");
   expect(app.count("label:What this turn did")).toBe(1);
@@ -44,7 +44,7 @@ test("dark desktop process notes use the answer's normal reading size during and
     for (const text of [note, answer]) {
       const style = app.spanStyle(`text:${text}`);
       expect([style.fontSize, style.lineHeight, style.fontWeight]).toEqual([
-        15, 24, 400,
+        14, 24, 400,
       ]);
     }
   };

@@ -5,7 +5,7 @@ test("the four widths account for gutters without taking the index out of the re
   expect(chatWidths).toEqual(["compact", "comfortable", "standard", "wide"]);
   for (const [width, text] of [
     ["compact", 600],
-    ["comfortable", 720],
+    ["comfortable", 800],
     ["standard", 960],
   ] as const) {
     expect(chatColumnCap(width, false)).toBe(text + 32);

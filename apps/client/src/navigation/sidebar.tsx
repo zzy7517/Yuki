@@ -3,7 +3,7 @@ import { PaneHandle } from "../components";
 import { ChatList } from "./chat-list";
 import { uiText } from "../i18n";
 import { colors, sizes } from "../ui";
-import { chromeBackdrop, chromeSurface } from "../ui/desktop-frame";
+import { chromeSurface } from "../ui/desktop-frame";
 import { useSidebarLayout, type DesktopSidebarProps } from "./sidebar-layout";
 import { SidebarHeader } from "./sidebar-header";
 import { SidebarDestinations } from "./sidebar-destinations";
@@ -18,7 +18,6 @@ export function DesktopSidebar(props: DesktopSidebarProps): JSX.Element {
       role="region"
       focusable
       accessibilityLabel={uiText("sidebarLabel")}
-      {...chromeBackdrop()}
       ref={attachSidebar}
       onFocusIn={() => {
         holdsFocus.set(true);

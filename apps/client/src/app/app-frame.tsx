@@ -16,8 +16,8 @@ import {
   trafficLightHeight,
   useDesktopFrame,
   useStartupWindowBoundsGuard,
-  useWindowBackdrop,
 } from "../ui/desktop-frame";
+import { desktopGlass, windowSurface } from "../ui/glass";
 import { SshPromptDialog } from "../pages/settings/ssh/ssh-prompt-dialog";
 import { AppOverlays } from "./app-overlays";
 import { type AppearancePreferences } from "./appearance-preferences";
@@ -41,10 +41,14 @@ export function AppFrame(props: {
   });
   // The connection and loading screens use the same frame as the workspace.
   const win = useDesktopFrame();
+  // NSH merges synchronous set() calls into the implicit main window's launch
+  // options. An effect runs too late for the Windows composition surface.
+  if (desktopTranslucent()) {
+    win?.set(desktopGlass.window);
+  }
   useStartupWindowBoundsGuard(win);
   const translucent = (): boolean =>
     layout() !== "phone" && desktopTranslucent();
-  useWindowBackdrop(win, translucent);
   effect(() => {
     Scrollbar.setTheme(scrollbarTheme(c()));
   });
@@ -54,9 +58,20 @@ export function AppFrame(props: {
         <Screen.Provider value={layout}>
           <SafeArea
             testID="app-safe-area"
+            macos={translucent() ? desktopGlass.macos : undefined}
             style={{
               backgroundColor: translucent() ? "transparent" : c().canvas,
             }}
+            contentStyle={
+              translucent()
+                ? {
+                    backgroundColor: windowSurface(
+                      c(),
+                      win?.state()?.focused !== false,
+                    ),
+                  }
+                : undefined
+            }
           >
             {/* A narrow desktop window can use the phone layout,
                 which has no caption to clear the traffic lights. */}

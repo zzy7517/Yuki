@@ -6,8 +6,79 @@ import {
   glassMainAction,
   glassMaterial,
   sheetWash,
+  windowGlass,
+  windowSurface,
 } from "../src/ui/glass";
 import { dark, light } from "../src/ui/theme";
+
+test("macOS shares one desktop material across the rails and covers it on blur", () => {
+  const modern = windowGlass({ os: "macos", version: "26.1" });
+  expect(modern).toEqual({
+    window: { transparent: true, backdrop: "sidebar" },
+  });
+  const legacy = windowGlass({ os: "macos", version: "15.6" });
+  expect(legacy).toEqual({
+    window: { transparent: true },
+    macos: {
+      backdrop: {
+        material: "underWindowBackground",
+        blending: "behindWindow",
+        state: "active",
+      },
+    },
+  });
+  for (const c of [light, dark]) {
+    expect(windowSurface(c, true, modern)).toBe(`${c.surface}a8`);
+    expect(windowSurface(c, true, legacy)).toBe(`${c.surface}cc`);
+    expect(windowSurface(c, false, modern)).toBe(c.surface);
+    expect(windowSurface(c, false, legacy)).toBe(c.surface);
+  }
+});
+
+test("only Windows asks for Acrylic and other platforms leave their window untouched", () => {
+  expect(windowGlass({ os: "windows", version: "10.0" })).toEqual({
+    window: { backdrop: "popover" },
+  });
+  for (const os of ["linux", "ios", "android", "web"] as const) {
+    expect(windowGlass({ os, version: "26" })).toEqual({ window: {} });
+  }
+});
+
+test("the desktop app opens the main window with its content in both schemes", async () => {
+  for (const colorScheme of ["light", "dark"] as const) {
+    const app = await open("../App.tsx", {
+      platform: "macos",
+      colorScheme,
+      width: 1440,
+      height: 900,
+      clock: {},
+    });
+    expect(app.shows("id:app-safe-area")).toBe(true);
+    const state = app.window("main").state();
+    expect(state?.visible).toBe(true);
+    const c = colorScheme === "light" ? light : dark;
+    // Headless macOS has no release number, so it takes the legacy wash.
+    expect(app.viewStyle("id:app-safe-area")?.backgroundColor).toBe(
+      c.surface + (state?.focused === false ? "ff" : "cc"),
+    );
+  }
+});
+
+test("desktop sidebars expose the window wash only on material-backed desktops", async () => {
+  for (const platform of ["macos", "windows", "linux"] as const) {
+    const app = await open("./fixtures/sidebar-alignment.tsx", {
+      platform,
+      width: 1440,
+      height: 900,
+      colorScheme: "light",
+    });
+    const rail = app.viewStyle("id:desktop-sidebar");
+    expect(rail).not.toBeNull();
+    expect(rail?.backgroundColor).toBe(
+      platform === "linux" ? `${light.surface}ff` : undefined,
+    );
+  }
+});
 
 test("floating materials follow OS release, Android API level and browser blur support", () => {
   for (const os of ["ios", "macos"] as const) {
@@ -29,7 +100,7 @@ test("native text surfaces stay transparent with a stronger tint while writing a
   const menu = floatingGlass(light, light.canvas, "menu", "liquid", "light");
   expect(menu.backgroundColor).toBe("transparent");
   expect(menu.glassEffect).toBe("regular");
-  expect(menu.glassTintColor).toBe(`${light.canvas}57`);
+  expect(menu.glassTintColor).toBe("#ffffff57");
   expect(menu.borderWidth).toBe(0);
   expect(menu.backdropFilter).toBeUndefined();
   const bar = floatingGlass(dark, dark.input, "bar", "liquid", "dark");
@@ -65,6 +136,7 @@ for (const mode of ["light", "dark"] as const) {
       mode === "dark" ? "#ffffffe0" : "#000000e0",
     );
     for (const style of [pill, main]) {
+      expect(style.borderCurve).toBe("circular");
       expect(style.glassEffect).toBe("regular interactive");
       expect(style.backgroundColor).toBe("transparent");
       expect(style.borderWidth).toBe(0);

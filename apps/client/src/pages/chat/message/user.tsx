@@ -35,7 +35,7 @@ export function UserMessage(input: MessagePart): JSX.Element {
         onLayout={({ bounds }) => {
           rowWidth.set(bounds.size.width);
         }}
-        style={{ alignItems: "flex-end", gap: space[4] }}
+        style={{ alignItems: "flex-end", gap: props.delivery ? space[4] : 0 }}
       >
         <View
           accessibilityLabel={
@@ -74,8 +74,8 @@ export function UserMessage(input: MessagePart): JSX.Element {
                 props.delivery.failure === "")
                 ? opacity.muted
                 : 1,
-            paddingVertical: space[8],
-            paddingHorizontal: space[12],
+            paddingVertical: space[12],
+            paddingHorizontal: space[16],
           }}
         >
           <LineRoom.Provider value={lineRoom}>
@@ -105,7 +105,7 @@ export function UserMessage(input: MessagePart): JSX.Element {
           )}
         </If>
         <If when={!props.delivery}>
-          <View style={{ ...row, minHeight: control.md, gap: space[8] }}>
+          <View style={{ ...row, minHeight: control.sm, gap: space[8] }}>
             <Label variant="caption" tone="muted" lines={1}>
               {stamp()}
             </Label>

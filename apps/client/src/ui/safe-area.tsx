@@ -1,6 +1,7 @@
 import {
   type Edges,
   type JSX,
+  type ViewProps,
   type ViewStyle,
   keyboardFrame,
   safeAreaInsets,
@@ -56,6 +57,7 @@ export function SafeArea(props: {
   insets?: () => Edges;
   /** The padded view's style: what shows under the system UI (a fill). */
   style?: ViewStyle;
+  macos?: ViewProps["macos"];
   /** The content view's style (its alignment). */
   contentStyle?: ViewStyle;
   testID?: string;
@@ -65,6 +67,7 @@ export function SafeArea(props: {
   const insets = (): Edges => (props.insets ?? own)();
   return (
     <View
+      macos={props.macos}
       style={{
         ...grow,
         ...props.style,

@@ -2,7 +2,7 @@ import { Tab } from "ely/shadcn";
 import { type ViewRef, type ViewStyle, View, type JSX } from "nsh";
 import { colors, focusRing, row } from "./theme";
 
-import { glassControl } from "./glass";
+import { glassControl, nativeGlass } from "./glass";
 import { chosenFade, hoverFade } from "./motion";
 import { border, radius, space, weight } from "./tokens";
 import { createRovingFocus } from "./behaviors";
@@ -166,7 +166,8 @@ export function Tabs<T extends string>(props: {
                   style={{
                     minWidth: 0,
                     paddingHorizontal:
-                      props.stretch === true ? space[4] : space[12],
+                      (props.stretch === true ? space[4] : space[12]) +
+                      (sidebar() && active() && nativeGlass ? border.hair : 0),
                     height: sidebar() ? space[32] : "100%",
                     flex: props.stretch === true && !sidebar() ? 1 : undefined,
                     ...(sidebar()
@@ -313,8 +314,12 @@ export function Segmented<T extends string>(props: {
               style={{
                 height: "100%",
                 minWidth: 0,
-                paddingHorizontal: props.paddingHorizontal ?? space[8],
-                // The toolbar provides the inset. ELY's default stroke adds 1pt per side.
+                // Preserve ELY's 1pt inset when glass removes the selected tab's stroke.
+                paddingHorizontal:
+                  (props.paddingHorizontal ?? space[8]) +
+                  (nativeGlass && active() && props.flush !== true
+                    ? border.hair
+                    : 0),
                 ...(props.flush === true ? { borderWidth: 0 } : {}),
                 ...(active() ? glassControl(option().disabled === true) : {}),
               }}

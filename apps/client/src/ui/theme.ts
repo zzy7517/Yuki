@@ -33,7 +33,7 @@ const warm = {
   canvas: "#fdfdfc",
   input: "#ffffff",
   surface: "#f6f5f2",
-  chrome: "#f6f5f2",
+  chrome: "#f6f5f2a8",
   selected: "#ebe9e3",
   ink: "#1c1b18",
   muted: "#605d56",
@@ -192,6 +192,10 @@ const systemMono =
 
 /** Prefer Apple system faces where supported, then the bundled Inter face. */
 export const systemFont = `${systemSans}, ${systemCjk}, system-ui, sans-serif`;
+/** Keep the user's chosen face first. Prefer PingFang over optional CJK fonts on Apple. */
+export const readingFont = preferAppleSystem
+  ? `${systemSans}, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif`
+  : systemFont;
 export const displayFont = `${instrumentSans}, ${systemFont}`;
 
 /** Code, paths and aligned numbers use the IBM Plex Mono + CJK stack. */
@@ -250,6 +254,15 @@ const face = (size: number, line: number, prose: number): TextFace => ({
   prose,
 });
 
+/** The reading column keeps its own measure, including in a narrow pane. */
+export const readingFaces = {
+  body: face(14, 24, 24),
+  title: face(18, 24, 24),
+  section: face(16, 24, 24),
+  code: face(13, 18, 18),
+  inline: face(12, 16, 16),
+};
+
 /**
  * The type scale. Each step is readable as a step from the one before it: a caption is a step
  * under a row's text, a title two over it. Running text in Chinese has the roomier `prose` line
@@ -279,9 +292,9 @@ const typeScale: Record<TextVariant, Record<Layout, TextFace>> = {
     phone: face(15, 22, 26),
   },
   reading: {
-    desktop: face(15, 24, 24),
-    tablet: face(15, 24, 24),
-    phone: face(15, 26, 26),
+    desktop: readingFaces.body,
+    tablet: readingFaces.body,
+    phone: readingFaces.body,
   },
   subtitle: {
     desktop: face(16, 24, 26),
@@ -323,9 +336,11 @@ export function textStyle(
   return { fontSize: typeface.size, lineHeight: typeface[leading] };
 }
 
-/** Lighter stroke edges keep dark text surfaces from looking overly bold. */
-export function textSmoothing(): TextStyle["fontSmoothing"] {
-  return colorScheme() === "dark" ? "antialiased" : "auto";
+/** Preserve system stroke weight for reading. Dark controls keep their lighter edges. */
+export function textSmoothing(
+  usage: "ui" | "prose" = "ui",
+): TextStyle["fontSmoothing"] {
+  return usage === "ui" && colorScheme() === "dark" ? "antialiased" : "auto";
 }
 
 /** The text style of a grouped `Select`'s group header. NSH draws its own text there, so without

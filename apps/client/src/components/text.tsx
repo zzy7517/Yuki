@@ -3,6 +3,7 @@ import {
   type TextVariant,
   colors,
   fontFamily,
+  readingFont,
   Fonts,
   inCompact,
   monoFontFamily,
@@ -37,7 +38,7 @@ import {
   referenceDocument,
   referenceIcon,
 } from "./editor/plugins/github-references";
-import { tableStyles } from "./editor/look";
+import { readingStyles, tableStyles } from "./editor/look";
 
 export function Markdown(props: {
   value?: string;
@@ -80,6 +81,7 @@ export function Markdown(props: {
   const variant = (): TextVariant =>
     props.variant ?? (props.dense === true || compact() ? "small" : "body");
   const body = (): TextFace => type(variant());
+  const chat = (): boolean => variant() === "reading" && props.dense !== true;
   const reading = (): boolean =>
     (variant() === "body" || variant() === "reading") && props.dense !== true;
   /** Where compact: a table's cells and a code block in the body's size, at its tight line. */
@@ -151,31 +153,37 @@ export function Markdown(props: {
         )
       }
       styles={{
-        root: {
-          fontFamily: fontFamily(fonts().interface),
-          fontSize: body().size,
-          lineHeight: props.dense === true ? body().line : body().prose,
-          fontSmoothing: textSmoothing(),
-          color: c().ink,
-        },
+        ...(chat()
+          ? readingStyles(
+              c(),
+              fontFamily(fonts().interface, readingFont),
+              monoFontFamily(fonts()),
+            )
+          : {
+              root: {
+                fontFamily: fontFamily(fonts().interface),
+                fontSize: body().size,
+                lineHeight: props.dense === true ? body().line : body().prose,
+                fontSmoothing: textSmoothing(),
+                color: c().ink,
+              },
+              list: reading() ? { gap: space[8] } : undefined,
+              strong: {
+                color: reading() ? c().ink : c().strongInk,
+                fontWeight: weight.strong,
+              },
+              codeBlockCode: { ...code(), ...fit() },
+              code: {
+                ...code(),
+                color: c().ink,
+                backgroundColor: c().inlineCode,
+              },
+              heading1: headings() ? heading() : { color: c().strongInk },
+              heading2: headings() ? heading() : { color: c().strongInk },
+              heading3: headings() ? heading() : { color: c().strongInk },
+            }),
         paragraph: { marginTop: 0, marginBottom: 0 },
-        list: reading() ? { gap: space[8] } : undefined,
-        strong: {
-          color: reading() ? c().ink : c().strongInk,
-          fontWeight: weight.strong,
-        },
-        // The item's marker is quieter than its text: it says where an item starts, not what it says.
         listMarker: { color: c().muted },
-        codeBlockCode: { ...code(), ...fit() },
-        code: {
-          ...code(),
-          ...(variant() === "reading" ? { fontSize: type("small").size } : {}),
-          color: c().ink,
-          backgroundColor: c().inlineCode,
-        },
-        heading1: headings() ? heading() : { color: c().strongInk },
-        heading2: headings() ? heading() : { color: c().strongInk },
-        heading3: headings() ? heading() : { color: c().strongInk },
         heading4: compact() ? heading() : { color: c().strongInk },
         heading5: compact() ? heading() : { color: c().strongInk },
         heading6: compact() ? heading() : { color: c().strongInk },

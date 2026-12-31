@@ -56,6 +56,29 @@ for (const [name, width, height] of sizes) {
     });
 }
 
+for (const width of [1440, 390]) {
+  test(`conversation gaps include actions between turns (${width})`, async () => {
+    const app = await open(fixture, {
+      width,
+      height: 1100,
+      locale: "en-US",
+      urlScheme: "yuki://fixture/no-outline",
+    });
+    await app.waitFor("text:Message 80");
+    const last = (id: string, offset = 1) =>
+      expectPresent(
+        app.layout(`id:${id} >> nth=${app.count(`id:${id}`) - offset}`),
+      );
+    const bubble = last("user-bubble");
+    const reply = last("reply-answer", 2);
+    expect(last("reply-meta").y - bubble.y - bubble.height).toBe(36);
+    expect(bubble.y - reply.y - reply.height).toBe(56);
+    expect(last("message-actions").height).toBeGreaterThanOrEqual(24);
+    expect(last("reply-actions", 2).height).toBeGreaterThanOrEqual(24);
+    app.dispose();
+  });
+}
+
 test("short conversations do not reserve an index for a single exchange", async () => {
   const app = await open(fixture, {
     width: 1440,
@@ -82,9 +105,9 @@ test("a long outline keeps the active turn in view and scrolls separately", asyn
     () => tick(40).y + tick(40).height <= rail().y + rail().height,
   );
   expect(rail().height).toBeLessThanOrEqual(270);
-  // The index lives in the pane margin. The 720px cap and the two inner
+  // The index lives in the pane margin. The 800px cap and the two inner
   // gutters still describe the message list itself.
-  expect(expectPresent(app.layout(messages)).width).toBe(752);
+  expect(expectPresent(app.layout(messages)).width).toBe(832);
   expect(expectPresent(app.layout(composer)).x).toBe(
     expectPresent(app.layout(messages)).x,
   );

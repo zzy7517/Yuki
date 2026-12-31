@@ -344,7 +344,7 @@ test("the fonts and the chat's settings are each one card under a title, each li
   for (const line of [
     "A font installed on this computer.",
     "For code, paths and branch names.",
-    "Comfortable adds side margins and limits text to 720 px.",
+    "Comfortable adds side margins and limits text to 800 px.",
     "Compact shows the file's name; expanded shows the image.",
     "Jump between turns on the left after four prompts on larger screens.",
   ]) {

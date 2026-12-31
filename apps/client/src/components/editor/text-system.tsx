@@ -13,6 +13,7 @@ import { createEditor as makeEditor, Editor as EditorView } from "./editor";
 import {
   type TextTheme,
   baseText,
+  readingStyles,
   partsOf,
   useTextTheme,
   viewLook,
@@ -132,7 +133,7 @@ function styles(
     looks.set(theme.colors, byTheme);
   }
   const key = [
-    theme.font,
+    variant === "body" ? theme.proseFont : theme.font,
     theme.mono,
     variant,
     ...plugins
@@ -142,19 +143,15 @@ function styles(
   let look = byTheme.get(key);
   if (!look) {
     const parts = viewLook(plugins, theme);
-    const reading = variant === "body";
     look = {
       ...parts,
-      // Block gaps leave soft line breaks and the first and last lines untouched.
-      root: {
-        ...baseText(theme, variant, reading ? "prose" : "ui"),
-        gap: reading ? theme.tokens.space[12] : 0,
-      },
       paragraph: { marginTop: 0, marginBottom: 0 },
-      ...(reading && parts.strong
-        ? { strong: { ...parts.strong, color: theme.colors.ink } }
-        : {}),
-      list: { ...parts.list, gap: reading ? theme.tokens.space[8] : 0 },
+      ...(variant === "body"
+        ? readingStyles(theme.colors, theme.proseFont, theme.mono)
+        : {
+            root: { ...baseText(theme, variant), gap: 0 },
+            list: [parts.list, { gap: 0 }],
+          }),
     };
     byTheme.set(key, look);
   }

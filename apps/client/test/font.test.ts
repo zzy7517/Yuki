@@ -47,6 +47,19 @@ test("Apple clients and browsers request Apple faces first, other native clients
     } else {
       expect(fonts[0]).toBe("Inter Variable");
     }
+    if (platform === "macos") {
+      for (const word of ["正文", "说明"]) {
+        const stack =
+          app.spanStyle(`text:${word}`).fontFamily?.split(", ") ?? [];
+        expect(stack.slice(0, 2)).toEqual([
+          "-apple-system",
+          "BlinkMacSystemFont",
+        ]);
+        expect(stack.find((name) => name.includes(" SC"))).toBe(
+          '"PingFang SC"',
+        );
+      }
+    }
     app.dispose();
   }
 });

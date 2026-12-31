@@ -6,9 +6,7 @@ import {
   isAvailable,
 } from "nsh/desktop";
 import {
-  type ViewProps,
   type ViewStyle,
-  colorScheme,
   context,
   effect,
   Image,
@@ -16,7 +14,7 @@ import {
   View,
   type JSX,
 } from "nsh";
-import { glassMaterial } from "./glass";
+import { desktopGlass } from "./glass";
 import { type light, colors, row } from "./theme";
 
 import { border, control, icon, layer, opacity, space } from "./tokens";
@@ -158,54 +156,15 @@ export function useDesktopFrame(): WindowRef | undefined {
 }
 
 export function desktopTranslucent(): boolean {
-  // Keep the window and rails solid on macOS 26+. A full-window material would
-  // composite on every scroll frame, even behind an opaque conversation.
   return (
     isAvailable &&
-    colorScheme() === "dark" &&
-    (platform.os === "windows" ||
-      (nativeWindowControls && glassMaterial(platform) === "blur"))
+    (desktopGlass.window.transparent === true ||
+      desktopGlass.window.backdrop !== undefined)
   );
 }
 
-export function useWindowBackdrop(
-  win: WindowRef | undefined,
-  translucent: () => boolean,
-): void {
-  if (!win) {
-    return;
-  }
-  effect(() => {
-    const glass = translucent();
-    win.set({
-      transparent: glass,
-      backdrop: "none",
-    });
-  });
-}
-
-export function chromeBackdrop(
-  enabled = true,
-): Pick<ViewProps, "macos" | "windows"> {
-  if (!enabled || !desktopTranslucent()) {
-    return {};
-  }
-  return {
-    macos: {
-      backdrop: {
-        material: "sidebar",
-        blending: "behindWindow",
-        state: "followsWindowActiveState",
-      },
-    },
-    windows: {
-      backdrop: { material: "blur" },
-    },
-  };
-}
-
 export function chromeSurface(c: typeof light, enabled = true): string {
-  return enabled && desktopTranslucent() ? c.chrome : c.surface;
+  return enabled && desktopTranslucent() ? "transparent" : c.surface;
 }
 
 /** Let the OS handle each press, including snap layouts, zoom and close requests.

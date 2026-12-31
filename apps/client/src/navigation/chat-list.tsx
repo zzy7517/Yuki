@@ -1,5 +1,5 @@
 import { type JSX, View } from "nsh";
-import { chromeBackdrop, chromeSurface } from "../ui/desktop-frame";
+import { chromeSurface } from "../ui/desktop-frame";
 import { colors, Compact, grow, sizes } from "../ui";
 import { type ChatPanelProps } from "./chat-list-props";
 import { useChatListState } from "./chat-list-state";
@@ -25,7 +25,6 @@ export function ChatList(props: ChatPanelProps): JSX.Element {
   return (
     <Compact when={!phone()}>
       <View
-        {...chromeBackdrop(props.layout === "tablet")}
         style={{
           ...(phone() || props.layout === "desktop"
             ? grow

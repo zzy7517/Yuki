@@ -38,30 +38,49 @@ test("a plugin's editor half and view half both take effect", async () => {
 test("controls, headings and both prose paths use their dark reading roles", async () => {
   const app = await open("./fixtures/reading.tsx", {
     width: 800,
-    height: 720,
+    height: 1100,
     locale: "en-US",
     colorScheme: "dark",
   });
   const c = palette("dark");
   await app.waitFor("text:Heading");
   expect(app.spanStyle("text:Reading").color).toBe(`${c.foreground}ff`);
-  expect(app.spanStyle("text:Heading").color).toBe(c.strongInk + "ff");
+  expect(app.spanStyle("text:Heading").color).toBe(`${c.strongInk}ff`);
+  for (const word of ["正文", "说明"]) {
+    const style = app.spanStyle(`text:${word}`);
+    expect([style.fontSize, style.lineHeight, style.fontWeight]).toEqual([
+      14, 24, 400,
+    ]);
+    expect(style.color).toBe(`${c.ink}ff`);
+  }
   for (const word of ["强调", "重点"]) {
     const style = app.spanStyle(`text:${word}`);
-    expect(style.color).toBe(c.ink + "ff");
+    expect(style.color).toBe(`${c.strongInk}ff`);
     expect(style.fontWeight).toBe(600);
   }
-  for (const title of ["一级", "二级", "三级"]) {
+  for (const [title, size] of [
+    ["一级", 18],
+    ["二级", 16],
+    ["三级", 14],
+    ["过程标题", 18],
+  ] as const) {
     const style = app.spanStyle(`text:${title}`);
-    expect([style.fontSize, style.lineHeight]).toEqual([16, 24]);
+    expect([style.fontSize, style.lineHeight, style.fontWeight]).toEqual([
+      size,
+      24,
+      600,
+    ]);
   }
   expect(app.spanStyle("text:Heading").fontSize).toBe(20);
   for (const code of ["inline", "example"]) {
     const style = app.spanStyle(`text:${code}`);
     expect(style.color).toBe(`${c.ink}ff`);
     expect(style.backgroundColor).toBe(c.inlineCode);
-    expect(style.fontSize).toBe(13);
+    expect(style.fontSize).toBe(12);
   }
+  const block = app.spanStyle("text:sampleCode");
+  expect([block.fontSize, block.lineHeight]).toEqual([13, 18]);
+  expect(app.spanStyle("text:引用段落").color).toBe(`${c.muted}ff`);
   expect(app.shows("label:Pull request")).toBe(true);
   expect(app.shows("label:Issue")).toBe(true);
   app.dispose();
@@ -80,6 +99,6 @@ test("chat paragraphs have breathing room without padding single breaks or compa
   expect(height("Paragraphs") - height("Lines")).toBe(12);
   expect(height("Streaming")).toBe(height("Paragraphs"));
   expect(height("Compact")).toBe(44);
-  expect(height("List") - height("Lines")).toBe(8);
+  expect(height("List") - height("Lines")).toBe(2);
   app.dispose();
 });

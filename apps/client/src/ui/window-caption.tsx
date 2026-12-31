@@ -6,11 +6,7 @@ import { colors, row, type light } from "./theme";
 
 import { border, control, icon, sizes, space, weight } from "./tokens";
 import { Label } from "./text";
-import {
-  chromeBackdrop,
-  desktopTranslucent,
-  WindowControls,
-} from "./desktop-frame";
+import { desktopTranslucent, WindowControls } from "./desktop-frame";
 
 export function captionStyle(c: typeof light, focused = true): ViewStyle {
   return {
@@ -32,11 +28,10 @@ export function WindowCaption(props: {
     <View
       testID="window-caption"
       desktop={{ windowDrag: true }}
-      {...chromeBackdrop()}
       style={{
         ...row,
         ...captionStyle(c(), props.win.state()?.focused ?? true),
-        ...(desktopTranslucent() ? { backgroundColor: c().chrome } : {}),
+        ...(desktopTranslucent() ? { backgroundColor: "transparent" } : {}),
         flexShrink: 0,
         height: control.lg,
         paddingLeft: space[8],
