@@ -157,14 +157,14 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 4. 字体和分工
 
-侧栏、标题、消息和输入框共用界面字体栈。自动模式在 macOS、iOS 和网页上优先请求 Apple 系统字体，其他原生平台优先使用自托管的 Inter v4.1（Variable）。展示字体为 Instrument Sans（Variable）。行内代码、代码块、分支、路径、diff 行号、工作区编辑器和命令输出使用自托管 IBM Plex Mono（400、500、600）。整套字体约 223 KB，均为本地打包的 OFL 字体，不外链上游 CDN。
+侧栏、标题、消息和输入框共用界面字体栈。自动模式在 macOS、iOS 和网页上优先请求 Apple 系统字体，其他原生平台优先使用自托管的 Inter v4.1（Variable）。展示字体为 Instrument Sans（Variable）。聊天正文中的行内代码使用 JetBrains Mono（400、600，拉丁字符）。代码块、分支、路径、diff 行号、工作区编辑器和命令输出使用 IBM Plex Mono（400、500、600）。整套字体约 267 KB，均为本地打包的 OFL 字体，不外链上游 CDN。
 
 桌面工作区「文件」页签里，[目录名和文件名](../apps/client/src/pages/chat/workspace-list.tsx)使用界面字体（`small`），完整路径仍用等宽字体。每行最小高度和虚拟列表的预估高度同取 `control.sm`。每层缩进 `space[8]`，最多计八层。文件行预留展开箭头的位置，使同层的图标和名称分别对齐。图标用 `icon.md`，与名称相隔 `space[4]`。手机和平板保留等宽名称、单色图标和 `control.md` 行高。
 
 外观设置分别保存界面和等宽字体。`App.tsx` 通过 `Fonts.Provider` 传递用户偏好，`ui/theme.ts` 统一补齐两条字体栈。缺字按字形回退。
 
 - 界面首选用户指定的字体。未指定时显示「自动」。macOS、iOS 和网页先尝试 `-apple-system`、BlinkMacSystemFont。之后各端依次尝试 Inter Variable、Segoe UI、Roboto、中文屏显栈（MiSans、HarmonyOS Sans SC、OPPO Sans、系统中文）、`system-ui`、`sans-serif`。
-- 等宽依次尝试用户指定的等宽字体、IBM Plex Mono、`ui-monospace`、Cascadia Mono、SF Mono、Menlo、Consolas、Liberation Mono、DejaVu Sans Mono、Noto Sans Mono、中文屏显栈、`monospace`。
+- 等宽先尝试用户指定的等宽字体。聊天正文中的行内代码接着尝试 JetBrains Mono。随后各处依次尝试 IBM Plex Mono、`ui-monospace`、Cascadia Mono、SF Mono、Menlo、Consolas、Liberation Mono、DejaVu Sans Mono、Noto Sans Mono、中文屏显栈、`monospace`。
 - 两处的系统中文顺序都是 PingFang SC、Hiragino Sans GB、Microsoft YaHei、Noto Sans CJK SC、Noto Sans SC、Source Han Sans SC。emoji 由平台补字，图标仍用原来的图形资源。嵌入的 widget 只收到字体栈，依赖本机安装的字体。
 
 ## 5. 字阶、行高、字重
@@ -184,7 +184,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - `line` 是界面文字的行高，`prose` 是成段文字的行高。聊天正文、[执行说明和答复](subsystems/sessions.md#聊天里的说明和答复)共用 `reading`，常规字重 400。正文用 `ink`，行内粗体用 `strongInk` 和字重 600。macOS 深色模式下，聊天正文使用 `antialiased`，避免 Core Text 额外加深笔画。浅色和其他平台的正文沿用 `auto`。在 Mac 和 iOS 上，自动字体优先使用系统字体，中文优先回退到苹方。控件在深色下沿用 `antialiased`。
 - [富文本阅读视图](../apps/client/src/components/editor/text-system.tsx)的正文在相邻顶层内容块之间留 12px，列表项之间留 2px。聊天里的前三档 Markdown 标题用 18、16、14px，行高 24px，字重 600。标题上方分别多留 12、8、4px。引用左侧有 2px 竖线，文字用 `muted`，左内边距 12px。单次换行沿用原行高。流式回复和完成后保持相同间距。紧凑文字和输入框保留原间距。
 - 普通聊天中，用户气泡上下留 12px、左右留 16px。气泡底部到回复信息栏留 36px，答复正文底部到下一轮用户气泡留 56px。时间和操作按钮占用这段间距。附带产物、提问或错误的消息按内容增高。过程里的命令摘要、上下文分隔线和中断后继续执行的提示共用 28px 基础行高，长提示可换行。摘要用 `small`，桌面和平板为 13px。执行中的说明与命令之间留 8px，过程到答复留 10px。失败项数用红色。运行中的状态文字在 80% 至 100% 不透明度之间变化。
-- 聊天行内代码用 12px 等宽字体，文字与正文同色，底色取正文色的 7%。代码块用 13px 等宽字体，行高 18px。[表格](../apps/client/src/components/editor/look.ts)单元格常规字重，表头加一层淡底，列与行之间的线取正文色的 8%，外框和表头分隔线约 14%。宽表格在栏内横向滚动。
+- 聊天正文及公开执行说明中的行内代码用 12px 等宽字体，文字与正文同色，底色取正文色的约 6%。左右各留 3px，上下各留 0.5px。留白由行内样式绘制，正文行高保持 24px，原文不加空格。代码块用 13px 等宽字体，行高 18px。[表格](../apps/client/src/components/editor/look.ts)单元格常规字重，表头加一层淡底，列与行之间的线取正文色的 8%，外框和表头分隔线约 14%。宽表格在栏内横向滚动。
 - [GitHub 引用](../apps/client/src/components/editor/plugins/github-references.tsx)仅在已解析的链接明确指向对应 PR 或 Issue，且文字只是网址或匹配的编号时显示图标、仓库和编号。自定义文案、编号不符、普通文本中的单独编号和代码保持原样。流式输出结束后再处理，保留原链接地址和锚点。
 - **字重**（`tokens.ts` 的 `weight`）：`regular` 400 给正文；`medium` 500 给行和列表里被叫到名字的东西（一行里的一项、一个群组的名字、标签旁边的值）；`strong` 600 给领头的（标题、节头、Markdown 标题）和被选中的东西的标签。和 paseo 不一样：它页面标题更轻（400 / 300），这里标题 600，记在 §17。
 - **字距**（`tracking`）：`code` 0.08em 只给配对码等需要逐字核对的机器文本，`Caption` 保持原文大小写和字距，`tight` −0.02em 给 `display`。别处不调字距。

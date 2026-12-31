@@ -75,14 +75,37 @@ test("controls, headings and both prose paths use their dark reading roles", asy
   for (const code of ["inline", "example"]) {
     const style = app.spanStyle(`text:${code}`);
     expect(style.color).toBe(`${c.ink}ff`);
-    expect(style.backgroundColor).toBe(c.inlineCode);
+    expect(style.backgroundColor).toBe(`${c.ink}0f`);
+    expect(style.fontFamily?.split(", ")[0]).toBe("JetBrains Mono");
     expect(style.fontSize).toBe(12);
   }
   const block = app.spanStyle("text:sampleCode");
+  expect(block.fontFamily?.split(", ")[0]).toBe("IBM Plex Mono");
   expect([block.fontSize, block.lineHeight]).toEqual([13, 18]);
   expect(app.spanStyle("text:引用段落").color).toBe(`${c.muted}ff`);
   expect(app.shows("label:Pull request")).toBe(true);
   expect(app.shows("label:Issue")).toBe(true);
+  app.dispose();
+});
+
+test("inline code leaves the text intact, inherits emphasis and honors custom fonts", async () => {
+  const app = await open("./fixtures/reading.tsx", {
+    platform: "macos",
+    width: 780,
+    height: 1200,
+    locale: "zh-CN",
+  });
+  await app.waitFor("label:Mixed");
+  expect(app.texts()).toContain("运行pnpm和git。");
+  expect(app.layout("label:Mixed")?.height).toBe(24);
+  const plain = app.spanStyle("text:pnpm");
+  expect(plain.fontFamily?.split(", ")[0]).toBe("JetBrains Mono");
+  expect(plain.fontWeight).toBe(400);
+  expect(app.spanStyle("text:git").fontWeight).toBe(600);
+  for (const word of ["customCode", "customNote"]) {
+    const stack = app.spanStyle(`text:${word}`).fontFamily?.split(", ");
+    expect(stack?.slice(0, 2)).toEqual(['"Local Mono"', "JetBrains Mono"]);
+  }
   app.dispose();
 });
 

@@ -5,6 +5,7 @@ import {
   colors,
   fontFamily,
   readingFont,
+  inlineCodeFont,
   readingFaces,
   Fonts,
   monoFontFamily,
@@ -15,7 +16,7 @@ import {
 import type { TextStyle } from "nsh";
 import type { RichEditorStyles, TextViewStyles } from "nsh/base";
 
-import { border, space, weight } from "../../ui/tokens";
+import { border, inlineCodeInset, space, weight } from "../../ui/tokens";
 
 const tokens = { border, space, weight };
 
@@ -36,6 +37,7 @@ export interface TextTheme {
   proseFont: string;
   /** The monospace family stack. */
   mono: string;
+  inlineMono: string;
 }
 
 /** The theme a text is drawn with, as it changes (in a component). */
@@ -50,6 +52,7 @@ export function useTextTheme(): () => TextTheme {
     font: fontFamily(fonts().interface),
     proseFont: fontFamily(fonts().interface, readingFont),
     mono: monoFontFamily(fonts()),
+    inlineMono: fontFamily(fonts().mono, inlineCodeFont),
   });
 }
 
@@ -67,11 +70,8 @@ export function baseText(
 }
 
 /** Both the live reply and its Markdown process notes use the same reading hierarchy. */
-export function readingStyles(
-  c: typeof light,
-  font: string,
-  mono: string,
-): TextViewStyles {
+export function readingStyles(theme: TextTheme): TextViewStyles {
+  const { colors: c, proseFont, mono, inlineMono } = theme;
   const section = {
     color: c.strongInk,
     fontWeight: weight.strong,
@@ -81,7 +81,7 @@ export function readingStyles(
   return {
     root: {
       ...textStyle(readingFaces.body),
-      fontFamily: font,
+      fontFamily: proseFont,
       fontSmoothing: textSmoothing("prose"),
       fontWeight: weight.regular,
       color: c.ink,
@@ -112,10 +112,11 @@ export function readingStyles(
       color: c.muted,
     },
     code: {
-      fontFamily: mono,
+      fontFamily: inlineMono,
       fontSize: readingFaces.inline.size,
       color: c.ink,
-      backgroundColor: c.inlineCode,
+      backgroundColor: c.proseCode,
+      ...inlineCodeInset,
     },
     codeBlockCode: { fontFamily: mono, ...textStyle(readingFaces.code) },
     listItem: { marginVertical: 0, gap: 0 },

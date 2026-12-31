@@ -41,6 +41,12 @@ export const tracking = { code: 0.08, tight: -0.02 } as const;
 /** Border widths. */
 export const border = { hair: 1, thick: 2 } as const;
 
+/** Lody's inline code inset stays within the 24pt reading line. */
+export const inlineCodeInset = {
+  paddingHorizontal: 3,
+  paddingVertical: 0.5,
+} as const;
+
 /** ELY shadcn radii. Keep Yuki's compact control heights and touch targets. */
 export const radius = {
   check: 4,

@@ -135,6 +135,7 @@ function styles(
   const key = [
     variant === "body" ? theme.proseFont : theme.font,
     theme.mono,
+    theme.inlineMono,
     variant,
     ...plugins
       .filter((plugin) => plugin.styles)
@@ -147,7 +148,7 @@ function styles(
       ...parts,
       paragraph: { marginTop: 0, marginBottom: 0 },
       ...(variant === "body"
-        ? readingStyles(theme.colors, theme.proseFont, theme.mono)
+        ? readingStyles(theme)
         : {
             root: { ...baseText(theme, variant), gap: 0 },
             list: [parts.list, { gap: 0 }],
