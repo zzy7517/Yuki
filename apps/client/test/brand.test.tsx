@@ -41,9 +41,12 @@ for (const [mode, brand] of modes) {
     expect(app.viewStyle("id:sidebar-nav-count-chat")?.backgroundColor).toBe(
       `${brand}ff`,
     );
-    // A chosen control is the palette's ink, not its brand.
+    // ELY's raised tab uses the canvas in light mode and the field in dark mode.
+    const c = palette(mode);
+    expect(app.accessibility("role:tab[Board]")?.selected).toBe(true);
+    expect(app.accessibility("role:tab[List]")?.selected).toBe(false);
     expect(app.viewStyle("label:Board")?.backgroundColor).toBe(
-      `${palette(mode).ink}ff`,
+      `${mode === "light" ? c.canvas : c.input}ff`,
     );
     // The chosen row's edge moves nothing in the row: its icon stands where an unchosen row's does.
     const chosen = expectPresent(app.layout("id:sidebar-nav-icon-chat"));

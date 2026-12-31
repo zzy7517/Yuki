@@ -7,21 +7,12 @@
  *   node scripts/ci-test-shard.mjs client <index>/<total>
  *
  * Host shards query `vitest list --filesOnly` directly so `vitest.config.ts` remains the single
- * source of truth. Client shards scan `apps/client/test` (skipping dot-directories such as
- * `.native`) and temporarily park non-shard test files outside `apps/client` while `nsh test` runs,
- * restoring them unconditionally on exit.
+ * source of truth. Client shards pass only their own test files to NSH. Running at the app root
+ * would also invoke cargo test on every shard. The gate runs the Rust suite separately once.
  */
 import { spawn, spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  renameSync,
-  rmSync,
-  statSync,
-} from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
@@ -161,62 +152,6 @@ export function weightHostTestFile(absPath) {
   return Math.max(1, statSync(absPath).size);
 }
 
-/**
- * Temporarily move `excludedFiles` (relative to `baseDir`) into a unique directory under
- * `parkParentDir` on the same filesystem, run `fn`, and restore every moved file unconditionally.
- */
-export async function withExcludedFilesParked(
-  { baseDir, excludedFiles, parkParentDir },
-  fn,
-) {
-  if (excludedFiles.length === 0) {
-    return await fn();
-  }
-  const parkDir = mkdtempSync(join(parkParentDir, ".ci-shard-park-"));
-  const moved = [];
-  const restoreErrors = [];
-  let result;
-  let fnError;
-  let hasFnError = false;
-  try {
-    for (const rel of excludedFiles) {
-      const src = join(baseDir, rel);
-      const dst = join(parkDir, rel);
-      mkdirSync(dirname(dst), { recursive: true });
-      renameSync(src, dst);
-      moved.push([src, dst]);
-    }
-    result = await fn();
-  } catch (error) {
-    fnError = error;
-    hasFnError = true;
-  } finally {
-    for (let i = moved.length - 1; i >= 0; i -= 1) {
-      const [src, dst] = moved[i];
-      try {
-        mkdirSync(dirname(src), { recursive: true });
-        renameSync(dst, src);
-      } catch (error) {
-        restoreErrors.push(error);
-      }
-    }
-    if (restoreErrors.length === 0) {
-      rmSync(parkDir, { recursive: true, force: true });
-    }
-  }
-  if (restoreErrors.length > 0) {
-    const errors = hasFnError ? [fnError, ...restoreErrors] : restoreErrors;
-    throw new AggregateError(
-      errors,
-      `Failed to restore parked test files from ${parkDir}`,
-    );
-  }
-  if (hasFnError) {
-    throw fnError;
-  }
-  return result;
-}
-
 function runChild(command, argv, cwd) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(command, argv, { cwd, stdio: "inherit" });
@@ -300,7 +235,7 @@ async function runHostShard(spec, repoRoot) {
   return runChild(process.execPath, [vitestBin, "run", ...selected], repoRoot);
 }
 
-async function runClientShard(spec, repoRoot) {
+export function runClientShard(spec, repoRoot) {
   const clientDir = join(repoRoot, "apps", "client");
   const testDir = join(clientDir, "test");
   const files = discoverClientTestFiles(testDir);
@@ -313,18 +248,17 @@ async function runClientShard(spec, repoRoot) {
   }));
   const shards = partitionShards(entries, spec.total);
   const selected = shards[spec.index - 1];
-  const selectedSet = new Set(selected);
-  const excludedFiles = files.filter((file) => !selectedSet.has(file));
   console.log(
     `[ci-shard] client ${String(spec.index)}/${String(spec.total)}: ${String(selected.length)}/${String(files.length)} files`,
   );
   if (selected.length === 0) {
-    return { code: 0, signal: null };
+    return Promise.resolve({ code: 0, signal: null });
   }
   const nshScript = join(repoRoot, "scripts", "nsh.mjs");
-  return withExcludedFilesParked(
-    { baseDir: testDir, excludedFiles, parkParentDir: repoRoot },
-    () => runChild(process.execPath, [nshScript, "test"], clientDir),
+  return runChild(
+    process.execPath,
+    [nshScript, "test", ...selected.map((file) => join("test", file))],
+    clientDir,
   );
 }
 

@@ -21,11 +21,7 @@ export function weightClientTestFile(absPath: string): number;
 
 export function weightHostTestFile(absPath: string): number;
 
-export function withExcludedFilesParked<T>(
-  options: {
-    readonly baseDir: string;
-    readonly excludedFiles: readonly string[];
-    readonly parkParentDir: string;
-  },
-  fn: () => Promise<T> | T,
-): Promise<T>;
+export function runClientShard(
+  spec: ShardSpec,
+  repoRoot: string,
+): Promise<{ code: number | null; signal: NodeJS.Signals | null }>;

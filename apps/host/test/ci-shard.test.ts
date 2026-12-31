@@ -2,7 +2,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -16,7 +15,7 @@ import {
   partitionShards,
   weightClientTestFile,
   weightHostTestFile,
-  withExcludedFilesParked,
+  runClientShard,
 } from "../../../scripts/ci-test-shard.mjs";
 
 const repoRoot = resolve(import.meta.dirname, "../../..");
@@ -157,61 +156,37 @@ describe("client test discovery and weighting", () => {
   });
 });
 
-describe("withExcludedFilesParked", () => {
-  it("parks excluded files during execution and restores them unconditionally on success or failure", async () => {
-    const sandbox = scratch();
-    const testDir = join(sandbox, "apps", "client", "test");
-    mkdirSync(join(testDir, "sub"), { recursive: true });
-
-    writeFileSync(join(testDir, "keep.test.tsx"), "keep-content");
-    writeFileSync(join(testDir, "drop-a.test.tsx"), "drop-a-content");
-    writeFileSync(join(testDir, "sub", "drop-b.test.ts"), "drop-b-content");
-    writeFileSync(join(testDir, "fixture.tsx"), "fixture-content");
-
-    await withExcludedFilesParked(
-      {
-        baseDir: testDir,
-        excludedFiles: ["drop-a.test.tsx", "sub/drop-b.test.ts"],
-        parkParentDir: sandbox,
-      },
-      () => {
-        expect(existsSync(join(testDir, "keep.test.tsx"))).toBe(true);
-        expect(existsSync(join(testDir, "fixture.tsx"))).toBe(true);
-        expect(existsSync(join(testDir, "drop-a.test.tsx"))).toBe(false);
-        expect(existsSync(join(testDir, "sub", "drop-b.test.ts"))).toBe(false);
-      },
+describe("client shard execution", () => {
+  it("passes each client file once, without moving files or starting the root Cargo suite", async () => {
+    const root = scratch();
+    const app = join(root, "apps", "client");
+    mkdirSync(join(root, "scripts"));
+    mkdirSync(join(app, "test", "nested"), { recursive: true });
+    const files = ["a.test.tsx", "nested/b.test.ts", "c.test.tsx"];
+    for (const file of files) {
+      writeFileSync(join(app, "test", file), "fixture");
+    }
+    writeFileSync(
+      join(root, "scripts", "nsh.mjs"),
+      String.raw`import { appendFileSync, existsSync } from "node:fs";
+       if (!${JSON.stringify(files)}.every(f => existsSync("test/" + f))) process.exit(1);
+       appendFileSync("calls", process.argv.slice(2).join(" ") + "\n");`,
     );
-
-    expect(readFileSync(join(testDir, "drop-a.test.tsx"), "utf8")).toBe(
-      "drop-a-content",
+    for (const index of [1, 2]) {
+      const result = await runClientShard({ index, total: 2 }, root);
+      expect(result.code).toBe(0);
+    }
+    const calls = readFileSync(join(app, "calls"), "utf8").trim().split("\n");
+    expect(calls).toHaveLength(2);
+    const paths = calls.flatMap((call) => {
+      const [command, ...args] = call.split(" ");
+      expect(command).toBe("test");
+      expect(args.length).toBeGreaterThan(0);
+      return args;
+    });
+    expect(paths.toSorted()).toEqual(
+      files.map((f) => join("test", f)).toSorted(),
     );
-    expect(readFileSync(join(testDir, "sub", "drop-b.test.ts"), "utf8")).toBe(
-      "drop-b-content",
-    );
-    expect(
-      readdirSync(sandbox).filter((name) => name.startsWith(".ci-shard-park-")),
-    ).toEqual([]);
-
-    await expect(
-      withExcludedFilesParked(
-        {
-          baseDir: testDir,
-          excludedFiles: ["drop-a.test.tsx"],
-          parkParentDir: sandbox,
-        },
-        () => {
-          expect(existsSync(join(testDir, "drop-a.test.tsx"))).toBe(false);
-          throw new Error("simulated test failure");
-        },
-      ),
-    ).rejects.toThrow("simulated test failure");
-
-    expect(readFileSync(join(testDir, "drop-a.test.tsx"), "utf8")).toBe(
-      "drop-a-content",
-    );
-    expect(
-      readdirSync(sandbox).filter((name) => name.startsWith(".ci-shard-park-")),
-    ).toEqual([]);
   });
 });
 
@@ -227,6 +202,11 @@ describe("Commit gate workflow wiring", () => {
     expect(checkYml).toContain(
       "node scripts/ci-test-shard.mjs client ${{ matrix.shard }}/4",
     );
+    expect(checkYml).toContain("needs: prepare-client");
+    expect(checkYml).toContain("apps/client/target/debug");
+    expect(checkYml).toContain("lookup-only: true");
+    expect(checkYml).toContain("key: *client-test-key");
+    expect(checkYml.match(/cargo test --locked/gu)).toHaveLength(1);
     expect(checkYml).toContain('YUKI_NSH_TEST_JOBS: "4"');
     expect(checkYml).toContain('YUKI_NSH_NO_LOCK: "1"');
     expect(
