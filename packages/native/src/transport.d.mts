@@ -1,3 +1,7 @@
+export function createTransportRuntime<T extends Record<string, unknown>>(
+  createInstance: () => T,
+): T;
+
 export declare const transport: {
   yuki_pair_deadline(now: number, nonce: number, invite: number): number;
   yuki_relay_invite(

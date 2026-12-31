@@ -1406,7 +1406,7 @@ priv fn relay_srv_check_client_admit(
 }
 
 priv fn relay_srv_tag_splice_device(
-    mut splices: Map<str, RelaySrvSplice>,
+    mut splices: std.SecureMap<str, RelaySrvSplice>,
     relay_host_id: str,
     opt_conn_id: Option<str>,
     device_id: str,
@@ -1511,6 +1511,7 @@ pub fn host_relay_server_run(
     move port_slot: Option<std.sync.Shared<std.sync.Atomic<u16>>> = .None,
 ) -> u8 needs {
     SqliteFfi,
+    TlsFfi,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
@@ -1653,6 +1654,7 @@ pub fn host_relay_server_run_cli(
     args: Vec<str>,
 ) -> u8 needs {
     SqliteFfi,
+    TlsFfi,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Net,

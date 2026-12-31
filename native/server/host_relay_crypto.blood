@@ -34,8 +34,6 @@ pub const HOST_RELAY_MAX_DECRYPT_FAILURES: u32 = 5
 pub const HOST_RELAY_MAX_BACKOFF_MS: u64 = 300_000
 pub const HOST_RELAY_MAX_HTTP_HDR_BYTES: u64 = 16_384
 
-priv const HOST_RELAY_B64URL_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-
 // RFC 8410 16-byte PKCS#8 DER prefixes for raw 32-byte X25519 / Ed25519 private keys.
 priv const PKCS8_X25519_PREFIX: [u8; 16] = [
     0x30u8, 0x2Eu8, 0x02u8, 0x01u8, 0x00u8, 0x30u8, 0x05u8, 0x06u8,
@@ -50,92 +48,24 @@ priv const PKCS8_ED25519_PREFIX: [u8; 16] = [
 // Base64URL, SHA-256, Random & Key Encoding Helpers
 // ============================================================================
 
-/// Encodes raw bytes as RFC 4648 unpadded Base64URL.
+/// Encodes raw bytes as RFC 4648 unpadded Base64URL via `std.enc`.
 pub fn host_relay_b64url_encode(src: [u8]) -> str {
-    let n = src.len
-    if n == 0 {
-        return ""
-    }
-    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
-    let i: u64 = 0
-    while i < n {
-        let b0 = src[i].to_u32()
-        let has1 = i + 1 < n
-        let has2 = i + 2 < n
-        let b1 = if has1 { src[i + 1].to_u32() } else { 0u32 }
-        let b2 = if has2 { src[i + 2].to_u32() } else { 0u32 }
-        let triple = (b0 << 16) | (b1 << 8) | b2
-        out.push_byte(HOST_RELAY_B64URL_ALPHABET.byte(((triple >> 18) & 63u32).to_u64()))
-        out.push_byte(HOST_RELAY_B64URL_ALPHABET.byte(((triple >> 12) & 63u32).to_u64()))
-        if has1 {
-            out.push_byte(HOST_RELAY_B64URL_ALPHABET.byte(((triple >> 6) & 63u32).to_u64()))
-        }
-        if has2 {
-            out.push_byte(HOST_RELAY_B64URL_ALPHABET.byte((triple & 63u32).to_u64()))
-        }
-        i += 3
-    }
-    out.into_str_lossy()
+    std.enc.base64_str(src, .UrlNoPad)
 }
 
-priv fn relay_b64url_val(b: u8) -> i32 {
-    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
-    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 26 }
-    if b >= '0' && b <= '9' { return (b - '0').to_i32() + 52 }
-    if b == '-' || b == '+' { return 62 }
-    if b == '_' || b == '/' { return 63 }
-    -1
-}
-
-/// Decodes RFC 4648 Base64URL (with or without `=` padding) into raw bytes.
+/// Decodes RFC 4648 Base64URL (or standard Base64, padded or unpadded) into raw bytes via `std.enc`.
 pub fn host_relay_b64url_decode(src: str) -> std.bytes.Bytes fails { ServerError } {
-    let end = src.len()
-    while end > 0 && src.byte(end - 1) == '=' {
-        end -= 1
+    let alphabet = if host_str_contains_byte(src, '+') || host_str_contains_byte(src, '/') {
+        std.enc.Base64.StandardNoPad
+    } else {
+        std.enc.Base64.UrlNoPad
     }
-    if end == 0 {
-        return std.bytes.Bytes.new()
+    let decoded = try {
+        std.enc.base64_decode_vec_with(src, alphabet, .Lenient)?
+    } catch {
+        std.Malformed { .. } => fail ServerError.InvalidArg { detail: "invalid base64url encoding" },
     }
-    let rem = end % 4
-    if rem == 1 {
-        fail ServerError.InvalidArg { detail: "invalid base64url length" }
-    }
-    let out = std.bytes.Bytes.with_capacity((end / 4) * 3 + 2)
-    let i: u64 = 0
-    while i + 4 <= end {
-        let v0 = relay_b64url_val(src.byte(i))
-        let v1 = relay_b64url_val(src.byte(i + 1))
-        let v2 = relay_b64url_val(src.byte(i + 2))
-        let v3 = relay_b64url_val(src.byte(i + 3))
-        if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 {
-            fail ServerError.InvalidArg { detail: "invalid base64url character" }
-        }
-        let triple = (v0.to_u32() << 18) | (v1.to_u32() << 12) | (v2.to_u32() << 6) | v3.to_u32()
-        out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
-        out.push_byte(((triple >> 8) & 0xFFu32).to_u8())
-        out.push_byte((triple & 0xFFu32).to_u8())
-        i += 4
-    }
-    if rem == 2 {
-        let v0 = relay_b64url_val(src.byte(i))
-        let v1 = relay_b64url_val(src.byte(i + 1))
-        if v0 < 0 || v1 < 0 {
-            fail ServerError.InvalidArg { detail: "invalid base64url character" }
-        }
-        let triple = (v0.to_u32() << 18) | (v1.to_u32() << 12)
-        out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
-    } else if rem == 3 {
-        let v0 = relay_b64url_val(src.byte(i))
-        let v1 = relay_b64url_val(src.byte(i + 1))
-        let v2 = relay_b64url_val(src.byte(i + 2))
-        if v0 < 0 || v1 < 0 || v2 < 0 {
-            fail ServerError.InvalidArg { detail: "invalid base64url character" }
-        }
-        let triple = (v0.to_u32() << 18) | (v1.to_u32() << 12) | (v2.to_u32() << 6)
-        out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
-        out.push_byte(((triple >> 8) & 0xFFu32).to_u8())
-    }
-    out
+    std.bytes.Bytes.from_vec(move decoded)
 }
 
 /// Computes `base64url(sha256(data))` matching `sha256B64Url` in `@yuki/relay-contract`.
@@ -167,6 +97,34 @@ priv fn relay_random_32() -> [u8; 32] needs { std.sys.Random } fails { ServerErr
     out
 }
 
+priv fn relay_random_secret_32() -> std.crypto.Secret<[u8; 32]> needs { std.sys.Random } fails { ServerError } {
+    let raw = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        err => fail ServerError.Io { context: "relay.random32", detail: "getentropy failed: ${err.code}" },
+    }
+    defer raw.zeroize()
+    let arr: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        arr[i] = raw[i]
+    }
+    std.crypto.Secret.from_mut(mut arr)
+}
+
+priv fn relay_slice_to_redacted_vec(src: [u8]) -> std.Redacted<Vec<u8>> {
+    let out = Vec.with_capacity<u8>(src.len)
+    for i in 0u64..src.len {
+        out.push(src[i])
+    }
+    std.Redacted.new(move out)
+}
+
+priv fn relay_wipe_redacted_vec(mut slot: std.Redacted<Vec<u8>>) {
+    let old = std.mem.replace(mut slot, std.Redacted.new([]))
+    let raw = std.Redacted.into_inner(move old)
+    raw.zeroize()
+}
+
 priv fn relay_random_unit_f64() -> f64 needs { std.sys.Random } fails { ServerError } {
     let raw = try {
         std.sys.Random.bytes(4u64)?
@@ -191,17 +149,20 @@ priv fn relay_bytes_to_arr32(b: [u8]) -> [u8; 32] fails { ServerError } {
     out
 }
 
-priv fn relay_encode_pkcs8(prefix: [u8; 16], key: [u8; 32]) -> str {
+priv fn relay_encode_pkcs8_secret(prefix: [u8; 16], key: [u8]) -> str {
     let buf = std.bytes.Bytes.with_capacity(48)
+    defer buf.zeroize()
     buf.push_bytes(prefix)
     buf.push_bytes(key)
     host_relay_b64url_encode(buf.view_of())
 }
 
-priv fn relay_decode_pkcs8(b64: str, prefix: [u8; 16]) -> [u8; 32] fails { ServerError } {
+priv fn relay_decode_pkcs8_secret(b64: str, prefix: [u8; 16]) -> std.crypto.Secret<[u8; 32]> fails { ServerError } {
     let raw = host_relay_b64url_decode(b64)?
+    defer raw.zeroize()
     if raw.len() == 32 {
-        return relay_bytes_to_arr32(raw.view_of())?
+        let arr = relay_bytes_to_arr32(raw.view_of())?
+        return std.crypto.Secret.from_mut(mut arr)
     }
     if raw.len() != 48 {
         fail ServerError.InvalidArg { detail: "invalid PKCS#8 key length ${raw.len()}" }
@@ -211,7 +172,8 @@ priv fn relay_decode_pkcs8(b64: str, prefix: [u8; 16]) -> [u8; 32] fails { Serve
             fail ServerError.InvalidArg { detail: "invalid PKCS#8 key prefix" }
         }
     }
-    relay_bytes_to_arr32(raw.view_range(16, 48))?
+    let arr = relay_bytes_to_arr32(raw.view_range(16, 48))?
+    std.crypto.Secret.from_mut(mut arr)
 }
 
 /// Derives self-certifying `relayHostId` = `base64url(sha256(rawX25519Pub))[0..16]`.
@@ -276,12 +238,20 @@ pub fn host_relay_build_device_auth_msg(inp: HostRelayDeviceAuthInputs) -> str {
 // ============================================================================
 
 /// Persistent host cryptographic identity (X25519 static key + Ed25519 signing key).
+/// Private keys are private, heap-boxed inside `std.Redacted<Vec<u8>>` (never stack-copied
+/// on move or leaked via Show/dbg/Json) and volatile-zeroized via `wipe()`.
 pub struct HostRelayIdentity {
     pub relay_host_id: str
-    pub x25519_priv: [u8; 32]
+    priv x25519_priv: std.Redacted<Vec<u8>>
     pub x25519_pub_b64: str
-    pub ed25519_priv: [u8; 32]
+    priv ed25519_priv: std.Redacted<Vec<u8>>
     pub ed25519_pub_b64: str
+}
+
+/// Volatile-zeroizes both private keys stored in `id`.
+pub fn HostRelayIdentity.wipe(mut id: HostRelayIdentity) {
+    relay_wipe_redacted_vec(mut id.x25519_priv)
+    relay_wipe_redacted_vec(mut id.ed25519_priv)
 }
 
 /// Tightens an existing file's POSIX permissions to `0600` atomically via `std.sys.Fs`.
@@ -330,7 +300,13 @@ pub fn host_relay_os_hostname() -> str needs { std.sys.Env } {
 /// with Node `apps/host/src/relay/keypair.ts`). Refuses to regenerate a corrupt existing file.
 pub fn host_relay_load_or_create_identity(
     data_dir: str,
-) -> HostRelayIdentity needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+) -> HostRelayIdentity needs { TlsFfi, std.sys.Fs, std.sys.Random } fails { ServerError } {
+    if !tls_crypto_is_available() {
+        fail ServerError.Io {
+            context: "relay.crypto_init",
+            detail: "audited OpenSSL 3 libcrypto unavailable (libcrypto.so.3 / libcrypto.3.dylib or YUKI_CRYPTO_LIB)",
+        }
+    }
     host_ensure_private_dir(data_dir)?
     let path = std.path.join(data_dir, "relay-keypair.json")
     let exists = try {
@@ -404,23 +380,27 @@ pub fn host_relay_load_or_create_identity(
                 detail: "relay keypair at $path has mismatched relayHostId (refusing to regenerate)",
             }
         }
-        let x_priv = relay_decode_pkcs8(x_priv_b64, PKCS8_X25519_PREFIX)?
-        let ed_priv = relay_decode_pkcs8(ed_priv_b64, PKCS8_ED25519_PREFIX)?
+        let x_sec = relay_decode_pkcs8_secret(x_priv_b64, PKCS8_X25519_PREFIX)?
+        defer std.crypto.Secret.wipe(move x_sec)
+        let ed_sec = relay_decode_pkcs8_secret(ed_priv_b64, PKCS8_ED25519_PREFIX)?
+        defer std.crypto.Secret.wipe(move ed_sec)
         relay_enforce_file_mode_0600(path)?
         return HostRelayIdentity {
             relay_host_id: stored_id,
-            x25519_priv: x_priv,
+            x25519_priv: relay_slice_to_redacted_vec(x_sec.expose_bytes()),
             x25519_pub_b64: x_pub_b64,
-            ed25519_priv: ed_priv,
+            ed25519_priv: relay_slice_to_redacted_vec(ed_sec.expose_bytes()),
             ed25519_pub_b64: ed_pub_b64,
         }
     }
 
-    let x_priv = relay_random_32()?
-    let x_pub = std.crypto.x25519_public(x_priv)
+    let x_sec = relay_random_secret_32()?
+    defer std.crypto.Secret.wipe(move x_sec)
+    let x_pub = tls_crypto_x25519_public(x_sec.expose_bytes())?
     let x_pub_b64 = host_relay_b64url_encode(x_pub)
-    let ed_priv = relay_random_32()?
-    let ed_pub = std.crypto.ed25519_public(ed_priv)
+    let ed_sec = relay_random_secret_32()?
+    defer std.crypto.Secret.wipe(move ed_sec)
+    let ed_pub = tls_crypto_ed25519_public(ed_sec.expose_bytes())?
     let ed_pub_b64 = host_relay_b64url_encode(ed_pub)
     let relay_host_id = host_relay_derive_host_id(x_pub_b64)?
 
@@ -431,50 +411,48 @@ pub fn host_relay_load_or_create_identity(
     w.key("x25519")
     w.begin_object()
     w.field_str("publicKeyB64", x_pub_b64)
-    w.field_str("privateKeyPkcs8B64", relay_encode_pkcs8(PKCS8_X25519_PREFIX, x_priv))
+    w.field_str("privateKeyPkcs8B64", relay_encode_pkcs8_secret(PKCS8_X25519_PREFIX, x_sec.expose_bytes()))
     w.end_object()
     w.key("ed25519")
     w.begin_object()
     w.field_str("publicKeyB64", ed_pub_b64)
-    w.field_str("privateKeyPkcs8B64", relay_encode_pkcs8(PKCS8_ED25519_PREFIX, ed_priv))
+    w.field_str("privateKeyPkcs8B64", relay_encode_pkcs8_secret(PKCS8_ED25519_PREFIX, ed_sec.expose_bytes()))
     w.end_object()
     w.end_object()
     let json_bytes = w.finish_bytes()
+    defer json_bytes.zeroize()
     json_bytes.push_byte('\n')
     host_publish_new(path, json_bytes.view_of())?
 
     HostRelayIdentity {
         relay_host_id,
-        x25519_priv: x_priv,
+        x25519_priv: relay_slice_to_redacted_vec(x_sec.expose_bytes()),
         x25519_pub_b64: x_pub_b64,
-        ed25519_priv: ed_priv,
+        ed25519_priv: relay_slice_to_redacted_vec(ed_sec.expose_bytes()),
         ed25519_pub_b64: ed_pub_b64,
     }
 }
 
-/// Signs `msg` with the host Ed25519 private key and returns Base64URL signature.
-pub fn host_relay_sign_ed25519(identity: HostRelayIdentity, msg: str) -> str {
-    let mb = host_str_bytes(msg)
-    let sig = std.crypto.ed25519_sign_bytes(identity.ed25519_priv, mb.view_of())
-    host_relay_b64url_encode(sig)
+/// Signs `msg` with the host Ed25519 private key via OpenSSL 3 and returns Base64URL signature.
+pub fn host_relay_sign_ed25519(identity: HostRelayIdentity, msg: str) -> str needs { TlsFfi } {
+    let key_view = identity.ed25519_priv.expose()
+    match try tls_crypto_ed25519_sign(key_view.view_of(), msg) {
+        .Ok(sig) => host_relay_b64url_encode(sig),
+        .Err(_) => "",
+    }
 }
 
-/// Verifies a Base64URL Ed25519 signature over `msg` using a Base64URL 32-byte raw public key.
-pub fn host_relay_verify_ed25519(pub_key_b64: str, sig_b64: str, msg: str) -> bool {
+/// Verifies a Base64URL Ed25519 signature over `msg` using a Base64URL 32-byte raw public key via OpenSSL 3.
+pub fn host_relay_verify_ed25519(pub_key_b64: str, sig_b64: str, msg: str) -> bool needs { TlsFfi } {
     let pk_bytes = match try host_relay_b64url_decode(pub_key_b64) {
         .Ok(b) if b.len() == 32 => b,
         _ => return false,
-    }
-    let pk = match try relay_bytes_to_arr32(pk_bytes.view_of()) {
-        .Ok(a) => a,
-        .Err(_) => return false,
     }
     let sig_bytes = match try host_relay_b64url_decode(sig_b64) {
         .Ok(b) if b.len() == 64 => b,
         _ => return false,
     }
-    let mb = host_str_bytes(msg)
-    std.crypto.ed25519_verify_bytes(pk, mb.view_of(), sig_bytes.view_of()) is .Valid
+    tls_crypto_ed25519_verify(pk_bytes.view_of(), msg, sig_bytes.view_of())
 }
 
 // ============================================================================
@@ -494,12 +472,14 @@ pub struct HostRelayE2eeReady {
     pub host_nonce_b64: str
 }
 
-/// Stateful host-side E2EE v1 session (dual-X25519 + HKDF-SHA256 + AES-256-GCM).
+/// Stateful host-side E2EE v1 session (dual-X25519 + HKDF-SHA256 + AES-256-GCM via OpenSSL 3).
+/// Derived session keys are private, heap-boxed inside `std.Redacted<Vec<u8>>`, and volatile-zeroized
+/// automatically on lockout or explicitly via `wipe()`.
 pub struct HostRelayE2eeSession {
     pub session_id: [u8; 32]
     pub transcript_hash_b64: str
-    priv c2h_key: [u8; 32]
-    priv h2c_key: [u8; 32]
+    priv c2h_key: std.Redacted<Vec<u8>>
+    priv h2c_key: std.Redacted<Vec<u8>>
     pub send_wire_ctr: u64
     priv send_auth_ctr: u64
     priv send_bin_ctr: u64
@@ -508,6 +488,13 @@ pub struct HostRelayE2eeSession {
     priv recv_bin_ctr: u64
     pub consecutive_failures: u32
     pub locked_out: bool
+}
+
+/// Volatile-zeroizes both derived session keys and permanently locks out the session.
+pub fn HostRelayE2eeSession.wipe(mut s: HostRelayE2eeSession) {
+    relay_wipe_redacted_vec(mut s.c2h_key)
+    relay_wipe_redacted_vec(mut s.h2c_key)
+    s.locked_out = true
 }
 
 /// Parses an `E2eeHello` JSON cursor (must have `v == 1` and non-empty ephemeral pub & nonce).
@@ -546,7 +533,7 @@ pub fn host_relay_encode_e2ee_ready_json(ready: HostRelayE2eeReady) -> str {
 pub fn host_relay_e2ee_prepare(
     identity: HostRelayIdentity,
     hello: HostRelayE2eeHello,
-) -> (HostRelayE2eeSession, HostRelayE2eeReady) needs { std.sys.Random } fails { ServerError } {
+) -> (HostRelayE2eeSession, HostRelayE2eeReady) needs { TlsFfi, std.sys.Random } fails { ServerError } {
     let client_eph_bytes = host_relay_b64url_decode(hello.client_ephemeral_pub_b64)?
     let client_eph = relay_bytes_to_arr32(client_eph_bytes.view_of())?
     let client_nonce = host_relay_b64url_decode(hello.client_nonce_b64)?
@@ -554,8 +541,9 @@ pub fn host_relay_e2ee_prepare(
         fail ServerError.InvalidArg { detail: "empty clientNonceB64" }
     }
 
-    let host_eph_priv = relay_random_32()?
-    let host_eph_pub = std.crypto.x25519_public(host_eph_priv)
+    let host_eph_priv = relay_random_secret_32()?
+    defer std.crypto.Secret.wipe(move host_eph_priv)
+    let host_eph_pub = tls_crypto_x25519_public(host_eph_priv.expose_bytes())?
     let host_eph_pub_b64 = host_relay_b64url_encode(host_eph_pub)
     let session_id = relay_random_32()?
     let session_id_b64 = host_relay_b64url_encode(session_id)
@@ -563,48 +551,37 @@ pub fn host_relay_e2ee_prepare(
     let host_nonce_b64 = host_relay_b64url_encode(host_nonce)
 
     let canonical = "yuki-e2ee-v1\n${identity.relay_host_id}\n${identity.x25519_pub_b64}\n${hello.client_ephemeral_pub_b64}\n${hello.client_nonce_b64}\n$session_id_b64\n$host_eph_pub_b64\n$host_nonce_b64"
-    let canon_bytes = host_str_bytes(canonical)
-    let transcript_hash = std.crypto.sha256(canon_bytes.view_of())
+    let transcript_hash = tls_crypto_sha256(canonical)?
     let transcript_hash_b64 = host_relay_b64url_encode(transcript_hash)
 
-    let ee = try {
-        std.crypto.x25519_shared(host_eph_priv, client_eph)?
-    } catch {
-        std.crypto.X25519Error.LowOrderPoint => fail ServerError.InvalidArg {
-            detail: "low-order client ephemeral X25519 key",
-        },
-    }
-    let es = try {
-        std.crypto.x25519_shared(identity.x25519_priv, client_eph)?
-    } catch {
-        std.crypto.X25519Error.LowOrderPoint => fail ServerError.InvalidArg {
-            detail: "low-order client ephemeral X25519 key",
-        },
-    }
+    let ee = tls_crypto_x25519_shared(host_eph_priv.expose_bytes(), client_eph)?
+    defer std.crypto.Secret.wipe(move ee)
+    let id_x25519_view = identity.x25519_priv.expose()
+    let es = tls_crypto_x25519_shared(id_x25519_view.view_of(), client_eph)?
+    defer std.crypto.Secret.wipe(move es)
 
-    let ikm = std.bytes.Bytes.with_capacity(64)
-    ikm.push_bytes(ee)
-    ikm.push_bytes(es)
+    let ikm_raw = std.bytes.Bytes.with_capacity(64)
+    ikm_raw.push_bytes(ee.expose_bytes())
+    ikm_raw.push_bytes(es.expose_bytes())
+    let ikm = std.crypto.Secret.from_mut(mut ikm_raw)
+    defer std.crypto.Secret.wipe(move ikm)
 
     let label = "yuki-e2ee-v1"
     let salt_in = std.bytes.Bytes.with_capacity(label.len() + client_nonce.len() + 32)
     salt_in.push_str(label)
     salt_in.push_bytes(client_nonce.view_of())
     salt_in.push_bytes(host_nonce)
-    let salt = std.crypto.sha256(salt_in.view_of())
+    let salt = tls_crypto_sha256(salt_in.view_of())?
 
     let info = std.bytes.Bytes.with_capacity(label.len() + 32)
     info.push_str(label)
     info.push_bytes(transcript_hash)
 
-    let prk = std.crypto.hkdf_sha256_extract(salt, ikm.view_of())
-    let okm = try {
-        std.crypto.hkdf_sha256_expand(prk, info.view_of(), 64u64)?
-    } catch {
-        std.crypto.HkdfError.OutputTooLong => fail ServerError.Assertion { detail: "hkdf expand failed" },
-    }
-    let c2h_key = relay_bytes_to_arr32(okm.view_of()[0..32])?
-    let h2c_key = relay_bytes_to_arr32(okm.view_of()[32..64])?
+    let okm = tls_crypto_hkdf_sha256(salt, ikm.expose_bytes(), info.view_of(), 64u64)?
+    defer std.crypto.Secret.wipe(move okm)
+    let okm_bytes = okm.expose_bytes()
+    let c2h_key = relay_slice_to_redacted_vec(okm_bytes[0..32])
+    let h2c_key = relay_slice_to_redacted_vec(okm_bytes[32..64])
 
     let sess = HostRelayE2eeSession {
         session_id,
@@ -666,19 +643,19 @@ priv fn relay_e2ee_build_iv(direction: u8, payload_type: u8, counter: u64) -> [u
     ]
 }
 
-/// Seals a Host -> Client E2EE v1 frame (42-byte header AAD + AES-256-GCM ciphertext + 16-byte tag).
-/// Locks out before counter wrap-around (`u64::MAX`) to guarantee strict nonce uniqueness.
+/// Seals a Host -> Client E2EE v1 frame (42-byte header AAD + AES-256-GCM ciphertext + 16-byte tag)
+/// via OpenSSL 3. Locks out and volatile-zeroizes keys before counter wrap-around (`u64::MAX`).
 pub fn HostRelayE2eeSession.encrypt(
     mut s: HostRelayE2eeSession,
     payload_type: u8,
     plain: [u8],
-) -> std.bytes.Bytes fails { ServerError } {
+) -> std.bytes.Bytes needs { TlsFfi } fails { ServerError } {
     if s.locked_out {
         fail ServerError.InvalidArg { detail: "E2EE session locked out" }
     }
     let counter = if payload_type == HOST_RELAY_E2EE_TYPE_WIRE_TEXT {
         if s.send_wire_ctr == std.u64.MAX {
-            s.locked_out = true
+            s.wipe()
             fail ServerError.Framing { detail: "E2EE send counter exhausted" }
         }
         let c = s.send_wire_ctr
@@ -686,7 +663,7 @@ pub fn HostRelayE2eeSession.encrypt(
         c
     } else if payload_type == HOST_RELAY_E2EE_TYPE_AUTH_JSON {
         if s.send_auth_ctr == std.u64.MAX {
-            s.locked_out = true
+            s.wipe()
             fail ServerError.Framing { detail: "E2EE send counter exhausted" }
         }
         let c = s.send_auth_ctr
@@ -694,7 +671,7 @@ pub fn HostRelayE2eeSession.encrypt(
         c
     } else if payload_type == HOST_RELAY_E2EE_TYPE_BINARY {
         if s.send_bin_ctr == std.u64.MAX {
-            s.locked_out = true
+            s.wipe()
             fail ServerError.Framing { detail: "E2EE send counter exhausted" }
         }
         let c = s.send_bin_ctr
@@ -707,31 +684,25 @@ pub fn HostRelayE2eeSession.encrypt(
     let iv = relay_e2ee_build_iv(HOST_RELAY_E2EE_DIR_H2C, payload_type, counter)
     let out = std.bytes.Bytes.with_capacity(HOST_RELAY_E2EE_HEADER_BYTES + plain.len + HOST_RELAY_E2EE_TAG_BYTES)
     out.push_bytes(hdr.view_of())
-    try {
-        std.crypto.aes_gcm_seal(s.h2c_key, iv, hdr.view_of(), plain, mut out)?
-    } catch {
-        std.crypto.AeadError.BadTag
-        | std.crypto.AeadError.InvalidKeyLength
-        | std.crypto.AeadError.InvalidNonceLength
-        | std.crypto.AeadError.InputTooLong => fail ServerError.Assertion { detail: "AES-256-GCM seal failed" },
-    }
+    let key_view = s.h2c_key.expose()
+    tls_crypto_aes256gcm_seal(key_view.view_of(), iv, hdr.view_of(), plain, mut out)?
     out
 }
 
 priv fn relay_e2ee_record_fail(mut s: HostRelayE2eeSession, reason: str) fails { ServerError } {
     s.consecutive_failures += 1u32
     if s.consecutive_failures >= HOST_RELAY_MAX_DECRYPT_FAILURES {
-        s.locked_out = true
+        s.wipe()
     }
     fail ServerError.Framing { detail: reason.clone() }
 }
 
-/// Opens a Client -> Host E2EE v1 frame, enforcing sessionId, direction, strict monotonic counter,
-/// GCM authentication tag, and 5-consecutive-failure lockout.
+/// Opens a Client -> Host E2EE v1 frame via OpenSSL 3, enforcing sessionId, direction, strict
+/// monotonic counter, GCM authentication tag, and 5-consecutive-failure lockout + key wipe.
 pub fn HostRelayE2eeSession.decrypt(
     mut s: HostRelayE2eeSession,
     frame: [u8],
-) -> (u8, std.bytes.Bytes) fails { ServerError } {
+) -> (u8, std.bytes.Bytes) needs { TlsFfi } fails { ServerError } {
     if s.locked_out {
         fail ServerError.Framing { detail: "E2EE session locked out" }
     }
@@ -776,21 +747,14 @@ pub fn HostRelayE2eeSession.decrypt(
     let sealed = frame[42..frame.len]
     let iv = relay_e2ee_build_iv(HOST_RELAY_E2EE_DIR_C2H, ptype, counter)
     let plain = std.bytes.Bytes.with_capacity(sealed.len - HOST_RELAY_E2EE_TAG_BYTES)
-    let open_ok = try {
-        std.crypto.aes_gcm_open(s.c2h_key, iv, aad, sealed, mut plain)?
-        true
-    } catch {
-        std.crypto.AeadError.BadTag
-        | std.crypto.AeadError.InvalidKeyLength
-        | std.crypto.AeadError.InvalidNonceLength
-        | std.crypto.AeadError.InputTooLong => false,
-    }
+    let key_view = s.c2h_key.expose()
+    let open_ok = tls_crypto_aes256gcm_open(key_view.view_of(), iv, aad, sealed, mut plain)
     if !open_ok {
         relay_e2ee_record_fail(mut s, "E2EE authentication tag verification failed")?
     }
     s.consecutive_failures = 0u32
     if expected == std.u64.MAX {
-        s.locked_out = true
+        s.wipe()
     } else if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT {
         s.recv_wire_ctr += 1u64
     } else if ptype == HOST_RELAY_E2EE_TYPE_AUTH_JSON {
@@ -919,7 +883,7 @@ pub fn host_relay_encode_authenticated_json(
     device_id: str,
     resume_committed: Option<bool>,
     resume_expires_at: Option<i64>,
-) -> str {
+) -> str needs { TlsFfi } {
     let host_sig = host_relay_sign_ed25519(
         identity,
         "yuki-host-auth-v1\n$transcript_hash_b64\n$device_id",

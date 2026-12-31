@@ -536,7 +536,7 @@ priv fn devbox_send_e2ee_server(
     payload_type: u8,
     text: str,
     max_outbox: u64,
-) -> bool {
+) -> bool needs { TlsFfi } {
     if conn.e2ee.len() == 0 {
         return false
     }
@@ -628,6 +628,7 @@ pub fn host_devbox_serve(
     wake_fd: Option<i32> = .None,
 ) -> u8 needs {
     SqliteFfi,
+    TlsFfi,
     std.sys.Fs,
     std.sys.Unix,
     std.sys.Net,
@@ -665,6 +666,7 @@ pub fn host_devbox_serve(
     let host_addr = host_relay_resolve_addr(host_parsed.host, host_parsed.port)?
 
     let identity = host_relay_load_or_create_identity(config.data_dir)?
+    defer identity.wipe()
     let start_ms = host_now_ms()
     let db = device_store_open_bridge(config.data_dir, stop_flag.is_none(), start_ms)?
     defer db.close_quiet()
@@ -1137,6 +1139,7 @@ pub fn host_devbox_run_cli(
     args: Vec<str>,
 ) -> u8 needs {
     SqliteFfi,
+    TlsFfi,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Unix,

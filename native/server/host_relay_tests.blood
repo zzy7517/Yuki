@@ -283,7 +283,7 @@ test "reconnect exponential backoff with jitter matches route.blood bounds" {
 }
 
 test "host relay identity 0600 persistence, reload stability, and corrupt file refusal" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, TlsFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-rk")?
         defer tmp.close_quiet()
 
@@ -311,11 +311,85 @@ test "host relay identity 0600 persistence, reload stability, and corrupt file r
         std.sys.Fs.write_atomic(kp_path, bad.view_of())?
         assert (try host_relay_load_or_create_identity(tmp.path())) is .Err(_)
         assert std.sys.Fs.read_text(kp_path)? == "{not-valid-json"
+
+        // Wiping HostRelayIdentity zeroizes private keys so subsequent signing fails closed.
+        id2.wipe()
+        assert host_relay_sign_ed25519(id2, "after-wipe") == ""
+    }
+}
+
+test "audited OpenSSL 3 libcrypto E2EE primitives reject low-order X25519, bad GCM tags, and wipe session keys" {
+    provide { std.sys.Host, TlsFfi } {
+        assert tls_crypto_is_available()
+
+        // Base64URL std.enc roundtrip (unpadded, padded, standard fallback, invalid rejection).
+        let raw: [u8; 4] = [0xFBu8, 0xFFu8, 0xFEu8, 0x01u8]
+        let b64u = host_relay_b64url_encode(raw)
+        assert b64u == "-__-AQ"
+        let dec1 = host_relay_b64url_decode(b64u)?
+        assert dec1.len() == 4 && dec1.byte(0) == 0xFBu8 && dec1.byte(3) == 0x01u8
+        let dec2 = host_relay_b64url_decode("-__-AQ==")?
+        assert dec2.len() == 4 && dec2.byte(0) == 0xFBu8
+        assert (try host_relay_b64url_decode("%%%not-base64%%%")) is .Err(_)
+
+        // SHA-256 matches RFC empty-input vector (e3b0c442...).
+        let sha_empty = tls_crypto_sha256("")?
+        assert sha_empty[0] == 0xE3u8 && sha_empty[1] == 0xB0u8 && sha_empty[31] == 0x55u8
+
+        // RFC 7748 low-order X25519 peer public key (all-zero) MUST be rejected.
+        let priv_a: [u8; 32] = [0x42u8; 32]
+        let low_order: [u8; 32] = [0u8; 32]
+        let low_res = try tls_crypto_x25519_shared(priv_a, low_order)
+        let low_rejected = match move low_res {
+            .Ok(s) => { std.crypto.Secret.wipe(move s); false },
+            .Err(ServerError.InvalidArg { .. }) => true,
+            .Err(_) => false,
+        }
+        assert low_rejected
+
+        // Valid X25519 ECDH commutativity + Secret wipe.
+        let priv_b: [u8; 32] = [0x24u8; 32]
+        let pub_a = tls_crypto_x25519_public(priv_a)?
+        let pub_b = tls_crypto_x25519_public(priv_b)?
+        let sab = tls_crypto_x25519_shared(priv_a, pub_b)?
+        defer std.crypto.Secret.wipe(move sab)
+        let sba = tls_crypto_x25519_shared(priv_b, pub_a)?
+        defer std.crypto.Secret.wipe(move sba)
+        assert sab.expose_bytes().len == 32
+        for i in 0u64..32u64 {
+            assert sab.expose_bytes()[i] == sba.expose_bytes()[i]
+        }
+
+        // AES-256-GCM seal/open roundtrip & tampered-tag rejection.
+        let key: [u8; 32] = [0x5Au8; 32]
+        let iv: [u8; 12] = [0x11u8; 12]
+        let sealed = std.bytes.Bytes.new()
+        tls_crypto_aes256gcm_seal(key, iv, "aad-hdr", "secret-payload", mut sealed)?
+        assert sealed.len() == 14 + 16
+        let opened = std.bytes.Bytes.new()
+        assert tls_crypto_aes256gcm_open(key, iv, "aad-hdr", sealed.view_of(), mut opened)
+        assert opened.into_str_lossy() == "secret-payload"
+        // Tampered AAD fails authentication and leaves output buffer empty.
+        let bad_out = std.bytes.Bytes.new()
+        assert !tls_crypto_aes256gcm_open(key, iv, "wrong-aad", sealed.view_of(), mut bad_out)
+        assert bad_out.len() == 0
+
+        // Explicit HostRelayE2eeSession.wipe() locks out and prevents further encryption.
+        let tmp = std.r#test.TempDir.with_prefix("ys-e2ee-wipe")?
+        defer tmp.close_quiet()
+        let identity = host_relay_load_or_create_identity(tmp.path())?
+        let (sess, _) = host_relay_e2ee_prepare(identity, HostRelayE2eeHello {
+            client_ephemeral_pub_b64: host_relay_b64url_encode(pub_a),
+            client_nonce_b64: host_relay_random_token(32u64)?,
+        })?
+        sess.wipe()
+        assert sess.locked_out
+        assert (try sess.encrypt(HOST_RELAY_E2EE_TYPE_WIRE_TEXT, "blocked")) is .Err(_)
     }
 }
 
 test "E2EE v1 session encrypt/decrypt, counter replay rejection, and 5-failure lockout" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, TlsFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-e2ee")?
         defer tmp.close_quiet()
 
@@ -483,7 +557,7 @@ test "relay control liveness detects unauthenticated handshake stall and silence
 }
 
 test "E2EE v1 session locks out before u64::MAX counter wrap-around" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, TlsFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-e2ee-max")?
         defer tmp.close_quiet()
 
@@ -961,7 +1035,7 @@ test "consolidate_legacy_device_dbs fails closed on corrupt legacy DB with full 
 }
 
 test "in-process host_devbox_serve respects stop_flag without opening Signals" {
-    provide { SqliteFfi, std.sys.Host } {
+    provide { SqliteFfi, TlsFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-dbx-inproc")?
         defer tmp.close_quiet()
 

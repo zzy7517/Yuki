@@ -556,7 +556,7 @@ test "W3A7 M-028: physical LAN IPv4 picker scoring and lanDirectOrigins" {
 // ============================================================================
 
 test "W3A7 M-028: HostRelayServer 0.0.0.0 bind, EADDRINUSE port-0 fallback, /up, /version, ready_file" {
-    provide { SqliteFfi, std.tasks.PoolTasks, std.sys.Host } {
+    provide { SqliteFfi, TlsFfi, std.tasks.PoolTasks, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w3a7-srv")?
         defer tmp.close_quiet()
 
@@ -1486,7 +1486,7 @@ test "W3A7 M-029/M-030: Devbox live E2EE relayEpoch, e2ee-relay-available, .Rota
 // ============================================================================
 
 test "P4 relay parity: grace expiry, splice counter drain, fallback splice tagging, immediate 4404, and loopback /stats" {
-    provide { SqliteFfi, std.tasks.PoolTasks, std.sys.Host } {
+    provide { SqliteFfi, TlsFfi, std.tasks.PoolTasks, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-p4-relay")?
         defer tmp.close_quiet()
 
@@ -1530,7 +1530,7 @@ test "P4 relay parity: grace expiry, splice counter drain, fallback splice taggi
         assert relay_splice_push(mut sp, true, 0, 128) == .ForwardNow
 
         // 3. Fallback splice attribution tags unique untracked splice & blocks cross-host connId tagging.
-        let smap: Map<str, RelaySrvSplice> = Map.new()
+        let smap: std.SecureMap<str, RelaySrvSplice> = std.SecureMap.new()?
         smap.insert("hostA.c1", RelaySrvSplice {
             conn_id: "hostA.c1",
             relay_host_id: "hostA",

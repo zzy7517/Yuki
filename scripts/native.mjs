@@ -322,6 +322,24 @@ function makeBloodEnv(isServer) {
   return env;
 }
 
+function hasLld(env) {
+  try {
+    execFileSync("ld.lld", ["--version"], { env, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function serverReleaseBuildArgs(out, env) {
+  const args = ["build", "--release", "--emit", "exe"];
+  if (hasLld(env)) {
+    args.push("--lto", "thin");
+  }
+  args.push("-o", out);
+  return args;
+}
+
 function runServerCommand(mode, env) {
   const cwd = join(root, "native", "server");
   const run = (...args) =>
@@ -341,7 +359,7 @@ function runServerCommand(mode, env) {
       const dir = mkdtempSync(join(tmpdir(), "ys-test-"));
       try {
         const bin = join(dir, "yuki-server");
-        run("build", "--release", "--emit", "exe", "-o", bin);
+        run(...serverReleaseBuildArgs(bin, env));
         execFileSync(
           process.execPath,
           [
@@ -389,7 +407,7 @@ function runServerCommand(mode, env) {
       ? resolve(process.cwd(), process.argv[3])
       : join(cwd, "dist", exeName);
     mkdirSync(dirname(out), { recursive: true });
-    run("build", "--release", "--emit", "exe", "-o", out);
+    run(...serverReleaseBuildArgs(out, env));
     return;
   }
   if (mode === "server:relay") {
@@ -399,7 +417,7 @@ function runServerCommand(mode, env) {
     if (!existsSync(bin)) {
       checkEmbeddedMigrations();
       mkdirSync(dirname(bin), { recursive: true });
-      run("build", "--release", "--emit", "exe", "-o", bin);
+      run(...serverReleaseBuildArgs(bin, env));
     }
     execFileSync(bin, ["relay", ...process.argv.slice(3)], {
       cwd: process.cwd(),
@@ -416,7 +434,7 @@ function runServerCommand(mode, env) {
       const exeName =
         process.platform === "win32" ? "yuki-server.exe" : "yuki-server";
       const bin = join(dir, exeName);
-      run("build", "--release", "--emit", "exe", "-o", bin);
+      run(...serverReleaseBuildArgs(bin, env));
       execFileSync(bin, ["probe", target, "--dir", dir], {
         cwd: root,
         env,
@@ -435,7 +453,7 @@ function buildWasm(name, dir, mode, env) {
     execFileSync("blood", args, { cwd, env, stdio: "inherit" });
   if (mode === "test") {
     run("check");
-    run("lint");
+    run("lint", "--dead");
     run("test");
   }
   const file = join(dir, `${name}.wasm`);
