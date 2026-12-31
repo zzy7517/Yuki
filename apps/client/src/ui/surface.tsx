@@ -72,6 +72,14 @@ export function Card(props: {
     ...props.style,
   });
   if (!props.onPress) {
+    // The library card always paints its surface, even with an undefined fill.
+    if (props.surface === "outline") {
+      return (
+        <View ref={props.controlRef} testID={props.testID} style={baseStyle()}>
+          {props.children}
+        </View>
+      );
+    }
     return (
       <ShadcnCard
         ref={props.controlRef}

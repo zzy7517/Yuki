@@ -9,6 +9,9 @@ function App() {
       <Card surface="surface" padding={space[12]}>
         <Text>Static card</Text>
       </Card>
+      <Card surface="outline" testID="outline">
+        <Text>Outline only</Text>
+      </Card>
       <Separator />
       <Card
         accessibilityLabel="Pick me"

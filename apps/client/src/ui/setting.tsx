@@ -1,3 +1,9 @@
+import {
+  Field,
+  FieldContent,
+  FieldLabel,
+  FieldDescription,
+} from "shadcn-nsh/field";
 import { Switch } from "shadcn-nsh/switch";
 import { type JSX, type TextStyle, type ViewStyle, View } from "nsh";
 
@@ -151,6 +157,8 @@ export function SettingSwitch(props: {
   disabled?: boolean;
   onChange: (value: boolean) => void;
 }): JSX.Element {
+  // Keep the switch's focus and accessibility bounds on the track. The
+  // description may wrap or extend below the viewport while the track is visible.
   return (
     <SettingCell
       style={{
@@ -158,30 +166,26 @@ export function SettingSwitch(props: {
         paddingHorizontal: space[16],
         paddingVertical: space[8],
         justifyContent: "center",
-        flexShrink: 0,
       }}
     >
-      <Switch
-        accessibilityLabel={props.name}
-        checked={props.checked}
+      <Field
+        orientation="horizontal"
         disabled={props.disabled}
-        onCheckedChange={props.onChange}
-        style={{
-          flexDirection: "row-reverse",
-          justifyContent: "space-between",
-        }}
+        style={{ ...row, gap: space[16] }}
       >
-        <View style={{ flex: 1, gap: space[2] }}>
-          <Label>{props.name}</Label>
+        <FieldContent style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+          <FieldLabel>{props.name}</FieldLabel>
           <If when={props.hint}>
-            {(hint) => (
-              <Label variant="small" tone="muted">
-                {hint()}
-              </Label>
-            )}
+            {(hint) => <FieldDescription>{hint()}</FieldDescription>}
           </If>
-        </View>
-      </Switch>
+        </FieldContent>
+        <Switch
+          accessibilityLabel={props.name}
+          checked={props.checked}
+          disabled={props.disabled}
+          onCheckedChange={props.onChange}
+        />
+      </Field>
     </SettingCell>
   );
 }
