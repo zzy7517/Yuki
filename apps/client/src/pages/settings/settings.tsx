@@ -114,6 +114,7 @@ function SettingsSession(props: SettingsProps): JSX.Element {
   );
   const logHostId = signal<string>();
   const agent = signal<string | undefined>();
+  const addCustomAcp = signal(false);
   const phone = (): boolean => props.layout === "phone";
   const { available, machines, runtimes, summary, scope, people } =
     useSettingsOverview(() => onlyMode(props.paletteId) ?? props.theme);
@@ -178,7 +179,7 @@ function SettingsSession(props: SettingsProps): JSX.Element {
     (name === "Agents" && !host.can("agents.resolveRuntime"));
   const sectionCount = (name: SettingsSection): number | undefined => {
     if (name === "Runtimes") {
-      const machine = scope.viewed();
+      const machine = scope.target();
       return machine ? runtimes.installed(machine)?.length : undefined;
     }
     return ((roster(name) ? people().length : undefined) ?? 0) || undefined;
@@ -216,13 +217,28 @@ function SettingsSession(props: SettingsProps): JSX.Element {
           }}
         />
       </If>
-      <If when={name === "Runtimes" ? scope.viewed() : undefined}>
+      <If when={name === "Runtimes" ? scope.target() : undefined}>
         {(machine) => (
-          <RuntimeRefresh
-            listing={runtimes}
-            machine={machine()}
-            phone={phone()}
-          />
+          <>
+            <RuntimeRefresh
+              listing={runtimes}
+              machine={machine()}
+              online={scope.online()}
+              phone={phone()}
+            />
+            <If when={host.can("agents.configureRuntime") && scope.online()}>
+              <Button
+                label={uiText("runtimeAddCustomAcp")}
+                size={actionSize()}
+                style={actionStyle()}
+                icon="plus"
+                tone="plain"
+                onPress={() => {
+                  addCustomAcp.set(true);
+                }}
+              />
+            </If>
+          </>
         )}
       </If>
       {/* Where the checkout stands is the host's to say: asked for, never pushed. */}
@@ -488,15 +504,19 @@ function SettingsSession(props: SettingsProps): JSX.Element {
                   }}
                 />
               </If>
-              <If when={current() === "Runtimes"}>
-                <SmoothScroll style={grow} scrollbar={false}>
-                  <RuntimeList
-                    machineId={scope.viewId()}
-                    listing={runtimes}
-                    phone={phone()}
-                    header={pageHeader(current())}
-                  />
-                </SmoothScroll>
+              <If when={current() === "Runtimes" ? scope.target() : undefined}>
+                {(machine) => (
+                  <SmoothScroll style={grow} scrollbar={false}>
+                    <RuntimeList
+                      machine={machine()}
+                      online={scope.online()}
+                      listing={runtimes}
+                      phone={phone()}
+                      header={pageHeader(current())}
+                      addCustomOpen={addCustomAcp}
+                    />
+                  </SmoothScroll>
+                )}
               </If>
               <If when={current() === "Tasks"}>
                 <TaskSettings

@@ -1,6 +1,12 @@
-import type { AgentResults, AgentRuntimeInfo } from "@yuki/client-contracts";
-import { runtimeName } from "../../../services/machine-refusal";
+import {
+  type AgentArgs,
+  type AgentResults,
+  type AgentRuntime,
+  type AgentRuntimeInfo,
+  isAgentRuntime,
+} from "@yuki/client-contracts";
 import type { useHost } from "../../../services/host";
+import { runtimeName } from "../../../services/machine-refusal";
 
 /** Whether a runtime is installed on its machine (excludes `status === "missing"`). */
 export function isInstalledRuntime(
@@ -9,13 +15,32 @@ export function isInstalledRuntime(
   return runtime.status !== "missing";
 }
 
+/** Whether a runtime ID names a custom `acp.<slug>` runtime. */
+export function isCustomAcpId(value: string): value is `acp.${string}` {
+  return /^acp\.[a-z0-9][a-z0-9-]*$/u.test(value);
+}
+
+/** Whether a runtime row represents a custom ACP command. */
+export function isCustomAcpRuntime(
+  runtime: Pick<AgentRuntimeInfo, "id" | "transport">,
+): boolean {
+  return runtime.transport === "custom-acp" || runtime.id.startsWith("acp.");
+}
+
 /** Why a runtime cannot be picked, in a few words. */
-type RuntimeReason = "unauthenticated" | "missing" | "timeout" | "failed";
+export type RuntimeReason =
+  | "unauthenticated"
+  | "local_cli_unapproved"
+  | "invalid_cli_path"
+  | "missing_bundle"
+  | "installing"
+  | "missing"
+  | "timeout"
+  | "failed";
 
 /**
- * Why a runtime cannot be picked, or undefined when it can. The probe's own words (a stack of
- * oar's, often) are the details under the field, never the option: an `error` whose words say it
- * timed out is a timeout (a runtime gets 30s to list its models), any other one a failure.
+ * Why a runtime cannot be picked, or undefined when it can. Machine-readable
+ * `errorCode` takes priority over message heuristics.
  */
 export function runtimeReason(
   runtime: AgentRuntimeInfo,
@@ -23,8 +48,27 @@ export function runtimeReason(
   if (runtime.status === "available") {
     return undefined;
   }
-  if (runtime.status !== "error") {
-    return runtime.status;
+  switch (runtime.errorCode) {
+    case "local_cli_unapproved":
+      return "local_cli_unapproved";
+    case "invalid_cli_path":
+      return "invalid_cli_path";
+    case "missing_bundle":
+      return "missing_bundle";
+    case "installing":
+      return "installing";
+    case "probe_timeout":
+      return "timeout";
+    case undefined:
+      break;
+    default:
+      break;
+  }
+  if (runtime.status === "unauthenticated") {
+    return "unauthenticated";
+  }
+  if (runtime.status === "missing") {
+    return "missing";
   }
   return /timed? ?out/iu.test(runtime.detail ?? "") ? "timeout" : "failed";
 }
@@ -32,23 +76,42 @@ export function runtimeReason(
 /** The short reason as the picker and the Runtimes section say it. */
 export const reasonText = {
   unauthenticated: "runtimeNotSignedIn",
+  local_cli_unapproved: "runtimeLocalCliDetected",
+  invalid_cli_path: "runtimeInvalidCliPath",
+  missing_bundle: "runtimeMissingBundle",
+  installing: "runtimeInstalling",
   missing: "runtimeNotInstalled",
   timeout: "runtimeProbeTimedOut",
   failed: "runtimeProbeFailed",
 } as const satisfies Record<RuntimeReason, string>;
 
-/** Amber for what the user can fix on the machine, red for a probe that went wrong. */
-export function reasonTone(
-  reason: RuntimeReason | undefined,
-): "red" | "green" | "warning" {
-  return reason === undefined
-    ? "green"
-    : reason === "timeout" || reason === "failed"
-      ? "red"
-      : "warning";
+/** Whether a status represents a hard failure (renders `StatusDot failed`). */
+export function isFailedReason(reason: RuntimeReason | undefined): boolean {
+  return (
+    reason === "timeout" ||
+    reason === "failed" ||
+    reason === "invalid_cli_path" ||
+    reason === "missing_bundle"
+  );
 }
 
-/** What signs a runtime in, run in a terminal on its machine; the host never signs one in itself. */
+/** Semantic status color matching DESIGN §3 & §9. */
+export function reasonTone(
+  reason: RuntimeReason | undefined,
+): "red" | "green" | "warning" | "blue" {
+  if (reason === undefined) {
+    return "green";
+  }
+  if (reason === "installing") {
+    return "blue";
+  }
+  if (isFailedReason(reason)) {
+    return "red";
+  }
+  return "warning";
+}
+
+/** Terminal fallback command when a host does not declare `agents.runtimeAdmin`. */
 export const LOGIN_COMMANDS: Partial<Record<string, string>> = {
   claude: "claude",
   codex: "codex login",
@@ -56,6 +119,7 @@ export const LOGIN_COMMANDS: Partial<Record<string, string>> = {
   grok: "grok login",
   cursor: "cursor-agent login",
   vibe: "vibe --setup",
+  kimi: "kimi acp --login",
 };
 
 /**
@@ -94,7 +158,7 @@ export async function askRuntimes(
 export async function askRuntime(
   host: ReturnType<typeof useHost>,
   machineId: string | null | undefined,
-  runtime: string,
+  runtime: AgentRuntime,
   fresh = false,
 ): Promise<AgentRuntimeInfo> {
   const result = await host.call<AgentResults["runtimes"]>(
@@ -114,7 +178,7 @@ export async function askRuntime(
     return info;
   }
   return {
-    id: runtime as AgentRuntimeInfo["id"],
+    id: runtime,
     label: runtimeName(runtime),
     status: "missing",
     models: [],
@@ -125,7 +189,7 @@ export async function askRuntime(
 export async function askRuntimeIds(
   host: ReturnType<typeof useHost>,
   machineId: string | null | undefined,
-): Promise<readonly string[]> {
+): Promise<readonly AgentRuntime[]> {
   const result = await host.call<AgentResults["runtimes"]>(
     "agents",
     "runtimes",
@@ -137,5 +201,74 @@ export async function askRuntimeIds(
     },
     { timeoutMs: RUNTIMES_TIMEOUT_MS },
   );
-  return result.ids ?? [];
+  return (result.ids ?? []).filter((id): id is AgentRuntime =>
+    isAgentRuntime(id),
+  );
+}
+
+/** Persist or live-test a runtime configuration override or custom ACP entry. */
+export async function callConfigureRuntime(
+  host: ReturnType<typeof useHost>,
+  args: AgentArgs["configureRuntime"],
+): Promise<AgentResults["configureRuntime"]> {
+  const result = await host.call<AgentResults["configureRuntime"]>(
+    "agents",
+    "configureRuntime",
+    args,
+    { timeoutMs: RUNTIMES_TIMEOUT_MS },
+  );
+  return result;
+}
+
+/** Parse space/quote-delimited CLI arguments into argv tokens. */
+export function parseCommandArgs(raw: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | undefined = undefined;
+  let escaped = false;
+  for (const ch of raw) {
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote !== undefined) {
+      if (ch === quote) {
+        quote = undefined;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/u.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+/** Format argv tokens for display/editing in a single text field. */
+export function formatCommandArgs(args: readonly string[] | undefined): string {
+  if (args === undefined || args.length === 0) {
+    return "";
+  }
+  return args
+    .map((arg) => (/[\s"'\\]/u.test(arg) ? JSON.stringify(arg) : arg))
+    .join(" ");
 }

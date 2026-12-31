@@ -24,6 +24,7 @@ test("Settings › Runtimes shows ToS notice for restricted runtimes and support
   await app.waitUntil(() =>
     app.texts().join("\n").includes("Terms of Service"),
   );
+  await app.press("label:Close >> nth=0");
 
   await app.press("label:Claude Code, Available");
   await app.waitUntil(() => app.shows("label:Add account"));
@@ -35,10 +36,10 @@ test("Settings › Runtimes shows ToS notice for restricted runtimes and support
   );
   expect(app.texts().join("\n")).toContain("75%");
 
-  // Start sign-in on Work profile and confirm Copy sign-in link action is rendered.
-  await app.press("label:Sign in again");
-  await app.press("label:Confirm");
-  await app.waitUntil(() => app.shows("label:Copy sign-in link"));
+  // Start sign-in on Work profile (1-click, no extra Confirm) and confirm Copy link is rendered.
+  await app.press("label:Sign in again >> nth=1");
+  await app.waitUntil(() => app.shows("label:Copy link"));
+  expect(app.shows("label:Open sign-in page")).toBe(true);
 
   // Create a brand-new profile and confirm it auto-expands and loads account status.
   await app.press("label:Add account");

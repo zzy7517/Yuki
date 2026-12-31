@@ -2,41 +2,39 @@ import {
   isIsolatedProfileRuntime,
   isMultiAccountRestrictedRuntime,
   RUNTIME_PROFILE_MAX_LABEL,
+  type AgentRuntimeAccount,
   type AgentRuntimeInfo,
   type MachineView,
   type RuntimeProfileResults,
   type RuntimeProfileView,
-  type AgentRuntimeAccount,
 } from "@yuki/client-contracts";
 import { effect, signal, View, type JSX } from "nsh";
-
 import { localizedText as tr, uiText } from "../../../i18n";
 import { useFeatures } from "../../../services/features";
 import { useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import {
   Badge,
-  ConfirmDialog,
-  ToggleSwitch,
   Button,
-  colors,
+  ConfirmDialog,
   Field,
   Icon,
   Label,
-  row,
   Selectable,
+  ToggleSwitch,
   border,
+  colors,
   control,
   icon,
   radius,
+  row,
   space,
   weight,
 } from "../../../ui";
 import { AccountParts } from "./account-parts";
-import { RuntimeAdminPanel } from "./admin";
-import type { RuntimeListing } from "./listing";
+import { RuntimeAuthFlow, type RuntimeListing } from "./auth-flow";
 
-const label = (): string =>
+const sharedAssetsLabel = (): string =>
   tr("Share host skills & instructions (read-only)", "只读共享宿主技能与指令");
 
 function SharedAssetsRow(props: {
@@ -61,16 +59,16 @@ function SharedAssetsRow(props: {
       }}
     >
       <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-        <Label variant="small">{label()}</Label>
+        <Label variant="small">{sharedAssetsLabel()}</Label>
         <Label variant="caption" tone="muted">
           {tr(
-            "Syncs read-only copies of allowlisted skills and instruction files (CLAUDE.md / AGENTS.md) only. Never shares credentials, settings, or history.",
-            "仅同步白名单内宿主 skills 与指令文件（CLAUDE.md / AGENTS.md）的只读副本，绝不共享凭证、设置或历史会话。",
+            "Syncs read-only copies of allowlisted skills and instruction files (CLAUDE.md / AGENTS.md) only. Never shares credentials, settings, or history",
+            "仅同步白名单内宿主 skills 与指令文件（CLAUDE.md / AGENTS.md）的只读副本，绝不共享凭证、设置或历史会话",
           )}
         </Label>
       </View>
       <ToggleSwitch
-        label={label()}
+        label={sharedAssetsLabel()}
         checked={props.checked}
         disabled={props.disabled}
         onChange={props.onChange}
@@ -99,7 +97,7 @@ function ProfileItem(props: {
 
   const cleanupState = (): "failed" | "deleting" | "unverified" | undefined =>
     props.profile.cleanupState;
-  const account = () =>
+  const account = (): ReturnType<RuntimeListing["account"]> =>
     props.listing.account(props.machine, props.runtime.id, props.profile.id);
   const readyAccount = (): AgentRuntimeAccount | undefined => {
     const state = account();
@@ -110,11 +108,11 @@ function ProfileItem(props: {
     return state?.state === "error" ? state.message : undefined;
   };
   const canUpdate = (): boolean =>
-    host.can("runtimeProfiles.update") && !cleanupState();
+    host.can("runtimeProfiles.update") && cleanupState() === undefined;
   const canDelete = (): boolean => host.can("runtimeProfiles.delete");
 
   effect(() => {
-    if (props.expanded && !cleanupState()) {
+    if (props.expanded && cleanupState() === undefined) {
       props.listing.loadAccount(
         props.machine,
         props.runtime.id,
@@ -126,7 +124,7 @@ function ProfileItem(props: {
 
   async function saveLabel(): Promise<void> {
     const next = labelDraft().trim();
-    if (!next || saving()) {
+    if (next === "" || saving()) {
       return;
     }
     saving.set(true);
@@ -182,12 +180,12 @@ function ProfileItem(props: {
         itemError.set(
           result.cleanupStatus === "unverified"
             ? tr(
-                "Could not verify credential sign-out (runtime unavailable). Account is disabled; retry after restoring the CLI or force delete.",
-                "未能确认凭证已退出（运行方式不可用）。账号已停用，可在恢复 CLI 后重试删除，或强制移除。",
+                "Could not verify credential sign-out (runtime unavailable). Account is disabled; retry after restoring the CLI or force delete",
+                "未能确认凭证已退出（运行方式不可用）。账号已停用，可在恢复 CLI 后重试删除，或强制移除",
               )
             : tr(
-                "Sign-out failed and system credentials may remain. Retry delete or force remove.",
-                "退出登录失败，系统凭证可能仍有残留。请重试删除或强制移除。",
+                "Sign-out failed and system credentials may remain. Retry delete or force remove",
+                "退出登录失败，系统凭证可能仍有残留。请重试删除或强制移除",
               ),
         );
       }
@@ -247,12 +245,15 @@ function ProfileItem(props: {
             />
           )}
         </If>
-        <If when={!cleanupState() && props.profile.sharedHostAssets}>
+        <If
+          when={cleanupState() === undefined && props.profile.sharedHostAssets}
+        >
           <Badge label={tr("Shared skills", "共享宿主技能")} />
         </If>
         <If
           when={
-            !cleanupState() && readyAccount()?.auth?.kind !== "unknown"
+            cleanupState() === undefined &&
+            readyAccount()?.auth?.kind !== "unknown"
               ? readyAccount()?.auth
               : undefined
           }
@@ -280,18 +281,18 @@ function ProfileItem(props: {
           }}
         >
           <If
-            when={!cleanupState()}
+            when={cleanupState() === undefined}
             else={
               <View style={{ gap: space[8] }}>
                 <Label variant="small" tone="warning">
                   {cleanupState() === "unverified"
                     ? tr(
-                        "Account is disabled because native sign-out could not be verified. Retry delete once the runtime CLI is available, or force delete to discard local files.",
-                        "账号已停用：未能确认原生凭证已退出。请在运行方式 CLI 恢复后重试删除，或强制删除本地目录。",
+                        "Account is disabled because native sign-out could not be verified. Retry delete once the runtime CLI is available, or force delete to discard local files",
+                        "账号已停用：未能确认原生凭证已退出。请在运行方式 CLI 恢复后重试删除，或强制删除本地目录",
                       )
                     : tr(
-                        "Account is disabled after an incomplete sign-out. Retry delete to clear system credentials, or force delete to discard local files.",
-                        "账号已停用：上次退出登录未完成。请重试删除以清理系统凭证，或强制删除本地目录。",
+                        "Account is disabled after an incomplete sign-out. Retry delete to clear system credentials, or force delete to discard local files",
+                        "账号已停用：上次退出登录未完成。请重试删除以清理系统凭证，或强制删除本地目录",
                       )}
                 </Label>
                 <If when={canDelete()}>
@@ -338,11 +339,13 @@ function ProfileItem(props: {
                       account={ready()}
                       isolatedProfile
                     />
-                    <RuntimeAdminPanel
+                    <RuntimeAuthFlow
                       listing={props.listing}
                       machine={props.machine}
                       runtime={props.runtime.id}
+                      runtimeLabel={props.runtime.label}
                       account={ready()}
+                      phone={props.phone}
                       profileId={props.profile.id}
                       profileLabel={props.profile.label}
                     />
@@ -373,7 +376,7 @@ function ProfileItem(props: {
                   tone="primary"
                   size={control.sm}
                   busy={saving()}
-                  disabled={!labelDraft().trim()}
+                  disabled={labelDraft().trim() === ""}
                   onPress={() => void saveLabel()}
                 />
                 <Button
@@ -420,7 +423,7 @@ function ProfileItem(props: {
               </View>
             </If>
           </If>
-          <If when={itemError() && !confirmDelete()}>
+          <If when={itemError() !== "" && confirmDelete() === null}>
             <Selectable>
               <Label variant="small" tone="warning">
                 {itemError()}
@@ -440,12 +443,12 @@ function ProfileItem(props: {
             description={
               mode() === "force"
                 ? tr(
-                    `Remove "${props.profile.label}" and wipe its local directory without verified sign-out? System keychain credentials may remain until cleared manually.`,
-                    `强制删除「${props.profile.label}」并清除本地目录？系统钥匙串中的残留凭证可能需要手动清理，历史聊天与任务记录会保留。`,
+                    `Remove "${props.profile.label}" and wipe its local directory without verified sign-out? System keychain credentials may remain until cleared manually`,
+                    `强制删除「${props.profile.label}」并清除本地目录？系统钥匙串中的残留凭证可能需要手动清理，历史聊天与任务记录会保留`,
                   )
                 : tr(
-                    `Remove "${props.profile.label}"? Yuki will sign it out and clear its isolated directory. Past chats and task history stay intact.`,
-                    `删除「${props.profile.label}」？系统将尝试退出登录并清理该账号的隔离配置目录，历史聊天与任务记录会完整保留。`,
+                    `Remove "${props.profile.label}"? Yuki will sign it out and clear its isolated directory. Past chats and task history stay intact`,
+                    `删除「${props.profile.label}」？系统将尝试退出登录并清理该账号的隔离配置目录，历史聊天与任务记录会完整保留`,
                   )
             }
             confirmLabel={
@@ -456,7 +459,7 @@ function ProfileItem(props: {
             tone="danger"
             phone={props.phone}
             busy={deleting()}
-            error={itemError() || undefined}
+            error={itemError() === "" ? undefined : itemError()}
             modalFocus
             onConfirm={() => void removeProfile(mode() === "force")}
             onClose={() => {
@@ -472,8 +475,7 @@ function ProfileItem(props: {
 }
 
 /**
- * Isolated multi-account management section rendered inside a runtime's expanded
- * detail panel in Settings › Runtimes.
+ * Isolated multi-account management section rendered inside RuntimeConnectionDialog.
  */
 export function RuntimeProfilesSection(props: {
   listing: RuntimeListing;
@@ -538,13 +540,13 @@ export function RuntimeProfilesSection(props: {
     <>
       <If when={hasFeature() && restricted()}>
         <View style={{ gap: space[2] }}>
-          <Label variant="small" weight={weight.regular}>
+          <Label variant="small" weight={weight.medium}>
             {tr("Isolated accounts", "独立账号")}
           </Label>
           <Label variant="caption" tone="muted">
             {tr(
-              "Uses the machine's default sign-in. Same-machine multi-account isolation is unavailable for this runtime per vendor Terms of Service.",
-              "使用该机器的原生默认登录。依据厂商服务条款，此运行方式不提供同机多账号隔离。",
+              "Uses the machine's default sign-in. Same-machine multi-account isolation is unavailable for this runtime per vendor Terms of Service",
+              "使用该机器的原生默认登录。依据厂商服务条款，此运行方式不提供同机多账号隔离",
             )}
           </Label>
         </View>
@@ -553,13 +555,13 @@ export function RuntimeProfilesSection(props: {
         <View style={{ gap: space[8] }}>
           <View style={{ ...row, gap: space[8] }}>
             <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-              <Label variant="small" weight={weight.regular}>
+              <Label variant="small" weight={weight.medium}>
                 {tr("Isolated accounts", "独立账号")}
               </Label>
               <Label variant="caption" tone="muted">
                 {tr(
-                  "The primary account above uses the host's native directory. Additional accounts run in separate isolated directories on this machine.",
-                  "上方默认账号沿用宿主原生配置目录；可在此新增独立的隔离账号，互不干扰凭证与额度。",
+                  "The primary account above uses the host's native directory. Additional accounts run in separate isolated directories on this machine",
+                  "上方默认账号沿用宿主原生配置目录；可在此新增独立的隔离账号，互不干扰凭证与额度",
                 )}
               </Label>
             </View>
@@ -603,7 +605,7 @@ export function RuntimeProfilesSection(props: {
                 disabled={creating()}
                 onChange={shareHostAssets.set}
               />
-              <If when={createError()}>
+              <If when={createError() !== ""}>
                 <Selectable>
                   <Label variant="small" tone="warning">
                     {createError()}
@@ -630,7 +632,7 @@ export function RuntimeProfilesSection(props: {
                   tone="primary"
                   size={control.sm}
                   busy={creating()}
-                  disabled={!newLabel().trim()}
+                  disabled={newLabel().trim() === ""}
                   onPress={() => void createProfile()}
                 />
               </View>

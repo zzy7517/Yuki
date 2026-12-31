@@ -25,8 +25,10 @@ import { problemText } from "../../../services/problem-text";
 import {
   askRuntime,
   askRuntimeIds,
+  callConfigureRuntime,
   isInstalledRuntime,
   runtimeReason,
+  type RuntimeReason,
 } from "../runtimes/status";
 import { createAvatarDraw } from "./avatar";
 
@@ -152,6 +154,7 @@ export function createAgentForm(props: AgentEditorProps) {
   /** The level the last change of model or runtime cleared, because the new one does not take it. */
   const thinkingCleared = signal<ThinkingLevel | undefined>();
   const busy = signal(false);
+  const approvingLocalCli = signal(false);
   /** Whether this machine has been asked. False until the first probe starts. */
   const asked = signal(false);
   const slots = signal<Record<string, RuntimeSlot>>({});
@@ -327,9 +330,7 @@ export function createAgentForm(props: AgentEditorProps) {
    * said yet). A runtime still being asked is not missing: its row has not arrived.
    * What a machine that has answered leaves out, it has not.
    */
-  const runtimeReasonOf = (
-    id: string,
-  ): ("failed" | "unauthenticated" | "missing" | "timeout") | undefined => {
+  const runtimeReasonOf = (id: string): RuntimeReason | undefined => {
     const slot = slotFor(id);
     if (slot === undefined) {
       return undefined;
@@ -380,6 +381,18 @@ export function createAgentForm(props: AgentEditorProps) {
       ...visible.filter((id) => leftOut(id)),
     ];
   };
+  /** The machine currently targeted by this editor, defaulting to primary. */
+  const selectedMachine = (): MachineView | undefined => {
+    const targetId = machineId();
+    const all = machines();
+    if (targetId !== null && targetId !== "") {
+      return all.find((item) => item.id === targetId);
+    }
+    return all.find((item) => item.kind === "primary") ?? all[0];
+  };
+  const canSignInInPlace = (): boolean => host.can("agents.runtimeAdmin");
+  const canConfigureRuntime = (): boolean =>
+    host.can("agents.configureRuntime");
   /** The SSH host the agent is to run on, by name; undefined for this computer. */
   const sshMachineName = (): string | undefined => {
     const chosen = machines().find((item) => item.id === machineId());
@@ -470,7 +483,7 @@ export function createAgentForm(props: AgentEditorProps) {
   async function askOne(
     gen: number,
     machine: string | null,
-    id: string,
+    id: AgentRuntime,
     fresh: boolean,
   ): Promise<void> {
     const previous = slotFor(id);
@@ -516,7 +529,7 @@ export function createAgentForm(props: AgentEditorProps) {
     if (fresh) {
       probeError.set(undefined);
     }
-    const known = new Set<string>([runtime(), ...AGENT_RUNTIMES]);
+    const known = new Set<AgentRuntime>([runtime(), ...AGENT_RUNTIMES]);
     const jobs: Promise<unknown>[] = [...known].map((id) =>
       askOne(gen, machine, id, fresh),
     );
@@ -527,7 +540,7 @@ export function createAgentForm(props: AgentEditorProps) {
             return;
           }
           for (const id of extra) {
-            if (!isAgentRuntime(id) || known.has(id)) {
+            if (known.has(id)) {
               continue;
             }
             known.add(id);
@@ -543,6 +556,38 @@ export function createAgentForm(props: AgentEditorProps) {
     return !probing() && probeAvailable()
       ? probe(machineId(), true)
       : undefined;
+  }
+  /** Approve reusing the detected local CLI for the selected runtime and refresh models in place. */
+  async function approveLocalCli(): Promise<void> {
+    if (approvingLocalCli() || !canConfigureRuntime()) {
+      return;
+    }
+    const currentRuntime = runtime();
+    const target = selectedMachine();
+    const targetId =
+      target === undefined || target.kind === "primary" ? undefined : target.id;
+    approvingLocalCli.set(true);
+    probeError.set(undefined);
+    try {
+      const result = await callConfigureRuntime(host, {
+        runtime: currentRuntime,
+        ...(targetId === undefined ? {} : { machineId: targetId }),
+        reuseLocalCli: true,
+      });
+      slots.set({
+        ...slots(),
+        [currentRuntime]: {
+          loading: false,
+          failed: false,
+          info: result.runtime,
+        },
+      });
+      void reprobe();
+    } catch (error) {
+      probeError.set(problemText(error, host.names));
+    } finally {
+      approvingLocalCli.set(false);
+    }
   }
   // Start with the first known runtime. Only move an automatic choice when the
   // machine has said another runtime can run.
@@ -740,6 +785,11 @@ export function createAgentForm(props: AgentEditorProps) {
     selectStyle,
     fieldStyle,
     machines,
+    selectedMachine,
+    canSignInInPlace,
+    canConfigureRuntime,
+    approvingLocalCli,
+    approveLocalCli,
     runtimeList,
     runtimeLabel,
     runtimeReasonOf,

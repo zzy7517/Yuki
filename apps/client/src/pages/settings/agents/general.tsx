@@ -11,6 +11,7 @@ import {
 
 import {
   type AgentRuntime,
+  type AgentRuntimeInfo,
   levelSupport,
   type AgentRuntimeModel,
 } from "@yuki/client-contracts";
@@ -38,6 +39,7 @@ const agentNameLimit = 100;
 export function AgentGeneral(props: {
   form: AgentForm;
   onRuntimes?: (() => void) | undefined;
+  onSignIn?: ((runtime: AgentRuntimeInfo) => void) | undefined;
 }): JSX.Element {
   const {
     creating,
@@ -61,6 +63,10 @@ export function AgentGeneral(props: {
     selectedRuntime,
     installed,
     probing,
+    approvingLocalCli,
+    approveLocalCli,
+    canSignInInPlace,
+    canConfigureRuntime,
     probeError,
     reprobe,
     modelsLoading,
@@ -198,6 +204,26 @@ export function AgentGeneral(props: {
         ? undefined
         : uiText("leaderCantLead");
   };
+  /** Whether an item can be chosen directly in the picker (including ones fixable in-place). */
+  const selectableInMenu = (id: AgentRuntime): boolean => {
+    if (runtime() === id) {
+      return true;
+    }
+    if (!canLeadHere(id)) {
+      return false;
+    }
+    const reason = runtimeReasonOf(id);
+    if (reason === undefined) {
+      return true;
+    }
+    if (reason === "unauthenticated") {
+      return hasProfilesFor(id) || canSignInInPlace();
+    }
+    if (reason === "local_cli_unapproved") {
+      return canConfigureRuntime();
+    }
+    return false;
+  };
   /** Why the runtime on screen cannot be a Leader, said in full under the field. */
   function leaderWarning(): JSX.Element {
     return (
@@ -282,11 +308,31 @@ export function AgentGeneral(props: {
                   : selectedRuntime()
               }
               probing={probing()}
+              approvingLocalCli={approvingLocalCli()}
               error={probeError()}
               onMachine={sshMachineName()}
               noneToRun={profileId() !== null ? undefined : nothingToRunOn()}
               onRetry={() => void reprobe()}
               onRuntimes={props.onRuntimes}
+              onSignIn={
+                canSignInInPlace() &&
+                props.onSignIn !== undefined &&
+                selectedRuntime() !== undefined
+                  ? (): void => {
+                      const chosen = selectedRuntime();
+                      if (chosen !== undefined) {
+                        props.onSignIn?.(chosen);
+                      }
+                    }
+                  : undefined
+              }
+              onApproveLocalCli={
+                canConfigureRuntime()
+                  ? (): void => {
+                      void approveLocalCli();
+                    }
+                  : undefined
+              }
             />
             {leaderWarning()}
           </>
@@ -304,10 +350,8 @@ export function AgentGeneral(props: {
               <ActionItem
                 label={runtimeLabel(item())}
                 detail={reasonOf(item())}
-                // One that cannot run stays selectable only while it is the agent's own.
-                disabled={
-                  (reasonOf(item()) ?? "") !== "" && runtime() !== item()
-                }
+                // Runtimes fixable in-place (sign-in / local CLI approval) stay selectable so the user can fix them without leaving the editor.
+                disabled={!selectableInMenu(item())}
                 checked={runtime() === item()}
                 onSelect={() => {
                   chooseRuntime(item());
