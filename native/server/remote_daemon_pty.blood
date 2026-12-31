@@ -81,9 +81,12 @@ priv struct RemoteQuotaJob {
     client_id: u64
     req_id: i64
     reading: DsubReading
+    kind: DsubProbeKind
     initialized: bool
     child: std.sys.IoChild
     output: std.bytes.Bytes
+    stderr_buf: std.bytes.Bytes
+    vibe_ctx: Option<DsubVibeCheckCtx>
     deadline: u64
 }
 

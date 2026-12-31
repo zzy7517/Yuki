@@ -561,6 +561,8 @@ priv fn upg_spawn_child_probe(
         bridge_ready: false,
         child: move child,
         output: std.bytes.Bytes.with_capacity(4096),
+        stderr_buf: std.bytes.Bytes.new(),
+        vibe_ctx: .None,
     })
     .Ok(())
 }

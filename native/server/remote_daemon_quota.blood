@@ -47,7 +47,14 @@ priv fn remote_handle_magpie_cards(
     let gateway = std.path.join(root, "gateway.json")
     let serving = (try std.sys.Fs.lstat(gateway)) is .Ok(s) && s.kind == .File
     let saved = (try std.sys.Fs.lstat(file)) is .Ok(s) && s.kind == .File
-    let detected = serving || saved || places_find_in_path("magpie").is_some()
+    let env_for_magpie = if remote.login_env.overlay.is_empty() {
+        domain_upgrade_sanitized_child_env()
+    } else {
+        domain_upgrade_strip_supervisor_env(
+            login_env_build_child_env_pairs(login_env_current_map(), remote.login_env, [], false),
+        )
+    }
+    let detected = serving || saved || dsub_find_in_env_path("magpie", env_for_magpie).is_some()
     if !detected {
         remote_send_result(mut state, mut client, req_id, "null")
         return
@@ -185,18 +192,55 @@ priv fn remote_handle_account_usage(
             },
         }
     }
+    if remote.pending_quota.len() >= 32 {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BUSY, "Quota probes busy", .None)
+        return
+    }
+    let timeout_ns = timeout_ms.to_u64() * 1_000_000u64
+    if runtime_id == "cursor" || runtime_id == "antigravity" || runtime_id == "vibe" {
+        if profile_id.is_some() {
+            remote_send_result(mut state, mut client, req_id, dsub_encode_account_read(reading, "usage_unsupported"))
+            return
+        }
+        let started_res: Result<DsubStartedProbe, str> = if runtime_id == "cursor" {
+            dsub_start_cursor_probe(env, .None, .None, .None, timeout_ns, timeout_ns)
+        } else if runtime_id == "antigravity" {
+            dsub_start_antigravity_probe(env, .None, timeout_ns)
+        } else {
+            dsub_start_vibe_probe(env, .None, .None, .None, timeout_ns)
+        }
+        match move started_res {
+            .Ok(DsubStartedProbe { kind, child, deadline, vibe_ctx }) => {
+                remote.pending_quota.push(RemoteQuotaJob {
+                    client_fd: client.fd,
+                    client_id: client.id,
+                    req_id,
+                    reading,
+                    kind,
+                    initialized: false,
+                    child: move child,
+                    output: std.bytes.Bytes.with_capacity(4096),
+                    stderr_buf: std.bytes.Bytes.new(),
+                    vibe_ctx: move vibe_ctx,
+                    deadline,
+                })
+            },
+            .Err(reason) => {
+                remote_send_result(mut state, mut client, req_id, dsub_encode_account_read(reading, reason))
+            },
+        }
+        return
+    }
     let adapter = match runtime_id {
         "codex" => "acp-extension-codex",
         "claude" => "acp-extension-claude",
-        "antigravity" => "agy",
-        "vibe" => "vibe-acp",
         _ => "",
     }
     let bin = ""
     let args: Vec<str> = []
     let launch_cmd_opt: Option<std.sys.Command> = .None
     if runtime_id == "codex" || runtime_id == "claude" {
-        if places_find_in_path(dsub_binary_for_source(runtime_id)) is .Some(cli_path) {
+        if dsub_find_in_env_path(dsub_binary_for_source(runtime_id), env) is .Some(cli_path) {
             let req = adapter_launch_request(runtime_id, "remote", profile_id, state.config.root, "subscription", state.config.root)
             req.vendor_cli_path = .Some(cli_path)
             match adapter_build_launch_config(move req) {
@@ -218,7 +262,7 @@ priv fn remote_handle_account_usage(
         .Some(c) => move c,
         .None => {
             if adapter.is_empty() {
-                let reason = if places_find_in_path(dsub_binary_for_source(runtime_id)).is_some() {
+                let reason = if dsub_find_in_env_path(dsub_binary_for_source(runtime_id), env).is_some() {
                     "usage_unsupported"
                 } else {
                     "not_installed"
@@ -226,8 +270,8 @@ priv fn remote_handle_account_usage(
                 remote_send_result(mut state, mut client, req_id, dsub_encode_account_read(reading, reason))
                 return
             }
-            let .Some(path) = places_find_in_path(adapter) else {
-                let reason = if places_find_in_path(dsub_binary_for_source(runtime_id)).is_some() {
+            let .Some(path) = dsub_find_in_env_path(adapter, env) else {
+                let reason = if dsub_find_in_env_path(dsub_binary_for_source(runtime_id), env).is_some() {
                     "usage_unsupported"
                 } else {
                     "not_installed"
@@ -236,16 +280,11 @@ priv fn remote_handle_account_usage(
                 return
             }
             bin = path
-            if runtime_id == "antigravity" { args.push("acp") }
             let c = std.sys.command(bin)
             for arg in args { std.sys.arg(mut c, arg) }
             c.env = .Some(env)
             move c
         },
-    }
-    if remote.pending_quota.len() >= 32 {
-        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BUSY, "Quota probes busy", .None)
-        return
     }
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
@@ -267,10 +306,13 @@ priv fn remote_handle_account_usage(
         client_id: client.id,
         req_id,
         reading,
+        kind: .Acp,
         initialized: false,
         child: move child,
         output: std.bytes.Bytes.with_capacity(4096),
-        deadline: std.sys.Clock.now() + timeout_ms.to_u64() * 1_000_000u64,
+        stderr_buf: std.bytes.Bytes.new(),
+        vibe_ctx: .None,
+        deadline: std.sys.Clock.now() + timeout_ns,
     })
 }
 
@@ -341,8 +383,35 @@ priv fn remote_poll_magpie(
     }
 }
 
-priv fn remote_step_quota_job(mut job: RemoteQuotaJob) -> Option<str> needs { std.sys.Clock } {
+priv fn remote_step_quota_job(mut job: RemoteQuotaJob) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     if std.sys.Clock.now() >= job.deadline { return .Some("timeout") }
+    if job.kind == .CursorHttp || job.kind == .CursorUnified {
+        return dsub_step_cursor_io(
+            job.kind,
+            mut job.child,
+            mut job.output,
+            mut job.stderr_buf,
+            mut job.initialized,
+            mut job.reading,
+        )
+    }
+    if job.kind == .AntigravityCli {
+        return dsub_step_antigravity_io(
+            mut job.child,
+            mut job.output,
+            mut job.stderr_buf,
+            mut job.initialized,
+            mut job.reading,
+        )
+    }
+    if job.kind == .VibeHttp {
+        return dsub_step_vibe_io(
+            mut job.child,
+            mut job.output,
+            job.vibe_ctx,
+            mut job.reading,
+        )
+    }
     for _ in 0..32 {
         let frame = match try decode_line_frame(job.output, 262_144) {
             .Err(_) => return .Some("unreadable"),

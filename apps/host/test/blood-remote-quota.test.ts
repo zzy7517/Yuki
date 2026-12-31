@@ -347,6 +347,70 @@ describe.skipIf(!hasBloodBin)(
         resetsAtSec: 1_797_595_200,
       });
 
+      // Remote devbox unified `cursor-agent`, `agy`, and Mistral `vibe` (`vibe-acp` + `~/.vibe/.env` + loopback budget API).
+      writeFileSync(
+        join(remoteBin, "cursor-agent"),
+        `#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]'; exit 0; fi
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  echo '{"status":"ok","plan":"Ultra","period":"monthly","usedPercent":33.5,"resetsAt":"2027-01-12T11:31:18Z"}'
+  exit 0
+fi
+exit 1
+`,
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(remoteBin, "agy"),
+        `#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.76,"reset_time":"2027-01-06T15:47:21Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.86,"reset_time":"2026-12-31T06:14:06Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.66,"reset_time":"2026-12-31T06:34:48Z"}]}]}}}'
+  exit 0
+fi
+exit 1
+`,
+        { mode: 0o755 },
+      );
+      writeFileSync(join(remoteBin, "vibe-acp"), "#!/bin/sh\nexit 0\n", {
+        mode: 0o755,
+      });
+      mkdirSync(join(remoteHome, ".vibe"), { recursive: true });
+      writeFileSync(
+        join(remoteHome, ".vibe", "auth_mechanism.json"),
+        JSON.stringify({ version: 1, mechanism: "api_key" }),
+      );
+      writeFileSync(
+        join(remoteHome, ".vibe", ".env"),
+        'MISTRAL_API_KEY="devbox-vibe-key"\n',
+      );
+      const vibeServer = createServer((req, res) => {
+        if (req.headers.authorization !== "Bearer devbox-vibe-key") {
+          res.writeHead(401).end();
+          return;
+        }
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            vibe_budget: {
+              usage_percentage: 85,
+              initial_budget: 300,
+              reset_at: "2027-01-01T00:00:00Z",
+              payg_enabled: false,
+            },
+          }),
+        );
+      });
+      servers.push(vibeServer);
+      await new Promise<void>((resolve, reject) => {
+        vibeServer.once("error", reject);
+        vibeServer.listen(0, "127.0.0.1", resolve);
+      });
+      const vibeAddr = vibeServer.address();
+      if (vibeAddr === null || typeof vibeAddr === "string") {
+        throw new Error("missing vibe server port");
+      }
+      const remoteVibeUrl = `http://127.0.0.1:${String(vibeAddr.port)}/v1/billing/budget`;
+
       // Prepare isolated remote profiles under `<remoteRoot>/agent-profiles/codex/`:
       // 1) `prof_dev_ok` (valid 0700)
       // 2) `prof_dev_unreadable` (`chmod 000` -> explicit `unreadable`)
@@ -439,6 +503,7 @@ describe.skipIf(!hasBloodBin)(
           env: {
             HOME: remoteHome,
             PATH: `${remoteBin}:/usr/bin:/bin`,
+            YUKI_VIBE_USAGE_URL: remoteVibeUrl,
             ...(sqliteLib === undefined ? {} : { YUKI_SQLITE_LIB: sqliteLib }),
           },
         },
@@ -605,6 +670,71 @@ process.exit(1);
               {
                 usedRatio: 0.37,
                 resetsAt: Date.parse(resetZhipu),
+              },
+            ],
+          },
+        ],
+      });
+      expect(
+        refreshed.readings.find(
+          (r: unknown) => isRecord(r) && r.source === "cursor",
+        ),
+      ).toMatchObject({
+        source: "cursor",
+        status: "ok",
+        plan: "ultra",
+        pools: [
+          {
+            scope: "account",
+            windows: [
+              {
+                id: "plan",
+                usedRatio: 0.335,
+                resetsAt: Date.parse("2027-01-12T11:31:18Z"),
+              },
+            ],
+          },
+        ],
+      });
+      expect(
+        refreshed.readings.find(
+          (r: unknown) => isRecord(r) && r.source === "antigravity",
+        ),
+      ).toMatchObject({
+        source: "antigravity",
+        status: "ok",
+        pools: [
+          {
+            scope: "models",
+            name: "Gemini Models",
+            windows: [
+              { id: "gemini-5h", durationMs: 18_000_000 },
+              { id: "gemini-weekly", durationMs: 604_800_000 },
+            ],
+          },
+          {
+            scope: "models",
+            name: "Claude and GPT models",
+            windows: [{ id: "3p-5h", durationMs: 18_000_000 }],
+          },
+        ],
+      });
+      expect(
+        refreshed.readings.find(
+          (r: unknown) => isRecord(r) && r.source === "vibe",
+        ),
+      ).toMatchObject({
+        source: "vibe",
+        status: "ok",
+        pools: [
+          {
+            scope: "account",
+            windows: [
+              {
+                id: "vibe-budget",
+                label: "Vibe Code",
+                usedRatio: 0.85,
+                resetsAt: Date.parse("2027-01-01T00:00:00Z"),
               },
             ],
           },
