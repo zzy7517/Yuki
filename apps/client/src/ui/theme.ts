@@ -13,6 +13,11 @@ import instrumentSans from "../../assets/InstrumentSans-Variable.woff2";
 import ibmPlexMono from "../../assets/IBMPlexMono-Regular.woff2";
 import "../../assets/IBMPlexMono-Medium.woff2";
 import "../../assets/IBMPlexMono-SemiBold.woff2";
+import jetBrainsMono from "../../assets/JetBrainsMono-Regular.woff2";
+// eslint-disable-next-line import/no-unassigned-import -- NSH registers the second weight under the same family.
+import "../../assets/JetBrainsMono-SemiBold.woff2";
+// eslint-disable-next-line import/no-unassigned-import -- Ship the OFL notice with the font assets.
+import "../../assets/JetBrainsMono-OFL.txt?url";
 
 export type { TextVariant } from "./tokens";
 
@@ -175,7 +180,7 @@ export const fill: ViewStyle = {
   left: 0,
 };
 
-// nsh registers the imported faces under their family names. Both families lack Han glyphs.
+// nsh registers the imported faces under their family names. The bundled Latin faces lack Han glyphs.
 // Name CJK faces before the final monospace fallback to avoid serif glyphs on Windows
 // in Chinese code. Leave emoji and missing glyphs to the platform.
 const systemCjk =
@@ -200,6 +205,9 @@ export const displayFont = `${instrumentSans}, ${systemFont}`;
 
 /** Code, paths and aligned numbers use the IBM Plex Mono + CJK stack. */
 export const monospaceFont = `${ibmPlexMono}, ${systemMono}, ${systemCjk}, monospace`;
+
+/** Chat inline code only. Other monospace roles keep their metrics. */
+export const inlineCodeFont = `${jetBrainsMono}, ${monospaceFont}`;
 
 export const Fonts = context<() => { interface: string; mono: string }>(() => ({
   interface: "",
@@ -336,11 +344,14 @@ export function textStyle(
   return { fontSize: typeface.size, lineHeight: typeface[leading] };
 }
 
-/** Preserve system stroke weight for reading. Dark controls keep their lighter edges. */
+/** Core Text darkens stems with auto. Keep regular prose distinct from emphasis on a dark Mac. */
 export function textSmoothing(
   usage: "ui" | "prose" = "ui",
+  os = platform.os,
 ): TextStyle["fontSmoothing"] {
-  return usage === "ui" && colorScheme() === "dark" ? "antialiased" : "auto";
+  return (usage === "ui" || os === "macos") && colorScheme() === "dark"
+    ? "antialiased"
+    : "auto";
 }
 
 /** The text style of a grouped `Select`'s group header. NSH draws its own text there, so without

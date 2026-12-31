@@ -1,3 +1,4 @@
+import { inlineCodeLink } from "./inline-code-link";
 import { expect, open, test } from "nsh/test";
 import { fileReference, inWorkspace } from "../src/pages/chat/workspace-links";
 
@@ -81,7 +82,7 @@ test("an agent's file link opens the named project in the chat workspace", async
 test("a task reference opens the file at the cited line even when git lists a change", async () => {
   const app = await chat("long", "`src/login.ts:129`", 390);
   await app.waitFor("text:src/login.ts:129");
-  await app.press("text:src/login.ts:129");
+  await app.press(inlineCodeLink("src/login.ts:129"));
   await app.waitFor("id:workspace-file");
   // The 129th line, as a preview: in the editor's viewport.
   await app.waitUntil(() => lineInView(app, "file line 128"));
@@ -108,7 +109,7 @@ test("links in lists and inline code open in the task checkout even after viewin
   );
   expect(app.texts()).toContain("/w/web/src/login.ts");
   await app.press("id:center-tab-main");
-  await app.press("id:conversation-messages >> text:README.md");
+  await app.press(`id:conversation-messages >> ${inlineCodeLink("README.md")}`);
   await app.waitUntil(() =>
     app.texts().join(" ").includes("taskWorkspace.file web README.md"),
   );
@@ -290,7 +291,7 @@ test("a custom header alone keeps the chat workspace", async () => {
 test("a parent workspace receives links without a custom header", async () => {
   const app = await chat("group-external", "`src/login.ts:42`");
   await app.waitFor("text:src/login.ts:42");
-  await app.press("text:src/login.ts:42");
+  await app.press(inlineCodeLink("src/login.ts:42"));
   await app.waitFor("text:Sent: src/login.ts#42");
   expect(app.shows("id:workspace-panel")).toBe(false);
 });
@@ -338,7 +339,7 @@ test("a late image cannot replace another file or a draft", async () => {
     app.texts().join(" ").includes("taskWorkspace.file slow.png"),
   );
   await app.press("id:center-tab-main");
-  await app.press("id:conversation-messages >> text:old.png");
+  await app.press(`id:conversation-messages >> ${inlineCodeLink("old.png")}`);
   await app.waitFor("text:Binary file");
   await app.press("label:Release image");
   await app.waitUntil(() => app.texts().join(" ").includes("slow answered"));

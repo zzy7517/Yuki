@@ -1,4 +1,4 @@
-import { Palette, Label } from "../../src/ui";
+import { Fonts, Palette, Label } from "../../src/ui";
 import { colorScheme, mount, View } from "nsh";
 import { chatText } from "../../src/components/editor";
 import { palette } from "../../src/components/theme";
@@ -36,6 +36,15 @@ function Reading() {
           label="URL"
           text={{ text: "https://github.com/owner/name/issues/33" }}
         />
+        <chatText.View
+          label="Mixed"
+          streaming
+          text={{ text: "运行`pnpm`和**`git`**。" }}
+        />
+        <Fonts.Provider value={() => ({ interface: "", mono: "Local Mono" })}>
+          <chatText.View label="Custom" text={{ text: "选择`customCode`" }} />
+          <Markdown value="笔记`customNote`" variant="reading" />
+        </Fonts.Provider>
       </View>
     </Palette.Provider>
   );

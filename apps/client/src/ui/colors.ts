@@ -31,6 +31,7 @@ export function readingColors(
 ) {
   return {
     inlineCode: `${ink}12`,
+    proseCode: `${ink}0f`,
     tableLine: `${ink}14`,
     tableEdge: `${ink}24`,
     tableOutline: `${ink}0f`,
