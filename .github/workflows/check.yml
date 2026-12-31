@@ -129,14 +129,14 @@ jobs:
           node scripts/nsh.mjs test test/glass.test.ts
 
   test-client:
-    name: Client tests (${{ matrix.shard }}/4)
+    name: Client tests (${{ matrix.shard }}/8)
     needs: prepare-client
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - *client-checkout
       - *install-rust
@@ -151,7 +151,7 @@ jobs:
           install -Dm644 .github/client-test.toml apps/client/.cargo/config.toml
           pnpm install --frozen-lockfile --ignore-scripts
       - name: Run client tests shard
-        run: node scripts/ci-test-shard.mjs client ${{ matrix.shard }}/4
+        run: node scripts/ci-test-shard.mjs client ${{ matrix.shard }}/8
         env:
           CI: "1"
           YUKI_NSH_TEST_JOBS: "4"
