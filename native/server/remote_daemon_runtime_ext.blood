@@ -19,7 +19,7 @@ namespace yuki_server
 priv const REMOTE_RT_DICTATION_TIMEOUT_MS: u64 = 30_000u64
 priv const REMOTE_RT_DICTATION_STDOUT_CAP: u64 = 65_536u64
 priv const REMOTE_RT_MODEL_TTL_NS: u64 = 60_000_000_000u64
-priv const REMOTE_RT_MODEL_WAIT_MS: u64 = 5_000u64
+priv const REMOTE_RT_MODEL_FAST_WAIT_MS: u64 = 250u64
 priv const REMOTE_RT_AUTH_PROBE_MS: u64 = 3_000u64
 
 /// Advances all in-flight non-blocking remote runtime probes, interactive admin PTY
@@ -375,6 +375,70 @@ priv fn remote_rt_exec_exists(path: str) -> bool needs { std.sys.Fs } {
     !path.is_empty() && (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .File
 }
 
+priv fn remote_rt_encode_model_outcome(outcome: ModelProbeOutcome) -> str {
+    if outcome.status == "ok" {
+        let w = std.json.Writer.with_capacity(outcome.models_json.len() + 96)
+        w.begin_object()
+        w.field_str("source", "cli")
+        w.field_str("status", "ok")
+        w.field_str("kind", "ok")
+        w.field_raw("models", outcome.models_json) ?? ()
+        w.end_object()
+        return w.finish()
+    }
+    let w = std.json.Writer.with_capacity(224)
+    w.begin_object()
+    w.key("models"); w.begin_array(); w.end_array()
+    w.field_str("status", outcome.status)
+    w.field_str("kind", outcome.status)
+    if outcome.message is .Some(m) {
+        w.field_str("message", m)
+        w.field_str("detail", m)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Non-blocking poller for in-flight slow `runtime.models` CLI probes (up to their full 30s deadline).
+pub fn remote_rt_poll_models(
+    mut state: BrokerState,
+    mut rt_ext: RemoteRtState,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if rt_ext.model_probes.is_empty() { return }
+    let remaining: Vec<RemoteRtPendingModelProbe> = []
+    for entry in move std.mem.take(mut rt_ext.model_probes) {
+        let e = move entry
+        match model_remote_probe_step(mut e.probe) {
+            .None => remaining.push(move e),
+            .Some(outcome) => {
+                let RemoteRtPendingModelProbe { probe, waiters, .. } = move e
+                let RemoteModelProbe { path, profile, cache_key, child, .. } = move probe
+                child.abort()
+                if outcome.status == "ok" {
+                    rt_ext.model_catalogs.insert(cache_key, ModelCatalog {
+                        path,
+                        profile,
+                        expires: std.sys.Clock.now() + REMOTE_RT_MODEL_TTL_NS,
+                        json: outcome.models_json.clone(),
+                    })
+                }
+                let res_json = remote_rt_encode_model_outcome(outcome)
+                for wi in 0..waiters.len() {
+                    let (cfd, cid, rid) = waiters[wi]
+                    if state.clients.remove(cfd) is .Some(cli) {
+                        if !cli.closed && cli.id == cid {
+                            remote_send_result(mut state, mut cli, rid, res_json)
+                            broker_pump_client(mut state, mut cli)
+                        }
+                        state.clients.insert(cfd, move cli)
+                    }
+                }
+            },
+        }
+    }
+    for p in move remaining { rt_ext.model_probes.push(move p) }
+}
+
 pub fn remote_rt_handle_models(
     mut state: BrokerState,
     remote: RemoteDaemonExt,
@@ -458,8 +522,36 @@ pub fn remote_rt_handle_models(
             remote_send_result(mut state, mut client, req_id, w.finish())
             return
         }
+        // Single-flight deduplication: attach to an already running 30s probe for the same cache key.
+        for pi in 0..rt_ext.model_probes.len() {
+            if rt_ext.model_probes[pi].probe.cache_key == cache_key {
+                rt_ext.model_probes[pi].waiters.push((client.fd, client.id, req_id))
+                return
+            }
+        }
     } else {
         let _ = rt_ext.model_catalogs.remove(cache_key)
+        let kept_p: Vec<RemoteRtPendingModelProbe> = []
+        for entry in move std.mem.take(mut rt_ext.model_probes) {
+            if entry.probe.cache_key == cache_key {
+                let RemoteRtPendingModelProbe { probe, waiters, .. } = move entry
+                let RemoteModelProbe { child, .. } = move probe
+                child.abort()
+                for wi in 0..waiters.len() {
+                    let (cfd, cid, rid) = waiters[wi]
+                    if state.clients.remove(cfd) is .Some(cli) {
+                        if !cli.closed && cli.id == cid {
+                            remote_send_result(mut state, mut cli, rid, "{\"models\":[],\"status\":\"unavailable\",\"message\":\"Model probe superseded by refresh\"}")
+                            broker_pump_client(mut state, mut cli)
+                        }
+                        state.clients.insert(cfd, move cli)
+                    }
+                }
+            } else {
+                kept_p.push(move entry)
+            }
+        }
+        for p in move kept_p { rt_ext.model_probes.push(move p) }
     }
 
     let env_pairs = match remote_rt_build_runtime_env_pairs(
@@ -483,7 +575,9 @@ pub fn remote_rt_handle_models(
         remote_send_result(mut state, mut client, req_id, w.finish())
         return
     }
-    match model_remote_probe_wait_bounded(mut probe, REMOTE_RT_MODEL_WAIT_MS) {
+    // Brief fast-path check (`250ms`): fast CLIs reply immediately; slow CLIs continue non-blockingly
+    // in `rt_ext.model_probes` up to their full 30s deadline without stalling the event loop!
+    match model_remote_probe_wait_bounded(mut probe, REMOTE_RT_MODEL_FAST_WAIT_MS) {
         .Some(outcome) => {
             let RemoteModelProbe { child, .. } = move probe
             child.abort()
@@ -494,38 +588,15 @@ pub fn remote_rt_handle_models(
                     expires: std.sys.Clock.now() + REMOTE_RT_MODEL_TTL_NS,
                     json: outcome.models_json.clone(),
                 })
-                let w = std.json.Writer.with_capacity(outcome.models_json.len() + 96)
-                w.begin_object()
-                w.field_str("source", "cli")
-                w.field_str("status", "ok")
-                w.field_str("kind", "ok")
-                w.field_raw("models", outcome.models_json) ?? ()
-                w.end_object()
-                remote_send_result(mut state, mut client, req_id, w.finish())
-            } else {
-                let w = std.json.Writer.with_capacity(224)
-                w.begin_object()
-                w.key("models"); w.begin_array(); w.end_array()
-                w.field_str("status", outcome.status)
-                w.field_str("kind", outcome.status)
-                if outcome.message is .Some(m) {
-                    w.field_str("message", m)
-                    w.field_str("detail", m)
-                }
-                w.end_object()
-                remote_send_result(mut state, mut client, req_id, w.finish())
             }
+            remote_send_result(mut state, mut client, req_id, remote_rt_encode_model_outcome(outcome))
         },
         .None => {
-            let RemoteModelProbe { child, .. } = move probe
-            child.abort()
-            let w = std.json.Writer.with_capacity(160)
-            w.begin_object()
-            w.key("models"); w.begin_array(); w.end_array()
-            w.field_str("status", "unavailable")
-            w.field_str("message", "${item.label} model discovery timed out")
-            w.end_object()
-            remote_send_result(mut state, mut client, req_id, w.finish())
+            rt_ext.model_probes.push(RemoteRtPendingModelProbe {
+                probe: move probe,
+                label: item.label.clone(),
+                waiters: [(client.fd, client.id, req_id)],
+            })
         },
     }
 }
@@ -707,6 +778,22 @@ pub fn remote_rt_handle_auth_status(
 // ----------------------------------------------------------------------------
 // 4. `runtime.admin` (Real PTY Login/Poll/Answer/Cancel, Logout, Install, Providers)
 // ----------------------------------------------------------------------------
+
+/// Explicit non-shell argv recipes for unattended remote CLI self-upgrade.
+/// NEVER invokes `/bin/sh -c` with prose or untrusted strings; fails closed (`.None`) when unsupported.
+priv fn remote_rt_admin_exec_argv(
+    runtime_id: str,
+    action: str,
+    cli_opt: Option<str>,
+) -> Option<(str, Vec<str>)> {
+    if action == "upgrade" {
+        if cli_opt is .Some(bin) && !bin.trim().is_empty() {
+            if runtime_id == "claude" { return .Some((bin.clone(), ["update"])) }
+            if runtime_id == "opencode" { return .Some((bin.clone(), ["upgrade"])) }
+        }
+    }
+    .None
+}
 
 pub fn remote_rt_handle_admin(
     mut state: BrokerState,
@@ -926,6 +1013,7 @@ pub fn remote_rt_handle_admin(
             if t.master_fd >= 0i32 { let _ = PtyFfi.close_fd(t.master_fd) }
             da_admin_delete_ticket_file(state.config.root, t.ticket)
             if exit_code == 0i32 {
+                remote_rt_invalidate_models(mut rt_ext, runtime_id)
                 let done_st = if t.action == "upgrade" {
                     "upgraded"
                 } else if t.action == "install" {
@@ -990,6 +1078,7 @@ pub fn remote_rt_handle_admin(
                         std.sys.Fs.remove(cpaths[ci]) ?? ()
                     }
                 }
+                remote_rt_invalidate_models(mut rt_ext, runtime_id)
                 remote_send_result(mut state, mut client, req_id, "{\"kind\":\"done\",\"status\":\"logged_out\"}")
             },
             _ => remote_send_result(mut state, mut client, req_id, "{\"kind\":\"failed\",\"reason\":\"logout_failed\"}"),
@@ -1006,17 +1095,15 @@ pub fn remote_rt_handle_admin(
             remote_send_result(mut state, mut client, req_id, "{\"kind\":\"done\",\"status\":\"already_installed\"}")
             return
         }
-        let (steps, _) = adapter_runtime_admin_plan(runtime_id, "remote", .None, state.config.root, cli_opt)
-        if steps.is_empty() || !mcli_is_managed_vendor_runtime(runtime_id) {
+        let .Some((exec_bin, exec_args)) = remote_rt_admin_exec_argv(runtime_id, action, cli_opt) else {
             remote_send_result(mut state, mut client, req_id, "{\"kind\":\"failed\",\"reason\":\"unsupported\"}")
             return
         }
         let env_pairs = remote_rt_map_to_pairs(env_map)
         let safe_cwd = if ab_is_safe_abs_dir(state.config.root) { state.config.root.clone() } else { "/tmp" }
-        let fbytes = host_str_bytes("/bin/sh")
+        let fbytes = host_str_bytes(exec_bin)
         let abytes = std.bytes.Bytes.new()
-        abytes.push_str("-c"); abytes.push_byte(0u8)
-        abytes.push_str(steps[0]); abytes.push_byte(0u8)
+        for ai in 0..exec_args.len() { abytes.push_str(exec_args[ai]); abytes.push_byte(0u8) }
         let cbytes = host_str_bytes(safe_cwd)
         let ebytes = std.bytes.Bytes.new()
         for i in 0..env_pairs.len() { ebytes.push_str(env_pairs[i]); ebytes.push_byte(0u8) }
@@ -1043,6 +1130,7 @@ pub fn remote_rt_handle_admin(
         if da_drain_pty_ticket(mut t, 200i32) is .Some(exit_code) {
             if t.master_fd >= 0i32 { let _ = PtyFfi.close_fd(t.master_fd) }
             if exit_code == 0i32 {
+                remote_rt_invalidate_models(mut rt_ext, runtime_id)
                 let st_done = if action == "upgrade" { "upgraded" } else { "installed" }
                 remote_send_result(mut state, mut client, req_id, "{\"kind\":\"done\",\"status\":\"$st_done\"}")
             } else {
@@ -1120,6 +1208,7 @@ pub fn remote_rt_handle_admin(
         if da_drain_pty_ticket(mut t, 250i32) is .Some(exit_code) {
             if t.master_fd >= 0i32 { let _ = PtyFfi.close_fd(t.master_fd) }
             if exit_code == 0i32 {
+                remote_rt_invalidate_models(mut rt_ext, runtime_id)
                 remote_send_result(mut state, mut client, req_id, "{\"kind\":\"done\",\"status\":\"logged_in\"}")
             } else {
                 remote_send_result(mut state, mut client, req_id, "{\"kind\":\"failed\",\"reason\":\"login_failed\"}")
@@ -1281,7 +1370,7 @@ pub fn remote_rt_handle_library(
     req_id: i64,
     params: std.json.Cursor,
     now_ms: i64,
-) needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+) needs { SqliteFfi, std.sys.Fs } {
     let target = acp_json_opt_str(params, "target") ?? ""
     if target != "skills" && target != "mcp" {
         remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Unknown library", .None)
@@ -1452,44 +1541,9 @@ pub fn remote_rt_handle_library(
                     remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "mcp.oauthStart requires url", .None)
                     return
                 }
-                let oauth_state = host_random_id("oas-", 12u64) ?? "oas-$now_ms"
-                let verifier = host_random_id("oav-", 16u64) ?? "oav-$now_ms"
-                let pid = host_random_id("oap-", 8u64) ?? "oap-$now_ms"
-                let exp = now_ms + 300_000i64
-                if (try {
-                    let ins = db.prepare(
-                        "INSERT OR REPLACE INTO mcp_oauth_pending
-                         (id, server_id, state, code_verifier, redirect_uri, token_endpoint, client_id, scope, resource, created_at, expires_at)
-                         VALUES (?1, ?2, ?3, ?4, 'http://127.0.0.1/callback', ?5, 'yuki', NULL, ?5, ?6, ?7);",
-                    )?
-                    defer ins.finalize_quiet()
-                    ins.bind_text(1, pid)?; ins.bind_text(2, sid)?; ins.bind_text(3, oauth_state)?
-                    ins.bind_text(4, verifier)?; ins.bind_text(5, url)?; ins.bind_i64(6, now_ms)?; ins.bind_i64(7, exp)?
-                    let _ = ins.step()?
-                }) is .Err(err) {
-                    remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err.format(), .None)
-                    return
-                }
-                let ow = std.json.Writer.with_capacity(256)
-                ow.begin_object()
-                ow.field_str("authorizeUrl", "$url?state=$oauth_state")
-                ow.field_str("state", oauth_state)
-                ow.field_i64("expiresAt", exp)
-                ow.end_object()
-                result_json = ow.finish()
+                result_json = "{\"ok\":false,\"serverId\":${std.json.encode<str>(sid)},\"status\":\"unsupported\",\"reason\":\"unsupported\",\"message\":\"Interactive MCP OAuth browser callback is unsupported on remote daemons.\"}"
             } else if action == "oauthPoll" {
-                let status = match try {
-                    let q = db.prepare("SELECT expires_at FROM mcp_oauth_pending WHERE server_id = ?1 ORDER BY created_at DESC LIMIT 1;")?
-                    defer q.finalize_quiet()
-                    q.bind_text(1, sid)?
-                    if q.step()? is .Row {
-                        if now_ms >= q.column_i64(0) { "expired" } else { "waiting" }
-                    } else { "none" }
-                } {
-                    .Ok(s) => s,
-                    .Err(_) => "none",
-                }
-                result_json = "{\"serverId\":${std.json.encode<str>(sid)},\"status\":\"$status\"}"
+                result_json = "{\"serverId\":${std.json.encode<str>(sid)},\"status\":\"unsupported\",\"reason\":\"unsupported\"}"
             } else if action == "oauthCancel" {
                 if (try {
                     let d = db.prepare("DELETE FROM mcp_oauth_pending WHERE server_id = ?1;")?

@@ -765,10 +765,13 @@ priv fn dusage_fallback_minimal_catalog() -> DusageCatalog {
     cat
 }
 
-priv fn dusage_bundled_gz_candidates(checkout_dir: str) -> Vec<str> needs { std.sys.Env } {
+priv fn dusage_bundled_gz_candidates_for_exe(checkout_dir: str, exe_path_opt: Option<str>) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     if std.sys.Env.var("YUKI_BUNDLED_PRICES_PATH") is .Some(env_p) && !env_p.trim().is_empty() {
         out.push(env_p.trim().clone())
+    }
+    if exe_path_opt is .Some(ep) && places_parent_path(ep) is .Some(ed) && places_parent_path(ed) is .Some(epar) {
+        out.push(std.path.join(std.path.join(epar, "assets"), "bundled-prices.json.gz"))
     }
     if !checkout_dir.is_empty() {
         out.push(std.path.join(checkout_dir, "native/server/assets/bundled-prices.json.gz"))
@@ -776,9 +779,14 @@ priv fn dusage_bundled_gz_candidates(checkout_dir: str) -> Vec<str> needs { std.
     }
     out.push("native/server/assets/bundled-prices.json.gz")
     out.push("assets/bundled-prices.json.gz")
+    out.push("../assets/bundled-prices.json.gz")
     out.push("apps/host/src/usage/bundled-prices.json.gz")
     out.push("../../apps/host/src/usage/bundled-prices.json.gz")
     out
+}
+
+priv fn dusage_bundled_gz_candidates(checkout_dir: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    dusage_bundled_gz_candidates_for_exe(checkout_dir, ssh_resolve_self_exe_path_env())
 }
 
 priv fn dusage_load_bundled_catalog_for(checkout_dir: str) -> DusageCatalog needs { std.sys.Env, std.sys.Fs } {

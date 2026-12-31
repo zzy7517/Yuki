@@ -1050,6 +1050,17 @@ priv fn remote_brw_handle_command(
         return
     }
 
+    // Direct human-only commands (`control`, `input`) MUST reject `actor != "human"`.
+    if (kind == "control" || kind == "input") && actor != "human" {
+        let msg = if kind == "control" {
+            "Browser takeover and secretTaint controls require a human actor."
+        } else {
+            "Direct browser input events require a human actor."
+        }
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BROWSER_POLICY_DENIED, msg, .None)
+        return
+    }
+
     // HITL & secretTaint hard-blocking for agent commands.
     if actor == "agent" && kind != "console" {
         if brw.tabs[tidx].secret_taint {
@@ -1106,7 +1117,25 @@ priv fn remote_brw_handle_command(
         }
     }
 
-    // Companion-backed tab: forward ALL 12 real command kinds through `DomainBrowserCompanion`!
+    // Validate `control` action BEFORE forwarding to companion or mutating local state.
+    let ctrl_action_kind = ""
+    let ctrl_secret_enabled = false
+    if kind == "control" {
+        let .Some(action_cur) = acp_json_opt_field(cmd, "action") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "control requires action", .None)
+            return
+        }
+        ctrl_action_kind = acp_json_opt_str(action_cur, "kind") ?? ""
+        if ctrl_action_kind != "takeover" && ctrl_action_kind != "release" && ctrl_action_kind != "secretTaint" {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid control action '$ctrl_action_kind'", .None)
+            return
+        }
+        if ctrl_action_kind == "secretTaint" {
+            ctrl_secret_enabled = acp_json_bool_or(action_cur, "enabled", false)
+        }
+    }
+
+    // Companion-backed tab: forward real command kinds (including `control`) through `DomainBrowserCompanion`!
     if brw.tabs[tidx].companion_backed && remote_brw_is_companion_forwarded_command(kind) {
         if kind == "input" {
             if acp_json_opt_field(cmd, "event") is .Some(ev) {
@@ -1135,10 +1164,11 @@ priv fn remote_brw_handle_command(
             .Ok(res_json) => {
                 let rb = host_str_bytes(res_json)
                 let rcur = std.json.Cursor.new(rb.view_of())
+                let saw_state = false
                 if host_json_parse_object(mut rcur) is .Ok(rdoc) {
                     if acp_json_opt_field(rdoc, "state") is .Some(sf) {
                         remote_brw_apply_comp_tab_state(mut brw.tabs[tidx], sf, now_ms)
-                        remote_brw_notify_state_active(mut state, mut client, brw.tabs[tidx])
+                        saw_state = true
                     }
                     if kind == "console" {
                         if acp_json_opt_field(rdoc, "entries") is .Some(earr) {
@@ -1146,7 +1176,34 @@ priv fn remote_brw_handle_command(
                         }
                     }
                 }
-                remote_send_result(mut state, mut client, req_id, res_json)
+                if kind == "control" {
+                    // Apply authoritative Blood control / secretTaint state so companion replies cannot wipe it.
+                    if ctrl_action_kind == "takeover" {
+                        if !brw.tabs[tidx].secret_taint { brw.tabs[tidx].control = "human" }
+                        brw.tabs[tidx].active_agent_label = .None
+                    } else if ctrl_action_kind == "release" {
+                        brw.tabs[tidx].control = "idle"
+                        brw.tabs[tidx].secret_taint = false
+                        brw.tabs[tidx].active_agent_label = .None
+                    } else if ctrl_action_kind == "secretTaint" {
+                        brw.tabs[tidx].secret_taint = ctrl_secret_enabled
+                        brw.tabs[tidx].control = if ctrl_secret_enabled { "secretTaint" } else { "idle" }
+                        brw.tabs[tidx].active_agent_label = .None
+                    }
+                    remote_brw_notify_state_active(mut state, mut client, brw.tabs[tidx])
+                    let cw = std.json.Writer.with_capacity(384)
+                    cw.begin_object()
+                    cw.field_str("kind", "control")
+                    cw.key("state")
+                    remote_brw_write_tab_state(mut cw, brw.tabs[tidx])
+                    cw.end_object()
+                    remote_send_result(mut state, mut client, req_id, cw.finish())
+                } else {
+                    if saw_state {
+                        remote_brw_notify_state_active(mut state, mut client, brw.tabs[tidx])
+                    }
+                    remote_send_result(mut state, mut client, req_id, res_json)
+                }
                 remote_brw_drain_comp_events_active(mut state, mut brw, mut client, now_ms)
             },
             .Err((code, msg)) => {
@@ -1211,27 +1268,19 @@ priv fn remote_brw_handle_command(
     }
 
     if kind == "control" {
-        let .Some(action_cur) = acp_json_opt_field(cmd, "action") else {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "control requires action", .None)
-            return
-        }
-        let ak = acp_json_opt_str(action_cur, "kind") ?? ""
-        if ak == "takeover" {
-            brw.tabs[tidx].control = "human"
-            brw.tabs[tidx].secret_taint = false
+        if ctrl_action_kind == "takeover" {
+            if !brw.tabs[tidx].secret_taint {
+                brw.tabs[tidx].control = "human"
+            }
             brw.tabs[tidx].active_agent_label = .None
-        } else if ak == "release" {
+        } else if ctrl_action_kind == "release" {
             brw.tabs[tidx].control = "idle"
             brw.tabs[tidx].secret_taint = false
             brw.tabs[tidx].active_agent_label = .None
-        } else if ak == "secretTaint" {
-            let enabled = acp_json_bool_or(action_cur, "enabled", false)
-            brw.tabs[tidx].secret_taint = enabled
-            brw.tabs[tidx].control = if enabled { "secretTaint" } else { "idle" }
+        } else if ctrl_action_kind == "secretTaint" {
+            brw.tabs[tidx].secret_taint = ctrl_secret_enabled
+            brw.tabs[tidx].control = if ctrl_secret_enabled { "secretTaint" } else { "idle" }
             brw.tabs[tidx].active_agent_label = .None
-        } else {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid control action '$ak'", .None)
-            return
         }
         remote_brw_notify_state_active(mut state, mut client, brw.tabs[tidx])
         let w = std.json.Writer.with_capacity(384)

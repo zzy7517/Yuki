@@ -20,9 +20,16 @@ namespace yuki_server
 priv const REMOTE_RT_MAX_DICTATION_BYTES: u64 = 2_950_000
 priv const REMOTE_RT_PNPM_VERIFY_DEPS_ENV: str = "pnpm_config_verify_deps_before_run"
 
+pub struct RemoteRtPendingModelProbe {
+    pub probe: RemoteModelProbe
+    pub label: str
+    pub waiters: Vec<(i32, u64, i64)>
+}
+
 pub struct RemoteRtState {
     pub library_seq: u64
     pub model_catalogs: Map<str, ModelCatalog>
+    pub model_probes: Vec<RemoteRtPendingModelProbe>
     pub admin_tickets: Map<str, DaAdminTicket>
     pub admin_data_dir: Option<str>
 }
@@ -31,22 +38,64 @@ pub fn remote_rt_state_new() -> RemoteRtState {
     RemoteRtState {
         library_seq: 0,
         model_catalogs: Map.new(),
+        model_probes: [],
         admin_tickets: Map.new(),
         admin_data_dir: .None,
     }
 }
 
-pub fn remote_rt_shutdown(mut rt: RemoteRtState) needs { PtyFfi, std.sys.Fs } {
-    let tkeys = rt.admin_tickets.keys()
+pub fn remote_rt_has_pending_models(rt: RemoteRtState) -> bool {
+    !rt.model_probes.is_empty()
+}
+
+pub fn remote_rt_client_has_pending(rt: RemoteRtState, client_id: u64) -> bool {
+    for i in 0..rt.model_probes.len() {
+        for wi in 0..rt.model_probes[i].waiters.len() {
+            if rt.model_probes[i].waiters[wi].1 == client_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn remote_rt_on_disconnect(mut rt: RemoteRtState, client_id: u64) {
+    for i in 0..rt.model_probes.len() {
+        let kept: Vec<(i32, u64, i64)> = []
+        for wi in 0..rt.model_probes[i].waiters.len() {
+            let w = rt.model_probes[i].waiters[wi]
+            if w.1 != client_id { kept.push(w) }
+        }
+        rt.model_probes[i].waiters = move kept
+    }
+}
+
+pub fn remote_rt_invalidate_models(mut rt: RemoteRtState, runtime_id: str) {
+    let prefix = "$runtime_id|"
+    let ks = rt.model_catalogs.keys()
+    for i in 0..ks.len() {
+        if host_starts_with(ks[i], prefix) {
+            let _ = rt.model_catalogs.remove(ks[i])
+        }
+    }
+}
+
+pub fn remote_rt_shutdown(move rt: RemoteRtState) needs { PtyFfi, std.sys.Fs, std.sys.Process } {
+    let RemoteRtState { admin_tickets, admin_data_dir, model_probes, .. } = move rt
+    for p in move model_probes {
+        let RemoteRtPendingModelProbe { probe, .. } = move p
+        let RemoteModelProbe { child, .. } = move probe
+        child.abort()
+    }
+    let tkeys = admin_tickets.keys()
     for i in 0..tkeys.len() {
-        if rt.admin_tickets.remove(tkeys[i]) is .Some(t) {
+        if admin_tickets.remove(tkeys[i]) is .Some(t) {
             da_admin_cleanup_ticket_process(t)
-            if rt.admin_data_dir is .Some(ddir) {
+            if admin_data_dir is .Some(ddir) {
                 da_admin_delete_ticket_file(ddir, t.ticket)
             }
         }
     }
-    rt.model_catalogs = Map.new()
 }
 
 /// Appends M-033 (`runtime.*`), M-034 (`schedules.*`), and M-035 (`browser.*`) capabilities
@@ -846,6 +895,7 @@ priv fn remote_rt_handle_profile_remove(
         remote_send_result(mut state, mut client, req_id, w.finish())
         return
     }
+    remote_rt_invalidate_models(mut rt_ext, runtime_id)
     let w = std.json.Writer.with_capacity(128)
     w.begin_object()
     w.field_bool("removed", existed)

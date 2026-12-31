@@ -613,14 +613,16 @@ pub fn art_svg_sanitize(bytes: [u8]) -> Result<std.bytes.Bytes, (str, str)> {
 
 priv struct ArtAssetRootSpec {
     rel_native: str
+    rel_pkg: str
     rel_ts: str
     env_key: str
 }
 
-priv fn art_asset_search_roots(data_dir: str, spec: ArtAssetRootSpec) -> Vec<str> needs { std.sys.Env } {
+priv fn art_asset_search_roots_for_exe(data_dir: str, exe_path_opt: Option<str>, spec: ArtAssetRootSpec) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
-    if std.sys.Env.var(spec.env_key) is .Some(v) && !v.is_empty() {
-        out.push(v)
+    if std.sys.Env.var(spec.env_key) is .Some(v) && !v.is_empty() { out.push(v) }
+    if exe_path_opt is .Some(ep) && places_parent_path(ep) is .Some(ed) && places_parent_path(ed) is .Some(epar) {
+        out.push(std.path.join(epar, spec.rel_pkg))
     }
     let bases: Vec<str> = [".", "..", "../.."]
     if !data_dir.is_empty() {
@@ -637,13 +639,14 @@ priv fn art_asset_search_roots(data_dir: str, spec: ArtAssetRootSpec) -> Vec<str
             if !c2.is_empty() && c2 != c1 { bases.push(c2.clone()) }
         }
     }
-    for i in 0..bases.len() {
-        out.push(std.path.join(bases[i], spec.rel_native))
-    }
-    for i in 0..bases.len() {
-        out.push(std.path.join(bases[i], spec.rel_ts))
-    }
+    for i in 0..bases.len() { out.push(std.path.join(bases[i], spec.rel_native)) }
+    for i in 0..bases.len() { out.push(std.path.join(bases[i], spec.rel_pkg)) }
+    for i in 0..bases.len() { out.push(std.path.join(bases[i], spec.rel_ts)) }
     out
+}
+
+priv fn art_asset_search_roots(data_dir: str, spec: ArtAssetRootSpec) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    art_asset_search_roots_for_exe(data_dir, ssh_resolve_self_exe_path_env(), spec)
 }
 
 priv fn art_substitute_template_single_pass(raw: str, title: str, desc: str) -> str {
@@ -702,6 +705,7 @@ pub fn art_load_template(
         data_dir,
         ArtAssetRootSpec {
             rel_native: "native/server/assets/artifacts-templates",
+            rel_pkg: "assets/artifacts-templates",
             rel_ts: "apps/host/src/artifacts/templates",
             env_key: "YUKI_ARTIFACTS_TEMPLATES_DIR",
         },
@@ -776,6 +780,7 @@ pub fn domain_artifacts_load_lib_http(
         data_dir,
         ArtAssetRootSpec {
             rel_native: "native/server/assets/artifacts-libs",
+            rel_pkg: "assets/artifacts-libs",
             rel_ts: "apps/host/src/artifacts/libs",
             env_key: "YUKI_ARTIFACTS_LIBS_DIR",
         },

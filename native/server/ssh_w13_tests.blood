@@ -1399,15 +1399,57 @@ test "Track3 PartB: binary magic inspection, 4-step offline resolver & portable 
         std.sys.write_text(std.path.join(cache_mac, "yuki-server.sha256"), "$mac_sha  yuki-server\n")?
         let cfg_s4 = SshRemoteBinConfig { data_dir: data_s4.clone(), exe_path: .None, exe_dir: .None, overrides: Map.new() }
         assert ssh_remote_bin_resolve(cfg_s4, SshRemoteBinQuery { os: "darwin", arch: "arm64", triple: "darwin-arm64", host_label: "mac.lab" }) is .Ok(SshResolvedRemoteBin { source: "cache", .. })
-        // Tampered `.sha256` -> fails closed with actionable error naming triple, path & env var!
+        // Tampered `.sha256` -> fails closed with actionable error naming triple, path, env var & concrete SHA mismatch!
         std.sys.write_text(std.path.join(cache_mac, "yuki-server.sha256"), "0000000000000000000000000000000000000000000000000000000000000000\n")?
         let err_res = ssh_remote_bin_resolve(cfg_s4, SshRemoteBinQuery { os: "darwin", arch: "arm64", triple: "darwin-arm64", host_label: "mac.lab" })
         let .Err(err_msg) = err_res else { assert false; return }
         assert err_msg.contains("darwin-arm64")
         assert err_msg.contains("remote-bin/darwin-arm64/yuki-server")
         assert err_msg.contains("YUKI_SSH_BLOOD_BIN_DARWIN_ARM64")
+        assert err_msg.contains("SHA-256 mismatch")
 
-        // 6. Portable macOS/Linux bootstrap & publish script checks + live `/bin/sh` mkdir-lock fallback execution!
+        // P2 #3: Concrete Step 5 diagnostics for 0755 dir mode, missing `.sha256`, and wrong-arch magic!
+        let bad_mode_data = std.path.join(root, "data-bad-mode")
+        std.sys.Fs.make_dir_all(std.path.join(bad_mode_data, "remote-bin"))?
+        let bad_mode_dir = std.path.join(bad_mode_data, "remote-bin/linux-x86_64-gnu")
+        std.sys.Fs.create_dir_mode(bad_mode_dir, 493u32)? // 0755
+        let ch755 = std.sys.command("chmod")
+        std.sys.arg(mut ch755, "755"); std.sys.arg(mut ch755, bad_mode_dir)
+        let _ = std.sys.Process.run_status(ch755)?
+        t3_write_bytes_mode(std.path.join(bad_mode_dir, "yuki-server"), elf_x64.view_of(), 448u32)?
+        let cfg_bm = SshRemoteBinConfig { data_dir: bad_mode_data.clone(), exe_path: .None, exe_dir: .None, overrides: Map.new() }
+        let .Err(bm_err) = ssh_remote_bin_resolve(cfg_bm, SshRemoteBinQuery { os: "linux", arch: "x86_64", triple: "linux-x86_64-gnu", host_label: "box" }) else { assert false; return }
+        assert bm_err.contains("0755") && bm_err.contains("chmod 700")
+        // Fix dir to 0700 without `.sha256` -> reports missing `.sha256` sidecar!
+        let ch700 = std.sys.command("chmod")
+        std.sys.arg(mut ch700, "700"); std.sys.arg(mut ch700, bad_mode_dir)
+        let _ = std.sys.Process.run_status(ch700)?
+        let .Err(nosha_err) = ssh_remote_bin_resolve(cfg_bm, SshRemoteBinQuery { os: "linux", arch: "x86_64", triple: "linux-x86_64-gnu", host_label: "box" }) else { assert false; return }
+        assert nosha_err.contains("missing required SHA-256 sidecar")
+        // Wrong-arch magic (Mach-O binary inside `linux-x86_64-gnu` dir with valid `.sha256`) -> reports magic mismatch!
+        std.sys.Fs.remove(std.path.join(bad_mode_dir, "yuki-server"))?
+        t3_write_bytes_mode(std.path.join(bad_mode_dir, "yuki-server"), macho_arm64.view_of(), 448u32)?
+        std.sys.write_text(std.path.join(bad_mode_dir, "yuki-server.sha256"), "$mac_sha\n")?
+        let .Err(magic_err) = ssh_remote_bin_resolve(cfg_bm, SshRemoteBinQuery { os: "linux", arch: "x86_64", triple: "linux-x86_64-gnu", host_label: "box" }) else { assert false; return }
+        assert magic_err.contains("header magic does not match")
+
+        // #1161 P1: Step 3 also probes `<exe_dir>/../../../dist/remote-bins/` (Mac source checkout layout)!
+        let repo_root = std.path.join(root, "fake-repo")
+        let repo_exe_dir = std.path.join(repo_root, "native/server/dist")
+        let repo_rb = std.path.join(repo_root, "dist/remote-bins/linux-x86_64-gnu")
+        std.sys.Fs.make_dir_all(repo_exe_dir)?
+        std.sys.Fs.make_dir_all(repo_rb)?
+        let elf_x64_sha = host_sha256_hex(elf_x64.view_of())
+        t3_write_bytes_mode(std.path.join(repo_rb, "yuki-server"), elf_x64.view_of(), 448u32)?
+        std.sys.write_text(
+            std.path.join(repo_root, "dist/remote-bins/manifest.json"),
+            "{\"version\":\"$SERVER_VERSION\",\"targets\":{\"linux-x86_64-gnu\":{\"sha256\":\"$elf_x64_sha\",\"size\":${elf_x64.len()}}}}",
+        )?
+        let cfg_repo = SshRemoteBinConfig { data_dir: "", exe_path: .None, exe_dir: .Some(repo_exe_dir), overrides: Map.new() }
+        let .Ok(repo_hit) = ssh_remote_bin_resolve(cfg_repo, SshRemoteBinQuery { os: "linux", arch: "x86_64", triple: "linux-x86_64-gnu", host_label: "devbox" }) else { assert false; return }
+        assert repo_hit.source == "packaged" && repo_hit.sha256 == elf_x64_sha
+
+        // 6. Portable macOS/Linux bootstrap & publish script checks + live `/bin/sh` BSD-`mv` & mkdir-lock fallback!
         let boot_cmd = dssh_build_blood_bootstrap_cmd("/tmp/yuki-r", mac_sha)
         assert boot_cmd.contains("flock -x 9")
         assert boot_cmd.contains("mkdir \"$$LOCKDIR\"")
@@ -1416,37 +1458,52 @@ test "Track3 PartB: binary magic inspection, 4-step offline resolver & portable 
         assert boot_cmd.contains("HELD_LOCK")
 
         let pub_root = std.path.join(root, "pub-test")
+        let prev_vdir = std.path.join(pub_root, "versions/blood-0000000000000000000000000000000000000000000000000000000000000001")
         let vdir = std.path.join(pub_root, "versions/blood-$mac_sha")
+        std.sys.Fs.make_dir_all(prev_vdir)?
         std.sys.Fs.make_dir_all(vdir)?
+        std.sys.Fs.symlink(prev_vdir, std.path.join(pub_root, "versions/current"))?
         let vbin = std.path.join(vdir, "yuki-server")
         t3_write_bytes_mode(vbin, macho_arm64.view_of(), 448u32)?
         let pub_cmd = dssh_build_blood_publish_cmd(DsshPublishCmdSpec {
             remote_root: pub_root.clone(),
             binary_path: vbin,
             candidate_dir: vdir.clone(),
-            prev_target: "",
-            prev_dir: "",
+            prev_target: prev_vdir.clone(),
+            prev_dir: prev_vdir.clone(),
         })
-        assert pub_cmd.contains("mv -hf")
+        assert !pub_cmd.contains("mv -hf")
         assert pub_cmd.contains("mv -Tf")
+        assert pub_cmd.contains("ln -sfn")
         assert pub_cmd.contains("mkdir \"$$LOCKDIR\"")
 
-        // Execute publish script with PATH containing only symlinks to core utils (NO `flock`!) to exercise mkdir lock fallback.
-        let noflock_bin = std.path.join(root, "noflock-bin")
-        std.sys.Fs.create_dir(noflock_bin)?
-        for tool in ["sh", "mkdir", "rm", "mv", "ln", "readlink", "cat", "kill", "sleep"] {
+        // Execute publish script with NO `flock` AND a BSD-style `mv` shim that rejects `-T` (macOS simulation)!
+        let bsd_bin = std.path.join(root, "bsd-bin")
+        std.sys.Fs.create_dir(bsd_bin)?
+        for tool in ["sh", "mkdir", "rm", "ln", "readlink", "cat", "kill", "sleep"] {
             if places_find_in_path(tool) is .Some(tp) {
-                std.sys.Fs.symlink(tp, std.path.join(noflock_bin, tool)) ?? ()
+                std.sys.Fs.symlink(tp, std.path.join(bsd_bin, tool)) ?? ()
             }
         }
+        let real_mv = places_find_in_path("mv") ?? "/bin/mv"
+        t3_write_bytes_mode(
+            std.path.join(bsd_bin, "mv"),
+            host_str_bytes("#!/bin/sh\nfor a in \"$$@\"; do case \"$$a\" in -*T*|-*h*) echo 'mv: illegal option' >&2; exit 1 ;; esac; done\nexec \"$real_mv\" \"$$@\"\n").view_of(),
+            448u32,
+        )?
         let sh_cmd = std.sys.command("/bin/sh")
         std.sys.arg(mut sh_cmd, "-c")
         std.sys.arg(mut sh_cmd, pub_cmd)
-        sh_cmd.env = .Some(["PATH=$noflock_bin"])
+        sh_cmd.env = .Some(["PATH=$bsd_bin"])
         let out = std.sys.Process.run_status(sh_cmd)?
         assert out.status is .Code { code: 0u8 }
         assert std.sys.Fs.resolve(std.path.join(pub_root, "versions/current"))? == std.sys.Fs.resolve(vdir)?
         assert !std.sys.Fs.exists(std.path.join(pub_root, "versions/.lock.d"))?
+        // Ensure temp `.current.*` symlink was cleaned up on BSD fallback!
+        let vers_entries = std.sys.Fs.list(std.path.join(pub_root, "versions"))?
+        for vi in 0..vers_entries.len() {
+            assert !vers_entries[vi].name.starts_with(".current.")
+        }
     }
 }
 

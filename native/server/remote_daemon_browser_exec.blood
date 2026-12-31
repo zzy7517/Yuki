@@ -646,12 +646,25 @@ priv fn remote_brw_apply_comp_tab_state(
     }
     if acp_json_opt_str(sf, "title") is .Some(t) { tab.title = t }
     if acp_json_opt_bool(sf, "loading") is .Some(l) { tab.loading = l }
-    if acp_json_opt_str(sf, "control") is .Some(ctrl) {
-        if ctrl == "idle" || ctrl == "agent" || ctrl == "human" || ctrl == "secretTaint" {
+    // Preserve authoritative Blood `secret_taint` / human `control` state:
+    // companion state events may escalate (e.g. `secretTaint: true` or `human`),
+    // but must NEVER silently clear `secret_taint` or release human control.
+    if acp_json_opt_bool(sf, "secretTaint") is .Some(st) && st {
+        tab.secret_taint = true
+        tab.control = "secretTaint"
+    }
+    if tab.secret_taint {
+        tab.control = "secretTaint"
+    } else if acp_json_opt_str(sf, "control") is .Some(ctrl) {
+        if ctrl == "secretTaint" {
+            tab.secret_taint = true
+            tab.control = "secretTaint"
+        } else if ctrl == "human" {
+            tab.control = "human"
+        } else if (ctrl == "idle" || ctrl == "agent") && tab.control != "human" {
             tab.control = ctrl
         }
     }
-    if acp_json_opt_bool(sf, "secretTaint") is .Some(st) { tab.secret_taint = st }
     if acp_json_opt_field(sf, "viewport") is .Some(vf) {
         if dbrow_parse_viewport_obj(vf) is .Ok(vp) { tab.viewport = vp }
     }
@@ -730,6 +743,7 @@ priv fn remote_brw_is_companion_engine_command(kind: str) -> bool {
 priv fn remote_brw_is_companion_forwarded_command(kind: str) -> bool {
     remote_brw_is_companion_engine_command(kind)
         || kind == "navigate"
+        || kind == "control"
         || kind == "input"
         || kind == "setViewport"
         || kind == "console"

@@ -566,7 +566,7 @@ test "W3A-6 M-021: private 0600 known_hosts, StrictHostKeyChecking mapping & non
         let .Some(rec) = dssh_get_host(db, hid)? else { assert false; return }
 
         // Seed existing `programStatus` in `deploy_meta_json` and verify `KnownHosts` cache preserves it!
-        dssh_persist_program_meta(db, hid, "running", .None, "", "/remote/yuki-server", now)
+        dssh_persist_program_meta(db, hid, "running", .None, "", "/remote/yuki-server", "", now)
         let k1 = dssh_resolve_host_keys(db, .Some(mock_ssh.clone()), rec, cfg_dir, .None, tmp.path(), .None, now)
         assert k1.own_file == own_path
         assert k1.files.len() >= 2u64
@@ -1242,6 +1242,11 @@ test "Track3 PartB: live SSH connect deploys darwin-arm64 cache binary, glibc<2.
         let _ = w3a6_poll_until_idle(db, mut rt, now)
         assert dssh_get_connection(db, hid_mac, now)?.status == "connected"
         assert (host_sql_query_opt_text_1(db, "SELECT status FROM machine WHERE id = ?1;", mid_mac)? ?? "") == "online"
+        // P1 #4: `dssh_finalize_connect` persists `rh.sha256` into `deploy_meta_json` & `remote_meta_json`!
+        let mac_dep_meta = host_sql_query_opt_text_1(db, "SELECT deploy_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid_mac)? ?? ""
+        let mac_rem_meta = host_sql_query_opt_text_1(db, "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid_mac)? ?? ""
+        assert mac_dep_meta.contains("\"sha256\":\"$mac_sha\"")
+        assert mac_rem_meta.contains("\"sha256\":\"$mac_sha\"")
 
         // 2. Old Linux glibc 2.31 host falls back to static `linux-x86_64-musl` binary and connects!
         std.sys.write_text(std.path.join(ctrl_dir, "os"), "Linux")?
@@ -1264,11 +1269,22 @@ test "Track3 PartB: live SSH connect deploys darwin-arm64 cache binary, glibc<2.
         let _ = w3a6_poll_until_idle(db, mut rt, now + 20i64)
         assert dssh_get_connection(db, hid_musl, now + 20i64)?.status == "connected"
 
-        // 3. Env-free reconnect (`dssh_start_reconnect_job_no_env`) resolves cross-arch binary from stored `subs.data_dir`/`overrides`!
+        // 3. P2 #6: `host_subsystems_capture_ssh_config` captures `exe_dir`/`overrides`/`remote_root_override`
+        //    at boot BEFORE any interactive connect, and `dssh_start_reconnect_job_no_env` uses them env-free!
+        let custom_rroot = std.path.join(remote_home, "custom-boot-root")
+        let fresh_subs = HostSubsystemsState.new(rt.subs.data_dir, rt.subs.default_cwd, .None, [])
+        defer { host_subsystems_shutdown_all(move fresh_subs) }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", custom_rroot)
+            std.sys.Env.Test.set("YUKI_SSH_BLOOD_BIN_LINUX_X86_64", std.path.join(musl_dir, "yuki-server"))
+            host_subsystems_capture_ssh_config(mut fresh_subs)
+        }
+        assert fresh_subs.ssh_remote_root_override == .Some(custom_rroot.clone())
+        assert fresh_subs.ssh_remote_bin_overrides.lookup("YUKI_SSH_BLOOD_BIN_LINUX_X86_64").is_some()
         let evs_r: Vec<HostWireOutboundEvent> = []
         let dirty_r: Vec<str> = []
         let started = dssh_start_reconnect_job_no_env(
-            db, mut rt.subs, hid_musl,
+            db, mut fresh_subs, hid_musl,
             DsshReconnectMeta {
                 next_retry_at_ms: now + 100i64,
                 delay_index: 0u32,
@@ -1283,7 +1299,20 @@ test "Track3 PartB: live SSH connect deploys darwin-arm64 cache binary, glibc<2.
             now + 100i64, mut evs_r, mut dirty_r,
         )
         assert started
-        let _ = w3a6_poll_until_idle(db, mut rt, now + 100i64)
+        assert !fresh_subs.ssh_connects.is_empty()
+        assert fresh_subs.ssh_connects[0].meta.remote_root_override == .Some(custom_rroot.clone())
+        let poll_r_evs: Vec<HostWireOutboundEvent> = []
+        let poll_r_dirty: Vec<str> = []
+        let spoll = std.sys.Poll.open()?
+        let sevs: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+        for _ in 0..400 {
+            domain_ssh_poll(db, mut fresh_subs, now + 100i64, mut poll_r_evs, mut poll_r_dirty)
+            if fresh_subs.ssh_connects.is_empty() { break }
+            let _ = try { std.sys.Poll.wait(mut spoll, mut sevs, .Some(10_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+        }
+        std.sys.Poll.close(mut spoll) ?? ()
         assert dssh_get_connection(db, hid_musl, now + 100i64)?.status == "connected"
+        let rmeta_after = host_sql_query_opt_text_1(db, "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid_musl)? ?? ""
+        assert rmeta_after.contains(custom_rroot)
     }
 }

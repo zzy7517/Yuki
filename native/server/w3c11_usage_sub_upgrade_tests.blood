@@ -1035,15 +1035,15 @@ test "W3C11 M-112: remotes SQL/4 standings, busy chats/daemon-hosted/bg-sessions
                ('sh-off', 'm-off', '', 'off.local', 22, '', 'manual', 5, 5, NULL),
                ('sh-gone', 'm-gone', 'Removed', 'gone.local', 22, '', 'manual', 6, 6, 999);
              INSERT INTO ssh_connection (host_id, status, at, remote_version, remote_platform, remote_arch, remote_libc) VALUES
-               ('sh-cur', 'connected', 10, '$cur_bin_sha', 'linux', 'x86_64', 'glibc'),
-               ('sh-old', 'connected', 10, 'sha-older-000', 'linux', 'x86_64', 'glibc'),
-               ('sh-pend', 'connected', 10, 'sha-older-000', 'linux', 'x86_64', 'glibc'),
-               ('sh-off', 'disconnected', 10, '$cur_bin_sha', 'linux', 'x86_64', 'glibc');
+               ('sh-cur', 'connected', 10, '$SERVER_VERSION', 'linux', 'x86_64', 'glibc'),
+               ('sh-old', 'connected', 10, '$SERVER_VERSION', 'linux', 'x86_64', 'glibc'),
+               ('sh-pend', 'connected', 10, '$SERVER_VERSION', 'linux', 'x86_64', 'glibc'),
+               ('sh-off', 'disconnected', 10, '$SERVER_VERSION', 'linux', 'x86_64', 'glibc');
              INSERT INTO ssh_host_runtime (host_id, conn_gen, deploy_meta_json, updated_at) VALUES
-               ('sh-cur', 1, '{\"programStatus\":\"running\"}', 10),
-               ('sh-old', 1, '{\"programStatus\":\"running\"}', 10),
-               ('sh-pend', 1, '{\"programStatus\":\"update-pending\"}', 10),
-               ('sh-off', 1, '{\"programStatus\":\"failed\"}', 10);",
+               ('sh-cur', 1, '{\"programStatus\":\"running\",\"sha256\":\"$cur_bin_sha\"}', 10),
+               ('sh-old', 1, '{\"programStatus\":\"running\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000001\"}', 10),
+               ('sh-pend', 1, '{\"programStatus\":\"update-pending\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000001\"}', 10),
+               ('sh-off', 1, '{\"programStatus\":\"failed\",\"sha256\":\"$cur_bin_sha\"}', 10);",
         )?
         let rems = provide { std.sys.Env.Empty } { upg_collect_remotes(db, data_dir) }
         assert rems.len() == 4u64
@@ -1121,5 +1121,28 @@ test "W3C11 M-112: remotes SQL/4 standings, busy chats/daemon-hosted/bg-sessions
         assert upg_ssh_of_fetch(false, .Some("ssh -i /key")) == .Some("ssh -i /key -oBatchMode=yes")
         assert upg_ssh_of_fetch(false, .Some("/usr/bin/ssh -p 2222")) == .Some("/usr/bin/ssh -p 2222 -oBatchMode=yes")
         assert upg_ssh_of_fetch(false, .Some("/opt/my-ssh-wrapper --arg")).is_none()
+
+        // 7. #1161 P0 Blood side: packaged `Yuki.app/Contents/Resources/host/bin/yuki-server`
+        //    discovers `<exe_dir>/../assets/` for pricing catalog and artifact templates/libs without env vars!
+        let fake_pkg_exe = "/Applications/Yuki.app/Contents/Resources/host/bin/yuki-server"
+        provide { std.sys.Env.Empty } {
+            let price_cands = dusage_bundled_gz_candidates_for_exe("", .Some(fake_pkg_exe.clone()))
+            assert host_vec_contains_str(price_cands, "/Applications/Yuki.app/Contents/Resources/host/assets/bundled-prices.json.gz")
+            assert host_vec_contains_str(price_cands, "../assets/bundled-prices.json.gz")
+            let tpl_roots = art_asset_search_roots_for_exe("", .Some(fake_pkg_exe.clone()), ArtAssetRootSpec {
+                rel_native: "native/server/assets/artifacts-templates",
+                rel_pkg: "assets/artifacts-templates",
+                rel_ts: "apps/host/src/artifacts/templates",
+                env_key: "YUKI_ARTIFACTS_TEMPLATES_DIR",
+            })
+            assert host_vec_contains_str(tpl_roots, "/Applications/Yuki.app/Contents/Resources/host/assets/artifacts-templates")
+            let lib_roots = art_asset_search_roots_for_exe("", .Some(fake_pkg_exe.clone()), ArtAssetRootSpec {
+                rel_native: "native/server/assets/artifacts-libs",
+                rel_pkg: "assets/artifacts-libs",
+                rel_ts: "apps/host/src/artifacts/libs",
+                env_key: "YUKI_ARTIFACTS_LIBS_DIR",
+            })
+            assert host_vec_contains_str(lib_roots, "/Applications/Yuki.app/Contents/Resources/host/assets/artifacts-libs")
+        }
     }
 }
