@@ -112,15 +112,4 @@ export const avatarFill = (name: string): string => {
   return AVATAR_FILLS[h % AVATAR_FILLS.length]!;
 };
 
-const luminance = (hex: string): number => {
-  const [r, g, b] = [1, 3, 5].map((i) => {
-    const v = Number.parseInt(hex.slice(i, i + 2), 16) / 255;
-    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
-};
-
-/** The text colour with the better contrast on a fill. */
-// design-value: black or white on an identity fill above, whichever reads; the same in both themes
-export const avatarInk = (fill: string): string =>
-  luminance(fill) > 0.179 ? "#000000" : "#FFFFFF";
+export { contrastingInk as avatarInk } from "../ui/colors";

@@ -44,8 +44,26 @@ export function CodeBlock(props: {
   });
 
   return (
-    <View style={{ gap: space[4] }}>
-      <View style={{ ...row, gap: space[8] }}>
+    <View
+      style={{
+        borderWidth: border.hair,
+        borderColor: c().border,
+        borderRadius: radius.lg,
+        backgroundColor: c().canvas,
+        overflow: "hidden",
+      }}
+    >
+      <View
+        style={{
+          ...row,
+          gap: space[8],
+          paddingHorizontal: space[12],
+          paddingVertical: space[4],
+          borderBottomWidth: border.hair,
+          borderColor: c().border,
+          backgroundColor: c().surface,
+        }}
+      >
         <Label
           variant="small"
           tone="muted"
@@ -73,17 +91,13 @@ export function CodeBlock(props: {
       <Scroll
         style={{
           maxHeight: page() ? pageBlockHeight : blockHeight,
-          backgroundColor: c().surface,
-          borderWidth: border.hair,
-          borderColor: c().border,
-          borderRadius: radius.md,
         }}
       >
         <If
           when={props.showLineNumbers}
           else={
             <Selectable style={{ padding: space[12] }}>
-              <Label variant="caption" mono>
+              <Label variant="small" mono>
                 {expanded() ? preview().full : preview().text}
               </Label>
             </Selectable>
@@ -96,8 +110,8 @@ export function CodeBlock(props: {
                   style={{ ...row, alignItems: "flex-start", gap: space[8] }}
                 >
                   <Label
-                    variant="caption"
-                    tone="faint"
+                    variant="small"
+                    tone="muted"
                     mono
                     style={{
                       width: lineNumberWidth,
@@ -108,7 +122,7 @@ export function CodeBlock(props: {
                     {String(preview().startLine + idx())}
                   </Label>
                   <Selectable style={{ flex: 1, minWidth: 0 }}>
-                    <Label variant="caption" mono>
+                    <Label variant="small" mono>
                       {line() || " "}
                     </Label>
                   </Selectable>

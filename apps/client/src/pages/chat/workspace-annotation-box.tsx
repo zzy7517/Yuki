@@ -252,9 +252,7 @@ function AnnotationLayer(props: {
                 state.annotationDelivery.set(value);
               }}
               height={control.sm}
-              labelVariant="caption"
               subtle
-              boldActive
             />
           </View>
         </If>

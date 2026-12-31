@@ -1,7 +1,15 @@
-import { computed, colorScheme, effect, View, windowSize, type JSX } from "nsh";
+import {
+  computed,
+  colorScheme,
+  setTheme,
+  effect,
+  View,
+  windowSize,
+  type JSX,
+} from "nsh";
 import { Scrollbar } from "nsh/base";
 import { type Layout, Fonts, Palette, SafeArea, Screen } from "../ui";
-import { palette } from "../components/theme";
+import { elyTheme, palette } from "../components/theme";
 import { scrollbarTheme } from "../components/scrollbar";
 import {
   desktopTranslucent,
@@ -28,6 +36,9 @@ export function AppFrame(props: {
 }): JSX.Element {
   const { paletteId, fonts } = props.appearance;
   const c = computed(() => palette(colorScheme(), paletteId()));
+  effect(() => {
+    setTheme(elyTheme(paletteId()));
+  });
   // The connection and loading screens use the same frame as the workspace.
   const win = useDesktopFrame();
   useStartupWindowBoundsGuard(win);

@@ -629,9 +629,7 @@ export function WorkspaceDiff(props: {
                   state.split.set(value === "split");
                 }}
                 height={control.md}
-                labelVariant="caption"
                 subtle
-                boldActive
               />
             </If>
           </If>

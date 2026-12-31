@@ -41,16 +41,20 @@ export const tracking = { code: 0.08, tight: -0.02 } as const;
 /** Border widths. */
 export const border = { hair: 1, thick: 2 } as const;
 
-/**
- * Corner radii aligned with Tone UI v1.3 (`6/10/16/22px` + `999` capsule pill):
- * `sm` for tags/checkboxes, `md` for controls, `lg` for cards/menus/popovers, `xl` for dialogs,
- * `pill` for horizontal capsules, switches, and badges.
- */
-export const radius = { sm: 6, md: 10, lg: 16, xl: 22, pill: 999 } as const;
+/** ELY shadcn radii. Keep Yuki's compact control heights and touch targets. */
+export const radius = {
+  check: 4,
+  sm: 6,
+  md: 8,
+  lg: 10,
+  xl: 14,
+  confirmation: 22,
+  pill: 999,
+} as const;
 
 /** A view drawn faded: `disabled` (what cannot be used now), `muted` (what is there but not the
  * point). */
-export const opacity = { disabled: 0.45, muted: 0.7 } as const;
+export const opacity = { disabled: 0.5, muted: 0.7 } as const;
 
 /** What draws over what: a sticky bar, the island, a dialog with its scrim, a toast. Order inside
  * one component (1, 2, 3) is that component's own. */
@@ -77,93 +81,44 @@ type ShadowLayer = {
 };
 type ShadowSet = {
   control: ShadowLayer[];
-  primary: ShadowLayer[];
   card: ShadowLayer[];
   popover: ShadowLayer[];
   modal: ShadowLayer[];
   float: ShadowLayer[];
 };
 
-/** Pure architectural neutral light shadows: crisp contact + ambient ink shade. */
-const shadowLight: ShadowSet = {
-  control: [{ x: 0, y: 1, blur: 2, color: "#09090b0d" }],
-  primary: [
-    { x: 0, y: 1, blur: 2, color: "#09090b2e" },
-    { x: 0, y: 2, blur: 6, spread: -1, color: "#09090b1a" },
-  ],
-  card: [
-    { x: 0, y: 1, blur: 2, color: "#09090b08" },
-    { x: 0, y: 2, blur: 8, spread: -2, color: "#09090b0d" },
-  ],
-  popover: [
-    { x: 0, y: 1, blur: 2, color: "#09090b0d" },
-    { x: 0, y: 4, blur: 12, spread: -2, color: "#09090b14" },
-    { x: 0, y: 16, blur: 40, spread: -8, color: "#09090b22" },
-  ],
-  modal: [
-    { x: 0, y: 2, blur: 4, color: "#09090b0d" },
-    { x: 0, y: 12, blur: 24, spread: -6, color: "#09090b1c" },
-    { x: 0, y: 32, blur: 72, spread: -16, color: "#09090b33" },
-  ],
-  float: [
-    { x: 0, y: 1, blur: 3, color: "#09090b1c" },
-    { x: 0, y: 6, blur: 20, spread: -4, color: "#09090b22" },
-  ],
-};
+/** ELY xs, sm, md and lg shadows. Dark surfaces need more contact contrast. */
+function elevations(controlInk: string, ink: string): ShadowSet {
+  const contact = [{ x: 0, y: 1, blur: 2, color: controlInk }];
+  const modal = [
+    { x: 0, y: 10, blur: 15, spread: -3, color: ink },
+    { x: 0, y: 4, blur: 6, spread: -4, color: ink },
+  ];
+  return {
+    control: contact,
+    card: [
+      { x: 0, y: 1, blur: 3, color: ink },
+      { x: 0, y: 1, blur: 2, spread: -1, color: ink },
+    ],
+    popover: [
+      { x: 0, y: 4, blur: 6, spread: -1, color: ink },
+      { x: 0, y: 2, blur: 4, spread: -2, color: ink },
+    ],
+    modal,
+    float: modal,
+  };
+}
 
-/** Dark ground (`#101820`): a tighter black contact shadow plus a deeper ambient wash. */
-const shadowDark: ShadowSet = {
-  control: [{ x: 0, y: 1, blur: 2, color: "#00000066" }],
-  primary: [
-    { x: 0, y: 1, blur: 2, color: "#00000080" },
-    { x: 0, y: 2, blur: 6, spread: -1, color: "#00000066" },
-  ],
-  card: [
-    { x: 0, y: 1, blur: 2, color: "#00000080" },
-    { x: 0, y: 4, blur: 12, color: "#00000099" },
-  ],
-  popover: [
-    { x: 0, y: 2, blur: 6, color: "#00000099" },
-    { x: 0, y: 12, blur: 32, color: "#000000cc" },
-  ],
-  modal: [
-    { x: 0, y: 4, blur: 12, color: "#00000099" },
-    { x: 0, y: 24, blur: 64, spread: -8, color: "#000000e6" },
-  ],
-  float: [
-    { x: 0, y: 2, blur: 6, color: "#00000099" },
-    { x: 0, y: 8, blur: 24, color: "#000000cc" },
-  ],
-};
+const shadowLight = elevations("#0000000d", "#0000001a");
+const shadowDark = elevations("#00000033", "#00000066");
 
-/**
- * A shadow, as a `boxShadow` value (already the list the view takes), from the least lift to the
- * most: `control` for a control that takes a press and has a box (a plain button, a segmented
- * switch), `primary` for the primary button, `card` for what rests on the page (a board's card,
- * a task page's card, the composer's box, a question's card), `popover` for menus and popovers,
- * `modal` for a dialog, `float` for what floats over content (a toast, a floating button). What
- * is typed into (a field, a select's box) takes none.
- * Light and dark are different: slate on white, in layers that reach farther as the thing stands
- * higher; a deeper black contact and ambient wash on the dark ground. Read it in the view, so a
- * theme change redraws it.
- */
 export function shadow(): ShadowSet {
   return colorScheme() === "dark" ? shadowDark : shadowLight;
 }
 
-/**
- * The light on the primary button's face, a `backgroundImage` over its ground: a wash of white
- * from the top edge that is gone past the middle, and a hair of shade at the foot. Black and
- * white only, so it sits on the brand of any palette, light or dark (on the dark default's
- * near-white button only the shade at the foot shows).
- */
-export const sheen =
-  "linear-gradient(180deg, #ffffff1a 0%, #ffffff00 60%, #0000000f 100%)";
-
-/** The keyboard focus ring (its colour is the palette's `ring`): `ring` 2px outside the view,
- * `ringInset` 1px inside, for a row against an edge that would cut a ring outside it off. */
+/** A solid outer ring for controls, a solid inset for rows clipped by their parent. */
 export const focus = {
-  ring: { outlineWidth: 2, outlineOffset: 2 },
+  ring: { outlineWidth: 3, outlineOffset: 0 },
   ringInset: { outlineWidth: 1, outlineOffset: -1 },
 } as const;
 

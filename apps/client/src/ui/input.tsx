@@ -3,18 +3,15 @@ import {
   type JSX,
   type TextStyle,
   type ViewStyle,
-  effect,
-  reduceMotion,
   signal,
-  untracked,
-  View,
 } from "nsh";
 
 import { Input } from "nsh/base";
+import { FormField as ElyFormField } from "ely/shadcn";
 import { pickerTarget } from "./element-picker";
-import { motion, passing } from "./motion";
 import {
   colors,
+  focusRing,
   fontFamily,
   Fonts,
   Screen,
@@ -22,35 +19,7 @@ import {
   textSmoothing,
   textStyle,
 } from "./theme";
-import { control, radius, space, weight } from "./tokens";
-import { Label } from "./text";
-
-/**
- * A line of a form field coming in where it was not (the error under a field): its words fade in
- * over `motion.error`, so it is read as arriving rather than appearing. Only while that plays does
- * it carry an opacity of its own; with less motion asked for it is simply there.
- */
-function FieldLine(props: { children: JSX.Element }): JSX.Element {
-  const entering = passing();
-  effect(() => {
-    if (untracked(() => reduceMotion())) {
-      return;
-    }
-    void entering.play(
-      {
-        keyframes: { opacity: [0, 1] },
-        duration: motion.error,
-        easing: motion.open,
-      },
-      true,
-    );
-  });
-  return (
-    <View role="alert" style={entering.style()}>
-      {props.children}
-    </View>
-  );
-}
+import { border, control, radius, shadow, space } from "./tokens";
 
 type FieldInputProps = Pick<
   Parameters<typeof Input>[0],
@@ -94,7 +63,7 @@ export function Field(
     masked?: boolean;
     maxLength?: number;
     multiline?: boolean;
-    /** Compact 28px single-line height with `small` text and strong resting border. */
+    /** Compact 28px single-line height with `small` text. */
     compact?: boolean;
     /** Highlights the border in red when validation failed. */
     invalid?: boolean;
@@ -165,21 +134,24 @@ export function Field(
         props.onBlur?.();
       }}
       focusStyle={{
-        borderColor: props.invalid === true ? color().red : color().ink,
+        ...(props.style?.borderWidth === 0 ? {} : focusRing(color())),
+        borderColor: props.invalid === true ? color().red : color().ring,
+        ...(props.invalid === true ? { outlineColor: color().red } : {}),
       }}
       style={{
         color: color().foreground,
-        placeholderColor:
-          props.compact === true ? color().faint : color().muted,
+        placeholderColor: color().muted,
         backgroundColor: color().input,
         fontFamily: fontFamily(fonts().interface),
         fontSmoothing: textSmoothing(),
         ...textStyle(type(props.compact === true ? "small" : "body")),
-        height: props.compact === true ? control.md : space[32],
-        paddingHorizontal: space[8],
+        height: props.compact === true ? control.md : control.lg,
+        paddingHorizontal: props.compact === true ? space[8] : space[12],
         paddingVertical: props.compact === true ? 0 : space[4],
-        borderWidth: 1,
-        borderColor: props.compact === true ? color().strong : color().border,
+        borderWidth: border.hair,
+        borderColor: color().strong,
+        boxShadow:
+          props.style?.borderWidth === 0 ? undefined : shadow().control,
         borderRadius: radius.md,
         ...(props.multiline === true ? { overflow: "hidden" as const } : {}),
         ...props.style,
@@ -205,26 +177,16 @@ export function FormField(props: {
   style?: ViewStyle;
   children?: JSX.Element;
 }): JSX.Element {
+  // The control stays a slot. ELY TextField draws another visible label and
+  // cannot forward our input ref, selection, paste and composition events.
   return (
-    <View style={{ gap: space[4], ...props.style }}>
-      <Label variant="small" weight={weight.medium}>
-        {props.label}
-      </Label>
+    <ElyFormField
+      label={props.label}
+      hint={props.hint ?? ""}
+      error={props.error ?? ""}
+      style={{ gap: space[4], ...props.style }}
+    >
       {props.children}
-      <If when={props.error}>
-        <FieldLine>
-          <Label variant="small" tone="red">
-            {props.error}
-          </Label>
-        </FieldLine>
-      </If>
-      <If
-        when={(props.error === undefined || props.error === "") && props.hint}
-      >
-        <Label variant="small" tone="muted">
-          {props.hint}
-        </Label>
-      </If>
-    </View>
+    </ElyFormField>
   );
 }

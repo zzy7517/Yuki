@@ -1,48 +1,15 @@
 import { type JSX, type ViewStyle, View } from "nsh";
 import type { IconName } from "./icons";
-import { type light, colors, row } from "./theme";
+import { colors, row } from "./theme";
 
-import { border, icon, layer, shadow, space } from "./tokens";
+import { border, icon, layer, shadow, space, weight } from "./tokens";
 import { Icon, Label } from "./text";
 
-export type BannerTone = "neutral" | "info" | "success" | "warning" | "danger";
+import { noticeStyles, type NoticeStyle, type NoticeTone } from "./notice";
 
-const toneStyles: Record<
-  BannerTone,
-  {
-    text: keyof typeof light;
-    icon: keyof typeof light;
-    border: keyof typeof light;
-    defaultIcon?: IconName;
-  }
-> = {
-  neutral: { text: "ink", icon: "mutedInk", border: "border" },
-  info: { text: "ink", icon: "blue", border: "border", defaultIcon: "info" },
-  success: {
-    text: "ink",
-    icon: "green",
-    border: "border",
-    defaultIcon: "check",
-  },
-  warning: {
-    text: "warningInk",
-    icon: "warning",
-    border: "border",
-    defaultIcon: "warning",
-  },
-  danger: {
-    text: "red",
-    icon: "red",
-    border: "red",
-    defaultIcon: "warning",
-  },
-};
+export type BannerTone = NoticeTone;
 
-/**
- * Full-width page or section banner aligned with Tone UI v1.3 (`ToneBanner` / `TONE-024`):
- * calm opaque neutral `surface` with a bottom hairline border (red border on `danger`, zero
- * pastel washes, zero left stripe) and a `1.5px` semantic linear icon.
- */
+/** The full-width alert shares the page edge and keeps a danger rule for failures. */
 export function Banner(props: {
   tone?: BannerTone;
   text?: string;
@@ -60,7 +27,7 @@ export function Banner(props: {
 }): JSX.Element {
   const c = colors();
   const tone = (): BannerTone => props.tone ?? "neutral";
-  const spec = () => toneStyles[tone()];
+  const spec = (): NoticeStyle => noticeStyles[tone()];
   const iconName = () =>
     props.phone === true || props.icon === false
       ? undefined
@@ -93,11 +60,11 @@ export function Banner(props: {
             ? space[12]
             : space[8],
         paddingHorizontal: space[16],
-        gap: space[8],
+        gap: space[12],
         flexShrink: 0,
         backgroundColor: c().surface,
         borderBottomWidth: border.hair,
-        borderColor: c()[spec().border],
+        borderColor: tone() === "danger" ? c().red : c().border,
         ...props.style,
       }}
     >
@@ -106,7 +73,12 @@ export function Banner(props: {
       </If>
       <If when={props.text}>
         {(text) => (
-          <Label variant="small" tone={spec().text} style={{ flex: 1 }}>
+          <Label
+            variant="small"
+            weight={weight.medium}
+            tone={spec().text}
+            style={{ flex: 1 }}
+          >
             {text()}
           </Label>
         )}

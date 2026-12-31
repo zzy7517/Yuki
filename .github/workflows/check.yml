@@ -16,12 +16,16 @@ jobs:
   static:
     name: Static checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install Rust for the ELY client
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=1.97.0" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -29,8 +33,11 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/yuki-nsh
-          key: nsh-${{ runner.os }}-${{ hashFiles('scripts/nsh.mjs') }}
+          path: |
+            ~/.cache/yuki-nsh
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: nsh-${{ runner.os }}-${{ hashFiles('scripts/nsh.mjs', 'apps/client/ely/Cargo.lock') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/dprint
@@ -83,7 +90,7 @@ jobs:
   test-client:
     name: Client tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -92,6 +99,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install Rust for the ELY client
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=1.97.0" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -99,8 +110,11 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/yuki-nsh
-          key: nsh-${{ runner.os }}-${{ hashFiles('scripts/nsh.mjs') }}
+          path: |
+            ~/.cache/yuki-nsh
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: nsh-${{ runner.os }}-${{ hashFiles('scripts/nsh.mjs', 'apps/client/ely/Cargo.lock') }}
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Run client tests shard

@@ -1,6 +1,6 @@
 import { View, type JSX } from "nsh";
 import { row, Screen } from "./theme";
-import { space } from "./tokens";
+import { space, weight } from "./tokens";
 import { Selectable } from "./selectable";
 import { Label } from "./text";
 
@@ -33,7 +33,8 @@ export function Descriptions(props: {
             >
               <If when={!!item().label || !stacked()}>
                 <Label
-                  variant="caption"
+                  variant="small"
+                  weight={weight.medium}
                   tone="muted"
                   style={
                     stacked() ? undefined : { width: labelWidth, flexShrink: 0 }

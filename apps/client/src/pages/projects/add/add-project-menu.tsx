@@ -15,10 +15,10 @@ import {
   screenInsets,
   control,
   icon,
-  radius,
-  shadow,
   space,
   weight,
+  popupSurface,
+  menuSheetSurface,
 } from "../../../ui";
 import { projectFailure } from "../project-failure";
 import {
@@ -326,13 +326,9 @@ export function AddProjectMenu(props: {
   const surfaceInsets = screenInsets();
   const bottomInset = (): number =>
     Math.max(safeArea().bottom, surfaceInsets().bottom);
-  const popupStyle = () => ({
-    borderWidth: 1,
-    borderColor: c().strong,
-    borderRadius: radius.lg,
-    overflow: "hidden" as const,
-    backgroundColor: c().canvas,
-    boxShadow: shadow().popover,
+  const popupStyle = (): ViewStyle => ({
+    ...popupSurface(c()),
+    overflow: "hidden",
     ...rise().style,
   });
   const trigger = (): JSX.Element => (
@@ -345,7 +341,10 @@ export function AddProjectMenu(props: {
       iconSize={props.iconSize}
       style={props.trigger}
       onPress={() => {
-        show(!open());
+        // Popover already toggles its trigger. Only the phone sheet needs a press handler.
+        if (phone()) {
+          show(!open());
+        }
       }}
     />
   );
@@ -381,9 +380,7 @@ export function AddProjectMenu(props: {
           }}
           popupStyle={{
             width: "100%",
-            borderTopWidth: 1,
-            borderColor: c().strong,
-            backgroundColor: c().canvas,
+            ...menuSheetSurface(c()),
             maxHeight: sheetMaxHeight,
             paddingBottom: space[8] + bottomInset(),
           }}

@@ -1,3 +1,4 @@
+import { menuSheetSurface, popupSurface } from "./popup-surface";
 import {
   type JSX,
   type ViewRef,
@@ -28,7 +29,7 @@ import { hoverFade, menuMotion, pressFade } from "./motion";
 import { screenInsets } from "./safe-area";
 import { SmoothScroll } from "./smooth-scroll";
 
-import { icon, radius, shadow, space, weight } from "./tokens";
+import { icon, radius, space, weight } from "./tokens";
 import { Icon, Label } from "./text";
 import { canHover, touchScreen, touchRow } from "./pointer";
 
@@ -188,12 +189,8 @@ export function MenuFrame(props: {
     Math.max(safeArea().bottom, surfaceInsets().bottom);
   const rise = () => menuMotion(props.align ?? "start", reduceMotion());
   const popupStyle = (): ViewStyle => ({
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: c().border,
-    backgroundColor: c().canvas,
+    ...popupSurface(c()),
     overflow: "hidden",
-    boxShadow: shadow().popover,
     ...props.popupStyle,
     ...rise().style,
   });
@@ -215,9 +212,7 @@ export function MenuFrame(props: {
         : space[8];
     return {
       width: "100%",
-      borderTopWidth: 1,
-      borderColor: c().strong,
-      backgroundColor: c().canvas,
+      ...menuSheetSurface(c()),
       ...props.sheetStyle,
       paddingBottom: baseBottom + bottomInset(),
     };

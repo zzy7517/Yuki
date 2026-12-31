@@ -1,6 +1,6 @@
 import {
   colors,
-  focusRing,
+  TabItem,
   Label,
   row,
   StatusDot,
@@ -135,34 +135,29 @@ export function HostTabs(props: {
                 : tab.name;
             };
             return (
-              <View
-                ref={(node) => {
+              <TabItem
+                controlRef={(node) => {
                   roving.register(item().id, node);
                   if (active() && props.editTabFocus?.restore === true) {
                     node.focus();
                   }
                 }}
-                role="tab"
+                variant="line"
                 focusable={
                   props.disabled !== true && roving.isTabStop(item().id)
                 }
-                accessibilityLabel={item().name}
-                accessibilityDescription={item().detail}
-                accessibilityState={{
-                  selected: active(),
-                  disabled: props.disabled,
-                }}
+                label={item().name}
+                description={item().detail}
+                selected={active()}
+                disabled={props.disabled}
                 onPress={() => {
                   select(item().id);
                 }}
-                focusVisibleStyle={focusRing(c(), "inset")}
                 style={{
-                  ...row,
                   height: height(),
                   minWidth: touchScreen ? control.touch : undefined,
                   gap: props.phone ? space[4] : space[4] + space[2],
                   flexShrink: 0,
-                  cursor: props.disabled === true ? "default" : "pointer",
                 }}
               >
                 <If when={item().color}>
@@ -209,7 +204,7 @@ export function HostTabs(props: {
                     }}
                   />
                 </If>
-              </View>
+              </TabItem>
             );
           }}
         </Each>

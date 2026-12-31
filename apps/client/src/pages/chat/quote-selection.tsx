@@ -1,4 +1,5 @@
 import { Button, colors, control, shadow, space } from "../../ui";
+import { floatingGlass } from "../../ui/glass";
 import type { MessageView } from "@yuki/client-contracts";
 import { type Bounds, type ViewRef, Overlay, signal, type JSX } from "nsh";
 import type { TextSelection } from "../../components/editor";
@@ -163,10 +164,10 @@ export function QuoteSelectionOverlay(props: {
             style={{
               paddingHorizontal: space[12],
               gap: space[4],
-              backgroundColor: c().canvas,
               borderWidth: 1,
               borderColor: c().border,
               boxShadow: shadow().float,
+              ...floatingGlass(c(), c().canvas, "pill"),
             }}
             onPressDown={props.controller.pressStart}
             onPressUp={props.controller.pressEnd}

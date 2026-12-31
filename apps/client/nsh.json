@@ -87,5 +87,7 @@
       }
     }
   },
+  "rust": ["ely"],
+  "theme": "ely/theme.json",
   "features": ["websocket"]
 }

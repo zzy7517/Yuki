@@ -1,3 +1,4 @@
+import { nativeGlass } from "../../ui/glass";
 import { effect, keymap, platform, Scroll, signal, View, type JSX } from "nsh";
 
 import { FocusAreas } from "../../app/focus-areas";
@@ -10,7 +11,7 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import {
   ConfirmDialog,
-  hint,
+  TabItem,
   Button,
   colors,
   focusRing,
@@ -276,30 +277,20 @@ export function CenterTabBar(props: {
               const active = (): boolean =>
                 props.controller.activeId() === MAIN_TAB_ID;
               return (
-                <View
-                  ref={(node) => {
+                <TabItem
+                  controlRef={(node) => {
                     roving.register(MAIN_TAB_ID, node);
                   }}
                   testID="center-tab-main"
-                  role="tab"
+                  variant="toolbar"
                   focusable={roving.isTabStop(MAIN_TAB_ID)}
-                  accessibilityLabel={
-                    props.mainLabel || uiText("centerMainSession")
-                  }
-                  hitSlop={touchSlop(control.md)}
-                  tooltip={hint(props.mainLabel, c)}
-                  accessibilityState={{ selected: active() }}
+                  label={props.mainLabel || uiText("centerMainSession")}
+                  tooltip={props.mainLabel}
+                  selected={active()}
                   onPress={() => {
                     pressTab();
                   }}
-                  hoverStyle={
-                    canHover && !active()
-                      ? { backgroundColor: c().selectedSoft }
-                      : undefined
-                  }
-                  focusVisibleStyle={focusRing(c(), "inset")}
                   style={{
-                    ...row,
                     alignItems: "center",
                     gap: space[4],
                     height: control.md,
@@ -307,11 +298,7 @@ export function CenterTabBar(props: {
                     paddingHorizontal:
                       props.task === true ? space[8] : space[12],
                     borderRadius: radius.lg,
-                    backgroundColor: active() ? c().selected : "transparent",
-                    cursor: "pointer",
                     flexShrink: 0,
-                    ...hoverFade(),
-                    ...chosenFade(active()),
                   }}
                 >
                   <If
@@ -337,7 +324,7 @@ export function CenterTabBar(props: {
                       {props.mainLabel || uiText("centerMainSession")}
                     </Label>
                   </If>
-                </View>
+                </TabItem>
               );
             })()}
 
@@ -452,45 +439,45 @@ export function CenterTabBar(props: {
                         alignItems: "center",
                         height: control.md,
                         maxWidth: tabMaxWidth,
-                        paddingLeft: space[12],
+                        paddingLeft: nativeGlass ? 0 : space[12],
                         paddingRight: space[4],
                         gap: space[4],
                         borderRadius: radius.lg,
-                        backgroundColor: active()
-                          ? c().selected
-                          : "transparent",
+                        backgroundColor:
+                          active() && !nativeGlass
+                            ? c().selected
+                            : "transparent",
                         flexShrink: 0,
                         ...hoverFade(),
                         ...chosenFade(active()),
                       }}
                     >
-                      <View
-                        ref={(node) => {
+                      <TabItem
+                        controlRef={(node) => {
                           roving.register(tab().id, node);
                         }}
                         testID={`center-tab-${tab().id}`}
-                        role="tab"
+                        variant="closable"
                         focusable={roving.isTabStop(tab().id)}
-                        accessibilityLabel={label()}
-                        tooltip={hint(detail(), c)}
-                        accessibilityState={{ selected: active() }}
+                        label={label()}
+                        tooltip={detail()}
+                        selected={active()}
                         onPress={() => {
                           pressTab(tab());
                         }}
-                        hoverStyle={
-                          canHover && !active()
-                            ? { backgroundColor: c().selectedSoft }
-                            : undefined
-                        }
-                        focusVisibleStyle={focusRing(c(), "inset")}
                         style={{
-                          ...row,
                           alignItems: "center",
                           gap: space[4],
                           minWidth: 0,
                           flexShrink: 1,
                           height: control.md,
-                          cursor: "pointer",
+                          ...(nativeGlass
+                            ? {
+                                paddingLeft: space[8],
+                                paddingRight: space[4],
+                                borderRadius: radius.lg,
+                              }
+                            : {}),
                         }}
                       >
                         <If when={tab().kind === "file"}>
@@ -635,7 +622,7 @@ export function CenterTabBar(props: {
                         >
                           <StatusDot color={c().warning} />
                         </If>
-                      </View>
+                      </TabItem>
                       <View
                         testID={`center-tab-close-${tab().id}`}
                         role="button"

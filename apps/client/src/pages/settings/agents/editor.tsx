@@ -10,7 +10,7 @@ import {
   BackButton,
   CloseButton,
   avatar,
-  border,
+  Tabs,
   control,
   icon,
   radius,
@@ -55,13 +55,12 @@ function InPlaceRuntimeBridge(props: {
 }
 
 /** The editor dialog's height off phones, its header (taller on phones and when creating), its
- * tab column and a tab, and the footer when creating. */
+ * tab column, and the footer when creating. */
 const editorHeight = 520;
 const phoneSheetHeight = "90%";
 const headerHeight = 40;
 const headerTallHeight = 48;
 const tabsWidth = 160;
-const tabRow = 32;
 const footerHeight = 52;
 
 const editorTabs = ["general", "instructions"] as const;
@@ -93,7 +92,9 @@ export function AgentEditor(props: AgentEditorProps): JSX.Element {
     form.runtimeOnly
       ? localizedText("Runtime configuration", "运行配置")
       : (saved?.name ?? localizedText("New agent", "新建智能体"));
-  /** Wide editors pin the row under the Instructions and Plugins tabs; the phone lists it after them. */
+  const tabOptions = (): { value: AgentTab; label: string }[] =>
+    editorTabs.map((value) => ({ value, label: tabLabel(value) }));
+  /** Wide editors pin the delete row below the instructions. */
   const pinned = (): boolean => !props.phone && tab() !== "general";
   function deleteRow(): JSX.Element {
     return (
@@ -231,77 +232,29 @@ export function AgentEditor(props: AgentEditorProps): JSX.Element {
           <View
             style={{ ...grow, flexDirection: props.phone ? "column" : "row" }}
           >
-            <View
-              style={{
-                flexDirection: props.phone ? "row" : "column",
-                padding: props.phone ? 0 : space[8],
-                gap: props.phone ? 0 : space[2],
-                width: props.phone ? undefined : tabsWidth,
-                flexShrink: 0,
-                borderRightWidth: props.phone ? 0 : 1,
-                borderBottomWidth: props.phone ? 1 : 0,
-                borderColor: c().border,
-              }}
+            <If
+              when={props.phone}
+              else={
+                <Tabs
+                  variant="sidebar"
+                  options={tabOptions()}
+                  value={tab()}
+                  onChange={(value) => {
+                    tab.set(value);
+                  }}
+                  style={{ width: tabsWidth }}
+                />
+              }
             >
-              <Each of={editorTabs}>
-                {(entry) => (
-                  <If
-                    when={props.phone}
-                    else={
-                      <View
-                        role="tab"
-                        accessibilityLabel={tabLabel(entry())}
-                        accessibilityState={{ selected: tab() === entry() }}
-                        onPress={() => {
-                          tab.set(entry());
-                        }}
-                        hoverStyle={{ backgroundColor: c().selected }}
-                        style={{
-                          ...row,
-                          height: tabRow,
-                          paddingHorizontal: space[12],
-                          backgroundColor:
-                            tab() === entry() ? c().selected : c().canvas,
-                          cursor: "pointer",
-                        }}
-                      >
-                        <Label tone={tab() === entry() ? "ink" : "mutedInk"}>
-                          {tabLabel(entry())}
-                        </Label>
-                      </View>
-                    }
-                  >
-                    <View
-                      role="tab"
-                      accessibilityLabel={tabLabel(entry())}
-                      accessibilityState={{ selected: tab() === entry() }}
-                      onPress={() => {
-                        tab.set(entry());
-                      }}
-                      style={{
-                        flex: 1,
-                        height: space[40],
-                        alignItems: "center",
-                        justifyContent: "center",
-                        borderBottomWidth: tab() === entry() ? border.thick : 0,
-                        borderColor: c().ink,
-                        cursor: "pointer",
-                      }}
-                    >
-                      <Label
-                        variant="small"
-                        weight={
-                          tab() === entry() ? weight.strong : weight.regular
-                        }
-                        tone={tab() === entry() ? "ink" : "mutedInk"}
-                      >
-                        {tabLabel(entry())}
-                      </Label>
-                    </View>
-                  </If>
-                )}
-              </Each>
-            </View>
+              <Tabs
+                stretch
+                options={tabOptions()}
+                value={tab()}
+                onChange={(value) => {
+                  tab.set(value);
+                }}
+              />
+            </If>
             <View style={grow}>
               <SmoothScroll style={grow} scrollbar={false}>
                 <If when={tab() === "general"}>

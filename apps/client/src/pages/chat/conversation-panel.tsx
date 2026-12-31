@@ -377,7 +377,6 @@ export function ConversationPanel(props: {
                   options={tabs()}
                   value={currentTab()!}
                   stretch={props.global !== true}
-                  labelVariant="small"
                   style={{
                     flex: 1,
                     minWidth: 0,

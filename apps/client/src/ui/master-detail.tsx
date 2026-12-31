@@ -1,6 +1,6 @@
 import { computed, View, type JSX } from "nsh";
 import { row } from "./theme";
-import { control, space } from "./tokens";
+import { control, space, weight } from "./tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
 import { Label } from "./text";
@@ -39,6 +39,7 @@ export function MasterDetailNav(props: {
         />
         <Label
           variant="caption"
+          weight={weight.medium}
           tone="muted"
         >{`${position() + 1} / ${props.ids.length}`}</Label>
         <Button

@@ -1,7 +1,10 @@
+import { Switch } from "ely/shadcn";
 import { type JSX, type TextStyle, type ViewStyle, View } from "nsh";
 
 import { colors, row, Screen, textFaces, textStyle } from "./theme";
-import { border, control, radius, space, weight } from "./tokens";
+import { border, control, space, weight } from "./tokens";
+import { touchScreen } from "./pointer";
+import { Card } from "./surface";
 import { Selectable } from "./selectable";
 import { Label } from "./text";
 
@@ -88,7 +91,6 @@ export function SettingGroup(props: {
   testID?: string;
   children?: JSX.Element;
 }): JSX.Element {
-  const c = colors();
   return (
     <>
       <If when={props.title}>
@@ -100,15 +102,11 @@ export function SettingGroup(props: {
           />
         )}
       </If>
-      <View
+      <Card
         testID={props.testID}
         style={{
           marginHorizontal: space[16],
           marginBottom: space[12],
-          backgroundColor: c().canvas,
-          borderWidth: border.hair,
-          borderColor: c().border,
-          borderRadius: radius.lg,
           overflow: "hidden",
           ...props.style,
         }}
@@ -117,7 +115,7 @@ export function SettingGroup(props: {
             a hairline up, under the card's own top border, which is that rule, and the card clips
             what lies under its border. */}
         <View style={{ marginTop: -border.hair }}>{props.children}</View>
-      </View>
+      </Card>
     </>
   );
 }
@@ -142,6 +140,38 @@ export function SettingCell(props: {
     >
       {props.children}
     </View>
+  );
+}
+
+/** ELY owns the label and hint as well as the track. Use for synchronous preferences. */
+export function SettingSwitch(props: {
+  name: string;
+  hint?: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (value: boolean) => void;
+}): JSX.Element {
+  return (
+    <SettingCell
+      style={{
+        minHeight: touchScreen ? control.touch : settingRowHeight,
+        paddingHorizontal: space[16],
+        paddingVertical: space[8],
+        justifyContent: "center",
+        flexShrink: 0,
+      }}
+    >
+      <Switch
+        variant="row"
+        label={props.name}
+        hint={props.hint}
+        checked={props.checked}
+        disabled={props.disabled}
+        onChange={({ value }) => {
+          props.onChange(value);
+        }}
+      />
+    </SettingCell>
   );
 }
 
@@ -170,7 +200,7 @@ export function SettingRow(props: {
   const stacked = (): boolean => props.wide === true && layout() === "phone";
   const textContent = (): JSX.Element => (
     <>
-      <Label>{props.name}</Label>
+      <Label weight={weight.medium}>{props.name}</Label>
       <If when={props.error}>
         {(error) => (
           <If

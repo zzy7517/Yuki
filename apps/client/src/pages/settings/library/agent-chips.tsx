@@ -1,5 +1,6 @@
 import {
   SmoothScroll,
+  CheckControl,
   colors,
   focusRing,
   row,
@@ -261,55 +262,36 @@ export function RowShareControl(props: {
                 return extra === undefined ? base : `${base}: ${extra}`;
               };
               return (
-                <View
+                <CheckControl
                   testID={props.optionTestID?.(agent().id)}
-                  role="checkbox"
-                  accessibilityLabel={rowLabel()}
-                  accessibilityState={{
-                    checked: state().active,
-                    disabled: blocked(),
-                  }}
-                  onPress={() => {
+                  label={rowLabel()}
+                  checked={state().active}
+                  disabled={blocked()}
+                  size={icon.md}
+                  onChange={(next) => {
                     const st = state();
-                    if (props.disabled === true || st.blocked !== undefined) {
-                      return;
-                    }
                     if (st.locked !== undefined) {
                       props.onLocked?.(agent(), st.locked);
                       return;
                     }
-                    props.onToggle(agent(), !st.active);
+                    props.onToggle(agent(), next);
                   }}
                   hoverStyle={
                     canHover && !blocked()
                       ? { backgroundColor: c().selectedSoft }
                       : undefined
                   }
-                  focusVisibleStyle={focusRing(c(), "inset")}
                   style={{
                     ...row,
                     minHeight: touchScreen ? control.touch : control.lg,
                     paddingHorizontal: space[12],
                     gap: space[8],
-                    opacity: blocked() ? opacity.disabled : 1,
                     cursor: blocked() ? "default" : "pointer",
                   }}
                 >
-                  <View
-                    style={{
-                      width: icon.md,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    <If when={state().active}>
-                      <Icon name="check" size={icon.sm} tone="ink" />
-                    </If>
-                    <If when={!state().active && state().locked === "diff"}>
-                      <Icon name="warning" size={icon.sm} tone="warningInk" />
-                    </If>
-                  </View>
+                  <If when={!state().active && state().locked === "diff"}>
+                    <Icon name="warning" size={icon.sm} tone="warningInk" />
+                  </If>
                   <TargetFace id={agent().id} size={avatar.sm} />
                   <Label
                     variant="small"
@@ -335,7 +317,7 @@ export function RowShareControl(props: {
                       {hint() ?? ""}
                     </Label>
                   </If>
-                </View>
+                </CheckControl>
               );
             }}
           </Each>

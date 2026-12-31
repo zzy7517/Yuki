@@ -100,6 +100,8 @@ for (const platform of ["ios", "android"] as const) {
     await app.press("id:phone-model >> label:Model");
     await app.waitFor("label:GPT-5");
     expect(app.shows("label:Search models")).toBe(true);
+    expect(app.shows("id:select-sheet-header >> text:Model")).toBe(true);
+    expect(app.count("text:Gateway")).toBe(1);
 
     const option = app.layout("label:GPT-5");
     expect(option).not.toBeNull();
@@ -111,12 +113,27 @@ for (const platform of ["ios", "android"] as const) {
 
     await app.type("label:Search models", "GPT");
     await app.waitUntil(() => !app.shows("label:Claude Sonnet"));
+    expect(app.count("text:Gateway")).toBe(1);
     expect(app.shows("label:GPT-5")).toBe(true);
 
     await app.press("label:GPT-5");
     await app.waitFor("text:phone-model:llm:gpt-5");
   });
 }
+
+test("the empty Leader picker closes before opening the agent creator", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    platform: "web",
+  });
+  await app.press("label:Leader");
+  await app.waitFor("text:No agent on This computer yet");
+  await app.press("label:New agent…");
+  await app.waitFor("text:Creating agent");
+  await app.waitUntil(() => !app.shows("label:Search agents"));
+});
 
 test("ModelSelect keeps desktop popup behavior on linux", async () => {
   const app = await open(fixture, {
@@ -133,11 +150,18 @@ test("ModelSelect keeps desktop popup behavior on linux", async () => {
   expect(expectPresent(option).width).toBeGreaterThanOrEqual(336);
   expect(expectPresent(option).height).toBe(28);
 
-  await app.press("label:GPT-5");
+  await app.type("label:Search models", "no match");
+  await app.waitFor("text:No matching models");
+  expect(app.shows("text:Gateway")).toBe(false);
+  await app.press("label:Clear search");
+  await app.type("label:Search models", "gateway");
+  await app.waitFor("role:menuitemradio[GPT-5]");
+  await app.keyboard.press("down");
+  await app.keyboard.press("enter");
   await app.waitFor("text:desktop-model:llm:gpt-5");
 });
 
-test("searchable LayoutSelect uses Tone UI SearchField + MenuRow with single-line truncation, filtering and keyboard selection", async () => {
+test("searchable LayoutSelect uses SearchField + MenuRow with single-line truncation, filtering and keyboard selection", async () => {
   const app = await open(fixture, {
     width: 1280,
     height: 800,
@@ -180,4 +204,18 @@ test("searchable LayoutSelect uses Tone UI SearchField + MenuRow with single-lin
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:select-search-header"));
   expect(app.shows("text:branch:origin/release-2.0")).toBe(true);
+});
+
+test("a plain desktop toolbar select has one compact trigger and no duplicate label", async () => {
+  const app = await open(fixture, {
+    platform: "linux",
+    width: 1024,
+    height: 768,
+  });
+  expect(app.shows("text:Toolbar version")).toBe(false);
+  expect(app.layout("label:Toolbar version")?.height).toBe(32);
+  await app.press("label:Toolbar version");
+  await app.waitFor("label:Beta");
+  await app.press("label:Beta");
+  await app.waitFor("text:desktop:beta");
 });

@@ -5,6 +5,7 @@ import { NotificationPreferences } from "../../services/notification-preferences
 import {
   SettingGroup,
   SettingRow,
+  SettingSwitch,
   grow,
   SmoothScroll,
   ToggleSwitch,
@@ -47,33 +48,30 @@ export function NotificationSettings(
               onChange={(next) => void setSystem(next)}
             />
           </SettingRow>
-          <SettingRow
+          <SettingSwitch
             name={uiText("notificationSound")}
             hint={uiText("notificationSoundHint")}
-          >
-            <ToggleSwitch
-              label={uiText("notificationSound")}
-              checked={notes.sound()}
-              onChange={notes.setSound}
-            />
-          </SettingRow>
-          <SettingRow name={uiText("appBadge")} hint={uiText("appBadgeHint")}>
-            <ToggleSwitch
-              label={uiText("appBadge")}
-              checked={notes.badge()}
-              onChange={notes.setBadge}
-            />
-          </SettingRow>
-          <SettingRow
+            checked={notes.sound()}
+            onChange={(next) => {
+              notes.setSound(next);
+            }}
+          />
+          <SettingSwitch
+            name={uiText("appBadge")}
+            hint={uiText("appBadgeHint")}
+            checked={notes.badge()}
+            onChange={(next) => {
+              notes.setBadge(next);
+            }}
+          />
+          <SettingSwitch
             name={uiText("islandToggle")}
             hint={uiText("islandToggleHint")}
-          >
-            <ToggleSwitch
-              label={uiText("islandToggle")}
-              checked={notes.island()}
-              onChange={notes.setIsland}
-            />
-          </SettingRow>
+            checked={notes.island()}
+            onChange={(next) => {
+              notes.setIsland(next);
+            }}
+          />
         </SettingGroup>
       </SettingsPageContainer>
     </SmoothScroll>

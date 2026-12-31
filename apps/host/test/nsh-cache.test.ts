@@ -220,6 +220,7 @@ describe("scripts/nsh.mjs shared cache", () => {
       uid: 1000,
       gid: 1000,
     });
+    expect(external).toContain("--env=CARGO_HOME=/home/nsh/.cargo");
     expect(external).toContain(
       "--volume=/home/alice/.cache/yuki-nsh:/home/alice/.cache/yuki-nsh:ro",
     );

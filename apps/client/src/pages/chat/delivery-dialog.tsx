@@ -8,11 +8,9 @@ import {
   Label,
   row,
   control,
-  icon,
   radius,
-  space,
   weight,
-  CheckControl,
+  FormCheckbox,
   ConfirmDialog,
   Segmented,
 } from "../../ui";
@@ -230,14 +228,12 @@ function DeliveryDialog(
       <If when={start}>
         <Each of={controls} key={(option) => option.flag}>
           {(option) => (
-            <CheckControl
+            <FormCheckbox
               label={uiText(option().label)}
-              size={icon.md}
               checked={allowed()[option().flag]}
               disabled={delivery.busy()}
               style={{
-                ...row,
-                gap: space[8],
+                justifyContent: "center",
                 minHeight: props.phone ? control.touch : control.md,
               }}
               onChange={(value) => {
@@ -246,11 +242,7 @@ function DeliveryDialog(
                   [option().flag]: value,
                 }));
               }}
-            >
-              <Label variant="small" style={{ flex: 1 }}>
-                {uiText(option().label)}
-              </Label>
-            </CheckControl>
+            />
           )}
         </Each>
         <If when={allowed().merge}>

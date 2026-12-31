@@ -1,3 +1,4 @@
+import { Badge as ElyBadge } from "ely/shadcn";
 import {
   type JSX,
   type ViewStyle,
@@ -13,7 +14,7 @@ import { motion, passing } from "./motion";
 import { RollingNumber } from "./rolling-number";
 
 import { formatUnread, unreadCap } from "../services/unread";
-import { icon, radius, space } from "./tokens";
+import { icon, radius, space, weight } from "./tokens";
 import { Icon, Label } from "./text";
 
 const badgeTones = {
@@ -45,6 +46,7 @@ export function Badge(props: {
   leading?: JSX.Element;
   style?: ViewStyle;
 }): JSX.Element {
+  const c = colors();
   const palette = () => badgeTones[props.tone ?? "neutral"];
   const textTone = () => props.textTone ?? palette().text;
   const mark = () =>
@@ -67,41 +69,75 @@ export function Badge(props: {
     );
   });
   return (
-    <View
-      testID={props.testID}
-      accessibilityLabel={props.count !== undefined ? props.label : undefined}
-      style={{
-        ...row,
-        gap: space[4],
-        flexShrink: 0,
-        ...props.style,
-        ...entering.style(),
-      }}
-    >
-      <If when={mark()}>
-        {(name) => <Icon name={name()} size={icon.sm} tone={textTone()} />}
-      </If>
-      {props.leading}
-      <If
-        when={props.count !== undefined}
-        else={
-          <Label
-            variant={props.size ?? "small"}
-            lines={1}
-            tone={textTone()}
-            style={{ flexShrink: 1, minWidth: 0 }}
+    <If
+      when={
+        props.count === undefined &&
+        !mark() &&
+        props.leading === undefined &&
+        !props.textTone
+      }
+      else={
+        <View
+          testID={props.testID}
+          accessibilityLabel={
+            props.count !== undefined ? props.label : undefined
+          }
+          style={{
+            ...row,
+            gap: space[4],
+            alignSelf: "center",
+            maxWidth: "100%",
+            flexShrink: 1,
+            minWidth: 0,
+            paddingHorizontal: props.size === "caption" ? space[4] : space[8],
+            paddingVertical: space[1],
+            borderRadius: radius.pill,
+            backgroundColor: c().surface,
+            ...props.style,
+            ...entering.style(),
+          }}
+        >
+          <If when={mark()}>
+            {(name) => <Icon name={name()} size={icon.sm} tone={textTone()} />}
+          </If>
+          {props.leading}
+          <If
+            when={props.count !== undefined}
+            else={
+              <Label
+                variant={props.size ?? "caption"}
+                lines={1}
+                weight={weight.medium}
+                tone={textTone()}
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
+                {props.label}
+              </Label>
+            }
           >
-            {props.label}
-          </Label>
-        }
-      >
-        <RollingNumber
-          value={props.count ?? 0}
-          variant={props.size ?? "small"}
-          tone={textTone()}
-        />
-      </If>
-    </View>
+            <RollingNumber
+              value={props.count ?? 0}
+              variant={props.size ?? "caption"}
+              tone={textTone()}
+            />
+          </If>
+        </View>
+      }
+    >
+      <ElyBadge
+        testID={props.testID}
+        label={props.label}
+        variant="secondary"
+        size={props.size === "small" ? "default" : "small"}
+        style={{
+          alignSelf: "center",
+          minWidth: 0,
+          flexShrink: 1,
+          ...props.style,
+          ...entering.style(),
+        }}
+      />
+    </If>
   );
 }
 

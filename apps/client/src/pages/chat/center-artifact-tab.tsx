@@ -201,7 +201,6 @@ export function ArtifactViewer(props: ArtifactViewerProps): JSX.Element {
                 value={s.mode()}
                 options={s.modeOptions()}
                 height={actionButtonSize()}
-                labelVariant="caption"
                 onChange={(next) => {
                   s.mode.set(next);
                   if (next === "diff" && s.diffFrom() === undefined) {

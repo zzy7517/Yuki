@@ -16,7 +16,7 @@ import {
 import { uiText } from "../../i18n";
 import {
   CopyButton,
-  Progress,
+  Meter,
   Button,
   Label,
   row,
@@ -36,6 +36,8 @@ export function LayerSlotsMeter(props: {
 }): JSX.Element {
   const severity = (): "full" | "normal" | "warning" =>
     layerSlotSeverity(props.used, props.max);
+  const percent = (): number => layerSlotPercent(props.used, props.max);
+  const tones = { full: "red", warning: "warning", normal: "blue" } as const;
   return (
     <>
       <View
@@ -64,17 +66,17 @@ export function LayerSlotsMeter(props: {
           {props.ratio}
         </Label>
       </View>
-      <Progress
-        value={layerSlotPercent(props.used, props.max)}
-        label={props.progressLabel ?? props.ratio}
-        tone={
-          severity() === "full"
-            ? "danger"
-            : severity() === "warning"
-              ? "warning"
-              : "info"
-        }
-      />
+      <View
+        role="progressbar"
+        accessibilityLabel={props.progressLabel ?? props.ratio}
+        accessibilityValue={{
+          min: 0,
+          max: 100,
+          now: percent(),
+        }}
+      >
+        <Meter value={percent()} max={100} linear tone={tones[severity()]} />
+      </View>
     </>
   );
 }

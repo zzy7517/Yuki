@@ -1,5 +1,6 @@
 import { type Point, View, type JSX } from "nsh";
 import { type Destination } from "./routes";
+import { glassControl, nativeGlass } from "../ui/glass";
 import { pickerTarget } from "../ui/element-picker";
 import { uiText, useText } from "../i18n";
 import { CornerMark } from "../components/corner-mark";
@@ -107,29 +108,39 @@ export function NavItem(props: {
         props.onPress();
       }}
       onContextMenu={props.onContextMenu}
-      hoverStyle={{
-        backgroundColor:
-          wide() && !props.selected ? c().selectedSoft : c().selected,
-      }}
+      hoverStyle={
+        nativeGlass && props.selected
+          ? undefined
+          : {
+              backgroundColor:
+                wide() && !props.selected ? c().selectedSoft : c().selected,
+            }
+      }
       focusVisibleStyle={focusRing(c(), wide() ? "inset" : "ring")}
       style={{
         ...(wide() ? row : { alignItems: "center", justifyContent: "center" }),
         height: height(),
         width: itemWidth(),
         flexShrink: 0,
-        // Desktop sidebar uses Tone UI inset rounded rows (`marginHorizontal: 8` +
+        // Desktop sidebar uses inset menu rows (`marginHorizontal: 8` +
         // `paddingHorizontal: 8` = 16px left & right guides).
         ...(wide()
           ? {
               marginHorizontal: space[8],
               paddingHorizontal: space[8],
-              borderRadius: radius.md,
+              borderRadius: radius.sm,
               ...hoverFade(),
             }
           : { paddingHorizontal: 0 }),
         gap: wide() ? space[8] : space[4],
         backgroundColor:
           props.selected && !phone() ? c().selected : "transparent",
+        ...(nativeGlass && props.selected
+          ? {
+              borderRadius: wide() ? radius.md : radius.pill,
+              ...glassControl(false),
+            }
+          : {}),
         cursor: "pointer",
       }}
     >

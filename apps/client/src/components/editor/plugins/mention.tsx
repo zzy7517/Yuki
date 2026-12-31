@@ -6,9 +6,9 @@ import {
   row,
   control,
   opacity,
-  shadow,
   space,
   weight,
+  popupSurface,
 } from "../../../ui";
 import {
   type MenuArtifact,
@@ -408,10 +408,13 @@ function SuggestionList(props: {
           zIndex: 3,
           width: wide() ? undefined : menuWidth,
           maxWidth: wide() ? undefined : "100%",
-          borderWidth: 1,
-          borderColor: c().strong,
-          backgroundColor: c().canvas,
-          boxShadow: wide() ? undefined : shadow().popover,
+          ...(wide()
+            ? {
+                borderWidth: 1,
+                borderColor: c().strong,
+                backgroundColor: c().canvas,
+              }
+            : popupSurface(c())),
         }}
       >
         <Caption

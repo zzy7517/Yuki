@@ -21,20 +21,17 @@ import {
   StatusDot,
   Button,
   colors,
-  focusRing,
   grow,
   Icon,
   Label,
   row,
-  chosenFade,
-  hoverFade,
   border,
   control,
   icon,
   radius,
   space,
   weight,
-  hint,
+  TabItem,
 } from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
 
@@ -222,35 +219,26 @@ export function WorkspacePanel(props: {
                     ? uiText("artifactTabCountHint", { count: count() })
                     : label();
               return (
-                <View
-                  ref={(node) => {
+                <TabItem
+                  controlRef={(node) => {
                     roving.register(one().value, node);
                   }}
                   testID={`workspace-tab-${one().value}`}
-                  role="tab"
+                  variant="toolbar"
                   focusable={roving.isTabStop(one().value)}
-                  accessibilityLabel={blocked() ? tip() : label()}
-                  accessibilityState={{ selected: active() }}
-                  tooltip={hint(tip(), c)}
+                  label={blocked() ? tip() : label()}
+                  selected={active()}
+                  tooltip={tip()}
                   onPress={() => {
                     activeTab.set(one().value);
                   }}
-                  hoverStyle={
-                    active() ? undefined : { backgroundColor: c().selectedSoft }
-                  }
-                  focusVisibleStyle={focusRing(c(), "inset")}
                   style={{
-                    ...row,
                     justifyContent: "center",
                     gap: count() > 0 ? space[4] : 0,
                     minWidth: control.md,
                     height: control.md,
                     paddingHorizontal: count() > 0 ? space[8] : 0,
                     borderRadius: radius.md,
-                    backgroundColor: active() ? c().selected : "transparent",
-                    cursor: "pointer",
-                    ...hoverFade(),
-                    ...chosenFade(active()),
                   }}
                 >
                   <Icon
@@ -285,7 +273,7 @@ export function WorkspacePanel(props: {
                       </Label>
                     </View>
                   </If>
-                </View>
+                </TabItem>
               );
             }}
           </Each>

@@ -16,6 +16,7 @@ import {
 } from "../../ui";
 import { computed, type JSX, View } from "nsh";
 
+import { glassMainAction } from "../../ui/glass";
 import { MenuRow } from "../../ui/menu-frame";
 
 import { uiText } from "../../i18n";
@@ -181,7 +182,7 @@ export interface ComposerActionBarProps {
 }
 
 /**
- * Single-row adaptive composer action bar aligned with Tone UI.
+ * Single-row adaptive composer action bar.
  * Keeps `+`, model/agent picker, and the single primary CTA clear across desktop,
  * narrow split panes, and phones while folding secondary controls into `+`.
  */
@@ -434,7 +435,10 @@ export function ComposerActionBar(props: ComposerActionBarProps): JSX.Element {
               size={control.lg}
               iconSize={icon.md}
               labelWeight={weight.regular}
-              style={{ borderRadius: radius.pill }}
+              style={{
+                borderRadius: radius.pill,
+                ...glassMainAction(props.disabled || props.composing),
+              }}
               tone="primary"
               disabled={props.disabled || props.composing}
               onPress={props.onSend}
@@ -448,7 +452,10 @@ export function ComposerActionBar(props: ComposerActionBarProps): JSX.Element {
             iconOnly
             size={control.lg}
             iconSize={icon.sm}
-            style={{ borderRadius: radius.pill }}
+            style={{
+              borderRadius: radius.pill,
+              ...glassMainAction(props.blocked || props.composing),
+            }}
             tone="primary"
             disabled={props.blocked || props.composing}
             onPress={() => props.onStop?.()}

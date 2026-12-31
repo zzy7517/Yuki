@@ -4,13 +4,13 @@ import type { IconName } from "./icons";
 import { uiText } from "../i18n";
 import { touchSlop } from "./pointer";
 import { colors, row } from "./theme";
-import { icon, radius, space, weight } from "./tokens";
+import { border, icon, radius, shadow, space, weight } from "./tokens";
 import { createPressable } from "./behaviors";
 import { Icon, Label } from "./text";
 
 /**
  * Interactive or removable tag/chip built on `createPressable` (keyboard focus ring,
- * hover, and optional remove button). Follows Tone UI's neutral surface + semantic text/icon rule.
+ * hover, and optional remove button). An outline for selected filters keeps their semantic text and remove action legible.
  */
 export function Chip(props: {
   label: string;
@@ -29,8 +29,6 @@ export function Chip(props: {
   const press = createPressable({
     label: () => props.accessibilityLabel ?? props.label,
     selected: () => props.selected,
-    hoverBackground: () =>
-      props.selected === true ? c().selected : c().selectedSoft,
     onPress: props.onPress,
   });
   const removeName = (): string =>
@@ -41,10 +39,14 @@ export function Chip(props: {
     hoverBackground: () => c().selected,
     onPress: props.onRemove,
   });
-  const bg = (): string =>
-    props.selected === true ? c().selected : c().surface;
+  const bg = (): string => {
+    if (press.hovered()) {
+      return c().selected;
+    }
+    return props.selected === true ? c().selectedSoft : c().input;
+  };
   const borderColor = (): string =>
-    props.selected === true ? c().ink : c().border;
+    props.selected === true ? c().ink : c().strong;
   const textTone = (): "ink" | "red" | "blue" | "mutedInk" | "warningInk" => {
     if (tone() === "blue") {
       return "blue";
@@ -65,11 +67,14 @@ export function Chip(props: {
         height: space[24],
         paddingLeft: space[8],
         paddingRight: props.onRemove ? space[4] : space[8],
-        borderWidth: 1,
+        borderWidth: border.hair,
         borderColor: borderColor(),
-        borderRadius: radius.md,
+        borderRadius: radius.pill,
+        boxShadow: shadow().control,
         backgroundColor: bg(),
-        flexShrink: 0,
+        maxWidth: "100%",
+        flexShrink: 1,
+        ...press.fade(),
         ...props.style,
       }}
     >
@@ -82,7 +87,7 @@ export function Chip(props: {
             </If>
             <Label
               variant="small"
-              weight={props.selected === true ? weight.strong : weight.regular}
+              weight={weight.medium}
               tone={textTone()}
               lines={1}
             >
@@ -106,7 +111,7 @@ export function Chip(props: {
           </If>
           <Label
             variant="small"
-            weight={props.selected === true ? weight.strong : weight.regular}
+            weight={weight.medium}
             tone={textTone()}
             lines={1}
           >
@@ -128,7 +133,7 @@ export function Chip(props: {
           style={{
             width: space[16],
             height: space[16],
-            borderRadius: radius.sm,
+            borderRadius: radius.pill,
             alignItems: "center",
             justifyContent: "center",
             cursor: "pointer",

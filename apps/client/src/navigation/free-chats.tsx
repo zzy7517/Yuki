@@ -18,6 +18,7 @@ import {
   dotSize,
   StatusDot,
   radius,
+  menuSheetSurface,
 } from "../ui";
 import { createDismissable } from "../ui/behaviors";
 import { Sheet } from "nsh/base";
@@ -194,9 +195,7 @@ export function FreeChatsControl(props: FreeChatsProps): JSX.Element {
           }}
           popupStyle={{
             width: "100%",
-            borderTopWidth: border.hair,
-            borderColor: c().strong,
-            backgroundColor: c().canvas,
+            ...menuSheetSurface(c()),
             maxHeight: sheetMaxHeight,
             paddingBottom: space[8] + bottomInset(),
           }}

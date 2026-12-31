@@ -182,6 +182,7 @@ test("every palette reads, in both modes: its text, its four states and its bran
       ] as const) {
         reads(`${state} on the page`, colour, c.canvas, 4.5);
       }
+      reads("destructive action", c.destructiveInk, c.destructiveFill, 4.5);
       reads("the button's ink on the brand", c.buttonInk, c.brand, 4.5);
       reads("the primary button hovered", c.buttonInk, c.ink, 4.5);
       reads("the primary button pressed", c.buttonInk, c.mutedInk, 4.5);

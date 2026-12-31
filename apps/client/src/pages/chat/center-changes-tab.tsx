@@ -568,9 +568,7 @@ export function CenterChangesTabView(props: ChangeTabProps): JSX.Element {
               preferSplit.set(value === "split");
             }}
             height={control.md}
-            labelVariant="caption"
             subtle
-            boldActive
           />
         </If>
       </View>

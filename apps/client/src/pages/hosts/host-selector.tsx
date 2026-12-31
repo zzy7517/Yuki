@@ -12,10 +12,10 @@ import {
   screenInsets,
   control,
   icon,
-  radius,
-  shadow,
   space,
   weight,
+  popupSurface,
+  menuSheetSurface,
 } from "../../ui";
 import type { SshHostView } from "@yuki/client-contracts";
 import {
@@ -150,12 +150,8 @@ export function HostSelector(props: {
             }}
             popupStyle={{
               width: popupWidth,
-              borderWidth: 1,
-              borderColor: c().strong,
-              borderRadius: radius.lg,
+              ...popupSurface(c()),
               overflow: "hidden",
-              backgroundColor: c().canvas,
-              boxShadow: shadow().popover,
               ...rise().style,
             }}
             popupStartingStyle={rise().starting}
@@ -207,9 +203,7 @@ export function HostSelector(props: {
           }}
           popupStyle={{
             width: "100%",
-            borderTopWidth: 1,
-            borderColor: c().strong,
-            backgroundColor: c().canvas,
+            ...menuSheetSurface(c()),
             maxHeight: sheetMaxHeight,
             paddingBottom: space[8] + bottomInset(),
           }}

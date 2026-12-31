@@ -52,6 +52,10 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
+      - name: Install Rust for the ELY client
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update --target aarch64-apple-darwin,x86_64-apple-darwin
+          echo "RUSTUP_TOOLCHAIN=1.97.0" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -136,6 +140,10 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.commit || github.sha }}
           persist-credentials: false
+      - name: Install Rust for the ELY client
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update --target aarch64-apple-darwin,x86_64-apple-darwin
+          echo "RUSTUP_TOOLCHAIN=1.97.0" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24

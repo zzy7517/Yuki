@@ -909,7 +909,6 @@ export function UsageActivityCard(props: {
           value={props.metric}
           height={control.md}
           subtle
-          boldActive
           onChange={props.onMetricChange}
         />
       </View>
