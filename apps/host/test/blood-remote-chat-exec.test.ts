@@ -853,10 +853,11 @@ import(${JSON.stringify(`file://${mockAcpPath}`)});
           .split("\n")
           .map((line) => parseJsonRecord(line));
         expect(spawns.length).toBeGreaterThanOrEqual(1);
-        expect(spawns[0].remoteExec).toBe(true);
-        expect(spawns[0].bundledNode).toBe(true);
-        expect(spawns[0].codexPath).toBe(fakeCodexPath);
-        expect(spawns[0].cwd).toBe(remoteRepo);
+        const firstSpawn = spawns[0];
+        expect(firstSpawn?.remoteExec).toBe(true);
+        expect(firstSpawn?.bundledNode).toBe(true);
+        expect(firstSpawn?.codexPath).toBe(fakeCodexPath);
+        expect(firstSpawn?.cwd).toBe(remoteRepo);
 
         // Fail-closed: remove local AND remote bundles -> fresh conversation fails with actionable error (NOT ENOENT!).
         rmSync(join(dataDir, "adapters"), { recursive: true, force: true });
