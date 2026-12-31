@@ -36,13 +36,20 @@ pub struct LocalMcpProxyEntry {
     pub alive_id: std.sys.FileId
 }
 
+@derive(Copy)
+priv struct LocalMcpPendingKill {
+    pid: i32
+    grace_left: u32
+}
+
 pub struct LocalMcpProxyPool {
     priv entries: Vec<LocalMcpProxyEntry>
+    priv pending_kills: Vec<LocalMcpPendingKill>
     priv reap_pids: Vec<i32>
 }
 
 pub fn LocalMcpProxyPool.new() -> LocalMcpProxyPool {
-    LocalMcpProxyPool { entries: [], reap_pids: [] }
+    LocalMcpProxyPool { entries: [], pending_kills: [], reap_pids: [] }
 }
 
 pub fn LocalMcpProxyPool.has_host(p: LocalMcpProxyPool, host_id: str) -> bool {
@@ -65,36 +72,56 @@ priv fn local_mcp_unlink_verified(path: str, expected_id: std.sys.FileId, socket
     }
 }
 
+priv fn local_mcp_pid_matches(pid: u32, expected_start: Option<u64>) -> bool needs { PtyFfi, std.sys.Fs } {
+    match (expected_start, sysmon_read_proc_stat(pid)) {
+        (.Some(exp_st), .Some(st)) => st.id.starttime_ticks == exp_st,
+        (.None, .Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// Unlinks verified sentinel & socket and sends `SIGTERM` to the verified proxy group.
+/// Returns `.Some(cpid)` if the child is still alive (caller grants a bounded grace before `SIGKILL`).
 priv fn local_mcp_teardown_entry(entry: LocalMcpProxyEntry) -> Option<i32> needs { PtyFfi, std.sys.Fs } {
     local_mcp_unlink_verified(entry.alive_path, entry.alive_id, false)
     local_mcp_unlink_verified(entry.sock_path, entry.sock_id, true)
-    if entry.child_pid > 1u32 {
-        let same_proc = match (entry.child_starttime, sysmon_read_proc_stat(entry.child_pid)) {
-            (.Some(exp_st), .Some(st)) => st.id.starttime_ticks == exp_st,
-            (.None, .Some(_)) => true,
-            _ => false,
-        }
-        if same_proc {
-            let cpid = entry.child_pid.to_i32()
-            let _ = PtyFfi.kill_group(cpid, PTY_SIG_TERM)
-            let _ = PtyFfi.kill_group(cpid, PTY_SIG_KILL)
-            let oc: Vec<i32> = [0]
-            let os: Vec<i32> = [0]
-            if PtyFfi.try_wait(cpid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
-                return .Some(cpid)
-            }
+    if entry.child_pid > 1u32 && local_mcp_pid_matches(entry.child_pid, entry.child_starttime) {
+        let cpid = entry.child_pid.to_i32()
+        let oc: Vec<i32> = [0]
+        let os: Vec<i32> = [0]
+        let _ = PtyFfi.kill_group(cpid, PTY_SIG_TERM)
+        if PtyFfi.try_wait(cpid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+            return .Some(cpid)
         }
     }
     .None
 }
 
-/// Non-blockingly reaps any recently killed local MCP proxy children so long-running
-/// daemons never leave zombie processes behind.
+/// Non-blockingly reaps exited local MCP proxy children and escalates stubborn
+/// proxies to `SIGKILL` only after their post-`SIGTERM` grace ticks elapse.
 pub fn LocalMcpProxyPool.reap_exited(mut p: LocalMcpProxyPool) needs { PtyFfi } {
-    if p.reap_pids.is_empty() { return }
-    let kept: Vec<i32> = []
     let oc: Vec<i32> = [0]
     let os: Vec<i32> = [0]
+    if !p.pending_kills.is_empty() {
+        let still_grace: Vec<LocalMcpPendingKill> = []
+        for pk in move std.mem.take(mut p.pending_kills) {
+            if PtyFfi.try_wait(pk.pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) != 0i32 {
+                continue
+            }
+            if pk.grace_left > 1u32 {
+                still_grace.push(LocalMcpPendingKill { pid: pk.pid, grace_left: pk.grace_left - 1u32 })
+            } else {
+                // Still an un-reaped direct child (`try_wait == 0`), so PID cannot have been recycled.
+                let _ = PtyFfi.kill_group(pk.pid, PTY_SIG_KILL)
+                if PtyFfi.try_wait(pk.pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+                    p.reap_pids.push(pk.pid)
+                }
+            }
+        }
+        p.pending_kills = move still_grace
+    }
+    if p.reap_pids.is_empty() { return }
+    let kept: Vec<i32> = []
     for pid in move std.mem.take(mut p.reap_pids) {
         if PtyFfi.try_wait(pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
             kept.push(pid)
@@ -104,13 +131,16 @@ pub fn LocalMcpProxyPool.reap_exited(mut p: LocalMcpProxyPool) needs { PtyFfi } 
 }
 
 /// Tears down all local UDS proxies associated with `host_id`:
-/// unlinks verified `0600` alive sentinel & socket (PM 040) and terminates the
-/// verified `(pid, starttime_ticks)` proxy process group immediately (PM 141/146).
+/// unlinks verified `0600` alive sentinel & socket (PM 040), sends `SIGTERM` to the
+/// verified `(pid, starttime_ticks)` proxy group (PM 141/146), and defers `SIGKILL`
+/// escalation so stdio MCP proxies can cleanly terminate their child process groups.
 pub fn LocalMcpProxyPool.end_for_host(mut p: LocalMcpProxyPool, host_id: str) needs { PtyFfi, std.sys.Fs } {
     let kept: Vec<LocalMcpProxyEntry> = []
     for entry in move std.mem.take(mut p.entries) {
         if entry.host_id == host_id {
-            if local_mcp_teardown_entry(entry) is .Some(pid) { p.reap_pids.push(pid) }
+            if local_mcp_teardown_entry(entry) is .Some(pid) {
+                p.pending_kills.push(LocalMcpPendingKill { pid, grace_left: 8u32 })
+            }
         } else {
             kept.push(move entry)
         }
@@ -119,10 +149,38 @@ pub fn LocalMcpProxyPool.end_for_host(mut p: LocalMcpProxyPool, host_id: str) ne
     p.reap_exited()
 }
 
-/// Tears down every remaining local UDS proxy across all hosts (daemon shutdown).
-pub fn LocalMcpProxyPool.end_all(mut p: LocalMcpProxyPool) needs { PtyFfi, std.sys.Fs } {
+/// Tears down every remaining local UDS proxy across all hosts (daemon shutdown)
+/// with a bounded ~80ms grace between `SIGTERM` and `SIGKILL` so stdio MCP children exit cleanly.
+pub fn LocalMcpProxyPool.end_all(mut p: LocalMcpProxyPool) needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
     for entry in move std.mem.take(mut p.entries) {
-        if local_mcp_teardown_entry(entry) is .Some(pid) { p.reap_pids.push(pid) }
+        if local_mcp_teardown_entry(entry) is .Some(pid) {
+            p.pending_kills.push(LocalMcpPendingKill { pid, grace_left: 1u32 })
+        }
+    }
+    let oc: Vec<i32> = [0]
+    let os: Vec<i32> = [0]
+    if !p.pending_kills.is_empty() {
+        let grace_dl = std.sys.Clock.now() + 80_000_000u64
+        while !p.pending_kills.is_empty() && std.sys.Clock.now() < grace_dl {
+            let alive: Vec<LocalMcpPendingKill> = []
+            for pk in move std.mem.take(mut p.pending_kills) {
+                if PtyFfi.try_wait(pk.pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+                    alive.push(pk)
+                }
+            }
+            p.pending_kills = move alive
+            if !p.pending_kills.is_empty() {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
+        for pk in move std.mem.take(mut p.pending_kills) {
+            if PtyFfi.try_wait(pk.pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+                let _ = PtyFfi.kill_group(pk.pid, PTY_SIG_KILL)
+                if PtyFfi.try_wait(pk.pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) == 0i32 {
+                    p.reap_pids.push(pk.pid)
+                }
+            }
+        }
     }
     p.reap_exited()
 }

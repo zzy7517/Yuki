@@ -806,7 +806,7 @@ priv fn remote_sched_notify_run_updated(
     remote_sched_notify_scope(mut state, st, .Some(scope.clone()), "schedules.runUpdated", w.finish())
 }
 
-priv fn remote_sched_notify_run_updated_active(
+priv fn remote_sched_notify_single_client(
     mut state: BrokerState,
     st: RemoteSchedState,
     mut client: BrokerClient,
@@ -814,22 +814,10 @@ priv fn remote_sched_notify_run_updated_active(
     run: RemoteSchedRun,
 ) {
     let .Some(scope) = scope_opt else { return }
-    let w = std.json.Writer.with_capacity(512)
-    w.begin_object(); w.key("run"); remote_sched_write_run(mut w, run); w.field_str("scope", scope); w.end_object()
-    let payload = w.finish()
     if !client.closed && client.kind == "host" && st.client_scopes.lookup(client.id) == .Some(scope.clone()) {
-        broker_send_notify(mut state, mut client, "schedules.runUpdated", payload)
-    }
-    let active_id = client.id
-    let fds = state.clients.keys()
-    for i in 0..fds.len() {
-        let fd = fds[i]
-        if state.clients.remove(fd) is .Some(cli) {
-            if cli.id != active_id && !cli.closed && cli.kind == "host" && st.client_scopes.lookup(cli.id) == .Some(scope.clone()) {
-                broker_send_notify(mut state, mut cli, "schedules.runUpdated", payload)
-            }
-            state.clients.insert(fd, move cli)
-        }
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object(); w.key("run"); remote_sched_write_run(mut w, run); w.field_str("scope", scope); w.end_object()
+        broker_send_notify(mut state, mut client, "schedules.runUpdated", w.finish())
     }
 }
 
@@ -1333,7 +1321,8 @@ pub fn remote_sched_handle_rpc(
             .Some(req_id), .Some(client.fd), .Some(client.id),
         ) {
             .Finished { run } => {
-                remote_sched_notify_run_updated_active(mut state, st, mut client, .Some(scope), run)
+                // `remote_sched_finalize_run` already notified non-calling clients in `state.clients`; notify calling client once.
+                remote_sched_notify_single_client(mut state, st, mut client, .Some(scope), run)
                 let w = std.json.Writer.with_capacity(512)
                 w.begin_object()
                 w.key("run")
@@ -1341,9 +1330,9 @@ pub fn remote_sched_handle_rpc(
                 w.end_object()
                 remote_send_result(mut state, mut client, req_id, w.finish())
             },
-            .Pending { .. } => {
-                // Non-blocking: reply will be sent by `remote_sched_poll_jobs` on completion (or error on abort).
-                ()
+            .Pending { run, .. } => {
+                // `remote_sched_start_job` already notified non-calling clients; mirror initial `running` event to calling client.
+                remote_sched_notify_single_client(mut state, st, mut client, .Some(scope), run)
             },
             .Failed { error } => remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, error, .None),
         }

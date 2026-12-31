@@ -66,7 +66,7 @@ pub struct RemoteSchedInFlightJob {
 
 pub enum RemoteSchedStartOutcome {
     Finished { run: RemoteSchedRun }
-    Pending { run_id: str }
+    Pending { run_id: str, run: RemoteSchedRun }
     Failed { error: str }
 }
 
@@ -74,6 +74,17 @@ pub enum RemoteSchedStartOutcome {
 /// (used by `remote_daemon.blood` to drop the event-loop poll wait to 10ms).
 pub fn remote_sched_has_in_flight(state: RemoteSchedState) -> bool {
     !state.in_flight.is_empty()
+}
+
+/// Returns `true` when `client_id` has an in-flight `schedules.runNow` RPC reply pending
+/// (keeps half-closed stdio-bridge clients open until the reply is delivered).
+pub fn remote_sched_client_has_pending(state: RemoteSchedState, client_id: u64) -> bool {
+    for i in 0..state.in_flight.len() {
+        if state.in_flight[i].manual_client_id == .Some(client_id) {
+            return true
+        }
+    }
+    false
 }
 
 // ----------------------------------------------------------------------------
@@ -810,6 +821,7 @@ priv fn remote_sched_start_job(
             return .Finished { run: rec }
         },
     }
+    let pending_copy = running.clone()
     let timeout_ms = if st.run_timeout_ms > 0i64 { st.run_timeout_ms } else { REMOTE_SCHED_DEFAULT_TIMEOUT_MS }
     st.in_flight.push(RemoteSchedInFlightJob {
         schedule_id,
@@ -836,7 +848,7 @@ priv fn remote_sched_start_job(
         worktree: wt_guard,
         aborted_reason: .None,
     })
-    .Pending { run_id }
+    .Pending { run_id, run: pending_copy }
 }
 
 priv enum RemoteSchedAcpPollResult {
@@ -956,23 +968,78 @@ priv fn remote_sched_step_acp_line(
     }
 }
 
-priv fn remote_sched_drain_job_stdout_nb(mut job: RemoteSchedInFlightJob) needs { PtyFfi } {
-    if job.master_fd < 0i32 { return }
+priv fn remote_sched_drain_job_stdout_nb(mut job: RemoteSchedInFlightJob, max_reads: u64) -> bool needs { PtyFfi } {
+    if job.master_fd < 0i32 { return false }
     let chunk = std.bytes.Bytes.new()
     chunk.resize(4096, 0u8)
-    for _ in 0..8 {
+    let read_any = false
+    for _ in 0..max_reads {
         let n = PtyFfi.read(job.master_fd, mut chunk.slice_mut(0, 4096), 0i32)
         if n <= 0i32 { break }
+        read_any = true
         let clean = std.bytes.Bytes.with_capacity(n.to_u64())
         for i in 0..n.to_u64() {
             if chunk.byte(i) != '\r' { clean.push_byte(chunk.byte(i)) }
         }
         if job.acp_mode {
-            job.acp_line_buf.push_bytes(clean.view_of())
+            // Hard cap at `1 MiB + 1` so oversized frames trigger immediate framing failure without unbounded RAM growth.
+            let cap = REMOTE_SCHED_ACP_MAX_LINE_BYTES + 1u64
+            if job.acp_line_buf.len() < cap {
+                let rem = cap - job.acp_line_buf.len()
+                let take = if clean.len() < rem { clean.len() } else { rem }
+                job.acp_line_buf.push_bytes(clean.view_of()[0..take])
+            }
         } else {
             remote_sched_append_bounded(mut job.stdout_buf, clean.view_of(), REMOTE_SCHED_MAX_OUTPUT_BYTES)
         }
     }
+    read_any
+}
+
+priv fn remote_sched_pump_acp_lines(
+    mut job: RemoteSchedInFlightJob,
+    flush_unterminated: bool,
+) -> Option<(Option<str>, Option<str>, Option<str>)> needs { PtyFfi } {
+    for _ in 0..256 {
+        let decoded: Result<LineDecode, ServerError> = try {
+            Result.Ok(decode_line_frame(job.acp_line_buf, REMOTE_SCHED_ACP_MAX_LINE_BYTES)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match decoded {
+            .Ok(.Ready { line, consumed }) => {
+                job.acp_line_buf.consume(consumed)
+                if line.trim().is_empty() { continue }
+                if remote_sched_step_acp_line(mut job, line) is .Done { output, error, native_sid } {
+                    return .Some((output, error, native_sid))
+                }
+            },
+            .Ok(.Incomplete) => break,
+            .Err(err) => {
+                let nsid: Option<str> = match job.acp_stage {
+                    .PromptSent { native_session_id } => .Some(native_session_id.clone()),
+                    _ => .None,
+                }
+                return .Some((.None, .Some("ACP scheduled runtime framing error: ${err.format()}"), nsid))
+            },
+        }
+    }
+    if flush_unterminated && job.acp_line_buf.len() > 0u64 {
+        if job.acp_line_buf.len() > REMOTE_SCHED_ACP_MAX_LINE_BYTES {
+            let nsid: Option<str> = match job.acp_stage {
+                .PromptSent { native_session_id } => .Some(native_session_id.clone()),
+                _ => .None,
+            }
+            return .Some((.None, .Some("ACP scheduled runtime framing error: line exceeded 1 MiB limit"), nsid))
+        }
+        let tail = std.mem.take(mut job.acp_line_buf).into_str_lossy()
+        if !tail.trim().is_empty() {
+            if remote_sched_step_acp_line(mut job, tail) is .Done { output, error, native_sid } {
+                return .Some((output, error, native_sid))
+            }
+        }
+    }
+    .None
 }
 
 /// Non-blocking poll for all running scheduled subprocesses in `st.in_flight`.
@@ -1005,29 +1072,13 @@ pub fn remote_sched_poll_jobs(
         }
 
         // 2. Non-blocking stdout drain (`0ms`).
-        remote_sched_drain_job_stdout_nb(mut job)
+        let _ = remote_sched_drain_job_stdout_nb(mut job, 8u64)
 
-        // 3. Drive single-turn ACP state machine on any complete stdout frames.
-        let acp_done: Option<(Option<str>, Option<str>, Option<str>)> = .None
-        if job.acp_mode {
-            for _ in 0..64 {
-                let decoded: Result<LineDecode, ()> = try {
-                    Result.Ok(decode_line_frame(job.acp_line_buf, REMOTE_SCHED_ACP_MAX_LINE_BYTES)?)
-                } catch {
-                    _ => Result.Err(()),
-                }
-                match decoded {
-                    .Ok(.Ready { line, consumed }) => {
-                        job.acp_line_buf.consume(consumed)
-                        if line.trim().is_empty() { continue }
-                        if remote_sched_step_acp_line(mut job, line) is .Done { output, error, native_sid } {
-                            acp_done = .Some((output, error, native_sid))
-                            break
-                        }
-                    },
-                    _ => break,
-                }
-            }
+        // 3. Drive single-turn ACP state machine on any complete stdout frames (failing immediately on >1 MiB framing error).
+        let acp_done: Option<(Option<str>, Option<str>, Option<str>)> = if job.acp_mode {
+            remote_sched_pump_acp_lines(mut job, false)
+        } else {
+            .None
         }
         if acp_done is .Some((out_opt, err_opt, nsid)) {
             remote_sched_kill_job_group(job.master_fd, job.child_pid, job.child_starttime, job.stderr_path)
@@ -1068,7 +1119,9 @@ pub fn remote_sched_poll_jobs(
         }
 
         // Final drain of remaining kernel-buffered PTY bytes after child exit.
-        remote_sched_drain_job_stdout_nb(mut job)
+        for _ in 0..16 {
+            if !remote_sched_drain_job_stdout_nb(mut job, 16u64) { break }
+        }
         if job.master_fd >= 0i32 {
             let _ = PtyFfi.close_fd(job.master_fd)
             job.master_fd = -1i32
@@ -1080,7 +1133,11 @@ pub fn remote_sched_poll_jobs(
 
         let exit_code = if os[0] != 0i32 { 128i32 + os[0] } else { oc[0] }
         let (out_opt, err_opt, nsid): (Option<str>, Option<str>, Option<str>) = if job.acp_mode {
-            (.None, .Some(if err_txt.is_empty() { "ACP scheduled runtime exited before completing prompt (code $exit_code)" } else { err_txt }), .None)
+            // Step ACP state machine over ALL drained tail lines BEFORE deciding the prompt failed!
+            match remote_sched_pump_acp_lines(mut job, true) {
+                .Some(res) => res,
+                .None => (.None, .Some(if err_txt.is_empty() { "ACP scheduled runtime exited before completing prompt (code $exit_code)" } else { err_txt }), .None),
+            }
         } else if exit_code == 0i32 && wrc == 1i32 {
             let raw_out = job.stdout_buf.into_str_lossy()
             if job.spec.runtime_id == "claude" {

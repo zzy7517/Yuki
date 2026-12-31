@@ -561,13 +561,15 @@ priv fn dssh_persist_program_meta(
     failure_opt: Option<DsshFailure>,
     said: str,
     binary_path: str,
+    remote_sha: str,
     now_ms: i64,
 ) needs { SqliteFfi } {
-    let w = std.json.Writer.with_capacity(320)
+    let w = std.json.Writer.with_capacity(384)
     w.begin_object()
     w.field_str("programStatus", program_status)
     w.field_bool("ok", program_status == "running" || program_status == "update-pending")
     w.field_str("binaryPath", binary_path)
+    if !remote_sha.is_empty() { w.field_str("sha256", remote_sha) }
     if program_status == "failed" { w.field_str("code", "remote_deploy_failed") }
     if !said.is_empty() { w.field_str("said", said) }
     if failure_opt is .Some(f) {
@@ -737,7 +739,7 @@ priv fn dssh_finalize_connect(
             }
             dssh_persist_program_meta(db, m.host_id, "failed", .Some(DsshFailure {
                 kind: dep_fail.kind.clone(), text: dep_fail.text.clone(), next: dep_fail.next.clone(),
-            }), said, "", now_ms)
+            }), said, "", "", now_ms)
             let _ = dssh_apply_and_emit(
                 db, m.host_id, m.conn_gen,
                 DsshConnectionEvent {
@@ -756,7 +758,7 @@ priv fn dssh_finalize_connect(
     }
 
     let program_status = if m.update_deferred { "update-pending" } else { "running" }
-    dssh_persist_program_meta(db, m.host_id, program_status, .None, "", m.remote_bin_path, now_ms)
+    dssh_persist_program_meta(db, m.host_id, program_status, .None, "", m.remote_bin_path, rh.sha256, now_ms)
 
     let applied = dssh_apply_and_emit(
         db, m.host_id, m.conn_gen,
@@ -780,6 +782,7 @@ priv fn dssh_finalize_connect(
         mw.field_str("socketPath", m.socket_path)
         mw.field_str("remoteRoot", m.remote_root)
         mw.field_str("binaryPath", m.remote_bin_path)
+        if !rh.sha256.is_empty() { mw.field_str("sha256", rh.sha256) }
         mw.field_str("sshBin", m.ssh_bin)
         let ep = dssh_extract_env_var(m.ssh_env, "PATH")
         let eh = dssh_extract_env_var(m.ssh_env, "HOME")
@@ -1144,6 +1147,7 @@ priv fn dssh_start_connect_job(
     let bin_cfg = ssh_remote_bin_capture_config(subs.data_dir)
     subs.ssh_exe_path = match bin_cfg.exe_path { .Some(p) => .Some(p.clone()), .None => .None }
     subs.ssh_exe_dir = match bin_cfg.exe_dir { .Some(d) => .Some(d.clone()), .None => .None }
+    subs.ssh_remote_root_override = remote_root_override.clone()
     subs.ssh_remote_bin_overrides = Map.new()
     bin_cfg.overrides.for_each { k, v => subs.ssh_remote_bin_overrides.insert(k.clone(), v.clone()) }
     let allow_direct_ssh = match std.sys.Env.var("YUKI_SSH_BLOOD_BIN") {
@@ -1212,9 +1216,10 @@ priv fn dssh_start_reconnect_job_no_env(
         overrides: ov_copy,
     }
     let ssh_env = dssh_build_reconnect_env(rm.env_path, rm.env_home, rm.env_auth_sock)
+    let root_ov = subs.ssh_remote_root_override.clone()
     dssh_start_connect_job_inner(
         db, mut subs, host_id, rm.config_dir, rm.ssh_bin, ssh_env, move keys, cfg_opt, rm.isolated,
-        .None, move bin_cfg, false, .None, .None,
+        .None, move bin_cfg, false, .None, root_ov,
         now_ms, true, rm.delay_index, rm.attempts, mut out_events, mut out_dirty,
     )
 }
@@ -1356,7 +1361,7 @@ priv fn dssh_advance_job(
                         }
                         dssh_persist_program_meta(db, m.host_id, "failed", .Some(DsshFailure {
                             kind: df.kind.clone(), text: df.text.clone(), next: df.next.clone(),
-                        }), reason, "", now_ms)
+                        }), reason, "", "", now_ms)
                         dssh_handle_attempt_failure(db, move m, .Other, df, [], "remote_deploy_failed ($reason)", now_ms, mut out_events, mut out_dirty)
                         return .None
                     },
@@ -1423,7 +1428,7 @@ priv fn dssh_advance_job(
                         }
                         dssh_persist_program_meta(db, m.host_id, "failed", .Some(DsshFailure {
                             kind: df.kind.clone(), text: df.text.clone(), next: df.next.clone(),
-                        }), reason, "", now_ms)
+                        }), reason, "", "", now_ms)
                         dssh_handle_attempt_failure(db, move m, .Other, df, [], "deploy failed ($reason)", now_ms, mut out_events, mut out_dirty)
                         return .None
                     },
@@ -1479,7 +1484,7 @@ priv fn dssh_advance_job(
                     }
                     dssh_persist_program_meta(db, m.host_id, "failed", .Some(DsshFailure {
                         kind: df.kind.clone(), text: df.text.clone(), next: df.next.clone(),
-                    }), dep.reason, "", now_ms)
+                    }), dep.reason, "", "", now_ms)
                     dssh_handle_attempt_failure(db, move m, .Other, df, [], rollback_msg, now_ms, mut out_events, mut out_dirty)
                     return .None
                 }

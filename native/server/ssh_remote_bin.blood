@@ -302,13 +302,11 @@ pub fn ssh_remote_bin_capture_config(data_dir: str) -> SshRemoteBinConfig needs 
     }
 }
 
-/// Checks Step 3: `<exe_dir>/../remote-bins/<triple>/yuki-server` verified against `manifest.json` + magic.
-priv fn ssh_bin_try_packaged(
-    exe_dir: str,
+/// Checks Step 3 in one `remote-bins` directory against `manifest.json` + magic + SHA-256.
+priv fn ssh_bin_try_packaged_in_dir(
+    bins_dir: str,
     triple: str,
 ) -> Option<SshResolvedRemoteBin> needs { std.sys.Fs } {
-    let .Some(parent_dir) = places_parent_path(exe_dir) else { return .None }
-    let bins_dir = std.path.join(parent_dir, "remote-bins")
     if ssh_bin_is_dir_no_symlink(bins_dir).is_none() { return .None }
     let manifest_path = std.path.join(bins_dir, "manifest.json")
     if !ssh_bin_is_regular_no_symlink(manifest_path) { return .None }
@@ -346,39 +344,107 @@ priv fn ssh_bin_try_packaged(
     })
 }
 
+/// Checks Step 3: `<exe_dir>/../remote-bins/<triple>/yuki-server` (packaged `Yuki.app`),
+/// then `<exe_dir>/../../../dist/remote-bins/<triple>/yuki-server` (repo source checkout).
+priv fn ssh_bin_try_packaged(
+    exe_dir: str,
+    triple: str,
+) -> Option<SshResolvedRemoteBin> needs { std.sys.Fs } {
+    let .Some(p1) = places_parent_path(exe_dir) else { return .None }
+    if ssh_bin_try_packaged_in_dir(std.path.join(p1, "remote-bins"), triple) is .Some(hit) {
+        return .Some(hit)
+    }
+    if places_parent_path(p1) is .Some(p2) && places_parent_path(p2) is .Some(p3) {
+        let repo_bins = std.path.join(std.path.join(p3, "dist"), "remote-bins")
+        if ssh_bin_try_packaged_in_dir(repo_bins, triple) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+priv enum SshCacheProbe {
+    Found { bin: SshResolvedRemoteBin }
+    Absent
+    Rejected { reason: str }
+}
+
+priv fn ssh_fmt_octal_mode(mode: u16) -> str {
+    let d2 = ((mode >> 6u16) & 7u16).to_u64()
+    let d1 = ((mode >> 3u16) & 7u16).to_u64()
+    let d0 = (mode & 7u16).to_u64()
+    "0$d2$d1$d0"
+}
+
 /// Checks Step 4: `<data_dir>/remote-bin/<triple>/yuki-server` + `.sha256` (`0700` dir, no symlinks, SHA-256 + magic).
 priv fn ssh_bin_try_user_cache(
     data_dir: str,
     triple: str,
-) -> Option<SshResolvedRemoteBin> needs { std.sys.Fs } {
-    if data_dir.is_empty() { return .None }
+) -> SshCacheProbe needs { std.sys.Fs } {
+    if data_dir.is_empty() { return .Absent }
     let base_dir = std.path.join(data_dir, "remote-bin")
-    if ssh_bin_is_dir_no_symlink(base_dir).is_none() { return .None }
+    match try std.sys.Fs.lstat(base_dir) {
+        .Ok(st) if st.kind == .Dir => (),
+        .Ok(_) => return .Rejected { reason: "cache base $base_dir must be a regular directory (not a symlink)" },
+        .Err(_) => return .Absent,
+    }
     let triple_dir = std.path.join(base_dir, triple)
-    let .Some(dir_mode) = ssh_bin_is_dir_no_symlink(triple_dir) else { return .None }
-    // Require strict private `0700` directory mode (no group/other bits).
-    if dir_mode != 448u16 { return .None }
+    let dir_mode = match try std.sys.Fs.lstat(triple_dir) {
+        .Ok(st) if st.kind == .Dir => st.mode & 511u16,
+        .Ok(_) => return .Rejected { reason: "cache dir $triple_dir must be a regular directory (not a symlink)" },
+        .Err(_) => return .Absent,
+    }
     let bin_path = std.path.join(triple_dir, "yuki-server")
     let sha_path = std.path.join(triple_dir, "yuki-server.sha256")
-    if !ssh_bin_is_regular_no_symlink(bin_path) || !ssh_bin_is_regular_no_symlink(sha_path) {
-        return .None
+    let bin_stat = try std.sys.Fs.lstat(bin_path)
+    let sha_stat = try std.sys.Fs.lstat(sha_path)
+    let has_any = bin_stat.is_ok() || sha_stat.is_ok()
+    // Require strict private `0700` directory mode (no group/other bits).
+    if dir_mode != 448u16 {
+        if has_any {
+            return .Rejected {
+                reason: "cache dir $triple_dir has mode ${ssh_fmt_octal_mode(dir_mode)} (expected 0700; run 'chmod 700 $triple_dir')",
+            }
+        }
+        return .Absent
+    }
+    if !has_any { return .Absent }
+    match bin_stat {
+        .Ok(st) if st.kind == .File => (),
+        .Ok(_) => return .Rejected { reason: "$bin_path must be a regular file (not a symlink)" },
+        .Err(_) => return .Rejected { reason: "missing binary $bin_path alongside $sha_path" },
+    }
+    match sha_stat {
+        .Ok(st) if st.kind == .File => (),
+        .Ok(_) => return .Rejected { reason: "$sha_path must be a regular file (not a symlink)" },
+        .Err(_) => return .Rejected { reason: "missing required SHA-256 sidecar $sha_path" },
     }
     let sha_raw = match try std.sys.Fs.read(sha_path) {
         .Ok(b) if b.len() > 0u64 && b.len() <= SSH_BIN_MAX_SHA_FILE_BYTES => b,
-        _ => return .None,
+        _ => return .Rejected { reason: "unreadable or oversized SHA-256 sidecar $sha_path" },
     }
     let sha_buf = std.bytes.Bytes.with_capacity(sha_raw.len())
     sha_buf.push_bytes(sha_raw.slice(0, sha_raw.len()))
-    let .Some(exp_sha) = ssh_bin_parse_sha256_file(sha_buf.into_str_lossy()) else { return .None }
-    if !ssh_binary_matches_triple(bin_path, triple, false) { return .None }
-    let .Some((actual_sha, _)) = ssh_bin_hash_file(bin_path) else { return .None }
-    if !ssh_sha256_hex_eq(exp_sha, actual_sha) { return .None }
-    .Some(SshResolvedRemoteBin {
-        path: bin_path,
-        sha256: actual_sha,
-        triple: triple.clone(),
-        source: "cache",
-    })
+    let .Some(exp_sha) = ssh_bin_parse_sha256_file(sha_buf.into_str_lossy()) else {
+        return .Rejected { reason: "invalid 64-hex SHA-256 digest in $sha_path" }
+    }
+    if !ssh_binary_matches_triple(bin_path, triple, false) {
+        return .Rejected { reason: "$bin_path ELF/Mach-O header magic does not match target '$triple'" }
+    }
+    let .Some((actual_sha, _)) = ssh_bin_hash_file(bin_path) else {
+        return .Rejected { reason: "could not hash $bin_path" }
+    }
+    if !ssh_sha256_hex_eq(exp_sha, actual_sha) {
+        return .Rejected { reason: "$bin_path SHA-256 mismatch against $sha_path" }
+    }
+    .Found {
+        bin: SshResolvedRemoteBin {
+            path: bin_path,
+            sha256: actual_sha,
+            triple: triple.clone(),
+            source: "cache",
+        },
+    }
 }
 
 /// Checks whether a verified static `linux-<arch>-musl` binary is locally installed.
@@ -466,12 +532,17 @@ pub fn ssh_remote_bin_resolve(
     }
 
     // Step 4: Local user cache dir (`<data_dir>/remote-bin/<triple>/yuki-server` + `.sha256`, `0700`, no symlinks).
-    if ssh_bin_try_user_cache(cfg.data_dir, target_triple) is .Some(hit) {
-        return .Ok(hit)
+    let cache_reject: Option<str> = .None
+    match ssh_bin_try_user_cache(cfg.data_dir, target_triple) {
+        .Found { bin } => return .Ok(bin),
+        .Rejected { reason } => cache_reject = .Some(reason),
+        .Absent => (),
     }
     if norm_os == "linux" && host_ends_with(target_triple, "-gnu") && !norm_arch.is_empty() {
-        if ssh_bin_try_user_cache(cfg.data_dir, "linux-$norm_arch-musl") is .Some(hit) {
-            return .Ok(hit)
+        match ssh_bin_try_user_cache(cfg.data_dir, "linux-$norm_arch-musl") {
+            .Found { bin } => return .Ok(bin),
+            .Rejected { reason } => if cache_reject.is_none() { cache_reject = .Some(reason) },
+            .Absent => (),
         }
     }
 
@@ -481,7 +552,10 @@ pub fn ssh_remote_bin_resolve(
     } else {
         "<data_dir>/remote-bin/$target_triple/yuki-server"
     }
-    .Err("SSH target $host_label requires yuki-server for '$target_triple', which is not installed locally. Place a verified '$target_triple' yuki-server binary (+ .sha256) at $cache_hint or set $env_name.")
+    if cache_reject is .Some(why) {
+        return .Err("SSH target $host_label requires yuki-server for '$target_triple'. Cached binary rejected: $why. Place a verified '$target_triple' yuki-server binary (+ .sha256) in a chmod 700 directory at $cache_hint or set $env_name.")
+    }
+    .Err("SSH target $host_label requires yuki-server for '$target_triple', which is not installed locally. Place a verified '$target_triple' yuki-server binary (+ .sha256) in a chmod 700 directory at $cache_hint or set $env_name.")
 }
 
 // ============================================================================
@@ -510,9 +584,9 @@ pub fn dssh_build_blood_bootstrap_cmd(remote_root: str, expected_sha: str) -> st
 }
 
 /// Builds the portable Linux/macOS atomic symlink publish & old-version prune shell command.
-/// Uses `flock` with `mkdir` lock fallback and `mv -Tf || mv -hf` for atomic symlink replacement.
+/// Uses `flock` with `mkdir` lock fallback and `mv -Tf || { rm -f && ln -sfn }` (GNU Linux & BSD/macOS safe).
 pub fn dssh_build_blood_publish_cmd(spec: DsshPublishCmdSpec) -> str {
-    "umask 077; ROOT=${ssh_shell_quote(spec.remote_root)}; NEWBIN=${ssh_shell_quote(spec.binary_path)}; NEWDIR=${ssh_shell_quote(spec.candidate_dir)}; PREV=${ssh_shell_quote(spec.prev_target)}; PREVDIR=${ssh_shell_quote(spec.prev_dir)}; cd \"$$ROOT/versions\" || exit 1; HELD_LOCK=''; trap '[ -n \"$$HELD_LOCK\" ] && rm -rf \"$$HELD_LOCK\"' EXIT HUP TERM INT; if command -v flock >/dev/null 2>&1; then exec 9>\"$$ROOT/versions/.lock\" && flock -x 9 || exit 1; else LOCKDIR=\"$$ROOT/versions/.lock.d\"; _i=0; while ! mkdir \"$$LOCKDIR\" 2>/dev/null; do if [ -f \"$$LOCKDIR/pid\" ]; then _opid=$$(cat \"$$LOCKDIR/pid\" 2>/dev/null || true); if [ -n \"$$_opid\" ] && ! kill -0 \"$$_opid\" 2>/dev/null; then rm -rf \"$$LOCKDIR\" 2>/dev/null || true; continue; fi; fi; _i=$$((_i + 1)); [ \"$$_i\" -ge 150 ] && exit 1; sleep 0.1; done; HELD_LOCK=\"$$LOCKDIR\"; printf '%s\\n' \"$$$$\" > \"$$LOCKDIR/pid\"; fi; CUR=$$(readlink current 2>/dev/null || true); if [ \"$$CUR\" != \"$$NEWBIN\" ] && [ \"$$CUR\" != \"$$NEWDIR\" ]; then [ \"$$CUR\" = \"$$PREV\" ] || [ \"$$CUR\" = \"$$PREVDIR\" ] || exit 1; ln -s \"$$NEWDIR\" .current.$$$$ && (mv -Tf .current.$$$$ current 2>/dev/null || mv -hf .current.$$$$ current) || { rm -f .current.$$$$; exit 1; }; fi; for d in \"$$ROOT/versions\"/blood-*; do [ -d \"$$d\" ] || continue; [ \"$$d\" = \"$$NEWDIR\" ] && continue; [ -n \"$$PREVDIR\" ] && [ \"$$d\" = \"$$PREVDIR\" ] && continue; [ -f \"$$d/.draining\" ] && continue; rm -rf \"$$d\"; done"
+    "umask 077; ROOT=${ssh_shell_quote(spec.remote_root)}; NEWBIN=${ssh_shell_quote(spec.binary_path)}; NEWDIR=${ssh_shell_quote(spec.candidate_dir)}; PREV=${ssh_shell_quote(spec.prev_target)}; PREVDIR=${ssh_shell_quote(spec.prev_dir)}; cd \"$$ROOT/versions\" || exit 1; HELD_LOCK=''; trap '[ -n \"$$HELD_LOCK\" ] && rm -rf \"$$HELD_LOCK\"' EXIT HUP TERM INT; if command -v flock >/dev/null 2>&1; then exec 9>\"$$ROOT/versions/.lock\" && flock -x 9 || exit 1; else LOCKDIR=\"$$ROOT/versions/.lock.d\"; _i=0; while ! mkdir \"$$LOCKDIR\" 2>/dev/null; do if [ -f \"$$LOCKDIR/pid\" ]; then _opid=$$(cat \"$$LOCKDIR/pid\" 2>/dev/null || true); if [ -n \"$$_opid\" ] && ! kill -0 \"$$_opid\" 2>/dev/null; then rm -rf \"$$LOCKDIR\" 2>/dev/null || true; continue; fi; fi; _i=$$((_i + 1)); [ \"$$_i\" -ge 150 ] && exit 1; sleep 0.1; done; HELD_LOCK=\"$$LOCKDIR\"; printf '%s\\n' \"$$$$\" > \"$$LOCKDIR/pid\"; fi; CUR=$$(readlink current 2>/dev/null || true); if [ \"$$CUR\" != \"$$NEWBIN\" ] && [ \"$$CUR\" != \"$$NEWDIR\" ]; then [ \"$$CUR\" = \"$$PREV\" ] || [ \"$$CUR\" = \"$$PREVDIR\" ] || exit 1; ln -s \"$$NEWDIR\" .current.$$$$ && (mv -Tf .current.$$$$ current 2>/dev/null || { rm -f .current.$$$$ && ln -sfn \"$$NEWDIR\" current; }) || { rm -f .current.$$$$; exit 1; }; fi; for d in \"$$ROOT/versions\"/blood-*; do [ -d \"$$d\" ] || continue; [ \"$$d\" = \"$$NEWDIR\" ] && continue; [ -n \"$$PREVDIR\" ] && [ \"$$d\" = \"$$PREVDIR\" ] && continue; [ -f \"$$d/.draining\" ] && continue; rm -rf \"$$d\"; done"
 }
 
 // ============================================================================

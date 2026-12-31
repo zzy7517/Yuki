@@ -111,25 +111,11 @@ priv fn remote_dispatch_json_frame_inner(
     let sched_ext = remote_sched_state_new(state.paths.root)
     let brw_ext = remote_brw_state_new(state.paths.root, remote.browser_idle_ms, remote.browser_unattended_ms)
     remote_dispatch_json_frame_core(mut state, mut drivers, mut remote, ws_ext, mut rt_ext, mut sched_ext, mut brw_ext, mut client, payload, has_pending_ws)
+    remote_rt_shutdown(move rt_ext)
     remote_ws_shutdown_all(move ws_ext)
 }
 
 // W3B-1B: extended dispatcher carrying persistent runtime/schedules/browser state (includes SQLite `runtime.library`).
-priv fn remote_dispatch_json_frame_w3b1b(
-    mut state: BrokerState,
-    mut drivers: BrokerDrivers,
-    mut remote: RemoteDaemonExt,
-    mut rt_ext: RemoteRtState,
-    mut sched_ext: RemoteSchedState,
-    mut brw_ext: RemoteBrwState,
-    mut client: BrokerClient,
-    payload: [u8],
-) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
-    let ws_ext = remote_ws_state_new()
-    remote_dispatch_json_frame_w3b1b_ext(mut state, mut drivers, mut remote, ws_ext, mut rt_ext, mut sched_ext, mut brw_ext, mut client, payload)
-    remote_ws_shutdown_all(move ws_ext)
-}
-
 priv fn remote_dispatch_json_frame_w3b1b_ext(
     mut state: BrokerState,
     mut drivers: BrokerDrivers,
@@ -757,11 +743,7 @@ priv fn remote_process_client_frames(
                 } else if frame.kind == FRAME_TYPE_REGULAR {
                     // W3B-1A + W3B-1B: dispatch workspace/places/worktree/rust first, then extended runtime/schedules/browser handler.
                     if !remote_w3b1a_try_dispatch(mut state, remote, mut ws_state, mut client, frame.payload.view_of()) {
-                        if remote_ws_has_pending(ws_state) {
-                            remote_dispatch_json_frame_w3b1b_ext(mut state, mut drivers, mut remote, ws_state, mut rt_ext, mut sched_ext, mut brw_ext, mut client, frame.payload.view_of())
-                        } else {
-                            remote_dispatch_json_frame_w3b1b(mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut client, frame.payload.view_of())
-                        }
+                        remote_dispatch_json_frame_w3b1b_ext(mut state, mut drivers, mut remote, ws_state, mut rt_ext, mut sched_ext, mut brw_ext, mut client, frame.payload.view_of())
                     }
                     broker_pump_client(mut state, mut client)
                 }
@@ -788,6 +770,7 @@ priv fn remote_flush_all_clients(
     mut state: BrokerState,
     mut remote: RemoteDaemonExt,
     mut ws_state: RemoteWsState,
+    mut rt_ext: RemoteRtState,
     mut sched_ext: RemoteSchedState,
     mut brw_ext: RemoteBrwState,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process } {
@@ -795,7 +778,10 @@ priv fn remote_flush_all_clients(
     for i in 0..fds.len() {
         let fd = fds[i]
         if state.clients.remove(fd) is .Some(cli) {
-            let keep_pending = remote_client_has_pending_rpc(remote, cli.id) || remote_ws_client_has_pending(ws_state, cli.id)
+            let keep_pending = remote_client_has_pending_rpc(remote, cli.id)
+                || remote_ws_client_has_pending(ws_state, cli.id)
+                || remote_sched_client_has_pending(sched_ext, cli.id)
+                || remote_rt_client_has_pending(rt_ext, cli.id)
             if cli.outbox.len() > 0 || (cli.peer_eof && !keep_pending) {
                 let keep = remote_flush_client(mut poll, mut state, mut cli, keep_pending)
                 if keep {
@@ -813,7 +799,8 @@ priv fn remote_flush_all_clients(
                     // W3B-1A: clean up pending places/ws subscriptions on disconnect.
                     remote_ws_on_client_disconnect(mut ws_state, disconnected_id)
                     broker_on_client_disconnected(mut state, disconnected_id, disconnected_gen)
-                    // W3B-1B: release schedule guards & detach browser viewers on disconnect.
+                    // W3B-1B: detach runtime/schedule/browser waiters on disconnect.
+                    remote_rt_on_disconnect(mut rt_ext, disconnected_id)
                     remote_sched_on_disconnect(mut sched_ext, disconnected_id)
                     remote_brw_on_disconnect(mut state, mut brw_ext, disconnected_id)
                     remote_reset_idle_timers(mut state)
@@ -1082,7 +1069,7 @@ priv fn remote_run_server(
         if state.stopping {
             break
         }
-        let poll_timeout_ns = if drivers.has_live() || remote_has_live_ptys(remote) || remote_has_pending_rpcs(remote) || remote_ws_has_pending(ws_state) || remote_sched_has_in_flight(sched_ext) {
+        let poll_timeout_ns = if drivers.has_live() || remote_has_live_ptys(remote) || remote_has_pending_rpcs(remote) || remote_ws_has_pending(ws_state) || remote_sched_has_in_flight(sched_ext) || remote_rt_has_pending_models(rt_ext) {
             10_000_000u64
         } else {
             100_000_000u64
@@ -1146,13 +1133,13 @@ priv fn remote_run_server(
                             mut drivers,
                             now_ms,
                             // W3B-1A + W3B-1B
-                            remote_has_live_ptys(remote) || remote_ws_has_pending(ws_state) || remote_sched_has_active_work(sched_ext) || remote_brw_has_live_tabs(brw_ext),
+                            remote_has_live_ptys(remote) || remote_ws_has_pending(ws_state) || remote_sched_has_active_work(sched_ext) || remote_brw_has_live_tabs(brw_ext) || remote_rt_has_pending_models(rt_ext),
                         )
                         remote_prune_forgotten_sessions(mut remote, state)
                         // W3B-1A
                         remote_wt_maybe_tidy_deps(mut ws_state, state.paths.root, remote.log_file, now_ms)
                         remote_tick_resource_push(mut state, mut remote, now_ms, now_ns)
-                        remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+                        remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
                         remote_arm_mcp_hold_timer(mut timers, state, now_ns, now_ms)
                         if !state.stopping && remote.draining && remote.stop_when_idle {
                             let (live_c, unread_c, pending_c) = broker_work_counts(state)
@@ -1162,7 +1149,8 @@ priv fn remote_run_server(
                                 // W3B-1A + W3B-1B: pending places/ws, active schedules, or live browser tabs defer drain exit.
                                 && !remote_ws_has_pending(ws_state)
                                 && !remote_sched_has_active_work(sched_ext)
-                                && !remote_brw_has_live_tabs(brw_ext) {
+                                && !remote_brw_has_live_tabs(brw_ext)
+                                && !remote_rt_has_pending_models(rt_ext) {
                                 state.stopping = true
                                 state.stop_reason = "drain"
                             }
@@ -1175,11 +1163,11 @@ priv fn remote_run_server(
                         let next_due = broker_tick_scheduled(mut state, now_ns, now_ms)
                         timers.set(REMOTE_TIMER_STREAM, next_due)
                         remote_sync_finished_dispatches(mut remote, state)
-                        remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+                        remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
                     } else if slot == REMOTE_TIMER_MCP_HOLD {
                         state.last_now_ms = now_ms
                         broker_expire_mcp_held(mut state, now_ms)
-                        remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+                        remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
                         remote_arm_mcp_hold_timer(mut timers, state, now_ns, now_ms)
                     }
                 }
@@ -1244,7 +1232,7 @@ priv fn remote_run_server(
                     std.sys.Poll.deregister(mut poll, cfd) ?? ()
                     host_fd_close(cfd)
                     remote_reset_idle_timers(mut state)
-                    remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+                    remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
                     remote_arm_mcp_hold_timer(mut timers, state, std.sys.Clock.now(), state.last_now_ms)
                 } else if state.clients.remove(cfd) is .Some(cli) {
                     let keep_open = true
@@ -1271,7 +1259,10 @@ priv fn remote_run_server(
                             }
                         }
                     }
-                    let keep_pending = remote_client_has_pending_rpc(remote, cli.id) || remote_ws_client_has_pending(ws_state, cli.id)
+                    let keep_pending = remote_client_has_pending_rpc(remote, cli.id)
+                        || remote_ws_client_has_pending(ws_state, cli.id)
+                        || remote_sched_client_has_pending(sched_ext, cli.id)
+                        || remote_rt_client_has_pending(rt_ext, cli.id)
                     if keep_open && (ev.writable || cli.outbox.len() > 0) {
                         keep_open = remote_flush_client(mut poll, mut state, mut cli, keep_pending)
                     } else if keep_open && ((cli.peer_eof && !keep_pending) || ev.hangup || ev.error) {
@@ -1296,13 +1287,14 @@ priv fn remote_run_server(
                         // W3B-1A
                         remote_ws_on_client_disconnect(mut ws_state, disconnected_id)
                         broker_on_client_disconnected(mut state, disconnected_id, disconnected_gen)
-                        // W3B-1B: release schedule guards & detach browser viewers on disconnect.
+                        // W3B-1B: detach runtime/schedule/browser waiters on disconnect.
+                        remote_rt_on_disconnect(mut rt_ext, disconnected_id)
                         remote_sched_on_disconnect(mut sched_ext, disconnected_id)
                         remote_brw_on_disconnect(mut state, mut brw_ext, disconnected_id)
                         remote_reset_idle_timers(mut state)
                     }
                     broker_pump_all(mut state)
-                    remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+                    remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
                     remote_arm_mcp_hold_timer(mut timers, state, std.sys.Clock.now(), state.last_now_ms)
                     if state.scheduled.len() > 0 {
                         let earliest = state.scheduled[0].emit_at_ns
@@ -1320,28 +1312,32 @@ priv fn remote_run_server(
             broker_poll_live_drivers(mut state, mut drivers)
             remote_reconcile_pending_starts(mut remote, state)
             remote_sync_finished_dispatches(mut remote, state)
-            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
         }
         if !remote.ptys.is_empty() {
             remote_poll_ptys(mut state, mut remote)
-            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
         }
         if !remote.pending_magpie.is_empty() {
             remote_poll_magpie(mut state, mut remote)
-            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
         }
         if !remote.pending_quota.is_empty() {
             remote_poll_quota(mut state, mut remote)
-            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
         }
         // W3B-1A
         if remote_ws_has_pending(ws_state) {
             remote_ws_poll_places(mut state, mut ws_state)
-            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
         }
         if remote_sched_has_in_flight(sched_ext) {
             remote_sched_poll_jobs(mut state, mut sched_ext, host_now_ms())
-            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
+        }
+        if remote_rt_has_pending_models(rt_ext) {
+            remote_rt_poll_models(mut state, mut rt_ext)
+            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
         }
         remote_rt_tick(mut rt_ext, host_now_ms())
         if !state.stopping && remote.draining && remote.stop_when_idle {
@@ -1352,7 +1348,8 @@ priv fn remote_run_server(
                 // W3B-1A + W3B-1B: pending places/ws, active schedules, or live browser tabs defer drain exit.
                 && !remote_ws_has_pending(ws_state)
                 && !remote_sched_has_active_work(sched_ext)
-                && !remote_brw_has_live_tabs(brw_ext) {
+                && !remote_brw_has_live_tabs(brw_ext)
+                && !remote_rt_has_pending_models(rt_ext) {
                 state.stopping = true
                 state.stop_reason = "drain"
             }
@@ -1390,7 +1387,7 @@ priv fn remote_run_server(
     }
 
     // W3B-1A + W3B-1B: shut down places/ws, runtime admin, schedules, and embedded browser tabs cleanly.
-    remote_rt_shutdown(mut rt_ext)
+    remote_rt_shutdown(move rt_ext)
     remote_sched_shutdown(mut sched_ext)
     remote_brw_shutdown(mut state, mut brw_ext)
     remote_ws_shutdown_all(move ws_state)
@@ -1398,9 +1395,9 @@ priv fn remote_run_server(
     drivers.shutdown_all(mut state.driver_registry)
     let sids = state.sessions.keys()
     for i in 0..sids.len() {
-        let bids = state.mcp_bridges.bridge_ids_for_host(sids[i])
-        if !bids.is_empty() { let _ = state.mcp_bridges.end_session(bids, .Some("shutdown")) }
         if state.sessions.remove(sids[i]) is .Some(s) {
+            let bids = state.mcp_bridges.bridge_ids_for_host(s.host_id)
+            if !bids.is_empty() { let _ = state.mcp_bridges.end_session(bids, .Some("shutdown")) }
             s.ring.forget()
         }
     }

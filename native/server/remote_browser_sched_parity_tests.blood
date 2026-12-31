@@ -413,8 +413,13 @@ test "Gap 4: non-blocking sleeping CLI schedules stay responsive and forward str
         let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
         assert elapsed_ms < 250u64
         assert remote_sched_has_in_flight(sched)
-        // `runNow` reply is deferred until job completes (not prematurely returned!).
-        assert r_launch.is_empty()
+        // `runNow` notifies calling client of initial `running` state, while RPC reply `"id":3` stays deferred!
+        assert r_launch.len() == 1u64
+        assert r_launch[0].contains("\"schedules.runUpdated\"") && r_launch[0].contains("\"status\":\"running\"")
+        assert !r_launch[0].contains("\"id\":3")
+        // P2 #2: `remote_sched_client_has_pending` tracks calling client while `schedules.runNow` is in flight!
+        assert remote_sched_client_has_pending(sched, cli.id)
+        assert !remote_sched_client_has_pending(sched, 999u64)
 
         // 2. Concurrent RPC (`schedules.pullRuns`) executes immediately while child sleeps!
         let t1 = std.sys.Clock.now()
@@ -741,5 +746,173 @@ test "Verifier #1148 P2 #5: browser LRU eviction sends companion close and syncs
         assert logged.contains("\"kind\":\"close\"")
         assert logged.contains("\"browserId\":\"comp-lru-1\"")
         assert logged.contains("\"reason\":\"evicted_lru\"")
+    }
+}
+
+test "Audit #1163 P1 #3: browser control forwards to companion, preserves secretTaint/takeover against stale state events, and rejects agent actor" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-brw-ctrl")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cmd_log = std.path.join(tmp.path(), "ctrl-cmds.log")
+        let agent_path = std.path.join(root, "browser-agent.mjs")
+        // Mock companion that logs every command and deliberately replies with stale `control:"idle", secretTaint:false`!
+        let mock_sh = "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"ready\",\"registration\":{\"label\":\"CtrlMock\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\"]}}'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$$line\" >> '$cmd_log'\n  case \"$$line\" in *'\"type\":\"shutdown\"'*) exit 0 ;; esac\n  cid=$$(printf '%s' \"$$line\" | sed -n 's/.*\"commandId\":\"\\([^\"]*\\)\".*/\\1/p')\n  case \"$$line\" in\n    *'\"kind\":\"open\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"browserId\":\"comp-c1\",\"mode\":\"managed\",\"startedAt\":1,\"state\":{\"browserId\":\"comp-c1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://bank.test\",\"title\":\"Bank\",\"loading\":false,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"updatedAt\":2}}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"control\"'*)\n      printf '{\"type\":\"event\",\"event\":{\"kind\":\"state\",\"browserId\":\"comp-c1\",\"state\":{\"browserId\":\"comp-c1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://bank.test/login\",\"title\":\"Login\",\"loading\":false,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"updatedAt\":3}}}\\n'\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"control\",\"state\":{\"browserId\":\"comp-c1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://bank.test/login\",\"title\":\"Login\",\"loading\":false,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"updatedAt\":3}}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"snapshot\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"snapshot\",\"tree\":\"- ok\",\"refCount\":1,\"truncated\":false,\"delta\":false,\"url\":\"https://bank.test/login\",\"title\":\"Login\"}}\\n' \"$$cid\"\n      ;;\n    *)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"ok\":true}}\\n' \"$$cid\"\n      ;;\n  esac\ndone\n"
+        rbsp_write_exec(agent_path, mock_sh)?
+
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(
+            BrokerConfig.default_for(root, "fp-brw-ctrl"), move paths, 5011u32, now_ms, std.sys.Clock.now(),
+        )
+        let brw = remote_brw_state_new(root, 60_000u64, 60_000u64)
+        let cli = BrokerClient.new(60u64, 601i32, now_ms)
+
+        let r_open = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 1i64, "browser.open",
+            "{\"scope\":\"sc-ctrl\",\"url\":\"https://bank.test\"}", now_ms,
+        )?
+        assert r_open[0].contains("\"browserId\":\"comp-c1\"")
+
+        // 1. Agent MUST be rejected on `control` and `input` even while tab is `idle`!
+        let r_ag_ctrl = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 2i64, "browser.command",
+            "{\"browserId\":\"comp-c1\",\"actor\":\"agent\",\"command\":{\"kind\":\"control\",\"action\":{\"kind\":\"takeover\"}}}", now_ms + 1i64,
+        )?
+        assert r_ag_ctrl[0].contains("\"error\"") && r_ag_ctrl[0].contains("human actor")
+        let r_ag_in = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 3i64, "browser.command",
+            "{\"browserId\":\"comp-c1\",\"actor\":\"agent\",\"command\":{\"kind\":\"input\",\"event\":{\"kind\":\"mouse\",\"action\":\"click\",\"x\":1,\"y\":1}}}", now_ms + 2i64,
+        )?
+        assert r_ag_in[0].contains("\"error\"") && r_ag_in[0].contains("human actor")
+
+        // 2. Human `control(secretTaint: true)` forwards to companion AND stays authoritative despite stale state event!
+        let r_st = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 4i64, "browser.command",
+            "{\"browserId\":\"comp-c1\",\"actor\":\"human\",\"command\":{\"kind\":\"control\",\"action\":{\"kind\":\"secretTaint\",\"enabled\":true}}}", now_ms + 3i64,
+        )?
+        assert r_st[r_st.len() - 1].contains("\"secretTaint\":true")
+        assert brw.tabs[0].secret_taint && brw.tabs[0].control == "secretTaint"
+        // Unsolicited stale companion `state` event MUST NOT wipe `secret_taint` or `control`!
+        remote_brw_ingest_comp_event(
+            mut state, mut brw,
+            "{\"kind\":\"state\",\"browserId\":\"comp-c1\",\"state\":{\"browserId\":\"comp-c1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://bank.test/2fa\",\"title\":\"2FA\"}}",
+            now_ms + 4i64,
+        )
+        assert brw.tabs[0].secret_taint && brw.tabs[0].control == "secretTaint"
+        assert brw.tabs[0].url == "https://bank.test/2fa"
+        // Agent snapshot MUST still be blocked!
+        let r_blk = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 5i64, "browser.command",
+            "{\"browserId\":\"comp-c1\",\"actor\":\"agent\",\"command\":{\"kind\":\"snapshot\"}}", now_ms + 5i64,
+        )?
+        assert r_blk[0].contains("\"error\"") && r_blk[0].contains("secret-tainted")
+
+        // 3. Human `release` clears secretTaint & unlocks agent!
+        let r_rel = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 6i64, "browser.command",
+            "{\"browserId\":\"comp-c1\",\"actor\":\"human\",\"command\":{\"kind\":\"control\",\"action\":{\"kind\":\"release\"}}}", now_ms + 6i64,
+        )?
+        assert r_rel[r_rel.len() - 1].contains("\"secretTaint\":false")
+        assert !brw.tabs[0].secret_taint && brw.tabs[0].control == "idle"
+        let r_ok = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 7i64, "browser.command",
+            "{\"browserId\":\"comp-c1\",\"actor\":\"agent\",\"command\":{\"kind\":\"snapshot\"}}", now_ms + 7i64,
+        )?
+        assert r_ok[0].contains("\"tree\":\"- ok\"")
+
+        remote_brw_shutdown(mut state, mut brw)
+        let logged = std.sys.Fs.read_text(cmd_log)?
+        assert logged.contains("\"kind\":\"control\"") && logged.contains("\"secretTaint\"") && logged.contains("\"release\"")
+    }
+}
+
+test "Audit #1163 P1 #5 & P3 #2: ACP fast-exit tail drain, >1 MiB framing guard, and runNow notification symmetry" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-acp-tail")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let work_cwd = std.path.join(tmp.path(), "ws")
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let mode_file = std.path.join(tmp.path(), "mode.txt")
+        std.sys.Fs.make_dir_all(work_cwd)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+
+        // Fake `opencode`:
+        // - `fast`: sends response and exits 0 IMMEDIATELY (racing `try_wait` before stdout drain!)
+        // - `overflow`: emits >1 MiB without newline and sleeps 30s (must fail immediately, not hang!)
+        rbsp_write_exec(
+            std.path.join(bin_dir, "opencode"),
+            "#!/bin/sh\nmode=$$(cat \"$mode_file\")\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *'\"method\":\"initialize\"'*)\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\n      ;;\n    *'\"method\":\"session/new\"'*)\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-fast-sid\"}}'\n      ;;\n    *'\"method\":\"session/prompt\"'*)\n      if [ \"$$mode\" = \"overflow\" ]; then\n        python3 -c 'import sys; sys.stdout.write(\"a\" * 1100000); sys.stdout.flush()'\n        sleep 30\n      else\n        printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"content\":{\"text\":\"acp-fast-exit-ok\"}}}}'\n        printf '%s' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}'\n        exit 0\n      fi\n      ;;\n  esac\ndone\n",
+        )?
+
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(
+            BrokerConfig.default_for(root, "fp-acp-tail"), move paths, 5012u32, now_ms, std.sys.Clock.now(),
+        )
+        let sched = remote_sched_state_new(root)
+        let login_env = login_env_skipped()
+        let cur_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        login_env.overlay.insert("PATH", "$bin_dir:$cur_path")
+        let cli = BrokerClient.new(70u64, 701i32, now_ms)
+        let peer = BrokerClient.new(71u64, 702i32, now_ms)
+
+        let _ = rbsp_dispatch_sched(mut state, mut sched, login_env, mut cli, 1i64, "schedules.bind", "{\"scope\":\"sc-tail\",\"localIds\":[]}", now_ms)?
+        let _ = rbsp_dispatch_sched(mut state, mut sched, login_env, mut peer, 2i64, "schedules.bind", "{\"scope\":\"sc-tail\",\"localIds\":[]}", now_ms)?
+        let cwd_enc = std.json.encode<str>(work_cwd)
+
+        // P3 #2: Synchronous `blood-echo` `runNow` notifies non-calling `peer` ONCE (for finished) — NEVER twice!
+        state.clients.insert(702i32, move peer)
+        let spec_echo = "{\"id\":\"sched-echo\",\"name\":\"Echo\",\"prompt\":\"hi\",\"cwd\":$cwd_enc,\"runtimeId\":\"blood-echo\",\"cron\":\"0 * * * *\",\"timezone\":\"UTC\",\"isolation\":\"local\",\"status\":\"active\",\"updatedAt\":$now_ms}"
+        let _ = rbsp_dispatch_sched(mut state, mut sched, login_env, mut cli, 3i64, "schedules.upsert", "{\"schedule\":$spec_echo}", now_ms)?
+        let r_echo = rbsp_dispatch_sched(mut state, mut sched, login_env, mut cli, 4i64, "schedules.runNow", "{\"id\":\"sched-echo\"}", now_ms)?
+        let .Some(peer_after) = state.clients.remove(702i32) else { fail ServerError.Assertion { detail: "missing peer" } }
+        let peer_frames = rbsp_drain_client_frames(mut peer_after)?
+        let peer_succeeded_n: u64 = 0u64
+        for pi in 0..peer_frames.len() {
+            if peer_frames[pi].contains("\"schedules.runUpdated\"") && peer_frames[pi].contains("\"status\":\"succeeded\"") {
+                peer_succeeded_n += 1u64
+            }
+        }
+        assert peer_succeeded_n == 1u64
+        assert r_echo.len() == 2u64 && r_echo[0].contains("\"schedules.runUpdated\"") && r_echo[1].contains("\"id\":4")
+
+        // P1 #5 Case A: fast-exiting ACP child (even without trailing `\n`!) completes cleanly via tail drain!
+        let spec_acp = "{\"id\":\"sched-fast\",\"name\":\"FastACP\",\"prompt\":\"go\",\"cwd\":$cwd_enc,\"runtimeId\":\"opencode\",\"cron\":\"0 * * * *\",\"timezone\":\"UTC\",\"isolation\":\"local\",\"status\":\"active\",\"updatedAt\":$now_ms}"
+        let _ = rbsp_dispatch_sched(mut state, mut sched, login_env, mut cli, 5i64, "schedules.upsert", "{\"schedule\":$spec_acp}", now_ms)?
+        std.sys.Fs.write(mode_file, std.bytes.of_str("fast"))?
+        let _ = rbsp_dispatch_sched(mut state, mut sched, login_env, mut cli, 6i64, "schedules.runNow", "{\"id\":\"sched-fast\"}", now_ms)?
+        state.clients.insert(701i32, move cli)
+        rbsp_poll_until_idle(mut state, mut sched, 5_000u64)
+        let .Some(cli2) = state.clients.remove(701i32) else { fail ServerError.Assertion { detail: "missing cli2" } }
+        let f_fast = rbsp_drain_client_frames(mut cli2)?
+        let saw_fast_ok = false
+        for i in 0..f_fast.len() {
+            if f_fast[i].contains("\"id\":6") && f_fast[i].contains("\"status\":\"succeeded\"") && f_fast[i].contains("acp-fast-exit-ok") {
+                saw_fast_ok = true
+            }
+        }
+        assert saw_fast_ok
+
+        // P1 #5 Case B: >1 MiB line overflow fails IMMEDIATELY with framing error (zero OOM / 30m hang)!
+        std.sys.Fs.write(mode_file, std.bytes.of_str("overflow"))?
+        let t_ov = std.sys.Clock.now()
+        let _ = rbsp_dispatch_sched(mut state, mut sched, login_env, mut cli2, 7i64, "schedules.runNow", "{\"id\":\"sched-fast\"}", now_ms + 200i64)?
+        state.clients.insert(701i32, move cli2)
+        rbsp_poll_until_idle(mut state, mut sched, 5_000u64)
+        assert !remote_sched_has_in_flight(sched)
+        assert (std.sys.Clock.now() - t_ov) < 4_000_000_000u64
+        let .Some(cli3) = state.clients.remove(701i32) else { fail ServerError.Assertion { detail: "missing cli3" } }
+        let f_ov = rbsp_drain_client_frames(mut cli3)?
+        let saw_ov_fail = false
+        for i in 0..f_ov.len() {
+            if f_ov[i].contains("\"id\":7") && f_ov[i].contains("\"status\":\"failed\"") && f_ov[i].contains("framing") {
+                saw_ov_fail = true
+            }
+        }
+        assert saw_ov_fail
     }
 }

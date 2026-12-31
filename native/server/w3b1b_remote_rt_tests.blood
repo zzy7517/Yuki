@@ -23,9 +23,11 @@ priv fn w3b1b_dispatch_collect(
     req_json: str,
 ) -> Vec<str> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { ServerError } {
     let b = host_str_bytes(req_json)
-    remote_dispatch_json_frame_w3b1b(
-        mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli, b.view_of(),
+    let ws_ext = remote_ws_state_new()
+    remote_dispatch_json_frame_w3b1b_ext(
+        mut state, mut drivers, mut remote, ws_ext, mut rt_ext, mut sched_ext, mut brw_ext, mut cli, b.view_of(),
     )
+    remote_ws_shutdown_all(move ws_ext)
     let out: Vec<str> = []
     loop {
         match decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES)? {
@@ -152,6 +154,7 @@ test "M-033: hello advertises all 28 new RPCs and runtime.{inventory,commands,sk
         remote.login_env.overlay.insert("ANTHROPIC_API_KEY", "sk-test-ant-key")
         defer { remote_shutdown_all_ptys(move remote) }
         let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
         let sched_ext = remote_sched_state_new(root)
         let brw_ext = remote_brw_state_new(root, 600_000u64, 600_000u64)
         let cli = BrokerClient.new(1u64, 21i32, now_ms)
@@ -310,7 +313,6 @@ test "M-033: hello advertises all 28 new RPCs and runtime.{inventory,commands,sk
         )?
         assert r_poll_gone[0].contains("\"no_active_ticket\"")
 
-        remote_rt_shutdown(mut rt_ext)
     }
 }
 
@@ -408,6 +410,7 @@ test "M-034: persistent endpoint UUID, v1->v2 bind adoption, 7 schedules.* RPCs,
         let remote = remote_new_ext()
         defer { remote_shutdown_all_ptys(move remote) }
         let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
         let sched_ext = remote_sched_state_new(root)
         let brw_ext = remote_brw_state_new(root, 600_000u64, 600_000u64)
         let cli = BrokerClient.new(10u64, 31i32, now_ms)
@@ -577,6 +580,7 @@ test "M-034: worktree-isolated schedule runs inside disposable detached worktree
         let remote = remote_new_ext()
         defer { remote_shutdown_all_ptys(move remote) }
         let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
         let sched_ext = remote_sched_state_new(root)
         let brw_ext = remote_brw_state_new(root, 600_000u64, 600_000u64)
         let cli = BrokerClient.new(1u64, 41i32, now_ms)
@@ -626,6 +630,7 @@ test "M-035: all 7 browser.* RPCs, all 6 push notifications, 1-frame ack backpre
         let remote = remote_new_ext()
         defer { remote_shutdown_all_ptys(move remote) }
         let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
         let sched_ext = remote_sched_state_new(root)
         let brw_ext = remote_brw_state_new(root, 60_000u64, 5_000u64)
         brw_ext.tab_idle_timeout_ms = 20_000i64
@@ -798,6 +803,7 @@ test "W3B-1B review regressions: daemon.stop/drain gate on schedules+browsers, o
         remote.login_env.overlay.insert("LOGIN_VAR", "present")
         defer { remote_shutdown_all_ptys(move remote) }
         let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
         let sched_ext = remote_sched_state_new(root)
         let brw_ext = remote_brw_state_new(root, 60_000u64, 60_000u64)
         brw_ext.max_tabs_per_scope = 2u64
@@ -944,6 +950,7 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
         remote.login_env.overlay.insert("PATH", "$fake_bin:/usr/bin:/bin")
         defer { remote_shutdown_all_ptys(move remote) }
         let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
         let sched_ext = remote_sched_state_new(root)
         let brw_ext = remote_brw_state_new(root, 600_000u64, 600_000u64)
         let cli = BrokerClient.new(1u64, 71i32, now_ms)
@@ -1015,7 +1022,6 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
         )?
         assert r_unsup[0].contains("\"status\":\"unsupported\"")
 
-        remote_rt_shutdown(mut rt_ext)
     }
 }
 
@@ -1040,6 +1046,7 @@ test "Gap 2: runtime.dictation invokes YUKI_DICTATION_BIN with WAV stdin & runti
         remote.login_env.overlay.insert("YUKI_DICTATION_BIN", dict_bin)
         defer { remote_shutdown_all_ptys(move remote) }
         let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
         let sched_ext = remote_sched_state_new(root)
         let brw_ext = remote_brw_state_new(root, 600_000u64, 600_000u64)
         let cli = BrokerClient.new(1u64, 72i32, now_ms)
@@ -1084,16 +1091,17 @@ test "Gap 2: runtime.dictation invokes YUKI_DICTATION_BIN with WAV stdin & runti
         )?
         assert r_eff[0].contains("\"docs/search\"")
 
+        // P2 #4: remote `runtime.library` MCP `oauthStart`/`oauthPoll` returns explicit `unsupported` (zero fake stubs!).
         let r_oa1 = w3b1b_dispatch_collect(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"runtime.library\",\"params\":{\"target\":\"mcp\",\"machineId\":\"m1\",\"action\":\"oauthStart\",\"input\":{\"serverId\":\"srv-1\",\"url\":\"https://mcp.example.invalid/auth\"}}}",
         )?
-        assert r_oa1[0].contains("\"authorizeUrl\"")
+        assert r_oa1[0].contains("\"unsupported\"") && !r_oa1[0].contains("\"authorizeUrl\"")
         let r_oa2 = w3b1b_dispatch_collect(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"runtime.library\",\"params\":{\"target\":\"mcp\",\"machineId\":\"m1\",\"action\":\"oauthPoll\",\"input\":{\"serverId\":\"srv-1\"}}}",
         )?
-        assert r_oa2[0].contains("\"waiting\"")
+        assert r_oa2[0].contains("\"unsupported\"") && !r_oa2[0].contains("\"waiting\"")
         let _ = w3b1b_dispatch_collect(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"runtime.library\",\"params\":{\"target\":\"mcp\",\"machineId\":\"m1\",\"action\":\"oauthCancel\",\"input\":{\"serverId\":\"srv-1\"}}}",
@@ -1101,6 +1109,7 @@ test "Gap 2: runtime.dictation invokes YUKI_DICTATION_BIN with WAV stdin & runti
 
         // Fresh RemoteRtState verifies persistence across SQLite reopen!
         let rt_ext2 = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext2) }
         let r_list2 = w3b1b_dispatch_collect(
             mut state, mut drivers, mut remote, mut rt_ext2, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"runtime.library\",\"params\":{\"target\":\"mcp\",\"machineId\":\"m1\",\"action\":\"list\"}}",
@@ -1114,8 +1123,6 @@ test "Gap 2: runtime.dictation invokes YUKI_DICTATION_BIN with WAV stdin & runti
         assert r_rm[0].contains("\"removed\":true")
         assert !r_rm[0].contains("\"name\":\"docs\"")
 
-        remote_rt_shutdown(mut rt_ext)
-        remote_rt_shutdown(mut rt_ext2)
     }
 }
 
@@ -1156,6 +1163,7 @@ test "Gap 2: runtime.admin real PTY login/answer/cancel + logout + opencode prov
         remote.login_env.overlay.insert("OPENAI_API_KEY", "openai-key")
         defer { remote_shutdown_all_ptys(move remote) }
         let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
         let sched_ext = remote_sched_state_new(root)
         let brw_ext = remote_brw_state_new(root, 600_000u64, 600_000u64)
         let cli = BrokerClient.new(1u64, 73i32, now_ms)
@@ -1218,7 +1226,6 @@ test "Gap 2: runtime.admin real PTY login/answer/cancel + logout + opencode prov
             assert r_as[0].contains("\"kind\":\"logged_in\"")
         }
         remote_rt_tick(mut rt_ext, now_ms + 1_000i64)
-        remote_rt_shutdown(mut rt_ext)
     }
 }
 
@@ -1396,6 +1403,7 @@ test "Verifier #1148 regressions: async admin install/upgrade poll status, Local
         let remote = remote_new_ext()
         defer { remote_shutdown_all_ptys(move remote) }
         let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
         let sched_ext = remote_sched_state_new(root)
         let brw_ext = remote_brw_state_new(root, 60_000u64, 60_000u64)
         let cli = BrokerClient.new(1u64, 88i32, now_ms)
@@ -1511,5 +1519,116 @@ test "Verifier #1148 regressions: async admin install/upgrade poll status, Local
             assert false; return
         }
         assert mres.status != "ok"
+    }
+}
+
+test "Audit #1163: runtime.admin non-shell upgrade/unsupported install, non-blocking slow runtime.models + invalidation, and graceful proxy teardown" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("a1163")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let fake_bin = std.path.join(tmp.path(), "bin")
+        let upg_log = std.path.join(tmp.path(), "claude-upgrade.log")
+        std.sys.Fs.make_dir_all(fake_bin)?
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(
+            BrokerConfig.default_for(root, "fp-a1163"), move paths, std.os.current_pid(), now_ms, std.sys.Clock.now(),
+        )
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        remote.login_env.overlay.insert("PATH", "$fake_bin:/usr/bin:/bin")
+        defer { remote_shutdown_all_ptys(move remote) }
+        let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
+        let sched_ext = remote_sched_state_new(root)
+        let brw_ext = remote_brw_state_new(root, 60_000u64, 60_000u64)
+        let cli = BrokerClient.new(91u64, 910i32, now_ms)
+
+        // 1. P1 #2: `install` when CLI absent fails closed with `unsupported` (never `/bin/sh -c` prose!).
+        let r_inst = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"claude\",\"request\":{\"action\":\"install\"}}}",
+        )?
+        assert r_inst[0].contains("\"reason\":\"unsupported\"")
+
+        // Explicit non-shell `upgrade` runs `<claude> update` directly (never `/bin/sh -c`!).
+        let fake_claude = std.path.join(fake_bin, "claude")
+        w3b1b_write_exec_script(fake_claude, "#!/bin/sh\nif [ \"$$1\" = \"update\" ]; then printf 'ARGS:%s\\n' \"$$*\" > '$upg_log'; exit 0; fi\nif [ \"$$1\" = \"auth\" ] && [ \"$$2\" = \"logout\" ]; then exit 0; fi\nexit 0\n")?
+        let r_upg = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"claude\",\"request\":{\"action\":\"upgrade\"}}}",
+        )?
+        assert r_upg[0].contains("\"status\":\"upgraded\"")
+        assert std.sys.Fs.read_text(upg_log)?.trim() == "ARGS:update"
+
+        // 2. P2 #5 & P3 #3: slow `runtime.models` (>250ms) stays non-blocking, finishes via `remote_rt_poll_models`,
+        //    caches models, and invalidates cache on `logout`!
+        let slow_oc = std.path.join(fake_bin, "opencode")
+        w3b1b_write_exec_script(slow_oc, "#!/bin/sh\nif [ \"$$1\" = \"models\" ]; then sleep 0.35; echo 'openai/gpt-5'; exit 0; fi\nexit 0\n")?
+        let oc_enc = std.json.encode<str>(slow_oc)
+        let t0 = std.sys.Clock.now()
+        let r_slow = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"opencode\",\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$oc_enc}}}",
+        )?
+        assert (std.sys.Clock.now() - t0) < 1_000_000_000u64
+        assert r_slow.is_empty()
+        assert remote_rt_has_pending_models(rt_ext) && remote_rt_client_has_pending(rt_ext, cli.id)
+        state.clients.insert(910i32, move cli)
+        let dl = std.sys.Clock.now() + 3_000_000_000u64
+        let mpoll = std.sys.Poll.open()?
+        let mevs: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+        while remote_rt_has_pending_models(rt_ext) && std.sys.Clock.now() < dl {
+            remote_rt_poll_models(mut state, mut rt_ext)
+            if remote_rt_has_pending_models(rt_ext) {
+                let _ = try { std.sys.Poll.wait(mut mpoll, mut mevs, .Some(10_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+            }
+        }
+        std.sys.Poll.close(mut mpoll) ?? ()
+        assert !remote_rt_has_pending_models(rt_ext)
+        let .Some(cli2) = state.clients.remove(910i32) else { assert false; return }
+        let mf = w3b1b_drain_frames(mut cli2)?
+        assert !mf.is_empty() && mf[0].contains("\"id\":3") && mf[0].contains("\"status\":\"ok\"") && mf[0].contains("gpt-5")
+        assert !rt_ext.model_catalogs.keys().is_empty()
+        // Logout invalidates `rt_ext.model_catalogs` for `opencode`!
+        let r_lo = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli2,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"opencode\",\"request\":{\"action\":\"logout\"}}}",
+        )?
+        assert r_lo[0].contains("\"logged_out\"")
+        assert rt_ext.model_catalogs.keys().is_empty()
+
+        // 3. P2 #1: LocalMcpProxyPool `end_all()` gives bounded grace between SIGTERM & SIGKILL so a
+        //    proxy trapping SIGTERM cleans up its separate-PGID grandchild cleanly!
+        let run_dir = std.path.join(tmp.path(), "run-grace")
+        let child_pid_f = std.path.join(tmp.path(), "grandchild.pid")
+        let grace_proxy = std.path.join(tmp.path(), "grace-proxy")
+        w3b1b_write_exec_script(grace_proxy, "#!/bin/sh\nsock=\"\"\nwhile [ $$# -gt 0 ]; do\n  case \"$$1\" in --local-proxy-socket) sock=\"$$2\"; shift 2 ;; *) shift ;; esac\ndone\nread _cfg\nexec python3 - \"$$sock\" '$child_pid_f' <<'PY'\nimport json, os, signal, socket, subprocess, sys, time\nsock_path, pid_file = sys.argv[1], sys.argv[2]\ngrand = subprocess.Popen(['sleep', '30'], start_new_session=True)\nwith open(pid_file, 'w') as f: f.write(str(grand.pid))\nstop = [False]\ndef on_term(_s, _f): stop[0] = True\nsignal.signal(signal.SIGTERM, on_term)\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nos.umask(0o177)\ns.bind(sock_path)\nos.chmod(sock_path, 0o600)\ns.listen(4)\nprint(json.dumps({\"ready\": True, \"socket\": sock_path}), flush=True)\nwhile not stop[0]: time.sleep(0.005)\ntime.sleep(0.02)\nos.killpg(grand.pid, signal.SIGKILL)\ngrand.wait()\nPY\n")?
+        let spec_g = BrokerMcpServerSpec {
+            name: "stdio-grace", is_http: false, command: "true", args: [],
+            url: "", env: Map.new(), headers: Map.new(),
+        }
+        let pool_g = LocalMcpProxyPool.new()
+        let .Ok(_) = pool_g.start_proxies("h-grace", grace_proxy, run_dir, std.os.current_pid(), [spec_g]) else { assert false; return }
+        let gpid = (std.sys.Fs.read_text(child_pid_f)?.trim().parse_u64() ?? 0u64).to_u32()
+        assert gpid > 1u32
+        pool_g.end_all()
+        assert pid_is_gone(gpid)
+
+        // 4. P2 #1: `session.start` `dup_live` error path cleans up registered MCP bridges (zero leaks!).
+        let r_s1 = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli2,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-dup-1\",\"runtimeId\":\"blood-echo\",\"options\":{\"cwd\":\"$root\",\"sessionId\":\"dup-sid-1\"}}}",
+        )?
+        assert !r_s1.is_empty() && r_s1[r_s1.len() - 1].contains("\"sessionId\":\"dup-sid-1\"")
+        let r_s2 = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli2,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-dup-2\",\"runtimeId\":\"blood-echo\",\"options\":{\"cwd\":\"$root\",\"sessionId\":\"dup-sid-1\"},\"mcpBridges\":[{\"bridgeId\":\"b-dup\",\"name\":\"leak-check\"}]}}",
+        )?
+        assert !r_s2.is_empty() && r_s2[r_s2.len() - 1].contains("\"error\"")
+        assert state.mcp_bridges.bridge_ids_for_host("h-dup-2").is_empty()
     }
 }
