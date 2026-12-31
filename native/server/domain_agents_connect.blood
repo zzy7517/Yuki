@@ -109,7 +109,7 @@ pub fn ac_find_in_augmented_path(
         }
     }
     let norm_managed = match exclude_managed_data_dir {
-        .Some(dd) if !dd.trim().is_empty() => host_trim_trailing_slash(std.path.join(dd, "managed-clis")),
+        .Some(dd) if !dd.trim().is_empty() => host_trim_trailing_slash(mcli_root_dir(dd)),
         _ => "",
     }
     let managed_slash = if norm_managed.is_empty() { "" } else { "$norm_managed/" }
@@ -460,10 +460,7 @@ pub fn agent_connect_resolve_with_cfg(
 
     if entry.transport == .BundledLodyAdapter {
         let res = mcli_resolve_runtime(db, data_dir, cfg, .None, .None, false, 0i64)
-        let detected_local: Option<str> = match res.detected_local_path {
-            .Some(p) if !p.is_empty() => .Some(p),
-            _ => ac_find_in_augmented_path(entry.primary_cmd, .Some(data_dir.clone())),
-        }
+        let detected_local = res.detected_local_path
 
         // 1. Explicit path override (fail-closed if invalid).
         if cfg.explicit_cli_path is .Some(exp) && !exp.trim().is_empty() {
@@ -878,13 +875,8 @@ pub fn ac_resolve_primary_cli_bin(
     std.sys.Clock,
 } {
     let res = agent_connect_resolve(db, data_dir, machine_id, runtime)
-    if res.binary_path is .Some(bp) {
-        return .Some(bp)
-    }
-    if res.explicit_cli_path.is_some() {
-        return .None
-    }
-    res.detected_local_path
+    // Discovery is display-only until the user authorizes execution.
+    if res.runnable { res.binary_path } else { .None }
 }
 
 /// Unified installed/available check for `agents.create`, `agents.update`, and `agents.resolveRuntime`.
@@ -956,6 +948,7 @@ pub fn ac_encode_runtime_info_with_probe(
     res: AgentConnectResolution,
     cat_opt: Option<HostModelCatalog>,
     test_outcome_opt: Option<(ModelProbeOutcome, Option<str>)>,
+    models_pending: bool,
 ) -> str {
     let eff_status = res.status.clone()
     let eff_version = res.version.clone()
@@ -1019,6 +1012,7 @@ pub fn ac_encode_runtime_info_with_probe(
     w.field_str("id", res.runtime_id)
     w.field_str("label", res.label)
     w.field_str("status", eff_status)
+    if models_pending { w.field_bool("modelsPending", true) }
     if eff_version is .Some(v) && !v.is_empty() {
         w.field_str("version", v)
     }
@@ -1067,7 +1061,7 @@ pub fn ac_encode_runtime_info(
     } else {
         .None
     }
-    ac_encode_runtime_info_with_probe(res, cat_opt, .None)
+    ac_encode_runtime_info_with_probe(res, cat_opt, .None, false)
 }
 
 /// Encodes `{"runtimes":[...]}` for `agents.runtimes` including all 17 built-in entries
@@ -1213,7 +1207,7 @@ pub fn da_handle_configure_runtime(
                 source_override: .None,
             }
             let res = agent_connect_resolve_with_cfg(db, rt.subs.data_dir, machine_id, runtime, empty_cfg, .None)
-            let info_json = ac_encode_runtime_info_with_probe(res, .None, .None)
+            let info_json = ac_encode_runtime_info_with_probe(res, .None, .None, false)
             return .Ok { result_json: "{\"runtime\":$info_json,\"removed\":true}", events: [] }
         }
         let del_res = try db.with_transaction() {
@@ -1229,7 +1223,7 @@ pub fn da_handle_configure_runtime(
         }
         model_catalog_invalidate(mut rt.subs, machine_id, runtime, .None)
         let res = agent_connect_resolve(db, rt.subs.data_dir, machine_id, runtime)
-        let info_json = ac_encode_runtime_info_with_probe(res, .None, .None)
+        let info_json = ac_encode_runtime_info_with_probe(res, .None, .None, false)
         let ev_w = std.json.Writer.with_capacity(128)
         ev_w.begin_object()
         ev_w.field_str("machineId", machine_id)
@@ -1282,7 +1276,7 @@ pub fn da_handle_configure_runtime(
         } else {
             .None
         }
-        let info_json = ac_encode_runtime_info_with_probe(res, .None, test_probe)
+        let info_json = ac_encode_runtime_info_with_probe(res, .None, test_probe, false)
         return .Ok { result_json: "{\"runtime\":$info_json}", events: [] }
     }
 
@@ -1311,7 +1305,7 @@ pub fn da_handle_configure_runtime(
     } else {
         .None
     }
-    let info_json = ac_encode_runtime_info_with_probe(res, cat_opt, .None)
+    let info_json = ac_encode_runtime_info_with_probe(res, cat_opt, .None, model_pending(rt.subs, runtime))
     let ev_w = std.json.Writer.with_capacity(128)
     ev_w.begin_object()
     ev_w.field_str("machineId", machine_id)

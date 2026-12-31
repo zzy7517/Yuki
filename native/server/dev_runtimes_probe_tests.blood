@@ -89,8 +89,8 @@ priv fn devrt_make_strict_mock_ssh(cfg: DevrtMockSshConfig) -> str needs { std.s
     b.push_str("    sys.stderr.write('Permission denied (publickey,password). (missing standing ControlPath)\\n')\n")
     b.push_str("    sys.exit(255)\n")
     b.push_str("if 'YUKI_START_OK' in joined:\n")
-    b.push_str("    if 'rm -f' not in joined or '[ -f \"$$CUR\" ]' not in joined:\n")
-    b.push_str("        sys.stderr.write('starter missing stale-socket cleanup or file-symlink check\\n')\n")
+    b.push_str("    if 'rm -f' in joined or '[ -f \"$$CUR\" ]' not in joined:\n")
+    b.push_str("        sys.stderr.write('starter removed socket or missed file-symlink check\\n')\n")
     b.push_str("        sys.exit(1)\n")
     b.push_str("    with open(START_LOG, 'a', encoding='utf-8') as sf:\n")
     b.push_str("        sf.write('started\\n')\n")
@@ -236,8 +236,14 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
             "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"acp.remote-agent\",\"label\":\"Remote Agent\",\"customAcpCommand\":$acp_enc,\"customAcpArgs\":[\"--acp\"]}}",
         )?
         let cfg_reply_res = devrt_extract_rpc_result(r_cfg[0])
-        assert cfg_reply_res.contains("\"ra-1\"") && cfg_reply_res.contains("\"custom-acp\"")
+        assert cfg_reply_res.contains("\"custom-acp\"")
+        devrt_finish_probes(mut dstate, mut rt_ext)
 
+        let _ = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.inventory\",\"params\":{\"runtimeId\":\"claude\"}}",
+        )?
+        devrt_finish_probes(mut dstate, mut rt_ext)
         let r_inv_claude = w3b1b_dispatch_collect(
             mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.inventory\",\"params\":{\"runtimeId\":\"claude\"}}",
@@ -468,7 +474,8 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
                 std.json.Cursor.new(cfg_args_1),
                 now_ms + 10i64,
             ) else { assert false; return }
-            assert cfg_ok_json.contains("\"id\":\"acp.remote-agent\"") && cfg_ok_json.contains("\"ra-1\"") && cfg_ok_json.contains("\"transport\":\"custom-acp\"")
+            assert cfg_ok_json.contains("\"id\":\"acp.remote-agent\"") && cfg_ok_json.contains("\"transport\":\"custom-acp\"")
+            assert cfg_ok_json.contains("\"ra-1\"") || cfg_ok_json.contains("\"modelsPending\":true")
             assert cfg_evs.len() == 1
             assert cfg_evs[0].name == "agent:runtime_configured"
             // Built-in `remove: true` and credential flags in `customAcpArgs` are rejected on host.
@@ -545,5 +552,14 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
             ) else { assert false; return }
             assert st_qoder.contains("\"ok\":false") && st_qoder.contains("\"state\":\"missing\"")
         }
+    }
+}
+
+
+priv fn devrt_finish_probes(mut state: BrokerState, mut rt_ext: RemoteRtState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    while !rt_ext.model_probes.is_empty() && std.sys.Clock.now() < deadline {
+        remote_rt_poll_models(mut state, mut rt_ext)
+        if !rt_ext.model_probes.is_empty() { std.sys.Clock.sleep(std.time.millis(5)) }
     }
 }

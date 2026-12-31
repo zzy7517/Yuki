@@ -79,7 +79,7 @@ export function createRuntimeListing(): RuntimeListing {
     {},
   );
   const probingMachine = signal<Record<string, boolean | undefined>>({});
-  const probingRuntime = signal<Record<string, boolean | undefined>>({});
+  const probingRuntime = signal<Record<string, symbol | undefined>>({});
   const errors = signal<Record<string, string | undefined>>({});
   const accounts = signal<Record<string, AccountState | undefined>>({});
   const wanted = signal<Record<string, boolean | undefined>>({});
@@ -120,11 +120,13 @@ export function createRuntimeListing(): RuntimeListing {
 
   async function ask(machine: MachineView, fresh: boolean): Promise<void> {
     try {
-      setEntry(
-        lists,
-        machine.id,
-        await askRuntimes(host, askedId(machine), fresh),
-      );
+      const rows = await askRuntimes(host, askedId(machine), fresh);
+      setEntry(lists, machine.id, rows);
+      for (const row of rows) {
+        if (row.modelsPending === true) {
+          void refreshRuntime(machine, row.id, false);
+        }
+      }
       if (fresh) {
         setEntry(errors, machine.id, undefined);
       }
@@ -183,23 +185,31 @@ export function createRuntimeListing(): RuntimeListing {
   async function refreshRuntime(
     machine: MachineView,
     runtimeId: AgentRuntime,
+    fresh = true,
   ): Promise<AgentRuntimeInfo | undefined> {
-    ensureLoaded(machine);
     const key = runtimeKey(machine.id, runtimeId);
-    if (probingRuntime()[key] === true) {
+    if (untracked(() => probingRuntime()[key]) !== undefined) {
       return undefined;
     }
-    setEntry(probingRuntime, key, true);
+    const token = Symbol("probe");
+    setEntry<symbol | undefined>(probingRuntime, key, token);
     try {
-      const info = await askRuntime(host, askedId(machine), runtimeId, true);
+      const info = await askRuntime(host, askedId(machine), runtimeId, fresh);
+      if (probingRuntime()[key] !== token) {
+        return undefined;
+      }
       upsertRuntime(machine.id, info);
       setEntry(errors, machine.id, undefined);
       return info;
     } catch (error) {
-      setEntry(errors, machine.id, messageOf(host, error));
+      if (probingRuntime()[key] === token) {
+        setEntry(errors, machine.id, messageOf(host, error));
+      }
       return undefined;
     } finally {
-      setEntry(probingRuntime, key, false);
+      if (probingRuntime()[key] === token) {
+        setEntry<symbol | undefined>(probingRuntime, key, undefined);
+      }
     }
   }
 
@@ -214,10 +224,23 @@ export function createRuntimeListing(): RuntimeListing {
       ...(machineId === undefined ? {} : { machineId }),
     });
     if (args.testOnly !== true) {
+      const key = runtimeKey(machine.id, args.runtime);
+      setEntry<symbol | undefined>(probingRuntime, key, undefined);
+      pendingAccounts.delete(key);
+      setEntry<AccountState | undefined>(accounts, key, undefined);
       if (result.removed === true) {
         removeRuntime(machine.id, args.runtime);
       } else {
         upsertRuntime(machine.id, result.runtime);
+        if (
+          result.runtime.modelsPending === true &&
+          host.can("agents.runtimes")
+        ) {
+          void refreshRuntime(machine, args.runtime, false);
+        }
+        if (args.reuseLocalCli === true && result.runtime.status !== "error") {
+          loadAccount(machine, args.runtime);
+        }
       }
     }
     return result;
@@ -338,7 +361,7 @@ export function createRuntimeListing(): RuntimeListing {
     }
     return (
       runtimeId !== undefined &&
-      probingRuntime()[runtimeKey(machine.id, runtimeId)] === true
+      probingRuntime()[runtimeKey(machine.id, runtimeId)] !== undefined
     );
   };
 

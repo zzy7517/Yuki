@@ -148,8 +148,8 @@ pub fn host_attachments_tell(
             .Some(mid) if !mid.is_empty() => {
                 match try execution_resolve_target(db, mid, .None, rt.writer_epoch) {
                     .Ok(.RemoteSsh { owner_host_id, ssh_conn_gen, .. }) => {
-                        match api_resolve_remote_ssh_spec(db, rt, mid, owner_host_id, ssh_conn_gen) {
-                            .Ok(sp) => .Some(sp),
+                        match ssh_resolve_connected_spec(db, ssh_route_dirs(rt), mid, owner_host_id, ssh_conn_gen) {
+                            .Ok((sp, _, _)) => .Some(sp),
                             .Err(_) => .None,
                         }
                     },

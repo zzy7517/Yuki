@@ -26,6 +26,7 @@ import {
   askRuntime,
   askRuntimeIds,
   callConfigureRuntime,
+  isCustomAcpId,
   isInstalledRuntime,
   runtimeReason,
   type RuntimeReason,
@@ -390,7 +391,8 @@ export function createAgentForm(props: AgentEditorProps) {
     }
     return all.find((item) => item.kind === "primary") ?? all[0];
   };
-  const canSignInInPlace = (): boolean => host.can("agents.runtimeAdmin");
+  const canSignInInPlace = (id: AgentRuntime): boolean =>
+    !isCustomAcpId(id) && host.can("agents.runtimeAdmin");
   const canConfigureRuntime = (): boolean =>
     host.can("agents.configureRuntime");
   /** The SSH host the agent is to run on, by name; undefined for this computer. */
@@ -574,6 +576,12 @@ export function createAgentForm(props: AgentEditorProps) {
         ...(targetId === undefined ? {} : { machineId: targetId }),
         reuseLocalCli: true,
       });
+      if (
+        selectedMachine()?.id !== target?.id ||
+        currentRuntime !== runtime()
+      ) {
+        return;
+      }
       slots.set({
         ...slots(),
         [currentRuntime]: {
@@ -584,7 +592,12 @@ export function createAgentForm(props: AgentEditorProps) {
       });
       void reprobe();
     } catch (error) {
-      probeError.set(problemText(error, host.names));
+      if (
+        selectedMachine()?.id === target?.id &&
+        currentRuntime === runtime()
+      ) {
+        probeError.set(problemText(error, host.names));
+      }
     } finally {
       approvingLocalCli.set(false);
     }

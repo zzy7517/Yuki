@@ -828,12 +828,6 @@ priv fn dssh_known_hosts_args(config_dir: str) -> Vec<str> needs { std.sys.Env, 
     out
 }
 
-/// Deprecated bug shim (`M-021`): kept solely for external caller `host_api_remote.blood:120`
-/// so non-empty `~/.ssh/known_hosts` NEVER forces `StrictHostKeyChecking=yes` on brand-new hosts.
-priv fn dssh_has_nonempty_known_hosts(_config_dir: str) -> bool {
-    false
-}
-
 priv fn dssh_connect_args(
     rec: DsshHostRow,
     config_dir: str,

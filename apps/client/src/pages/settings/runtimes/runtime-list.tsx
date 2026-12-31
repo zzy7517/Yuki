@@ -18,6 +18,7 @@ import {
 } from "../../../ui";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
+import { problemText } from "../../../services/problem-text";
 import { runtimeLogo } from "../../../components/runtime-logos";
 import { SettingsPageContainer } from "../layout";
 import { LetterBox, leadingBoxWidth } from "../section";
@@ -60,6 +61,7 @@ function ProviderRow(props: {
   const c = colors();
   const host = useHost();
   const approving = signal(false);
+  const approvalError = signal("");
 
   const custom = (): boolean => isCustomAcpRuntime(props.runtime);
   const probing = (): boolean =>
@@ -127,11 +129,10 @@ function ProviderRow(props: {
     ).length;
     const account = readyAccount();
     const identity =
-      current.status === "unauthenticated"
-        ? uiText("runtimeSignedOut")
-        : accountIdentitySummary(account);
+      current.status === "available"
+        ? accountIdentitySummary(account)
+        : undefined;
     return [
-      uiText("runtimeBuiltIn"),
       identity,
       profileCount > 0
         ? uiText("runtimeAccountCount", { count: profileCount + 1 })
@@ -160,11 +161,14 @@ function ProviderRow(props: {
       return;
     }
     approving.set(true);
+    approvalError.set("");
     try {
       await props.listing.configureRuntime(props.machine, {
         runtime: props.runtime.id,
         reuseLocalCli: true,
       });
+    } catch (error) {
+      approvalError.set(problemText(error, host.names));
     } finally {
       approving.set(false);
     }
@@ -216,26 +220,35 @@ function ProviderRow(props: {
                 </Label>
               </If>
             </View>
-            <Label variant="small" tone="muted" lines={1}>
-              {metaLine()}
-            </Label>
-          </View>
-        </View>
-
-        <View style={{ ...row, gap: space[8], flexShrink: 0 }}>
-          <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
-            <StatusDot
-              color={statusColor()}
-              running={inFlight()}
-              failed={statusFailed()}
-            />
-            <If when={!props.phone}>
+            <View style={{ ...row, gap: space[4], minWidth: 0 }}>
+              <StatusDot
+                color={statusColor()}
+                running={inFlight()}
+                failed={statusFailed()}
+              />
               <Label variant="small" tone="mutedInk" lines={1}>
                 {statusLabel()}
               </Label>
+              <If when={metaLine() !== ""}>
+                <Label
+                  variant="small"
+                  tone="muted"
+                  lines={1}
+                  style={{ flex: 1, minWidth: 0 }}
+                >
+                  {metaLine()}
+                </Label>
+              </If>
+            </View>
+            <If when={approvalError() !== ""}>
+              <Label variant="small" tone="red">
+                {approvalError()}
+              </Label>
             </If>
           </View>
+        </View>
 
+        <View style={{ ...row, flexShrink: 0 }}>
           <If
             when={
               reason() === "local_cli_unapproved" &&
@@ -268,7 +281,7 @@ function ProviderRow(props: {
             />
           </If>
 
-          <If when={statusFailed() && host.can("agents.runtimes")}>
+          <If when={isFailedReason(reason()) && host.can("agents.runtimes")}>
             <Button
               label={uiText("runtimeRetry")}
               tone="ghost"
@@ -285,34 +298,10 @@ function ProviderRow(props: {
 
           <If
             when={
-              reason() === undefined &&
-              host.can("agents.runtimes") &&
-              !props.phone
-            }
-          >
-            <Button
-              label={uiText("runtimeRefreshModels")}
-              tooltip={uiText("runtimeRefreshModels")}
-              icon="refresh"
-              iconOnly
-              spinIcon
-              tone="ghost"
-              size={control.sm}
-              busy={probing()}
-              onPress={() => {
-                void props.listing.refreshRuntime(
-                  props.machine,
-                  props.runtime.id,
-                );
-              }}
-            />
-          </If>
-
-          <If
-            when={
               !props.phone &&
-              reason() !== "unauthenticated" &&
-              reason() !== "local_cli_unapproved"
+              !inFlight() &&
+              (reason() === undefined ||
+                (custom() && reason() === "unauthenticated"))
             }
           >
             <Button

@@ -1060,11 +1060,11 @@ priv fn art_dom_remote_write_workspace(
     bytes: [u8],
     overwrite: bool,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let spec = match api_resolve_remote_ssh_spec(db, rt, machine_id, "host-artifacts", 0u64) {
+    let (spec, sha, env) = match ssh_resolve_connected_spec(db, ssh_route_dirs(rt), machine_id, "host-artifacts", 0u64) {
         .Ok(s) => s,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let client_opt = match try ssh_client_open_bridge(spec, .None, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+    let client_opt = match try ssh_client_open_bridge(spec, .Some(env), sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
         .Ok(c) => move c,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("machine_offline") },
     }

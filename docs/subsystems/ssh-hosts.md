@@ -23,6 +23,14 @@ SSH 远端执行已统一到原生 Blood `yuki-server remote-daemon`（含 `--st
 - **四步确定性二进制解析**（[ssh_remote_bin.blood](../../native/server/ssh_remote_bin.blood)）：按顺序查找（1）环境变量 `YUKI_SSH_BLOOD_BIN_<OS>_<ARCH>` / `YUKI_SSH_BLOOD_BIN`；（2）运行中的 `yuki-server` 自身（含 macOS Universal Mach-O）；（3）随包同级目录 `<exe_dir>/../remote-bins/<triple>/yuki-server` 与 `remote-bins/manifest.json`（`Yuki.app` 位于 `Contents/Resources/host/remote-bins/`，由 [mac-desktop-host.mjs](../../scripts/mac-desktop-host.mjs) 以 `0644` 数据资源打包并通过 SHA-256 与魔数校验，由 `YUKI_REMOTE_BINS_DIR` 传入；[mac-release.mjs](../../scripts/mac-release.mjs) 在 `resignBundle` 签完 `darwin-*` Mach-O 载荷后、封签外层 `Yuki.app` 前自动重算并校验 `manifest.json`）；（4）本机缓存 `<data_dir>/remote-bin/<triple>/yuki-server`（配对 `.sha256`）。缺失目标二进制时失败关闭，绝不静默联网下载。
 - **单次手动连接与直连浏览**：独立 [Blood Host](../../native/server/domain_ssh.blood) 的手动连接只尝试一次，失败后显示错误并允许重试（见[复盘 232](../../postmortem/232-ssh-manual-connect.md)）。手动输入别名时，默认端口 22 交给 OpenSSH 配置解析，其他端口用 `-p` 指定。SSH 握手通过后，无需安装守护进程即可[浏览远端目录](../../native/server/ssh_places.blood)和打开已有项目；读取目录前在同一条 SSH 命令里复核机器指纹和主目录，失败时禁止回落到本机同名路径（见[复盘 235](../../postmortem/235-ssh-connected-places.md)）。
 
+### 已连接机器的运行方式
+
+[连接路由](../../native/server/host_ssh_client_route.blood)统一核对连接代次、私有 known_hosts、控制套接字和程序指纹。探测和聊天遇到 `no-daemon` 可请求启动，只有取得启动锁的 [broker_check_address](../../native/server/broker_lock.blood) 能核对并清理失效套接字。
+
+[远端配置](../../native/server/domain_runtime_profiles_assets.blood)保存在远端根目录的 `runtime-configs.json`。读写均限制为 1 MiB，拒绝符号链接、损坏条目与重复键，更新失败保留原文件。SSH 上未设置复用偏好的旧配置沿用登录环境。显式关闭 Claude 或 Codex 的 `reuseLocalCli` 后，缺少指定路径时不执行 PATH 上的程序。指定的路径无效时直接报错。
+
+[远端会话启动](../../native/server/remote_daemon_runtime.blood)在执行机解析自定义 ACP 的命令、参数和原生直连程序的路径。主机无需为新建的 `acp.<slug>` 再保存一份命令。[定向测试](../../native/server/runtime_config_tests.blood)覆盖配置损坏、体积限制、撤销授权和路径覆盖。
+
 ## 主要运行路径
 
 1. **连接与部署**：用户发起连接后，[domain_ssh_connect.blood](../../native/server/domain_ssh_connect.blood) 与 [host_ssh_client.blood](../../native/server/host_ssh_client.blood) 建立 OpenSSH 通道（口令经 [domain_ssh_askpass.blood](../../native/server/domain_ssh_askpass.blood) 问到页面上，答案不落盘），在远端核对目标三元组与 SHA-256 后，以原子符号链接发布 `yuki-server` 并启动 `remote-daemon`，主机通过 `remote-daemon --stdio-bridge` 收发 13 字节帧头 RPC。见[复盘 082](../../postmortem/082-ssh-deployment-temp-collision.md)、[复盘 185](../../postmortem/185-ssh-deployment-ownership.md)与[复盘 215](../../postmortem/215-ssh-concurrent-publish.md)。

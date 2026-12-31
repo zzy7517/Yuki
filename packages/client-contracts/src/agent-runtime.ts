@@ -78,6 +78,8 @@ export interface AgentRuntimeInfo {
   /** `claude`, `codex`, ... or `acp.<id>`. */
   id: AgentRuntime;
   label: string;
+  /** The machine is still probing. A single-runtime read joins the existing probe. */
+  modelsPending?: boolean;
   /** Installed and signed in; installed and not signed in; not installed; or asking failed. */
   status: "available" | "unauthenticated" | "missing" | "error";
   version?: string;

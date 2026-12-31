@@ -360,6 +360,11 @@ describe("validateOperationArgs & validateOperationResult", () => {
     );
     expect(validateExportedType("AgentRuntimeInfo", customAcpInfo)).toEqual([]);
     expect(
+      validateOperationResult("agents", "configureRuntime", {
+        runtime: { ...customAcpInfo, models: [], modelsPending: true },
+      }),
+    ).toEqual([]);
+    expect(
       validateExportedType("AgentRuntimeTransport", "native-acp-direct"),
     ).toEqual([]);
     expect(

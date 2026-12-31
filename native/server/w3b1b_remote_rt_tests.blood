@@ -241,7 +241,7 @@ test "M-033: hello advertises all 28 new RPCs and runtime.{inventory,commands,sk
             "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"runtime.tools\",\"params\":{\"runtimeId\":\"claude\",\"installation\":$inst}}",
         )?
         assert r_tools[0].contains("\"Bash\"")
-        let r_models = w3b1b_dispatch_collect(
+        let r_models = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"codex\",\"installation\":$inst_codex}}",
         )?
@@ -957,13 +957,13 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
 
         // 1. Claude real probe + 60s TTL cache hit (second call does NOT re-exec script).
         let cl_enc = std.json.encode<str>(fake_claude)
-        let r_cl1 = w3b1b_dispatch_collect(
+        let r_cl1 = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"claude\",\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$cl_enc}}}",
         )?
         assert r_cl1[0].contains("\"claude-opus-4-6\"")
         assert r_cl1[0].contains("\"status\":\"ok\"")
-        let r_cl2 = w3b1b_dispatch_collect(
+        let r_cl2 = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"claude\",\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$cl_enc}}}",
         )?
@@ -973,7 +973,7 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
 
         // 2. Codex multi-page app-server discovery.
         let cx_enc = std.json.encode<str>(fake_codex)
-        let r_cx = w3b1b_dispatch_collect(
+        let r_cx = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"codex\",\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$cx_enc}}}",
         )?
@@ -983,7 +983,7 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
 
         // 3. Cursor groups effort variants into reasoningEfforts and flags unauthenticated login prompts.
         let cur_enc = std.json.encode<str>(fake_cursor)
-        let r_cur = w3b1b_dispatch_collect(
+        let r_cur = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"cursor\",\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$cur_enc}}}",
         )?
@@ -993,7 +993,7 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
         assert r_cur[0].contains("\"grok-4.7-fast\"")
 
         remote.login_env.overlay.insert("FAKE_UNAUTH", "1")
-        let r_cur_unauth = w3b1b_dispatch_collect(
+        let r_cur_unauth = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"cursor\",\"refresh\":true,\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$cur_enc}}}",
         )?
@@ -1001,7 +1001,7 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
 
         // 4. OpenCode JSON models discovery.
         let oc_enc = std.json.encode<str>(fake_opencode)
-        let r_oc = w3b1b_dispatch_collect(
+        let r_oc = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"opencode\",\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$oc_enc}}}",
         )?
@@ -1170,7 +1170,7 @@ test "Gap 2: runtime.admin real PTY login/answer/cancel + logout + opencode prov
         let cli = BrokerClient.new(1u64, 73i32, now_ms)
 
         // 1. Real PTY login -> URL + code + prompt -> answer -> logged_in + child received answer!
-        let r_login = w3b1b_dispatch_collect(
+        let r_login = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"claude\",\"request\":{\"action\":\"login\"}}}",
         )?
@@ -1183,7 +1183,7 @@ test "Gap 2: runtime.admin real PTY login/answer/cancel + logout + opencode prov
         let .Some(pr) = acp_json_opt_field(lres, "prompt") else { assert false; return }
         let .Some(pid) = acp_json_opt_str(pr, "id") else { assert false; return }
 
-        let r_ans = w3b1b_dispatch_collect(
+        let r_ans = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"claude\",\"request\":{\"action\":\"answer\",\"ticket\":${std.json.encode<str>(tid)},\"promptId\":${std.json.encode<str>(pid)},\"answer\":\"ABCD-1234\"}}}",
         )?
@@ -1432,7 +1432,7 @@ test "Verifier #1148 regressions: async admin install/upgrade poll status, Local
             rt_ext.admin_tickets.insert(tid.clone(), DaAdminTicket {
                 ticket: tid.clone(), lock_key: da_admin_lock_key("claude", .None), machine_id: "remote", runtime: "claude",
                 profile_id: .None, action: act.clone(), owner_pid: std.os.current_pid().to_i64(),
-                master_fd: fd_out[0], child_pid: pid_out[0], child_start: cstart, job_id: .None,
+                master_fd: fd_out[0], child_pid: pid_out[0], exit_code: .None, child_start: cstart, job_id: .None,
                 url: .None, code: .None, instructions: .None, prompt_id: .None, prompt_kind: .None,
                 prompt_message: .None, prompt_seq: 0i64, output_tail: "", created_at: now_ms,
                 expires_at: now_ms + 60_000i64,
@@ -1558,7 +1558,7 @@ test "Audit #1163: runtime.admin non-shell upgrade/unsupported install, non-bloc
         // Explicit non-shell `upgrade` runs `<claude> update` directly (never `/bin/sh -c`!).
         let fake_claude = std.path.join(fake_bin, "claude")
         w3b1b_write_exec_script(fake_claude, "#!/bin/sh\nif [ \"$$1\" = \"update\" ]; then printf 'ARGS:%s\\n' \"$$*\" > '$upg_log'; exit 0; fi\nif [ \"$$1\" = \"auth\" ] && [ \"$$2\" = \"logout\" ]; then exit 0; fi\nexit 0\n")?
-        let r_upg = w3b1b_dispatch_collect(
+        let r_upg = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"claude\",\"request\":{\"action\":\"upgrade\"}}}",
         )?
@@ -1698,7 +1698,9 @@ test "Track 3: runtime.configure 0600+symlink guard, testOnly ACP probe, batch i
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"acp.remote-agent\",\"label\":\"Remote Agent\",\"customAcpCommand\":$acp_j,\"customAcpArgs\":[\"--acp\",\"--mode=ci\"]}}",
         )?
-        assert r_save[0].contains("\"ra-pro\"") && r_save[0].contains("\"custom-acp\"")
+        assert r_save[0].contains("\"custom-acp\"")
+        assert r_save[0].contains("\"ra-pro\"") || r_save[0].contains("\"modelsPending\":true")
+        devrt_finish_probes(mut state, mut rt_ext)
         let st = std.sys.Fs.lstat(cfg_path)?
         assert st.kind == .File && (st.mode & 511u16) == 384u16
         let r_bad_exp = w3b1b_dispatch_collect(
@@ -1710,6 +1712,7 @@ test "Track 3: runtime.configure 0600+symlink guard, testOnly ACP probe, batch i
         // 6. Augmented PATH discovers CLI under `$HOME/.local/bin` + single batch `runtime.inventory` returns `acp.remote-agent` + inline models + `errorCode`/`source`/`config`.
         let codex_args_log = std.path.join(tmp.path(), "codex-login.log")
         let fake_codex = std.path.join(local_bin, "codex")
+        remote.login_env.overlay.insert("CODEX_PATH", fake_codex.clone())
         w3b1b_write_exec_script(fake_codex, "#!/bin/sh\nif [ \"$$1\" = \"login\" ]; then printf '%s' \"$$*\" > '$codex_args_log'; exit 0; fi\nexit 0\n")?
         let r_batch = w3b1b_dispatch_collect(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
@@ -1720,7 +1723,7 @@ test "Track 3: runtime.configure 0600+symlink guard, testOnly ACP probe, batch i
         assert r_batch[0].contains(fake_codex)
 
         // 7. Remote `runtime.admin` login uses headless `--device-auth` for `codex` (and discovers it via `$HOME/.local/bin`!).
-        let r_login = w3b1b_dispatch_collect(
+        let r_login = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"codex\",\"request\":{\"action\":\"login\"}}}",
         )?

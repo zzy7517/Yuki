@@ -1102,6 +1102,7 @@ test "Track2-1: local CLI unapproved gate, pi missing, augmented PATH discovery,
         let caller = CallerContext.local(1u64, 1_767_100_000_000i64)
         let now = 1_767_100_000_000i64
 
+        let invoked = std.path.join(tmp.path(), "claude-invoked")
         // Place mock `claude` in `$HOME/.local/bin` (testing augmented GUI/login-shell PATH!)
         // and mock `codex` in a clean `bin` directory on PATH.
         let fake_home = std.path.join(tmp.path(), "home")
@@ -1113,6 +1114,7 @@ test "Track2-1: local CLI unapproved gate, pi missing, augmented PATH discovery,
 
         let claude_script = std.bytes.Bytes.with_capacity(512)
         claude_script.push_str("#!/bin/sh\n")
+        claude_script.push_str("echo invoked > ${ssh_shell_quote(invoked)}\n")
         claude_script.push_str("if [ \"$$1\" = \"auth\" ] && [ \"$$2\" = \"status\" ]; then\n")
         claude_script.push_str("  if [ -f ${ssh_shell_quote(logged_in_flag)} ]; then\n")
         claude_script.push_str("    echo '{\"loggedIn\":true,\"email\":\"dev@local.test\"}'\n")
@@ -1144,9 +1146,13 @@ test "Track2-1: local CLI unapproved gate, pi missing, augmented PATH discovery,
             assert cl0.get("errorCode")?.as_str() == .Some("local_cli_unapproved")
             assert cl0.get("source")?.as_str() == .Some("detected_local")
             assert cl0.get("transport")?.as_str() == .Some("bundled-lody-adapter")
-            assert cl0.get("config")?.get("detectedLocalPath")?.as_str() == .Some(fake_claude)
+            assert cl0.get("config")?.get("detectedLocalPath")?.as_str() == .Some(fake_claude.clone())
             assert cl0.get("config")?.get("reuseLocalCli")?.as_bool() == .Some(false)
             assert cl0.get("models")?.len() == 0u64
+            let .Some(.Ok { .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimeAccount", "{\"runtime\":\"claude\"}", caller, now,
+            ) else { assert false; return }
+            assert (try std.sys.Fs.lstat(invoked)).is_err()
 
             // 2. `pi` (.Unsupported, bundled_runtime: false) MUST report `"missing"`, NEVER ghost `"available"`!
             let .Some(.Ok { result_json: r_pi, .. }) = domain_agents_dispatch(
@@ -1177,6 +1183,10 @@ test "Track2-1: local CLI unapproved gate, pi missing, augmented PATH discovery,
             let cl2 = std.json.Value.parse(r_cl2)?.get("runtimes")?.at(0)?
             assert cl2.get("status")?.as_str() == .Some("available")
             assert cl2.get("models")?.len() == 2u64
+            let mid = host_db_primary_machine_id(db)?
+            let cfg = mcli_load_config(db, mid, "claude")?
+            let launch = mcli_resolve_runtime(db, tmp.path(), cfg, .None, .None, false, now)
+            assert launch.binary_path == .Some(fake_claude)
             assert cl2.get("models")?.at(0)?.get("id")?.as_str() == .Some("claude-opus-4-6")
             assert cl2.get("models")?.at(0)?.get("efforts")?.len() == 3u64
         }
@@ -1451,7 +1461,7 @@ test "Track2-3: composite ModelCatalog isolates prof-a vs prof-b and preserves c
                 .Some(v) => .Some(v.to_owned()),
                 .None => .None,
             }
-            let err_json = ac_encode_runtime_info_with_probe(res_err, err_cat, .None)
+            let err_json = ac_encode_runtime_info_with_probe(res_err, err_cat, .None, false)
             let verr = std.json.Value.parse(err_json)?
             assert verr.get("status")?.as_str() == .Some("error")
             assert verr.get("errorCode")?.as_str() == .Some("probe_timeout")

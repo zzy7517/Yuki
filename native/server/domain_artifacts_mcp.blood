@@ -567,76 +567,6 @@ priv fn art_mcp_parse_file_changes(cur: std.json.Cursor) -> Result<Vec<ArtDomFil
     .Ok(out)
 }
 
-priv fn art_mcp_resolve_remote_ssh_spec(
-    db: SqliteDb,
-    data_dir: str,
-    machine_id: str,
-) -> Result<HostRemoteSshSpec, str> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
-    let rec = match try dssh_find_host_by_machine(db, machine_id) {
-        .Ok(.Some(h)) => h,
-        .Ok(.None) => return .Err("machine_offline: remote machine '$machine_id' has no registered SSH host"),
-        .Err(err) => return .Err(err.format()),
-    }
-    let conn = match try dssh_get_connection(db, rec.id, rec.created_at) {
-        .Ok(c) => c,
-        .Err(err) => return .Err(err.format()),
-    }
-    if conn.status != "connected" {
-        return .Err("machine_offline: SSH host '${rec.host}' is not connected (status: ${conn.status})")
-    }
-    let cur_gen = match try domain_ssh_read_conn_gen(db, rec.id) {
-        .Ok(g) => g,
-        .Err(err) => return .Err(err.format()),
-    }
-    if cur_gen == 0u64 {
-        return .Err("machine_offline: SSH connection is inactive for '${rec.host}'")
-    }
-    let .Some(ssh_bin) = places_find_in_path("ssh") else {
-        return .Err("machine_offline: The ssh binary is not available on this host")
-    }
-    let config_dir = match std.sys.Env.var("YUKI_SSH_CONFIG_DIR") {
-        .Some(v) if !v.trim().is_empty() && v.trim().byte(0) == '/' => places_normalize_posix_abs(v.trim()),
-        _ => std.path.join(data_dir, "ssh"),
-    }
-    let cfg_file = std.path.join(config_dir, "config")
-    let cfg_opt: Option<str> = if dssh_is_confined_file_no_symlink(config_dir, cfg_file) { .Some(cfg_file) } else { .None }
-    let pinned_fp: Option<str> = match try dssh_get_machine_fingerprint(db, rec.machine_id) {
-        .Ok(fp) => fp,
-        .Err(_) => .None,
-    }
-    let require_known = pinned_fp.is_some() || dssh_has_nonempty_known_hosts(config_dir)
-    let base_args = dssh_connect_args(rec, config_dir, cfg_opt, require_known)
-
-    let default_root = match std.sys.Env.var("YUKI_SSH_REMOTE_ROOT") {
-        .Some(v) if !v.trim().is_empty() => v.trim().clone(),
-        _ => "${rec.machine_home ?? "."}/.yuki-remote",
-    }
-    let remote_root = default_root.clone()
-    let socket_path = std.path.join(std.path.join(default_root, "blood"), "agent.sock")
-    let binary_path = std.path.join(std.path.join(std.path.join(default_root, "versions"), "current"), "yuki-server")
-    if api_ssh_read_remote_meta(db, rec.id) is .Some(meta_raw) {
-        let mb = host_str_bytes(meta_raw)
-        let mcur = std.json.Cursor.new(mb.view_of())
-        if (try mcur.next_doc()) is .Ok(.Some(mdoc)) {
-            if acp_json_opt_str(mdoc, "remoteRoot") is .Some(v) && !v.is_empty() { remote_root = v }
-            if acp_json_opt_str(mdoc, "socketPath") is .Some(v) && !v.is_empty() { socket_path = v }
-            if acp_json_opt_str(mdoc, "binaryPath") is .Some(v) && !v.is_empty() { binary_path = v }
-        }
-    }
-    .Ok(HostRemoteSshSpec {
-        machine_id: machine_id.clone(),
-        ssh_host_id: rec.id.clone(),
-        owner_host_id: "host-artifacts",
-        ssh_conn_gen: cur_gen,
-        ssh_bin,
-        base_args,
-        remote_root,
-        socket_path,
-        binary_path,
-        remote_home: rec.machine_home.clone(),
-    })
-}
-
 priv struct ArtMcpRemotePullReq {
     data_dir: str
     machine_id: str
@@ -654,11 +584,15 @@ priv fn art_mcp_pull_remote_workspace_file(
     if !art_dom_valid_part_path(req.rel_path) {
         return .Err("invalid workspace path")
     }
-    let spec = match art_mcp_resolve_remote_ssh_spec(db, req.data_dir, req.machine_id) {
-        .Ok(s) => s,
-        .Err(m) => return .Err(m),
+    let config_dir = match std.sys.Env.var("YUKI_SSH_CONFIG_DIR") {
+        .Some(v) if v.trim().starts_with("/") => places_normalize_posix_abs(v.trim()),
+        _ => std.path.join(req.data_dir, "ssh"),
     }
-    let client_opt = match try ssh_client_open_bridge(spec, .None, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+    let (spec, sha, env) = match ssh_resolve_connected_spec(db, SshRouteDirs { data_dir: req.data_dir.clone(), config_dir }, req.machine_id, "host-artifacts", 0u64) {
+        .Ok(route) => route,
+        .Err((code, msg)) => return .Err("$code: $msg"),
+    }
+    let client_opt = match try ssh_client_open_bridge(spec, .Some(env), sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
         .Ok(c) => move c,
         .Err(err) => return .Err("machine_offline: ${err.format()}"),
     }

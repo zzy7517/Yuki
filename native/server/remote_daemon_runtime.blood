@@ -685,8 +685,20 @@ priv fn remote_rt_handle_configure(
         remote_rt_send_unknown_runtime(mut state, mut client, req_id, runtime_id)
         return
     }
-    let test_only = acp_json_bool_or(params, "testOnly", false)
-    let remove_flag = acp_json_bool_or(params, "remove", false)
+    let test_only = match host_json_opt_bool_checked(params, "testOnly") {
+        .Ok(b) => b ?? false,
+        .Err(msg) => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+            return
+        },
+    }
+    let remove_flag = match host_json_opt_bool_checked(params, "remove") {
+        .Ok(b) => b ?? false,
+        .Err(msg) => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+            return
+        },
+    }
     let is_custom = runtime_id.starts_with("acp.")
     if remove_flag && !is_custom {
         remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Built-in runtime '$runtime_id' cannot be removed", .None)
@@ -699,87 +711,16 @@ priv fn remote_rt_handle_configure(
             return
         },
     }
-    let cand = configs.lookup(runtime_id) ?? RemoteRuntimeConfig {
-        runtime_id: runtime_id.clone(),
-        label: .None,
-        explicit_cli_path: .None,
-        reuse_local_cli: false,
-        auto_install: false,
-        custom_acp_command: .None,
-        custom_acp_args: [],
-    }
-    let removed = remove_flag
-    if !removed {
-        match host_json_opt_nullable_str(params, "label") {
-            .Ok(.Some(.None)) => { cand.label = .None },
-            .Ok(.Some(.Some(ls))) => {
-                if host_str_has_nul(ls) { remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "label contains NUL", .None); return }
-                cand.label = if ls.trim().is_empty() { .None } else { .Some(ls.trim()) }
-            },
-            .Ok(.None) => (),
-            .Err(m) => { remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, m, .None); return },
-        }
-        match host_json_opt_nullable_str(params, "explicitCliPath") {
-            .Ok(.Some(.None)) => { cand.explicit_cli_path = .None },
-            .Ok(.Some(.Some(es))) => {
-                if host_str_has_nul(es) { remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "explicitCliPath contains NUL", .None); return }
-                cand.explicit_cli_path = if es.trim().is_empty() { .None } else { .Some(es.trim()) }
-            },
-            .Ok(.None) => (),
-            .Err(m) => { remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, m, .None); return },
-        }
-        if acp_json_opt_bool(params, "reuseLocalCli") is .Some(b) { cand.reuse_local_cli = b }
-        if acp_json_opt_bool(params, "autoInstall") is .Some(b) { cand.auto_install = b }
-        match host_json_opt_nullable_str(params, "customAcpCommand") {
-            .Ok(.Some(.None)) => {
-                cand.custom_acp_command = .None
-                if is_custom { removed = true }
-            },
-            .Ok(.Some(.Some(cs))) => {
-                if host_str_has_nul(cs) { remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "customAcpCommand contains NUL", .None); return }
-                cand.custom_acp_command = if cs.trim().is_empty() { .None } else { .Some(cs.trim()) }
-                if is_custom && cand.custom_acp_command.is_none() { removed = true }
-            },
-            .Ok(.None) => (),
-            .Err(m) => { remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, m, .None); return },
-        }
-        let aobj = params
-        loop {
-            let entry_opt = try { aobj.next_field()? } catch { std.json.Bad { .. } => .None }
-            let .Some(entry) = entry_opt else { break }
-            if (entry.key_str() ?? "") != "customAcpArgs" { continue }
-            let ak = acp_json_kind_or_null(entry.value)
-            if ak == .Null {
-                cand.custom_acp_args = []
-            } else if ak == .Array {
-                let parsed: Vec<str> = []
-                let it = entry.value
-                loop {
-                    let .Some(el) = acp_json_next_elem(mut it) else { break }
-                    let .Some(s) = acp_json_as_str_opt(el) else {
-                        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "customAcpArgs must be string[]", .None)
-                        return
-                    }
-                    if host_str_has_nul(s) {
-                        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "customAcpArgs contains NUL", .None)
-                        return
-                    }
-                    parsed.push(s)
-                }
-                if adapter_validate_argv_no_credentials(parsed) is .Err(aerr) {
-                    remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, aerr.message(), .None)
-                    return
-                }
-                cand.custom_acp_args = move parsed
-            } else {
-                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "customAcpArgs must be string[]", .None)
+    let cand = configs.lookup(runtime_id) ?? remote_rt_default_config(runtime_id)
+    let removed = if remove_flag {
+        true
+    } else {
+        match remote_rt_patch_config(mut cand, params) {
+            .Ok(clear) => clear,
+            .Err(msg) => {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
                 return
-            }
-            break
-        }
-        if is_custom && !removed && cand.custom_acp_command.is_none() {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "customAcpCommand is required for custom ACP runtime", .None)
-            return
+            },
         }
     }
 
@@ -1448,7 +1389,10 @@ pub fn remote_rt_prepare_session_start(
         let env_for_cfg = remote_rt_daemon_env_map(remote, state.config.home)
         let home_for_cfg = remote_rt_daemon_home(remote, state.config.home)
         let item_opt = remote_rt_lookup_runtime(runtime_id)
-        if runtime_id.starts_with("acp.") && !has_acp_cmd {
+        if mcli_is_managed_vendor_runtime(runtime_id) && rcfg.explicit_cli_path.is_none() && !rcfg.reuse_local_cli {
+            return .Err((BROKER_ERR_BAD_REQUEST, "local_cli_unapproved: $runtime_id"))
+        }
+        if runtime_id.starts_with("acp.") {
             let (cmd_opt, _, _, _) = remote_rt_resolve_cli_with_config(runtime_id, .None, .Some(rcfg.clone()), env_for_cfg, home_for_cfg)
             let .Some(resolved_cmd) = cmd_opt else {
                 return .Err((BROKER_ERR_BAD_REQUEST, "Configured custom ACP command for '$runtime_id' was not found"))
@@ -1461,7 +1405,7 @@ pub fn remote_rt_prepare_session_start(
             let .Some(resolved_cmd) = cmd_opt else {
                 return .Err((BROKER_ERR_BAD_REQUEST, "Configured explicitCliPath for '$runtime_id' is not executable: $ep"))
             }
-            if !has_acp_cmd && item_opt is .Some(it) && it.transport == .NativeAcpDirect {
+            if item_opt is .Some(it) && it.transport == .NativeAcpDirect {
                 inject_acp_cmd = .Some(resolved_cmd.clone())
                 inject_acp_args = .Some(it.default_args.clone())
                 has_acp_cmd = true
@@ -1470,6 +1414,9 @@ pub fn remote_rt_prepare_session_start(
             else if runtime_id == "codex" { config_locator_env.insert("CODEX_PATH", resolved_cmd) }
             else if runtime_id == "grok" { config_locator_env.insert("GROK_PATH", resolved_cmd) }
         }
+    }
+    if !has_acp_cmd && runtime_id.starts_with("acp.") {
+        return .Err((BROKER_ERR_BAD_REQUEST, "Custom ACP runtime '$runtime_id' is not configured"))
     }
     let is_acp = match driver_proto {
         .Some(p) => p == "acp",

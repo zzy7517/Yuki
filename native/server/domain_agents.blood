@@ -1554,12 +1554,6 @@ priv fn da_handle_runtimes(
     .Ok { result_json: result, events: [] }
 }
 
-priv fn da_runtime_rows(
-    db: SqliteDb, mut subs: HostSubsystemsState, filter: str, refresh: Option<bool>,
-) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    ac_runtime_rows_with_profile(db, mut subs, filter, .None, refresh)
-}
-
 priv fn da_handle_library(
     db: SqliteDb,
     rt: HostRuntimeState,

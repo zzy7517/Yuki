@@ -217,7 +217,7 @@ export function AgentGeneral(props: {
       return true;
     }
     if (reason === "unauthenticated") {
-      return hasProfilesFor(id) || canSignInInPlace();
+      return hasProfilesFor(id) || canSignInInPlace(id);
     }
     if (reason === "local_cli_unapproved") {
       return canConfigureRuntime();
@@ -315,7 +315,7 @@ export function AgentGeneral(props: {
               onRetry={() => void reprobe()}
               onRuntimes={props.onRuntimes}
               onSignIn={
-                canSignInInPlace() &&
+                canSignInInPlace(runtime()) &&
                 props.onSignIn !== undefined &&
                 selectedRuntime() !== undefined
                   ? (): void => {

@@ -73,9 +73,9 @@ priv fn da_remote_fetch_models_json(
     inst_raw_opt: Option<str>,
     fresh: bool,
     timeout_ms: u64,
-) -> str needs { std.sys.Clock } {
+) -> (str, Option<str>) needs { std.sys.Clock } {
     if timeout_ms == 0u64 || client.is_ended() || !client.has_capability("runtime.models") {
-        return "[]"
+        return ("[]", .None)
     }
     let pw = std.json.Writer.with_capacity(192)
     pw.begin_object()
@@ -89,21 +89,23 @@ priv fn da_remote_fetch_models_json(
     pw.end_object()
     let mraw = match client.rpc_call("runtime.models", pw.finish(), timeout_ms) {
         .Ok(r) => r,
-        .Err(_) => return "[]",
+        .Err(_) => return ("[]", .None),
     }
     let trimmed = mraw.trim()
     if trimmed.is_empty() || trimmed.byte(0) != '{' {
-        return "[]"
+        return ("[]", .None)
     }
     let cur = std.json.Cursor.new(trimmed)
-    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return "[]" }
-    let .Some(models_cur) = acp_json_opt_field(doc, "models") else { return "[]" }
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return ("[]", .None) }
+    if acp_json_opt_str(doc, "status") == .Some("unauthenticated") { return ("[]", .Some("unauthenticated")) }
+    if acp_json_opt_str(doc, "status") == .Some("unavailable") { return ("[]", .Some("error")) }
+    let .Some(models_cur) = acp_json_opt_field(doc, "models") else { return ("[]", .None) }
     if acp_json_kind_or_null(models_cur) != .Array {
-        return "[]"
+        return ("[]", .None)
     }
     match try acp_cursor_raw_str(models_cur) {
-        .Ok(arr_json) if !arr_json.is_empty() => arr_json,
-        _ => "[]",
+        .Ok(arr_json) if !arr_json.is_empty() => (arr_json, .None),
+        _ => ("[]", .None),
     }
 }
 
@@ -206,14 +208,17 @@ priv fn da_normalize_remote_runtime_info(
             .Ok(s) => .Some(s),
             .Err(_) => .None,
         }
-        let models_json = if status == "available" && has_list_models {
-            if (!fresh && has_inline) || (fresh && inline_fresh && inline_models_opt.is_some()) {
-                inline_models_opt ?? "[]"
-            } else {
-                da_remote_fetch_models_json(mut client, id, inst_raw_opt, fresh, models_timeout_ms)
+        // A single-runtime follow-up joins the daemon's pending job instead of restarting it.
+        let pending = acp_json_bool_or(doc, "modelsPending", false)
+        let join = pending && !fallback_id.is_empty() && models_timeout_ms > 0u64
+        let models_json = inline_models_opt ?? "[]"
+        if status == "available" && has_list_models && (join || !has_inline || (fresh && !inline_fresh && !pending)) {
+            let (models, failure) = da_remote_fetch_models_json(mut client, id, inst_raw_opt, fresh && !join, models_timeout_ms)
+            if models != "[]" || models_json == "[]" { models_json = models }
+            if failure is .Some(st) && (st == "unauthenticated" || models_json == "[]") {
+                status = st
+                models_json = "[]"
             }
-        } else {
-            "[]"
         }
 
         let w = std.json.Writer.with_capacity(320 + models_json.len())
@@ -224,6 +229,7 @@ priv fn da_normalize_remote_runtime_info(
         if version is .Some(v) && !v.is_empty() { w.field_str("version", v) }
         if detail is .Some(d) && !d.is_empty() { w.field_str("detail", d) }
         if status == "available" { w.field_bool("canLead", domain_agents_can_lead(id)) }
+        if pending && !join { w.field_bool("modelsPending", true) }
         da_write_enriched_remote_meta(mut w, doc, id, .Some(inst_cur))
         w.key("models")
         w.raw(models_json) ?? { w.begin_array(); w.end_array() }
@@ -501,8 +507,14 @@ pub fn da_forward_remote_configure_runtime(
     if runtime_id.is_empty() || !domain_agents_is_valid_runtime(runtime_id) {
         return .Err { message: "unknown runtime '$runtime_id'", problem_code: .Some("unknown_runtime") }
     }
-    let test_only = acp_json_bool_or(doc, "testOnly", false)
-    let remove_flag = acp_json_bool_or(doc, "remove", false)
+    let test_only = match host_json_opt_bool_checked(doc, "testOnly") {
+        .Ok(v) => v ?? false,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let remove_flag = match host_json_opt_bool_checked(doc, "remove") {
+        .Ok(v) => v ?? false,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
     let is_custom = runtime_id.starts_with("acp.")
     if remove_flag && !is_custom {
         return .Err {
@@ -541,26 +553,7 @@ pub fn da_forward_remote_configure_runtime(
     }
     let effective_remove = remove_flag || clears_custom_cmd
     if effective_remove && !test_only && is_custom {
-        let in_use: Result<bool, ServerError> = try {
-            let used_by_agent: bool = {
-                let s = db.prepare("SELECT 1 FROM agent WHERE machine_id = ?1 AND runtime = ?2 AND deleted_at IS NULL LIMIT 1;")?
-                defer s.finalize_quiet()
-                s.bind_text(1, machine_id)?
-                s.bind_text(2, runtime_id)?
-                s.step()? is .Row
-            }
-            if used_by_agent {
-                Result.Ok(true)
-            } else {
-                let s2 = db.prepare("SELECT 1 FROM schedule WHERE machine_id = ?1 AND runtime_id = ?2 LIMIT 1;")?
-                defer s2.finalize_quiet()
-                s2.bind_text(1, machine_id)?
-                s2.bind_text(2, runtime_id)?
-                Result.Ok(s2.step()? is .Row)
-            }
-        } catch {
-            err => Result.Err(err),
-        }
+        let in_use = try ac_custom_acp_in_use(db, machine_id, false, runtime_id)
         match in_use {
             .Ok(true) => return .Err {
                 message: "Runtime '$runtime_id' is in use by an active agent or schedule on '$machine_id'",
@@ -793,12 +786,16 @@ priv fn remote_rt_write_config_view(
     mut w: std.json.Writer,
     cfg_opt: Option<RemoteRuntimeConfig>,
     detected_local: Option<str>,
-    is_custom: bool,
+    runtime_id: str,
 ) {
+    let is_custom = runtime_id.starts_with("acp.")
     let has_any = detected_local.is_some()
         || (match cfg_opt { .Some(c) => !remote_rt_config_is_empty(c), .None => false })
     if !has_any { return }
     w.key("config"); w.begin_object()
+    if cfg_opt.is_none() && detected_local.is_some() && mcli_is_managed_vendor_runtime(runtime_id) {
+        w.field_bool("reuseLocalCli", true)
+    }
     if cfg_opt is .Some(cfg) {
         if cfg.explicit_cli_path is .Some(ep) { w.field_str("explicitCliPath", ep) }
         if cfg.reuse_local_cli { w.field_bool("reuseLocalCli", true) }
@@ -850,6 +847,9 @@ priv fn remote_rt_probe_inline_models(
         state.config.root, runtime_id, cli_path, acp_args, .None, cache_key,
         remote_rt_map_to_pairs(env_map), if persist_cache { 30_000u64 } else { wait_ms },
     ) else {
+        if !persist_cache || prev_models.is_none() {
+            return ("[]", .Some("error"), .Some("Failed to start model probe"), false)
+        }
         return (prev_models ?? "[]", .None, .None, false)
     }
     let (handle2, outcome_opt) = remote_rt_probe_handle_wait_bounded(move handle, wait_ms)
@@ -866,8 +866,9 @@ priv fn remote_rt_probe_inline_models(
             if outcome.status == "unauthenticated" {
                 return ("[]", .Some("unauthenticated"), outcome.message, true)
             }
+            let report_failure = !persist_cache || prev_models.is_none()
             let fail_models = if persist_cache { prev_models ?? "[]" } else { "[]" }
-            (fail_models, if !persist_cache { .Some("error") } else { .None }, outcome.message, false)
+            (fail_models, if report_failure { .Some("error") } else { .None }, outcome.message, false)
         },
         .None => {
             if persist_cache {
@@ -960,9 +961,19 @@ priv fn remote_rt_build_inventory_entry_json(
     if !transport_str.is_empty() { w.field_str("transport", transport_str) }
     if !source.is_empty() { w.field_str("source", source) }
     if final_err_code is .Some(ec) { w.field_str("errorCode", ec) }
-    remote_rt_write_config_view(mut w, cfg_opt, detected_local, is_custom)
+    remote_rt_write_config_view(mut w, cfg_opt, detected_local, runtime_id)
     w.key("models"); w.raw(models_json) ?? { w.begin_array(); w.end_array() }
-    if include_models { w.field_bool("modelsInline", true) }
+    if include_models {
+        w.field_bool("modelsInline", true)
+        if !models_fresh && persist_cache {
+            for job in rt_ext.model_probes {
+                if job.runtime == runtime_id && job.profile.is_none() {
+                    w.field_bool("modelsPending", true)
+                    break
+                }
+            }
+        }
+    }
     if models_fresh { w.field_bool("modelsFresh", true) }
     w.key("refusedSessionOptions"); w.begin_object(); w.end_object()
     w.key("resumedSessionOptions"); w.begin_object(); w.end_object()

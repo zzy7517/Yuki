@@ -30,6 +30,7 @@ for (const [width, height] of sizes) {
       ["OpenCode", "Probe timed out (30s)", false],
       ["Antigravity", "Needs sign-in", true],
       ["Gemini CLI", "Probe failed", false],
+      ["Private ACP", "Needs sign-in", false],
     ] as const) {
       expect(texts[texts.indexOf(runtime) + 1]).toBe(reason);
       expect(app.enabled(`label:${runtime}`)).toBe(enabled);
@@ -170,30 +171,45 @@ for (const [width, height] of sizes) {
       height,
       locale: "en-US",
     });
-    expect(app.accessibility("label:Edit host")?.role).toBe("tablist");
-    expect(app.shows("role:tab[All hosts]")).toBe(false);
+    // AppKit reads the system language. The in-memory renderer uses the requested locale.
+    const zh = app.shows("text:运行方式");
+    const editHost = zh ? "编辑目标" : "Edit host";
+    expect(app.accessibility(`label:${editHost}`)?.role).toBe("tablist");
+    expect(app.shows(zh ? "role:tab[全部主机]" : "role:tab[All hosts]")).toBe(
+      false,
+    );
     expect(app.accessibility("role:tab[studio]")?.selected).toBe(true);
     // Only primary (studio) is probed on open; gpu-box is NOT probed until clicked!
     const initialCalls = expectPresent(app.texts()[0]);
     expect(initialCalls).toContain("agents.runtimes {}");
     expect(initialCalls).not.toContain('"machineId":"m-gpu"');
 
-    for (const runtime of [
-      "Claude Code, Available",
-      "Codex, Needs sign-in",
-      "Grok Build, Local CLI detected",
-      "OpenCode, Probe timed out (30s)",
-      "Antigravity, Needs sign-in",
-      "Gemini CLI, Probe failed",
-    ]) {
-      expect(app.count(`label:${runtime}`)).toBe(1);
+    for (const [runtime, en, cn] of [
+      ["Claude Code", "Available", "可用"],
+      ["Codex", "Needs sign-in", "需要登录"],
+      ["Grok Build", "Local CLI detected", "检测到本机程序"],
+      ["OpenCode", "Probe timed out (30s)", "探测超时（30 秒）"],
+      ["Antigravity", "Needs sign-in", "需要登录"],
+      ["Gemini CLI", "Probe failed", "探测失败"],
+    ] as const) {
+      const status = zh ? cn : en;
+      expect(app.count(`label:${runtime}, ${status}`)).toBe(1);
+      expect(app.texts()).toContain(status);
     }
-    // Missing built-ins are collapsed under Disclosure ("Not installed · 1").
-    expect(app.shows("label:Not installed · 1")).toBe(true);
+    const approve = expectPresent(
+      app.layout(zh ? "label:使用本机 CLI" : "label:Use local CLI"),
+    );
+    const name = expectPresent(app.layout("text:Grok Build"));
+    expect(name.x + name.width).toBeLessThanOrEqual(approve.x);
+    expect(approve.x + approve.width).toBeLessThanOrEqual(width);
+    const missing = zh ? "label:未安装 · 1" : "label:Not installed · 1";
+    expect(app.shows(missing)).toBe(true);
     expect(app.shows("text:Pi")).toBe(false);
-    await app.press("label:Not installed · 1");
+    await app.press(missing);
     await app.waitFor("text:Pi");
-    expect(app.shows("label:Configure path…")).toBe(true);
+    expect(app.shows(zh ? "label:配置路径…" : "label:Configure path…")).toBe(
+      true,
+    );
   });
 }
 
@@ -228,8 +244,12 @@ test("Settings -> Runtimes opens unified RuntimeConnectionDialog for built-in an
   // so saving the path afterward keeps `reuseLocalCli: true` instead of reverting to `false`.
   await app.press("label:Grok Build, Local CLI detected");
   await app.waitFor("label:Executable path");
+  expect(app.texts()[0]).not.toContain(
+    'agents.runtimeAccount {"runtime":"grok"}',
+  );
   await app.press("label:Use local CLI >> nth=0");
   await app.waitFor("text:Grok Code");
+  await app.press("label:Executable path");
   await app.press("label:Save path");
   await app.waitUntil(() =>
     expectPresent(app.texts()[0]).includes(
@@ -283,8 +303,10 @@ test("Add custom ACP tests connection live (testOnly: true) and saves into the r
   await app.type("label:Command", "/usr/local/bin/deepseek-acp");
   await app.type("label:Arguments", "--acp --stdio");
   await app.press("label:Test connection");
-  await app.waitFor("text:Connection succeeded · 1 models");
+  await app.waitFor("text:Connected · 1 model");
   expect(app.texts()[0]).toContain('"testOnly":true');
+  await app.type("label:Arguments", " --quiet");
+  expect(app.shows("text:Connected · 1 model")).toBe(false);
   await app.press("label:Save custom ACP");
   await app.waitFor("label:DeepSeek ACP, Available");
   expect(app.texts().join("\n")).toContain(
@@ -523,4 +545,19 @@ test("returning to a narrow page preserves the selected host tab", async () => {
   expect(app.accessibility(target)?.selected).toBe(true);
   expect(app.layout(target)?.clipped).toBe(false);
   app.dispose();
+});
+
+test("After approval a slow probe finishes on the same machine without a manual refresh", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/pending",
+  });
+  expect(app.texts()).toContain("Needs sign-in");
+  await app.press("label:Use local CLI");
+  await app.waitFor("label:Grok Build, Available");
+  expect(app.texts()[0]).toContain('agents.runtimes {"runtime":"grok"}');
+  await app.press("label:Grok Build, Available");
+  await app.waitFor("text:Grok Code");
 });

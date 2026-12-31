@@ -538,9 +538,6 @@ test "W3A-6 M-021: private 0600 known_hosts, StrictHostKeyChecking mapping & non
         let user_kh_orig = "other.lab ssh-ed25519 AAAA\n"
         std.sys.write_text(user_kh, user_kh_orig)?
 
-        // Old `dssh_has_nonempty_known_hosts` bug MUST stay removed (`false` even when non-empty).
-        assert !dssh_has_nonempty_known_hosts(cfg_dir)
-
         // StrictHostKeyChecking mapping rules.
         assert dssh_effective_strict_mode(.Some("fp-pinned"), .Ask) == "yes"
         assert dssh_effective_strict_mode(.None, .Yes) == "yes"

@@ -66,7 +66,13 @@ pub fn remote_rt_tick(
             continue
         }
         if t.master_fd >= 0i32 && t.child_pid > 1i32 {
-            let _ = da_drain_pty_ticket(mut t, 0i32)
+            // A tick can reap the child before the next runtime.admin poll.
+            if da_drain_pty_ticket(mut t, 0i32) is .Some(code) {
+                t.exit_code = .Some(code)
+                t.child_pid = 0i32
+                let _ = PtyFfi.close_fd(t.master_fd)
+                t.master_fd = -1i32
+            }
         }
         rt_ext.admin_tickets.insert(tid.clone(), move t)
     }
@@ -327,7 +333,13 @@ pub fn remote_rt_handle_models(
         remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "runtimeId must be a word", .None)
         return
     }
-    let configs = match remote_rt_load_configs(state.config.root) { .Ok(c) => c, .Err(_) => Map.new() }
+    let configs = match remote_rt_load_configs(state.config.root) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, msg, .None)
+            return
+        },
+    }
     let item_opt = remote_rt_lookup_runtime(runtime_id)
     let cfg_opt = configs.lookup(runtime_id)
     if item_opt.is_none() && !(runtime_id.starts_with("acp.") && cfg_opt.is_some()) {
@@ -367,8 +379,8 @@ pub fn remote_rt_handle_models(
     let home = remote_rt_daemon_home(remote, state.config.home)
     let (cfg_cli_opt, _, _, _) = remote_rt_resolve_cli_with_config(runtime_id, item_opt, cfg_opt, env_map, home)
     let cli_opt: Option<str> = match inst_cmd {
-        .Some(c) => if remote_rt_exec_exists(c) { .Some(c) } else { cfg_cli_opt },
-        .None => cfg_cli_opt,
+        .Some(c) if cfg_opt.is_none() => if remote_rt_exec_exists(c) { .Some(c) } else { cfg_cli_opt },
+        _ => cfg_cli_opt,
     }
     let .Some(cli_path) = cli_opt else {
         let w = std.json.Writer.with_capacity(160)
@@ -616,11 +628,17 @@ pub fn remote_rt_handle_auth_status(
     }
     let env_map = remote_rt_daemon_env_map(remote, state.config.home)
     let home = remote_rt_daemon_home(remote, state.config.home)
-    let cfgs = match remote_rt_load_configs(state.config.root) { .Ok(c) => c, .Err(_) => Map.new() }
+    let cfgs = match remote_rt_load_configs(state.config.root) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, msg, .None)
+            return
+        },
+    }
     let (cfg_cli_opt, _, _, _) = remote_rt_resolve_cli_with_config(runtime_id, .Some(item), cfgs.lookup(runtime_id), env_map, home)
     let cli_opt: Option<str> = match inst_cmd {
-        .Some(c) => if remote_rt_exec_exists(c) { .Some(c) } else { cfg_cli_opt },
-        .None => cfg_cli_opt,
+        .Some(c) if !cfgs.contains(runtime_id) => if remote_rt_exec_exists(c) { .Some(c) } else { cfg_cli_opt },
+        _ => cfg_cli_opt,
     }
     let (kind, source, email, plan, method, detail) = remote_rt_probe_auth_status_obj(
         state.config.root, runtime_id, cli_opt, prof_ref, remote, state.config.home,
@@ -737,7 +755,13 @@ pub fn remote_rt_handle_admin(
     let lock_key = da_admin_lock_key(runtime_id, profile_id_opt)
     let env_map = remote_rt_daemon_env_map(remote, state.config.home)
     let home = remote_rt_daemon_home(remote, state.config.home)
-    let cfgs = match remote_rt_load_configs(state.config.root) { .Ok(c) => c, .Err(_) => Map.new() }
+    let cfgs = match remote_rt_load_configs(state.config.root) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, msg, .None)
+            return
+        },
+    }
     let (cli_opt, _, _, _) = remote_rt_resolve_cli_with_config(runtime_id, .Some(item.clone()), cfgs.lookup(runtime_id), env_map, home)
     let req_ticket = acp_json_opt_str(req, "ticket")
     let req_provider = acp_json_opt_str(req, "provider")
@@ -994,7 +1018,7 @@ pub fn remote_rt_handle_admin(
         let t = DaAdminTicket {
             ticket: tid.clone(), lock_key, machine_id: "remote", runtime: runtime_id.clone(),
             profile_id: .None, action: action.clone(), owner_pid: std.os.current_pid().to_i64(),
-            master_fd: fd_out[0], child_pid: pid_out[0], child_start, job_id: .None,
+            master_fd: fd_out[0], child_pid: pid_out[0], exit_code: .None, child_start, job_id: .None,
             url: .None, code: .None, instructions: .Some("Running $action for $runtime_id"),
             prompt_id: .None, prompt_kind: .None, prompt_message: .None, prompt_seq: 0i64,
             output_tail: "", created_at: now_ms, expires_at: now_ms + DA_ADMIN_TICKET_TTL_MS,
@@ -1063,7 +1087,7 @@ pub fn remote_rt_handle_admin(
             action: "login",
             owner_pid: std.os.current_pid().to_i64(),
             master_fd: fd_out[0],
-            child_pid: pid_out[0],
+            child_pid: pid_out[0], exit_code: .None,
             child_start,
             job_id: .None,
             url: .None,

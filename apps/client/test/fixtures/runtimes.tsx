@@ -406,7 +406,18 @@ function Fixture() {
   const noAdmin = page === "no-admin";
   let codexSignedIn = false;
   let grokApproved = false;
-  let customRuntimes: AgentRuntimeInfo[] = [];
+  let customRuntimes: AgentRuntimeInfo[] =
+    page === "new"
+      ? [
+          {
+            id: "acp.private",
+            label: "Private ACP",
+            status: "unauthenticated",
+            transport: "custom-acp",
+            models: [],
+          },
+        ]
+      : [];
 
   host.state.update((prev) => ({
     ...prev,
@@ -505,6 +516,9 @@ function Fixture() {
         };
         if (given.testOnly !== true) {
           grokApproved = true;
+          if (page === "pending") {
+            return { runtime: { ...next, models: [], modelsPending: true } };
+          }
         }
         return { runtime: next };
       }

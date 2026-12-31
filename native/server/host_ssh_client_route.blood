@@ -28,9 +28,18 @@ priv fn ssh_connected_env(meta_auth_sock: Option<str>) -> Vec<str> needs { std.s
     env
 }
 
+priv struct SshRouteDirs {
+    data_dir: str
+    config_dir: str
+}
+
+priv fn ssh_route_dirs(rt: HostRuntimeState) -> SshRouteDirs needs { std.sys.Env } {
+    SshRouteDirs { data_dir: rt.subs.data_dir.clone(), config_dir: dssh_config_dir(rt) }
+}
+
 priv fn ssh_resolve_connected_spec(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    dirs: SshRouteDirs,
     machine_id: str,
     owner_host_id: str,
     ssh_conn_gen: u64,
@@ -100,11 +109,11 @@ priv fn ssh_resolve_connected_spec(
         .None => false,
     }
     let config_dir = if isolated {
-        dssh_config_dir(rt)
+        dirs.config_dir.clone()
     } else {
         match meta_config_dir {
             .Some(cd) if !cd.is_empty() && cd.byte(0) == '/' => cd,
-            _ => dssh_config_dir(rt),
+            _ => dirs.config_dir.clone(),
         }
     }
     let cfg_file = std.path.join(config_dir, "config")
@@ -123,7 +132,7 @@ priv fn ssh_resolve_connected_spec(
         rec,
         config_dir,
         cfg_opt,
-        rt.subs.data_dir,
+        dirs.data_dir,
         pinned_fp,
         host_now_ms(),
     )
@@ -155,66 +164,42 @@ priv fn ssh_bridge_remote_script(binary_path: str, socket_path: str) -> str {
 
 priv fn ssh_remote_ensure_daemon_started_env(
     spec: HostRemoteSshSpec,
-    ssh_env_opt: Option<Vec<str>>,
-    force_restart: bool,
+    ssh_env: Vec<str>,
 ) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
-    let q_root = ssh_shell_quote(spec.remote_root)
-    let q_sock = ssh_shell_quote(spec.socket_path)
-    let q_bin = ssh_shell_quote(spec.binary_path)
-    let force_flag = if force_restart { "1" } else { "0" }
-    let script = "umask 077; ROOT=$q_root; SOCK=$q_sock; BIN=$q_bin; FORCE=$force_flag; if [ ! -x \"$$BIN\" ]; then CUR=\"$$ROOT/versions/current\"; if [ -f \"$$CUR\" ] && [ -x \"$$CUR\" ]; then BIN=\"$$CUR\"; elif [ -x \"$$CUR/yuki-server\" ]; then BIN=\"$$CUR/yuki-server\"; fi; fi; if [ ! -x \"$$BIN\" ]; then printf 'YUKI_START_ERR\\tmissing_binary\\n'; exit 1; fi; mkdir -p \"$$ROOT/blood\" \"$$ROOT/run\" && chmod 700 \"$$ROOT/blood\" \"$$ROOT/run\" || exit 1; if [ \"$$FORCE\" = 1 ] || [ ! -S \"$$SOCK\" ]; then OLD=$$(stat -c %d:%i:%z \"$$SOCK\" 2>/dev/null || stat -f %d:%i:%c \"$$SOCK\" 2>/dev/null || true); [ \"$$FORCE\" = 1 ] && rm -f \"$$SOCK\" 2>/dev/null || true; (trap '' HUP; if command -v setsid >/dev/null 2>&1; then exec setsid env -i HOME=\"$$HOME\" USER=\"$$(id -un)\" SHELL=\"$$SHELL\" PATH=\"$$PATH\" \"$$BIN\" remote-daemon --root \"$$ROOT\" --socket \"$$SOCK\" </dev/null >>\"$$ROOT/daemon.log\" 2>&1; else exec env -i HOME=\"$$HOME\" USER=\"$$(id -un)\" SHELL=\"$$SHELL\" PATH=\"$$PATH\" \"$$BIN\" remote-daemon --root \"$$ROOT\" --socket \"$$SOCK\" </dev/null >>\"$$ROOT/daemon.log\" 2>&1; fi) & i=0; while [ \"$$i\" -lt 100 ]; do if [ -S \"$$SOCK\" ] && [ \"$$(stat -c %d:%i:%z \"$$SOCK\" 2>/dev/null || stat -f %d:%i:%c \"$$SOCK\" 2>/dev/null || true)\" != \"$$OLD\" ]; then break; fi; sleep 0.05; i=$$((i + 1)); done; fi; if [ -S \"$$SOCK\" ]; then printf 'YUKI_START_OK\\t%s\\n' \"$$BIN\"; else printf 'YUKI_START_ERR\\tsocket_timeout\\n'; exit 1; fi"
+    let script = dssh_start_script(DsshStartDaemonSpec {
+        remote_root: spec.remote_root.clone(), socket_path: spec.socket_path.clone(),
+        binary_path: spec.binary_path.clone(), fingerprint_sha: "", force_restart: true,
+    })
     let cmd = std.sys.command(spec.ssh_bin)
-    for i in 0..spec.base_args.len() { std.sys.arg(mut cmd, spec.base_args[i]) }
+    for arg in spec.base_args { std.sys.arg(mut cmd, arg) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
-    if ssh_env_opt is .Some(env_pairs) && !env_pairs.is_empty() {
-        cmd.env = .Some(env_pairs.clone())
+    cmd.env = .Some(ssh_env.clone())
+    match dssh_run_captured(cmd, 10_000u64) {
+        .Ok((_, _, _, true)) => .Err("starting remote daemon timed out after 10000ms"),
+        .Ok((0, stdout, _, _)) if stdout.contains("YUKI_START_OK\t") => .Ok(()),
+        .Ok((code, _, _, _)) => .Err("remote daemon start failed (code=$code)"),
+        .Err(msg) => .Err(msg),
     }
-    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Capture, stderr: .Capture,
-        own_group: true, reset_sigpipe: true, detached: false,
-    }) {
-        .Ok(c) => move c,
-        .Err(err) => return .Err("failed to spawn ssh remote-daemon starter: ${err.kind.message()}"),
-    }
-    let child_pid = child.pid()
-    let out_buf = std.bytes.Bytes.with_capacity(512)
-    let err_buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
-    let scratch = std.bytes.Bytes.with_capacity(1024)
-    let deadline = std.sys.Clock.now() + 10_000_000_000u64
-    let exit_code: Option<i32> = .None
-    let eof_out = false
-    loop {
-        ssh_drain_child_stderr(mut child, mut err_buf)
-        if !eof_out {
-            let now_ns = std.sys.Clock.now()
-            let rem = if deadline > now_ns { deadline - now_ns } else { 0u64 }
-            let got = ssh_read_stdout_slice(mut child, mut scratch, if rem > 50_000_000u64 { 50_000_000u64 } else { rem })
-            if got > 0i64 { out_buf.push_bytes(scratch.view_of()) } else if got == 0i64 { eof_out = true }
-        }
-        if (try child.try_wait()) is .Ok(.Some(st)) {
-            exit_code = .Some(match st { .Code { code } => code.to_i32(), .Signal { number } => -(number.to_i32()), _ => -1i32 })
-            for _ in 0..8 {
-                let n = ssh_read_stdout_slice(mut child, mut scratch, 0u64)
-                if n <= 0i64 { break }
-                out_buf.push_bytes(scratch.view_of())
+}
+
+priv fn ssh_open_connected_bridge(
+    spec: HostRemoteSshSpec, expected_sha: Option<str>, ssh_env: Vec<str>, auto_start: bool,
+) -> Result<SshRemoteClient, (str, str)> needs { std.sys.Process, std.sys.Clock } {
+    let machine_id = spec.machine_id
+    let opened = match try ssh_client_open_bridge(spec, .Some(ssh_env.clone()), expected_sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+        .Ok(.Some(c)) => move c,
+        .Ok(.None) => {
+            if !auto_start { return .Err(("machine_offline", "remote daemon is not running on '$machine_id'")) }
+            if ssh_remote_ensure_daemon_started_env(spec, ssh_env) is .Err(msg) {
+                return .Err(("machine_offline", "remote daemon unavailable on '$machine_id': $msg"))
             }
-            ssh_drain_child_stderr(mut child, mut err_buf)
-            break
-        }
-        if std.sys.Clock.now() >= deadline {
-            child.abort()
-            let _ = wait_pid_gone(child_pid, 500)
-            return .Err("starting remote daemon timed out after 10000ms")
-        }
-        continue
+            match try ssh_client_open_bridge(spec, .Some(ssh_env.clone()), expected_sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+                .Ok(.Some(c2)) => move c2,
+                .Ok(.None) => return .Err(("machine_offline", "remote daemon still unavailable after start on '$machine_id'")),
+                .Err(err) => return .Err(("machine_offline", "remote daemon unreachable on '$machine_id': ${err.format()}")),
+            }
+        },
+        .Err(err) => return .Err(("machine_offline", "remote daemon unreachable on '$machine_id': ${err.format()}")),
     }
-    child.abort()
-    let _ = wait_pid_gone(child_pid, 200)
-    let stdout = out_buf.into_str_lossy()
-    let stderr = err_buf.redacted_text()
-    if exit_code == .Some(0i32) && stdout.contains("YUKI_START_OK\t") {
-        return .Ok(())
-    }
-    let detail = if !stderr.is_empty() { stderr } else if !stdout.trim().is_empty() { stdout.trim() } else { "code=${exit_code ?? -1i32}" }
-    .Err(detail)
+    .Ok(move opened)
 }

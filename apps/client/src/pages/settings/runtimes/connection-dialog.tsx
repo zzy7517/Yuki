@@ -1,6 +1,7 @@
 import {
   isIsolatedProfileRuntime,
   isMultiAccountRestrictedRuntime,
+  type AgentArgs,
   type AgentRuntime,
   type AgentRuntimeAccount,
   type AgentRuntimeInfo,
@@ -28,7 +29,6 @@ import {
   control,
   dialogWidth,
   grow,
-  radius,
   row,
   space,
   weight,
@@ -99,8 +99,91 @@ function testResultHeading(probed: AgentRuntimeInfo): string {
     return uiText(reasonText[reason]);
   }
   return probed.models.length > 0
-    ? uiText("runtimeTestPassed", { count: probed.models.length })
+    ? uiText("runtimeTestPassed", {
+        models: modelsSummaryText(probed.models.length),
+      })
     : uiText("runtimeTestPassedNoModels");
+}
+
+/** A probe result belongs only to the draft that started it. */
+function createConnectionTest(props: {
+  machine: MachineView;
+  listing: RuntimeListing;
+}): {
+  testing: () => boolean;
+  testResult: () => AgentRuntimeInfo | undefined;
+  errorMessage: ReturnType<typeof signal<string>>;
+  resetTest: () => void;
+  testConnection: (
+    args: Omit<AgentArgs["configureRuntime"], "machineId">,
+  ) => Promise<void>;
+} {
+  const testing = signal(false);
+  const testResult = signal<AgentRuntimeInfo | undefined>();
+  const errorMessage = signal("");
+  const host = useHost();
+  let revision = 0;
+
+  function resetTest(): void {
+    revision += 1;
+    testResult.set(undefined);
+    errorMessage.set("");
+  }
+
+  async function testConnection(
+    args: Omit<AgentArgs["configureRuntime"], "machineId">,
+  ): Promise<void> {
+    resetTest();
+    const current = revision;
+    testing.set(true);
+    try {
+      const result = await props.listing.configureRuntime(props.machine, {
+        ...args,
+        testOnly: true,
+      });
+      if (current === revision) {
+        testResult.set(result.runtime);
+      }
+    } catch (error) {
+      if (current === revision) {
+        errorMessage.set(problemText(error, host.names));
+      }
+    } finally {
+      testing.set(false);
+    }
+  }
+
+  return { testing, testResult, errorMessage, resetTest, testConnection };
+}
+
+function ConnectionTestResult(props: {
+  result: AgentRuntimeInfo | undefined;
+}): JSX.Element {
+  const c = colors();
+  return (
+    <If when={props.result}>
+      {(info) => (
+        <View style={{ gap: space[4] }}>
+          <View style={{ ...row, gap: space[8] }}>
+            <StatusDot
+              color={c()[reasonTone(runtimeReason(info()))]}
+              failed={isFailedReason(runtimeReason(info()))}
+            />
+            <Label variant="small" weight={weight.medium}>
+              {testResultHeading(info())}
+            </Label>
+          </View>
+          <If when={info().status !== "available" && info().detail}>
+            <Selectable>
+              <Label variant="caption" tone="muted" mono>
+                {info().detail}
+              </Label>
+            </Selectable>
+          </If>
+        </View>
+      )}
+    </If>
+  );
 }
 
 function ModelsBlock(props: {
@@ -183,17 +266,15 @@ function BuiltinPathSection(props: {
   onUpdated?: () => void;
 }): JSX.Element {
   const host = useHost();
-  const c = colors();
   const initialPath = props.runtime.config?.explicitCliPath ?? "";
   const initialReuse = props.runtime.config?.reuseLocalCli === true;
   const pathDraft = signal(initialPath);
   const reuseLocal = signal(initialReuse);
   let syncedPath = initialPath;
   let syncedReuse = initialReuse;
-  const testing = signal(false);
+  const { testing, testResult, errorMessage, resetTest, testConnection } =
+    createConnectionTest(props);
   const saving = signal(false);
-  const testResult = signal<AgentRuntimeInfo | undefined>();
-  const errorMessage = signal("");
 
   effect(() => {
     const nextPath = props.runtime.config?.explicitCliPath ?? "";
@@ -214,44 +295,24 @@ function BuiltinPathSection(props: {
   const showLocalToggle = (): boolean =>
     props.runtime.id === "claude" ||
     props.runtime.id === "codex" ||
-    (props.runtime.config?.detectedLocalPath !== undefined &&
-      props.runtime.config.detectedLocalPath !== null &&
-      props.runtime.config.detectedLocalPath !== "");
+    props.runtime.config?.reuseLocalCli === true;
 
-  const buildPayload = (
-    testOnly: boolean,
-  ): {
+  const buildPayload = (): {
     runtime: AgentRuntime;
     explicitCliPath: string | null;
     reuseLocalCli?: boolean;
-    testOnly?: boolean;
   } => {
     const trimmed = pathDraft().trim();
     return {
       runtime: props.runtime.id,
       explicitCliPath: trimmed === "" ? null : trimmed,
       ...(showLocalToggle() ? { reuseLocalCli: reuseLocal() } : {}),
-      ...(testOnly ? { testOnly: true } : {}),
     };
   };
 
   async function runTest(): Promise<void> {
-    if (testing() || saving()) {
-      return;
-    }
-    testing.set(true);
-    errorMessage.set("");
-    testResult.set(undefined);
-    try {
-      const result = await props.listing.configureRuntime(
-        props.machine,
-        buildPayload(true),
-      );
-      testResult.set(result.runtime);
-    } catch (error) {
-      errorMessage.set(problemText(error, host.names));
-    } finally {
-      testing.set(false);
+    if (!testing() && !saving()) {
+      await testConnection(buildPayload());
     }
   }
 
@@ -260,10 +321,9 @@ function BuiltinPathSection(props: {
       return;
     }
     saving.set(true);
-    errorMessage.set("");
-    testResult.set(undefined);
+    resetTest();
     try {
-      await props.listing.configureRuntime(props.machine, buildPayload(false));
+      await props.listing.configureRuntime(props.machine, buildPayload());
       props.onUpdated?.();
     } catch (error) {
       errorMessage.set(problemText(error, host.names));
@@ -273,7 +333,6 @@ function BuiltinPathSection(props: {
   }
 
   const defaultOpen =
-    props.runtime.errorCode === "local_cli_unapproved" ||
     props.runtime.errorCode === "invalid_cli_path" ||
     props.runtime.status === "missing";
 
@@ -283,7 +342,12 @@ function BuiltinPathSection(props: {
         <Disclosure.Root defaultOpen={defaultOpen}>
           <Disclosure.Trigger label={uiText("runtimeExecutablePath")} />
           <Disclosure.Content style={{ paddingTop: space[12], gap: space[12] }}>
-            <If when={showLocalToggle()}>
+            <If
+              when={
+                showLocalToggle() &&
+                props.runtime.errorCode !== "local_cli_unapproved"
+              }
+            >
               <View style={{ ...row, gap: space[12] }}>
                 <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
                   <Label variant="small">
@@ -304,6 +368,7 @@ function BuiltinPathSection(props: {
                   checked={reuseLocal()}
                   disabled={saving() || testing()}
                   onChange={(next) => {
+                    resetTest();
                     reuseLocal.set(next);
                   }}
                 />
@@ -319,50 +384,14 @@ function BuiltinPathSection(props: {
                 placeholder={uiText("runtimeExplicitPathPlaceholder")}
                 value={pathDraft()}
                 onChange={(next) => {
+                  resetTest();
                   pathDraft.set(next);
                 }}
                 onSubmit={() => void savePath()}
               />
             </FormField>
 
-            <If when={testResult()}>
-              {(probed) => {
-                const reason = runtimeReason(probed());
-                return (
-                  <View
-                    style={{
-                      gap: space[4],
-                      padding: space[8],
-                      borderWidth: border.hair,
-                      borderColor: c().border,
-                      borderRadius: radius.md,
-                      backgroundColor: c().surface,
-                    }}
-                  >
-                    <View style={{ ...row, gap: space[8] }}>
-                      <StatusDot
-                        color={c()[reasonTone(reason)]}
-                        failed={isFailedReason(reason)}
-                      />
-                      <Label variant="small" weight={weight.medium}>
-                        {testResultHeading(probed())}
-                      </Label>
-                    </View>
-                    <If
-                      when={
-                        probed().detail !== undefined && probed().detail !== ""
-                      }
-                    >
-                      <Selectable>
-                        <Label variant="caption" tone="muted" mono>
-                          {probed().detail}
-                        </Label>
-                      </Selectable>
-                    </If>
-                  </View>
-                );
-              }}
-            </If>
+            <ConnectionTestResult result={testResult()} />
 
             <If when={errorMessage() !== ""}>
               <Selectable>
@@ -432,8 +461,15 @@ function BuiltinDialogBody(props: {
     return state?.state === "error" ? state.message : undefined;
   };
 
+  const needsPath = (): boolean =>
+    runtime().errorCode === "local_cli_unapproved" ||
+    runtime().errorCode === "invalid_cli_path" ||
+    runtime().status === "missing";
+  const canReadAccount = (): boolean =>
+    host.can("agents.runtimeAccount") && !needsPath();
+
   effect(() => {
-    if (host.can("agents.runtimeAccount")) {
+    if (canReadAccount()) {
       props.listing.loadAccount(props.machine, props.initial.id);
     }
   });
@@ -456,9 +492,6 @@ function BuiltinDialogBody(props: {
         runtime: runtime().id,
         reuseLocalCli: true,
       });
-      if (host.can("agents.runtimeAccount")) {
-        props.listing.loadAccount(props.machine, runtime().id, true);
-      }
       props.onUpdated?.();
     } catch (error) {
       approveError.set(problemText(error, host.names));
@@ -502,7 +535,7 @@ function BuiltinDialogBody(props: {
         </View>
       </If>
 
-      <If when={host.can("agents.runtimeAccount")}>
+      <If when={canReadAccount()}>
         <SettingGroup title={uiText("runtimeSignInTitle")}>
           <SettingCell style={{ padding: space[12], gap: space[8] }}>
             <If
@@ -539,7 +572,7 @@ function BuiltinDialogBody(props: {
         </SettingGroup>
       </If>
 
-      <If when={showProfiles()}>
+      <If when={!needsPath() && showProfiles()}>
         <SettingGroup>
           <SettingCell style={{ padding: space[12], gap: space[8] }}>
             <RuntimeProfilesSection
@@ -552,13 +585,15 @@ function BuiltinDialogBody(props: {
         </SettingGroup>
       </If>
 
-      <ModelsBlock
-        runtime={runtime()}
-        machine={props.machine}
-        listing={props.listing}
-        weekUsage={props.weekUsage}
-        canRefresh={host.can("agents.runtimes")}
-      />
+      <If when={!needsPath()}>
+        <ModelsBlock
+          runtime={runtime()}
+          machine={props.machine}
+          listing={props.listing}
+          weekUsage={props.weekUsage}
+          canRefresh={host.can("agents.runtimes")}
+        />
+      </If>
 
       <If when={canConfigure()}>
         <BuiltinPathSection
@@ -571,6 +606,7 @@ function BuiltinDialogBody(props: {
 
       <If
         when={
+          runtime().status !== "available" &&
           runtime().detail !== undefined &&
           runtime().detail !== "" &&
           runtime().errorCode !== "local_cli_unapproved"
@@ -609,12 +645,11 @@ function CustomAcpDialogBody(props: {
     formatCommandArgs(props.existing?.config?.customAcpArgs),
   );
   const touched = signal(false);
-  const testing = signal(false);
+  const { testing, testResult, errorMessage, resetTest, testConnection } =
+    createConnectionTest(props);
   const saving = signal(false);
   const removing = signal(false);
   const confirmRemove = signal(false);
-  const testResult = signal<AgentRuntimeInfo | undefined>();
-  const errorMessage = signal("");
 
   const idError = (): string | undefined => {
     const trimmed = idDraft().trim();
@@ -639,13 +674,11 @@ function CustomAcpDialogBody(props: {
 
   const buildPayload = (
     runtimeId: `acp.${string}`,
-    testOnly: boolean,
   ): {
     runtime: AgentRuntime;
     label?: string | null;
     customAcpCommand: string;
     customAcpArgs: string[];
-    testOnly?: boolean;
   } => {
     const label = labelDraft().trim();
     return {
@@ -653,29 +686,14 @@ function CustomAcpDialogBody(props: {
       label: label === "" ? null : label,
       customAcpCommand: commandDraft().trim(),
       customAcpArgs: parseCommandArgs(argsDraft()),
-      ...(testOnly ? { testOnly: true } : {}),
     };
   };
 
   async function runTest(): Promise<void> {
     touched.set(true);
     const runtimeId = parsedId();
-    if (runtimeId === undefined || !valid() || testing() || saving()) {
-      return;
-    }
-    testing.set(true);
-    errorMessage.set("");
-    testResult.set(undefined);
-    try {
-      const result = await props.listing.configureRuntime(
-        props.machine,
-        buildPayload(runtimeId, true),
-      );
-      testResult.set(result.runtime);
-    } catch (error) {
-      errorMessage.set(problemText(error, host.names));
-    } finally {
-      testing.set(false);
+    if (runtimeId !== undefined && valid() && !testing() && !saving()) {
+      await testConnection(buildPayload(runtimeId));
     }
   }
 
@@ -690,7 +708,7 @@ function CustomAcpDialogBody(props: {
     try {
       await props.listing.configureRuntime(
         props.machine,
-        buildPayload(runtimeId, false),
+        buildPayload(runtimeId),
       );
       props.onUpdated?.();
       props.onClose();
@@ -759,6 +777,7 @@ function CustomAcpDialogBody(props: {
                   readonly={editing}
                   invalid={touched() && idError() !== undefined}
                   onChange={(next) => {
+                    resetTest();
                     idDraft.set(next);
                   }}
                 />
@@ -770,6 +789,7 @@ function CustomAcpDialogBody(props: {
                   placeholder={uiText("runtimeCustomAcpNamePlaceholder")}
                   value={labelDraft()}
                   onChange={(next) => {
+                    resetTest();
                     labelDraft.set(next);
                   }}
                 />
@@ -785,6 +805,7 @@ function CustomAcpDialogBody(props: {
                   value={commandDraft()}
                   invalid={touched() && commandError() !== undefined}
                   onChange={(next) => {
+                    resetTest();
                     commandDraft.set(next);
                   }}
                 />
@@ -796,6 +817,7 @@ function CustomAcpDialogBody(props: {
                   placeholder={uiText("runtimeCustomAcpArgsPlaceholder")}
                   value={argsDraft()}
                   onChange={(next) => {
+                    resetTest();
                     argsDraft.set(next);
                   }}
                   onSubmit={() => void saveCustom()}
@@ -817,45 +839,7 @@ function CustomAcpDialogBody(props: {
                 />
               </View>
 
-              <If when={testResult()}>
-                {(probed) => {
-                  const reason = runtimeReason(probed());
-                  return (
-                    <View
-                      style={{
-                        gap: space[4],
-                        padding: space[12],
-                        borderWidth: border.hair,
-                        borderColor: c().border,
-                        borderRadius: radius.md,
-                        backgroundColor: c().surface,
-                      }}
-                    >
-                      <View style={{ ...row, gap: space[8] }}>
-                        <StatusDot
-                          color={c()[reasonTone(reason)]}
-                          failed={isFailedReason(reason)}
-                        />
-                        <Label variant="small" weight={weight.medium}>
-                          {testResultHeading(probed())}
-                        </Label>
-                      </View>
-                      <If
-                        when={
-                          probed().detail !== undefined &&
-                          probed().detail !== ""
-                        }
-                      >
-                        <Selectable>
-                          <Label variant="caption" tone="muted" mono>
-                            {probed().detail}
-                          </Label>
-                        </Selectable>
-                      </If>
-                    </View>
-                  );
-                }}
-              </If>
+              <ConnectionTestResult result={testResult()} />
 
               <If when={errorMessage() !== "" && !confirmRemove()}>
                 <Selectable>
@@ -880,6 +864,8 @@ function CustomAcpDialogBody(props: {
 
           <If
             when={
+              testResult() === undefined &&
+              liveExisting()?.status !== "available" &&
               liveExisting()?.detail !== undefined &&
               liveExisting()?.detail !== ""
             }
@@ -903,6 +889,7 @@ function CustomAcpDialogBody(props: {
           paddingHorizontal: space[16],
           paddingVertical: space[12],
           gap: space[8],
+          flexWrap: "wrap",
           borderTopWidth: border.hair,
           borderColor: c().border,
         }}

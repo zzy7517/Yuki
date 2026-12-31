@@ -1216,10 +1216,71 @@ pub fn remote_rt_configs_path(root_dir: str) -> str {
 pub fn remote_rt_config_is_empty(cfg: RemoteRuntimeConfig) -> bool {
     cfg.label.is_none()
         && cfg.explicit_cli_path.is_none()
-        && !cfg.reuse_local_cli
+        && cfg.reuse_local_cli == mcli_is_managed_vendor_runtime(cfg.runtime_id)
         && !cfg.auto_install
         && cfg.custom_acp_command.is_none()
         && cfg.custom_acp_args.is_empty()
+}
+
+// A missing SSH preference preserves the existing login-shell policy. An explicit
+// opt-out must survive a save even when there are no other overrides.
+priv fn remote_rt_default_config(id: str) -> RemoteRuntimeConfig {
+    RemoteRuntimeConfig {
+        runtime_id: id.clone(), label: .None, explicit_cli_path: .None,
+        reuse_local_cli: mcli_is_managed_vendor_runtime(id), auto_install: false,
+        custom_acp_command: .None, custom_acp_args: [],
+    }
+}
+
+priv fn remote_rt_patch_config(mut cfg: RemoteRuntimeConfig, doc: std.json.Cursor) -> Result<bool, str> {
+    let remove = false
+    let seen: Vec<str> = []
+    let it = doc
+    loop {
+        let field = match try it.next_field() {
+            .Ok(.Some(f)) => f,
+            .Ok(.None) => break,
+            .Err(_) => return .Err("Invalid configuration object"),
+        }
+        let key = field.key_str() ?? ""
+        if host_vec_contains_str(seen, key) { return .Err("Duplicate field '$key'") }
+        seen.push(key.clone())
+        let v = field.value
+        if key == "reuseLocalCli" || key == "autoInstall" {
+            let .Ok(flag) = (try v.as_bool()) else { return .Err("$key must be a boolean") }
+            if key == "reuseLocalCli" { cfg.reuse_local_cli = flag } else { cfg.auto_install = flag }
+        } else if key == "customAcpArgs" {
+            let args = match broker_parse_strict_str_array(doc, key) {
+                .Ok(a) => a ?? [],
+                .Err(msg) => return .Err(msg),
+            }
+            for arg in args {
+                if host_str_has_nul(arg) { return .Err("$key contains NUL") }
+            }
+            if adapter_validate_argv_no_credentials(args) is .Err(e) { return .Err(e.message()) }
+            cfg.custom_acp_args = move args
+        } else if key == "label" || key == "explicitCliPath" || key == "customAcpCommand" {
+            let value: Option<str> = if acp_json_kind_or_null(v) == .Null {
+                .None
+            } else {
+                let .Ok(raw) = (try v.as_str()) else { return .Err("$key must be a string or null") }
+                if host_str_has_nul(raw) { return .Err("$key contains NUL") }
+                if raw.trim().is_empty() { .None } else { .Some(raw.trim()) }
+            }
+            if key == "label" { cfg.label = value }
+            else if key == "explicitCliPath" { cfg.explicit_cli_path = value }
+            else {
+                cfg.custom_acp_command = value
+                remove = cfg.runtime_id.starts_with("acp.") && cfg.custom_acp_command.is_none()
+            }
+        } else if key != "runtimeId" && key != "runtime" && key != "remove" && key != "testOnly" {
+            return .Err("Unknown configuration field '$key'")
+        }
+    }
+    if cfg.runtime_id.starts_with("acp.") && !remove && cfg.custom_acp_command.is_none() {
+        return .Err("customAcpCommand is required for custom ACP runtime")
+    }
+    .Ok(remove)
 }
 
 pub fn remote_rt_load_configs(root_dir: str) -> Result<Map<str, RemoteRuntimeConfig>, str> needs { std.sys.Fs } {
@@ -1243,7 +1304,7 @@ pub fn remote_rt_load_configs(root_dir: str) -> Result<Map<str, RemoteRuntimeCon
         return .Err("Failed to read runtime-configs.json")
     }
     let trimmed = raw.trim()
-    if trimmed.is_empty() { return .Ok(out) }
+    if trimmed.is_empty() { return .Err("Empty runtime-configs.json") }
     let cur = std.json.Cursor.new(trimmed)
     let .Ok(.Some(doc)) = (try cur.next_doc()) else {
         return .Err("Corrupted runtime-configs.json")
@@ -1251,40 +1312,24 @@ pub fn remote_rt_load_configs(root_dir: str) -> Result<Map<str, RemoteRuntimeCon
     if acp_json_kind_or_null(doc) != .Object {
         return .Err("runtime-configs.json must be a JSON object")
     }
+    if !((try cur.next_doc()) is .Ok(.None)) { return .Err("Trailing data in runtime-configs.json") }
     let obj = doc
     loop {
-        let .Some(f) = (obj.next_field() ?? .None) else { break }
-        let rid = (f.key_str() ?? "").trim()
-        if rid.is_empty() || !domain_agents_is_valid_runtime(rid) || acp_json_kind_or_null(f.value) != .Object {
-            continue
+        let f = match try obj.next_field() {
+            .Ok(.Some(field)) => field,
+            .Ok(.None) => break,
+            .Err(_) => return .Err("Corrupted runtime-configs.json"),
         }
-        let v = f.value
-        let label_opt: Option<str> = match acp_json_opt_str(v, "label") {
-            .Some(s) if !s.trim().is_empty() && !host_str_has_nul(s) => .Some(s.trim()),
-            _ => .None,
+        let rid = f.key_str() ?? ""
+        if !domain_agents_is_valid_runtime(rid) || out.contains(rid) || acp_json_kind_or_null(f.value) != .Object {
+            return .Err("Invalid or duplicate runtime-configs.json entry '$rid'")
         }
-        let exp_opt: Option<str> = match acp_json_opt_str(v, "explicitCliPath") {
-            .Some(s) if !s.trim().is_empty() && !host_str_has_nul(s) => .Some(s.trim()),
-            _ => .None,
+        let cfg = remote_rt_default_config(rid)
+        match remote_rt_patch_config(mut cfg, f.value) {
+            .Ok(false) => out.insert(rid.clone(), move cfg),
+            .Ok(true) => return .Err("Missing command in runtime-configs.json entry '$rid'"),
+            .Err(msg) => return .Err("Invalid runtime-configs.json entry '$rid': $msg"),
         }
-        let cmd_opt: Option<str> = match acp_json_opt_str(v, "customAcpCommand") {
-            .Some(s) if !s.trim().is_empty() && !host_str_has_nul(s) => .Some(s.trim()),
-            _ => .None,
-        }
-        let args_raw = broker_parse_str_array_opt(v, "customAcpArgs")
-        let clean_args: Vec<str> = []
-        for ai in 0..args_raw.len() {
-            if !host_str_has_nul(args_raw[ai]) { clean_args.push(args_raw[ai].clone()) }
-        }
-        out.insert(rid.clone(), RemoteRuntimeConfig {
-            runtime_id: rid,
-            label: label_opt,
-            explicit_cli_path: exp_opt,
-            reuse_local_cli: acp_json_bool_or(v, "reuseLocalCli", false),
-            auto_install: acp_json_bool_or(v, "autoInstall", false),
-            custom_acp_command: cmd_opt,
-            custom_acp_args: move clean_args,
-        })
     }
     .Ok(out)
 }
@@ -1312,7 +1357,7 @@ pub fn remote_rt_save_configs(
         w.begin_object()
         if cfg.label is .Some(l) { w.field_str("label", l) }
         if cfg.explicit_cli_path is .Some(ep) { w.field_str("explicitCliPath", ep) }
-        if cfg.reuse_local_cli { w.field_bool("reuseLocalCli", true) }
+        if mcli_is_managed_vendor_runtime(rid) || cfg.reuse_local_cli { w.field_bool("reuseLocalCli", cfg.reuse_local_cli) }
         if cfg.auto_install { w.field_bool("autoInstall", true) }
         if cfg.custom_acp_command is .Some(cmd) { w.field_str("customAcpCommand", cmd) }
         if !cfg.custom_acp_args.is_empty() { host_json_write_str_array(mut w, "customAcpArgs", cfg.custom_acp_args) }
@@ -1320,6 +1365,7 @@ pub fn remote_rt_save_configs(
     }
     w.end_object()
     let bytes = host_str_bytes(w.finish())
+    if bytes.len() > REMOTE_RT_CONFIGS_MAX_BYTES { return .Err("runtime-configs.json exceeds size limit") }
     let tag = host_random_id("", 4u64) ?? "tmp"
     let tmp = "$path.${std.os.current_pid()}.$tag.tmp"
     let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, BROKER_FILE_MODE) {
@@ -1394,7 +1440,12 @@ pub fn remote_rt_resolve_cli_with_config(
         }
     }
     match ab_resolve_vendor_cli(item.id, item.primary_cmd, item.alt_cmd, .None, pairs) {
-        .Some(p) => (.Some(p.clone()), .Some(p), "local_existing", .None),
+        .Some(p) => {
+            if mcli_is_managed_vendor_runtime(runtime_id) && cfg_opt is .Some(cfg) && !cfg.reuse_local_cli {
+                return (.None, .Some(p), "detected_local", .Some("local_cli_unapproved"))
+            }
+            (.Some(p.clone()), .Some(p), "local_existing", .None)
+        },
         .None => (.None, .None, "", .None),
     }
 }

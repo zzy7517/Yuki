@@ -43,7 +43,7 @@ priv struct HostHttpConn {
     ws_frag: HostWsFragmenter
     ws_deferred: Vec<str>
     ordered_queue: Vec<HostWsOrderedFrame>
-    model_replies: Vec<(str, str)>
+    model_replies: Vec<(str, Option<str>, str)>
     quota_replies: Vec<(str, str)>
     auth_device_id: Option<str>
     auth_scopes: Option<Vec<str>>
@@ -264,6 +264,15 @@ priv fn host_ws_target_action_params(target: str, action: str) -> str {
     w.finish()
 }
 
+// Only primary probes complete via model_poll. An SSH reply is already final.
+priv fn host_local_model_query(db: SqliteDb, args_raw: str) -> Option<(str, Option<str>)> needs { SqliteFfi } {
+    let args = std.json.Cursor.new(args_raw)
+    if acp_json_bool_or(args, "ids", false) { return .None }
+    let mid = ext_str(args, "machineId").trim()
+    if !mid.is_empty() && !(host_sql_is_primary_machine(db, mid) ?? false) { return .None }
+    .Some((ext_str(args, "runtime").trim(), acp_json_opt_str(args, "profileId")))
+}
+
 priv fn host_ws_execute_call(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -294,16 +303,14 @@ priv fn host_ws_execute_call(
     }
     match host_registry_dispatch(db, mut rt, target, action, args_raw, call_caller, call_now_ms) {
         .Ok { result_json, events } => {
-            if target == "agents" && action == "runtimes" && !rt.subs.model_probes.is_empty() {
-                let args = std.json.Cursor.new(args_raw)
-                let filter = ext_str(args, "runtime").trim()
-                if !acp_json_bool_or(args, "ids", false) && model_pending(rt.subs, filter) {
-                    if request_id is .Some(rid) {
-                        if conn.model_replies.len() >= 128 { return false }
-                        conn.model_replies.push((filter, rid.clone()))
-                    }
-                    return true
+            if target == "agents" && action == "runtimes" && !rt.subs.model_probes.is_empty()
+                && host_local_model_query(db, args_raw) is .Some((filter, profile))
+                && model_pending(rt.subs, filter) {
+                if request_id is .Some(rid) {
+                    if conn.model_replies.len() >= 128 { return false }
+                    conn.model_replies.push((filter, profile, rid.clone()))
                 }
+                return true
             }
             if target == "subscription" && (action == "refresh" || action == "setMagpie") {
                 let mid = ext_str(std.json.Cursor.new(result_json), "machineId")
@@ -1348,12 +1355,12 @@ priv fn host_fanout_events(
                         queued_any = keep
                     }
                     if !conn.model_replies.is_empty() {
-                        for (filter, rid) in move std.mem.take(mut conn.model_replies) {
+                        for (filter, profile, rid) in move std.mem.take(mut conn.model_replies) {
                             if model_pending(rt.subs, filter) {
-                                conn.model_replies.push((filter.clone(), rid.clone()))
+                                conn.model_replies.push((filter, profile, rid))
                                 continue
                             }
-                            let rows = da_runtime_rows(db, mut rt.subs, filter, .None)
+                            let rows = ac_runtime_rows_with_profile(db, mut rt.subs, filter, profile, .None)
                             let reply = host_wire_encode_reply_ok(rid, rows)
                             if !host_ws_queue_text(mut conn.outbox, reply, max_outbox) {
                                 keep = false
