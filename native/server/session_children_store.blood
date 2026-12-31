@@ -18,7 +18,7 @@ pub fn NativeChildFlushTracker.new() -> NativeChildFlushTracker {
 }
 
 pub fn NativeChildFlushTracker.mark_dirty(mut t: NativeChildFlushTracker, session_id: str, now_ms: i64) {
-    if t.dirty_since_ms.lookup(session_id).is_none() {
+    if !t.dirty_since_ms.contains(session_id) {
         t.dirty_since_ms.insert(session_id.clone(), now_ms)
     }
 }
@@ -32,7 +32,7 @@ pub fn NativeChildFlushTracker.take_due(mut t: NativeChildFlushTracker, now_ms: 
     let keys = t.dirty_since_ms.keys_view()
     for i in 0..keys.len() {
         let sid = keys[i]
-        if t.dirty_since_ms.lookup(sid) is .Some(since) && now_ms - since >= NATIVE_CHILD_FLUSH_COALESCE_MS {
+        if t.dirty_since_ms.get_view(sid) is .Some(since) && now_ms - since >= NATIVE_CHILD_FLUSH_COALESCE_MS {
             due.push(sid.clone())
         }
     }

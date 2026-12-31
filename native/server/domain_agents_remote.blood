@@ -1,0 +1,1077 @@
+namespace yuki_server
+
+// ============================================================================
+// Remote SSH `agents.runtimes` Forwarding & `Inventory` -> `AgentRuntimeInfo`
+// Companion to `domain_agents.blood` (keeps `domain_agents*.blood <= 1,800L`).
+//
+// Translates the remote daemon's `remote-protocol` `Inventory` payload
+// (`{ id, brand: { name }, installation: { kind, via, command, version? },
+// has: { listModels, ... } }`) + `runtime.models` into the exact client
+// `AgentRuntimeInfo` contract (`{ id, label, status, version?, detail?,
+// canLead?, models: AgentRuntimeModel[] }`), while remaining compatible with
+// legacy/mock `AgentRuntimeInfo`-shaped `runtime.inventory` replies.
+// ============================================================================
+
+priv const DA_REMOTE_RUNTIMES_MODEL_BUDGET_MS: u64 = 45_000u64
+priv const DA_REMOTE_SINGLE_MODELS_TIMEOUT_MS: u64 = 30_000u64
+priv const DA_REMOTE_UNFILTERED_MODELS_TIMEOUT_MS: u64 = 15_000u64
+priv const DA_REMOTE_INVENTORY_TIMEOUT_MS: u64 = 15_000u64
+
+/// Filters a remote `runtimes` list to valid client `AgentRuntime` IDs (dropping
+/// internal/test daemon runtimes like `"acp"`, `"blood-echo"`, `"blood-script"`).
+priv fn da_filter_valid_agent_runtimes(raw_ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(raw_ids.len())
+    for i in 0..raw_ids.len() {
+        let id = raw_ids[i].trim()
+        if !id.is_empty() && domain_agents_is_valid_runtime(id) && !host_vec_contains_str(out, id) {
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv fn da_inventory_inst_detail(inst: std.json.Cursor) -> Option<str> {
+    if acp_json_opt_str(inst, "command") is .Some(v) && !v.is_empty() { return .Some(v) }
+    if acp_json_opt_str(inst, "detail") is .Some(v) && !v.is_empty() { return .Some(v) }
+    if acp_json_opt_str(inst, "reason") is .Some(v) && !v.is_empty() { return .Some(v) }
+    if acp_json_opt_str(inst, "via") == .Some("bundled") { return .Some("bundled") }
+    .None
+}
+
+/// Parses installation availability, version, and detail from a `runtime.inventory`
+/// reply (supports both canonical `remote-protocol` `Inventory` and legacy `AgentRuntimeInfo`).
+priv fn da_parse_remote_inventory_status(raw: str) -> (bool, Option<str>, Option<str>) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '{' {
+        return (false, .None, .None)
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else {
+        return (false, .None, .None)
+    }
+    if acp_json_opt_field(doc, "installation") is .Some(inst) && acp_json_kind_or_null(inst) == .Object {
+        let kind = acp_json_opt_str(inst, "kind") ?? "missing"
+        let available = kind == "available" || kind == "unauthenticated"
+        let version = acp_json_opt_str(inst, "version")
+        return (available, version, da_inventory_inst_detail(inst))
+    }
+    let st = acp_json_opt_str(doc, "status") ?? ""
+    let available = st == "available" || st == "unauthenticated"
+    (available, acp_json_opt_str(doc, "version"), acp_json_opt_str(doc, "detail"))
+}
+
+priv fn da_remote_catalog_label(runtime_id: str) -> str {
+    match da_lookup_builtin_runtime(runtime_id) {
+        .Some(item) => item.label,
+        .None => runtime_id.clone(),
+    }
+}
+
+priv fn da_remote_fetch_models_json(
+    mut client: SshRemoteClient,
+    runtime_id: str,
+    inst_raw_opt: Option<str>,
+    fresh: bool,
+    timeout_ms: u64,
+) -> (str, Option<str>) needs { std.sys.Clock } {
+    if timeout_ms == 0u64 || client.is_ended() || !client.has_capability("runtime.models") {
+        return ("[]", .None)
+    }
+    let pw = std.json.Writer.with_capacity(192)
+    pw.begin_object()
+    pw.field_str("runtimeId", runtime_id)
+    if inst_raw_opt is .Some(inst_raw) && !inst_raw.is_empty() {
+        pw.field_raw("installation", inst_raw) ?? ()
+    }
+    if fresh {
+        pw.field_bool("refresh", true)
+    }
+    pw.end_object()
+    let mraw = match client.rpc_call("runtime.models", pw.finish(), timeout_ms) {
+        .Ok(r) => r,
+        .Err(_) => return ("[]", .None),
+    }
+    let trimmed = mraw.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '{' {
+        return ("[]", .None)
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return ("[]", .None) }
+    if acp_json_opt_str(doc, "status") == .Some("unauthenticated") { return ("[]", .Some("unauthenticated")) }
+    if acp_json_opt_str(doc, "status") == .Some("unavailable") { return ("[]", .Some("error")) }
+    let .Some(models_cur) = acp_json_opt_field(doc, "models") else { return ("[]", .None) }
+    if acp_json_kind_or_null(models_cur) != .Array {
+        return ("[]", .None)
+    }
+    match try acp_cursor_raw_str(models_cur) {
+        .Ok(arr_json) if !arr_json.is_empty() => (arr_json, .None),
+        _ => ("[]", .None),
+    }
+}
+
+priv fn da_normalize_remote_status(raw_status: str) -> str {
+    if raw_status == "available" || raw_status == "unauthenticated" || raw_status == "missing" || raw_status == "error" {
+        return raw_status.clone()
+    }
+    "missing"
+}
+
+priv fn da_remote_inferred_transport(runtime_id: str) -> Option<str> {
+    if runtime_id.starts_with("acp.") { return .Some("custom-acp") }
+    match remote_rt_lookup_runtime(runtime_id) {
+        .Some(it) if it.transport != .Unsupported => .Some(AdapterTransportKind.as_str(it.transport)),
+        _ => .None,
+    }
+}
+
+priv fn da_write_enriched_remote_meta(
+    mut w: std.json.Writer,
+    doc: std.json.Cursor,
+    runtime_id: str,
+    inst_cur_opt: Option<std.json.Cursor>,
+) {
+    let err_code: Option<str> = match acp_json_opt_str(doc, "errorCode") {
+        .Some(ec) if !ec.trim().is_empty() => .Some(ec.trim()),
+        _ => match inst_cur_opt {
+            .Some(ic) => match acp_json_opt_str(ic, "errorCode") {
+                .Some(ec) if !ec.trim().is_empty() => .Some(ec.trim()),
+                _ => .None,
+            },
+            .None => .None,
+        },
+    }
+    if err_code is .Some(ec) { w.field_str("errorCode", ec) }
+    let transport: Option<str> = match acp_json_opt_str(doc, "transport") {
+        .Some(t) if t == "bundled-lody-adapter" || t == "native-acp-direct" || t == "custom-acp" => .Some(t),
+        _ => da_remote_inferred_transport(runtime_id),
+    }
+    if transport is .Some(t) { w.field_str("transport", t) }
+    if acp_json_opt_str(doc, "source") is .Some(src) && !src.trim().is_empty() {
+        w.field_str("source", src.trim())
+    }
+    if acp_json_opt_field(doc, "config") is .Some(cfg_cur) && acp_json_kind_or_null(cfg_cur) == .Object {
+        if (try acp_cursor_raw_str(cfg_cur)) is .Ok(cfg_raw) && !cfg_raw.is_empty() {
+            w.field_raw("config", cfg_raw) ?? ()
+        }
+    }
+}
+
+/// Converts a single `runtime.inventory` object (either real `remote-protocol` `Inventory`
+/// or legacy `AgentRuntimeInfo`) into a canonical `AgentRuntimeInfo` JSON string.
+/// Consumes inline `models` + `errorCode`/`transport`/`source`/`config` directly on normal
+/// loads while preserving PM 240 fallback `runtime.models` calls for older daemons or `fresh: true`.
+priv fn da_normalize_remote_runtime_info(
+    mut client: SshRemoteClient,
+    fallback_id: str,
+    inv_raw: str,
+    fresh: bool,
+    models_timeout_ms: u64,
+) -> Option<str> needs { std.sys.Clock } {
+    let trimmed = inv_raw.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '{' {
+        return .None
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
+    let id = acp_json_opt_str(doc, "id") ?? fallback_id.clone()
+    if id.is_empty() || !domain_agents_is_valid_runtime(id) {
+        return .None
+    }
+
+    // Path 1: Canonical `remote-protocol` `Inventory` (`{ id, brand, installation, has, models? }`).
+    if acp_json_opt_field(doc, "installation") is .Some(inst_cur) && acp_json_kind_or_null(inst_cur) == .Object {
+        let brand_name: Option<str> = match acp_json_opt_field(doc, "brand") {
+            .Some(bcur) if acp_json_kind_or_null(bcur) == .Object => acp_json_opt_str(bcur, "name"),
+            _ => .None,
+        }
+        let label = match brand_name {
+            .Some(bn) if !bn.trim().is_empty() => bn.trim(),
+            _ => da_remote_catalog_label(id),
+        }
+        let status = da_normalize_remote_status(acp_json_opt_str(inst_cur, "kind") ?? "missing")
+        let version = acp_json_opt_str(inst_cur, "version")
+        let detail = da_inventory_inst_detail(inst_cur)
+        let has_list_models = match acp_json_opt_field(doc, "has") {
+            .Some(hcur) if acp_json_kind_or_null(hcur) == .Object => acp_json_bool_or(hcur, "listModels", false),
+            _ => false,
+        }
+        let inline_models_opt: Option<str> = match acp_json_opt_field(doc, "models") {
+            .Some(mc) if acp_json_kind_or_null(mc) == .Array => match try acp_cursor_raw_str(mc) {
+                .Ok(s) if !s.is_empty() => .Some(s),
+                _ => .Some("[]"),
+            },
+            _ => .None,
+        }
+        let has_inline = inline_models_opt.is_some() || acp_json_bool_or(doc, "modelsInline", false)
+        let inline_fresh = acp_json_bool_or(doc, "modelsFresh", false)
+        let inst_raw_opt: Option<str> = match try acp_cursor_raw_str(inst_cur) {
+            .Ok(s) => .Some(s),
+            .Err(_) => .None,
+        }
+        // A single-runtime follow-up joins the daemon's pending job instead of restarting it.
+        let pending = acp_json_bool_or(doc, "modelsPending", false)
+        let join = pending && !fallback_id.is_empty() && models_timeout_ms > 0u64
+        let models_json = inline_models_opt ?? "[]"
+        if status == "available" && has_list_models && (join || !has_inline || (fresh && !inline_fresh && !pending)) {
+            let (models, failure) = da_remote_fetch_models_json(mut client, id, inst_raw_opt, fresh && !join, models_timeout_ms)
+            if models != "[]" || models_json == "[]" { models_json = models }
+            if failure is .Some(st) && (st == "unauthenticated" || models_json == "[]") {
+                status = st
+                models_json = "[]"
+            }
+        }
+
+        let w = std.json.Writer.with_capacity(320 + models_json.len())
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_str("label", label)
+        w.field_str("status", status)
+        if version is .Some(v) && !v.is_empty() { w.field_str("version", v) }
+        if detail is .Some(d) && !d.is_empty() { w.field_str("detail", d) }
+        if status == "available" { w.field_bool("canLead", domain_agents_can_lead(id)) }
+        if pending && !join { w.field_bool("modelsPending", true) }
+        da_write_enriched_remote_meta(mut w, doc, id, .Some(inst_cur))
+        w.key("models")
+        w.raw(models_json) ?? { w.begin_array(); w.end_array() }
+        w.end_object()
+        return .Some(w.finish())
+    }
+
+    // Path 2: Legacy/mock `AgentRuntimeInfo` (`{ id, label, status, version?, detail?, canLead?, models? }`).
+    let .Some(raw_status) = acp_json_opt_str(doc, "status") else { return .None }
+    let status = da_normalize_remote_status(raw_status)
+    let label = match acp_json_opt_str(doc, "label") {
+        .Some(l) if !l.trim().is_empty() => l.trim(),
+        _ => da_remote_catalog_label(id),
+    }
+    let version = acp_json_opt_str(doc, "version")
+    let detail = acp_json_opt_str(doc, "detail")
+    let can_lead: Option<bool> = match acp_json_opt_bool(doc, "canLead") {
+        .Some(cl) => .Some(cl),
+        .None => if status == "available" { .Some(domain_agents_can_lead(id)) } else { .None },
+    }
+    let models_json = match acp_json_opt_field(doc, "models") {
+        .Some(mc) if acp_json_kind_or_null(mc) == .Array => match try acp_cursor_raw_str(mc) {
+            .Ok(s) if !s.is_empty() => s,
+            _ => "[]",
+        },
+        _ => "[]",
+    }
+
+    let w = std.json.Writer.with_capacity(320 + models_json.len())
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("label", label)
+    w.field_str("status", status)
+    if version is .Some(v) && !v.is_empty() { w.field_str("version", v) }
+    if detail is .Some(d) && !d.is_empty() { w.field_str("detail", d) }
+    if can_lead is .Some(cl) { w.field_bool("canLead", cl) }
+    da_write_enriched_remote_meta(mut w, doc, id, .None)
+    w.key("models")
+    w.raw(models_json) ?? { w.begin_array(); w.end_array() }
+    w.end_object()
+    .Some(w.finish())
+}
+
+priv fn da_normalize_batch_inventory_array(
+    mut client: SshRemoteClient,
+    raw: str,
+    fresh: bool,
+    model_deadline_ns: u64,
+) -> Option<str> needs { std.sys.Clock } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '{' { return .None }
+    let cur = std.json.Cursor.new(trimmed)
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
+    let .Some(arr) = acp_json_opt_field(doc, "runtimes") else { return .None }
+    if acp_json_kind_or_null(arr) != .Array { return .None }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"runtimes\":[")
+    let emitted: u64 = 0u64
+    let it = arr
+    loop {
+        let .Some(el) = acp_json_next_elem(mut it) else { break }
+        let .Ok(el_raw) = (try acp_cursor_raw_str(el)) else { continue }
+        let now_ns = std.sys.Clock.now()
+        let rem_ms = if model_deadline_ns > now_ns {
+            let left = (model_deadline_ns - now_ns) / 1_000_000u64
+            if left > DA_REMOTE_UNFILTERED_MODELS_TIMEOUT_MS { DA_REMOTE_UNFILTERED_MODELS_TIMEOUT_MS } else { left }
+        } else {
+            0u64
+        }
+        if da_normalize_remote_runtime_info(mut client, "", el_raw, fresh, rem_ms) is .Some(item_json) {
+            if emitted > 0u64 { out.push_byte(',') }
+            out.push_str(item_json)
+            emitted += 1u64
+        }
+    }
+    out.push_str("]}")
+    .Some(out.into_str_lossy())
+}
+
+/// Forwards `agents.runtimes` to a connected SSH machine, normalizing `remote-protocol`
+/// `Inventory` + `runtime.models` into exact client `AgentRuntimeInfo` rows.
+priv fn da_forward_remote_runtimes_impl(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    ids_only: bool,
+    filter: str,
+    fresh: bool,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if ids_only {
+        let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
+            .Ok(pair) => move pair,
+            .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        let (client, _) = move opened
+        let raw_ids = client.hello.runtimes.clone()
+        if client.has_capability("runtime.inventory.batch") {
+            let bpw = std.json.Writer.with_capacity(64)
+            bpw.begin_object()
+            bpw.field_bool("batch", true)
+            bpw.field_bool("includeModels", false)
+            bpw.end_object()
+            if client.rpc_call("runtime.inventory", bpw.finish(), DA_REMOTE_INVENTORY_TIMEOUT_MS) is .Ok(raw) {
+                let rtrim = raw.trim()
+                if !rtrim.is_empty() && rtrim.byte(0) == '{' {
+                    let cur = std.json.Cursor.new(rtrim)
+                    if (try cur.next_doc()) is .Ok(.Some(doc)) {
+                        if acp_json_opt_field(doc, "runtimes") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+                            let iter = arr
+                            loop {
+                                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                                if acp_json_opt_str(el, "id") is .Some(eid) && !eid.trim().is_empty() {
+                                    raw_ids.push(eid.trim())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let rts = da_filter_valid_agent_runtimes(raw_ids)
+        client.close()
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.key("runtimes")
+        w.begin_array()
+        w.end_array()
+        host_json_write_str_array(mut w, "ids", rts)
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let (client, _) = move opened
+
+    if !filter.is_empty() {
+        let pw = std.json.Writer.with_capacity(128)
+        pw.begin_object()
+        pw.field_str("runtimeId", filter)
+        if fresh { pw.field_bool("fresh", true) }
+        pw.end_object()
+        let inv_res = client.rpc_call("runtime.inventory", pw.finish(), DA_REMOTE_SINGLE_MODELS_TIMEOUT_MS)
+        let result: HostApiCallResult = match inv_res {
+            .Ok(raw) => {
+                let trimmed = raw.trim()
+                let handled: Option<HostApiCallResult> = if !trimmed.is_empty() && trimmed.byte(0) == '{' {
+                    let cur = std.json.Cursor.new(trimmed)
+                    if (try cur.next_doc()) is .Ok(.Some(doc)) && acp_json_opt_field(doc, "runtimes").is_some() {
+                        .Some(.Ok { result_json: trimmed.clone(), events: [] })
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                match handled {
+                    .Some(res) => res,
+                    .None => match da_normalize_remote_runtime_info(
+                        mut client, filter, trimmed, fresh, DA_REMOTE_SINGLE_MODELS_TIMEOUT_MS,
+                    ) {
+                        .Some(item_json) => .Ok { result_json: "{\"runtimes\":[$item_json]}", events: [] },
+                        .None => .Ok { result_json: "{\"runtimes\":[]}", events: [] },
+                    },
+                }
+            },
+            .Err(err) => {
+                if err.code == BROKER_ERR_UNKNOWN_RUNTIME {
+                    .Err { message: err.message, problem_code: .Some("unknown_runtime") }
+                } else {
+                    .Err {
+                        message: "remote daemon runtime.inventory failed on '$machine_id': ${err.message}",
+                        problem_code: .Some("machine_offline"),
+                    }
+                }
+            },
+        }
+        client.close()
+        return result
+    }
+
+    // Unfiltered remote `agents.runtimes`: prefer single-call batch `runtime.inventory`
+    // on modern daemons (`runtime.inventory.batch`), falling back to PM 240 serial loop on older daemons.
+    let model_deadline_ns = std.sys.Clock.now() + DA_REMOTE_RUNTIMES_MODEL_BUDGET_MS * 1_000_000u64
+    if client.has_capability("runtime.inventory.batch") {
+        let bpw = std.json.Writer.with_capacity(64)
+        bpw.begin_object()
+        bpw.field_bool("batch", true)
+        if fresh { bpw.field_bool("fresh", true) }
+        bpw.end_object()
+        match client.rpc_call("runtime.inventory", bpw.finish(), DA_REMOTE_SINGLE_MODELS_TIMEOUT_MS) {
+            .Ok(raw) => {
+                if da_normalize_batch_inventory_array(mut client, raw, fresh, model_deadline_ns) is .Some(res_json) {
+                    client.close()
+                    return .Ok { result_json: res_json, events: [] }
+                }
+            },
+            .Err(err) => {
+                client.close()
+                return .Err {
+                    message: "remote daemon batch runtime.inventory failed on '$machine_id': ${err.message}",
+                    problem_code: .Some("machine_offline"),
+                }
+            },
+        }
+    }
+
+    let raw_rts: Vec<str> = if !client.hello.runtimes.is_empty() {
+        client.hello.runtimes.clone()
+    } else if da_read_ssh_remote_meta(db, machine_id) is .Some(meta) {
+        da_remote_meta_str_array(meta, "runtimes")
+    } else {
+        []
+    }
+    let rts = da_filter_valid_agent_runtimes(raw_rts)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"runtimes\":[")
+    let emitted: u64 = 0u64
+    for i in 0..rts.len() {
+        if client.is_ended() { break }
+        let rt_id = rts[i]
+        let pw = std.json.Writer.with_capacity(96)
+        pw.begin_object()
+        pw.field_str("runtimeId", rt_id)
+        if fresh { pw.field_bool("fresh", true) }
+        pw.end_object()
+        match client.rpc_call("runtime.inventory", pw.finish(), DA_REMOTE_INVENTORY_TIMEOUT_MS) {
+            .Ok(raw) => {
+                let now_ns = std.sys.Clock.now()
+                let rem_ms = if model_deadline_ns > now_ns {
+                    let left = (model_deadline_ns - now_ns) / 1_000_000u64
+                    if left > DA_REMOTE_UNFILTERED_MODELS_TIMEOUT_MS { DA_REMOTE_UNFILTERED_MODELS_TIMEOUT_MS } else { left }
+                } else {
+                    0u64
+                }
+                if da_normalize_remote_runtime_info(mut client, rt_id, raw, fresh, rem_ms) is .Some(item_json) {
+                    if emitted > 0u64 { out.push_byte(',') }
+                    out.push_str(item_json)
+                    emitted += 1u64
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    let ended_why: Option<str> = match client.ended_reason {
+        .Some(w) => .Some(w.clone()),
+        .None => .None,
+    }
+    client.close()
+    if emitted == 0u64 && ended_why is .Some(why) {
+        return .Err {
+            message: "remote daemon runtime.inventory failed on '$machine_id': $why",
+            problem_code: .Some("machine_offline"),
+        }
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+/// Forwards Host `agents.configureRuntime` over SSH (`ssh_remote_open_for_machine`) to remote
+/// `runtime.configure` and normalizes the returned `AgentRuntimeInfo`.
+pub fn da_forward_remote_configure_runtime(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if acp_json_kind_or_null(doc) != .Object {
+        return .Err { message: "invalid configureRuntime arguments", problem_code: .Some("bad_request") }
+    }
+    let runtime_id = (acp_json_opt_str(doc, "runtime") ?? (acp_json_opt_str(doc, "runtimeId") ?? "")).trim()
+    if runtime_id.is_empty() || !domain_agents_is_valid_runtime(runtime_id) {
+        return .Err { message: "unknown runtime '$runtime_id'", problem_code: .Some("unknown_runtime") }
+    }
+    let test_only = match host_json_opt_bool_checked(doc, "testOnly") {
+        .Ok(v) => v ?? false,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let remove_flag = match host_json_opt_bool_checked(doc, "remove") {
+        .Ok(v) => v ?? false,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let is_custom = runtime_id.starts_with("acp.")
+    if remove_flag && !is_custom {
+        return .Err {
+            message: "Built-in runtime '$runtime_id' cannot be removed",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let clears_custom_cmd = if is_custom {
+        match host_json_opt_nullable_str(doc, "customAcpCommand") {
+            .Ok(.Some(.None)) => true,
+            .Ok(.Some(.Some(s))) => s.trim().is_empty(),
+            .Ok(.None) => false,
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        }
+    } else {
+        false
+    }
+    if acp_json_opt_field(doc, "customAcpArgs") is .Some(af) {
+        let ak = acp_json_kind_or_null(af)
+        if ak == .Array {
+            let parsed_args: Vec<str> = []
+            let it = af
+            loop {
+                let .Some(el) = acp_json_next_elem(mut it) else { break }
+                let .Some(s) = acp_json_as_str_opt(el) else {
+                    return .Err { message: "customAcpArgs entries must be strings", problem_code: .Some("invalid_args") }
+                }
+                parsed_args.push(s)
+            }
+            if adapter_validate_argv_no_credentials(parsed_args) is .Err(aerr) {
+                return .Err { message: aerr.message(), problem_code: .Some("invalid_args") }
+            }
+        } else if ak != .Null {
+            return .Err { message: "customAcpArgs must be an array of strings or null", problem_code: .Some("invalid_args") }
+        }
+    }
+    let effective_remove = remove_flag || clears_custom_cmd
+    if effective_remove && !test_only && is_custom {
+        let in_use = try ac_custom_acp_in_use(db, machine_id, false, runtime_id)
+        match in_use {
+            .Ok(true) => return .Err {
+                message: "Runtime '$runtime_id' is in use by an active agent or schedule on '$machine_id'",
+                problem_code: .Some("runtime_in_use"),
+            },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            .Ok(false) => (),
+        }
+    }
+
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let (client, _) = move opened
+    if !client.has_capability("runtime.configure") {
+        client.close()
+        return .Err {
+            message: "remote daemon on '$machine_id' does not support runtime.configure",
+            problem_code: .Some("unsupported"),
+        }
+    }
+
+    let pw = std.json.Writer.with_capacity(256)
+    pw.begin_object()
+    pw.field_str("runtimeId", runtime_id)
+    let forward_keys: Vec<str> = [
+        "label", "explicitCliPath", "reuseLocalCli", "autoInstall",
+        "customAcpCommand", "customAcpArgs", "remove", "testOnly",
+    ]
+    let fobj = doc
+    loop {
+        let entry_opt = try { fobj.next_field()? } catch { std.json.Bad { .. } => .None }
+        let .Some(entry) = entry_opt else { break }
+        let fk = entry.key_str() ?? ""
+        if !fk.is_empty() && host_vec_contains_str(forward_keys, fk) {
+            if (try acp_cursor_raw_str(entry.value)) is .Ok(raw_v) && !raw_v.is_empty() {
+                pw.field_raw(fk, raw_v) ?? ()
+            }
+        }
+    }
+    pw.end_object()
+
+    let rpc_res = client.rpc_call("runtime.configure", pw.finish(), DA_REMOTE_SINGLE_MODELS_TIMEOUT_MS)
+    let result: HostApiCallResult = match rpc_res {
+        .Ok(raw) => {
+            let rtrim = raw.trim()
+            let rcur = std.json.Cursor.new(if rtrim.is_empty() { "{}" } else { rtrim })
+            let .Ok(.Some(rdoc)) = (try rcur.next_doc()) else {
+                client.close()
+                return .Err { message: "invalid runtime.configure response", problem_code: .Some("runtime_error") }
+            }
+            let removed = acp_json_bool_or(rdoc, "removed", false)
+            let rt_raw = match acp_json_opt_field(rdoc, "runtime") {
+                .Some(rf) => match try acp_cursor_raw_str(rf) {
+                    .Ok(s) => s,
+                    .Err(_) => rtrim.clone(),
+                },
+                .None => rtrim.clone(),
+            }
+            let norm_json = da_normalize_remote_runtime_info(mut client, runtime_id, rt_raw, false, 0u64) ?? {
+                let fb = std.json.Writer.with_capacity(128)
+                fb.begin_object()
+                fb.field_str("id", runtime_id)
+                fb.field_str("label", da_remote_catalog_label(runtime_id))
+                fb.field_str("status", "missing")
+                fb.key("models"); fb.begin_array(); fb.end_array()
+                fb.end_object()
+                fb.finish()
+            }
+            let rw = std.json.Writer.with_capacity(norm_json.len() + 64)
+            rw.begin_object()
+            rw.field_raw("runtime", norm_json) ?? ()
+            if removed { rw.field_bool("removed", true) }
+            rw.end_object()
+            let evs: Vec<HostWireOutboundEvent> = if test_only {
+                []
+            } else {
+                [HostWireOutboundEvent { target: "agents", name: "agent:runtime_configured", data_json: norm_json, at_ms: now_ms }]
+            }
+            .Ok { result_json: rw.finish(), events: move evs }
+        },
+        .Err(err) => {
+            let pcode = if err.code == BROKER_ERR_UNKNOWN_RUNTIME {
+                "unknown_runtime"
+            } else if err.code == BROKER_ERR_BAD_REQUEST {
+                "bad_request"
+            } else {
+                "machine_offline"
+            }
+            .Err { message: err.message, problem_code: .Some(pcode) }
+        },
+    }
+    client.close()
+    result
+}
+
+// ============================================================================
+// Remote Daemon Enriched Batch `runtime.inventory` & Unified Probe Dispatch
+// (Companion to `remote_daemon_runtime_ext.blood`, keeping all files <= 1,720L)
+// ============================================================================
+
+priv fn remote_rt_use_acp_model_probe(runtime_id: str) -> bool {
+    if runtime_id.starts_with("acp.") { return true }
+    if runtime_id == "claude" || runtime_id == "codex" || runtime_id == "opencode" || runtime_id == "cursor" {
+        return false
+    }
+    match remote_rt_lookup_runtime(runtime_id) {
+        .Some(item) => item.transport == .NativeAcpDirect,
+        .None => false,
+    }
+}
+
+pub fn remote_rt_probe_acp_args(
+    runtime_id: str,
+    item_opt: Option<AdapterRuntimeCatalogEntry>,
+    cfg_opt: Option<RemoteRuntimeConfig>,
+) -> Vec<str> {
+    if runtime_id.starts_with("acp.") {
+        return match cfg_opt { .Some(c) => c.custom_acp_args.clone(), .None => [] }
+    }
+    match item_opt { .Some(it) => it.default_args.clone(), .None => [] }
+}
+
+pub fn remote_rt_model_cache_key(
+    runtime_id: str,
+    cli_path: str,
+    acp_args: Vec<str>,
+    prof_key: str,
+) -> str {
+    let sig = if acp_args.is_empty() { "" } else { std.text.join(acp_args, "\u{1f}") }
+    "$runtime_id|$cli_path|$sig|$prof_key"
+}
+
+pub fn remote_rt_probe_handle_start(
+    root_dir: str,
+    runtime_id: str,
+    cli_path: str,
+    acp_args: Vec<str>,
+    profile: Option<str>,
+    cache_key: str,
+    env_pairs: Vec<str>,
+    timeout_ms: u64,
+) -> Option<RemoteRtProbeHandle> needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    if remote_rt_use_acp_model_probe(runtime_id) {
+        return match remote_rt_acp_probe_start(
+            root_dir, runtime_id, cli_path, acp_args, profile, cache_key, env_pairs, timeout_ms,
+        ) {
+            .Some(p) => .Some(.Acp { probe: move p }),
+            .None => .None,
+        }
+    }
+    match model_remote_probe_start(runtime_id, cli_path, profile, cache_key, env_pairs, timeout_ms) {
+        .Some(p) => .Some(.Cli { probe: move p }),
+        .None => .None,
+    }
+}
+
+pub fn remote_rt_probe_handle_step(move handle: RemoteRtProbeHandle) -> (RemoteRtProbeHandle, Option<ModelProbeOutcome>) needs { std.sys.Clock } {
+    match move handle {
+        .Cli { probe } => {
+            let res = model_remote_probe_step(mut probe)
+            (.Cli { probe: move probe }, res)
+        },
+        .Acp { probe } => {
+            let res = remote_rt_acp_probe_step(mut probe)
+            (.Acp { probe: move probe }, res)
+        },
+    }
+}
+
+pub fn remote_rt_probe_handle_wait_bounded(
+    move handle: RemoteRtProbeHandle,
+    budget_ms: u64,
+) -> (RemoteRtProbeHandle, Option<ModelProbeOutcome>) needs { std.sys.Clock } {
+    match move handle {
+        .Cli { probe } => {
+            let res = model_remote_probe_wait_bounded(mut probe, budget_ms)
+            (.Cli { probe: move probe }, res)
+        },
+        .Acp { probe } => {
+            let stop_at = std.sys.Clock.now() + budget_ms * 1_000_000u64
+            let res: Option<ModelProbeOutcome> = .None
+            loop {
+                if remote_rt_acp_probe_step(mut probe) is .Some(r) {
+                    res = .Some(r)
+                    break
+                }
+                if std.sys.Clock.now() >= stop_at { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            (.Acp { probe: move probe }, res)
+        },
+    }
+}
+
+pub fn remote_rt_record_model_outcome(
+    mut rt_ext: RemoteRtState,
+    cache_key: str,
+    path: str,
+    profile: Option<str>,
+    outcome: ModelProbeOutcome,
+) needs { std.sys.Clock } {
+    let expires = std.sys.Clock.now() + REMOTE_RT_MODEL_TTL_NS
+    if outcome.status == "ok" {
+        let keep_prev = outcome.models_json == "[]"
+            && (match rt_ext.model_catalogs.get_view(cache_key) {
+                .Some(prev) => prev.json != "[]" && !prev.json.is_empty(),
+                .None => false,
+            })
+        if keep_prev {
+            if rt_ext.model_catalogs.remove(cache_key) is .Some(prev) {
+                let refreshed = prev
+                refreshed.expires = expires
+                rt_ext.model_catalogs.insert(cache_key.clone(), move refreshed)
+            }
+        } else {
+            rt_ext.model_catalogs.insert(cache_key.clone(), ModelCatalog {
+                path: path.clone(), profile: profile.clone(), expires, json: outcome.models_json.clone(),
+            })
+        }
+        rt_ext.model_statuses.insert(cache_key.clone(), ("available", .None, expires))
+    } else if outcome.status == "unauthenticated" {
+        let _ = rt_ext.model_catalogs.remove(cache_key)
+        rt_ext.model_statuses.insert(cache_key.clone(), ("unauthenticated", outcome.message.clone(), expires))
+    }
+}
+
+priv fn remote_rt_write_config_view(
+    mut w: std.json.Writer,
+    cfg_opt: Option<RemoteRuntimeConfig>,
+    detected_local: Option<str>,
+    runtime_id: str,
+) {
+    let is_custom = runtime_id.starts_with("acp.")
+    let has_any = detected_local.is_some()
+        || (match cfg_opt { .Some(c) => !remote_rt_config_is_empty(c), .None => false })
+    if !has_any { return }
+    w.key("config"); w.begin_object()
+    if cfg_opt.is_none() && detected_local.is_some() && mcli_is_managed_vendor_runtime(runtime_id) {
+        w.field_bool("reuseLocalCli", true)
+    }
+    if cfg_opt is .Some(cfg) {
+        if cfg.explicit_cli_path is .Some(ep) { w.field_str("explicitCliPath", ep) }
+        if cfg.reuse_local_cli { w.field_bool("reuseLocalCli", true) }
+        if cfg.auto_install { w.field_bool("autoInstall", true) }
+        if is_custom {
+            if cfg.custom_acp_command is .Some(cmd) { w.field_str("customAcpCommand", cmd) }
+            host_json_write_str_array(mut w, "customAcpArgs", cfg.custom_acp_args)
+        }
+    }
+    if detected_local is .Some(dl) { w.field_str("detectedLocalPath", dl) }
+    w.end_object()
+}
+
+priv fn remote_rt_probe_inline_models(
+    state: BrokerState,
+    remote: RemoteDaemonExt,
+    mut rt_ext: RemoteRtState,
+    runtime_id: str,
+    label: str,
+    cli_path: str,
+    acp_args: Vec<str>,
+    fresh: bool,
+    wait_ms: u64,
+    persist_cache: bool,
+) -> (str, Option<str>, Option<str>, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let cache_key = remote_rt_model_cache_key(runtime_id, cli_path, acp_args, "default")
+    let now_ns = std.sys.Clock.now()
+    let prev_models: Option<str> = match rt_ext.model_catalogs.get_view(cache_key) {
+        .Some(c) if c.path == cli_path && c.profile.is_none() => .Some(c.json.clone()),
+        _ => .None,
+    }
+    if !fresh && persist_cache {
+        if rt_ext.model_statuses.get_view(cache_key) is .Some(st_entry) && st_entry.2 > now_ns && st_entry.0 == "unauthenticated" {
+            return ("[]", .Some("unauthenticated"), st_entry.1.clone(), false)
+        }
+        if rt_ext.model_catalogs.get_view(cache_key) is .Some(c) && c.path == cli_path && c.profile.is_none() && c.expires > now_ns {
+            return (c.json.clone(), .None, .None, false)
+        }
+        for pi in 0..rt_ext.model_probes.len() {
+            if rt_ext.model_probes[pi].cache_key == cache_key {
+                return (prev_models ?? "[]", .None, .None, false)
+            }
+        }
+    }
+    let env_map = remote_rt_daemon_env_map(remote, state.config.home)
+    let home = remote_rt_daemon_home(remote, state.config.home)
+    env_map.insert("PATH", remote_rt_augment_path(env_map.lookup("PATH") ?? "", home))
+    let .Some(handle) = remote_rt_probe_handle_start(
+        state.config.root, runtime_id, cli_path, acp_args, .None, cache_key,
+        remote_rt_map_to_pairs(env_map), if persist_cache { 30_000u64 } else { wait_ms },
+    ) else {
+        if !persist_cache || prev_models.is_none() {
+            return ("[]", .Some("error"), .Some("Failed to start model probe"), false)
+        }
+        return (prev_models ?? "[]", .None, .None, false)
+    }
+    let (handle2, outcome_opt) = remote_rt_probe_handle_wait_bounded(move handle, wait_ms)
+    match outcome_opt {
+        .Some(outcome) => {
+            remote_rt_abort_probe_handle(move handle2)
+            if persist_cache {
+                remote_rt_record_model_outcome(mut rt_ext, cache_key, cli_path, .None, outcome)
+            }
+            if outcome.status == "ok" {
+                let mj = if outcome.models_json == "[]" && persist_cache { prev_models ?? "[]" } else { outcome.models_json }
+                return (mj, .None, .None, true)
+            }
+            if outcome.status == "unauthenticated" {
+                return ("[]", .Some("unauthenticated"), outcome.message, true)
+            }
+            let report_failure = !persist_cache || prev_models.is_none()
+            let fail_models = if persist_cache { prev_models ?? "[]" } else { "[]" }
+            (fail_models, if report_failure { .Some("error") } else { .None }, outcome.message, false)
+        },
+        .None => {
+            if persist_cache {
+                rt_ext.model_probes.push(RemoteRtPendingModelProbe {
+                    runtime: runtime_id.clone(), path: cli_path.clone(), profile: .None,
+                    cache_key, handle: move handle2, label: label.clone(), waiters: [],
+                })
+                (prev_models ?? "[]", .None, .None, false)
+            } else {
+                remote_rt_abort_probe_handle(move handle2)
+                ("[]", .Some("error"), .Some("Model probe timed out"), false)
+            }
+        },
+    }
+}
+
+priv fn remote_rt_build_inventory_entry_json(
+    state: BrokerState,
+    remote: RemoteDaemonExt,
+    mut rt_ext: RemoteRtState,
+    runtime_id: str,
+    item_opt: Option<AdapterRuntimeCatalogEntry>,
+    cfg_opt: Option<RemoteRuntimeConfig>,
+    fresh: bool,
+    wait_ms: u64,
+    persist_cache: bool,
+    include_models: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let is_custom = runtime_id.starts_with("acp.")
+    let env = remote_rt_daemon_env_map(remote, state.config.home)
+    let home = remote_rt_daemon_home(remote, state.config.home)
+    let (cli_opt, detected_local, source, err_code_opt) = remote_rt_resolve_cli_with_config(
+        runtime_id, item_opt, cfg_opt, env, home,
+    )
+    let label = match cfg_opt {
+        .Some(c) => match c.label {
+            .Some(l) if !l.is_empty() => l.clone(),
+            _ => match item_opt { .Some(it) => it.label.clone(), .None => runtime_id.clone() },
+        },
+        .None => match item_opt { .Some(it) => it.label.clone(), .None => runtime_id.clone() },
+    }
+    let transport_str = if is_custom {
+        "custom-acp"
+    } else {
+        match item_opt {
+            .Some(it) if it.transport != .Unsupported => AdapterTransportKind.as_str(it.transport),
+            _ => "",
+        }
+    }
+    let list_models = is_custom || (match item_opt { .Some(it) => it.transport != .Unsupported, .None => false })
+    let inst_kind = "missing"
+    let detail_opt: Option<str> = .None
+    let final_err_code = err_code_opt
+    let models_json = "[]"
+    let models_fresh = false
+    if final_err_code is .Some(ec) {
+        inst_kind = "error"
+        detail_opt = .Some(if ec == "invalid_cli_path" { "Configured executable not found" } else { ec.clone() })
+    } else if cli_opt is .Some(cmd_path) {
+        inst_kind = "available"
+        detail_opt = .Some(cmd_path.clone())
+        if include_models && list_models {
+            let acp_args = remote_rt_probe_acp_args(runtime_id, item_opt, cfg_opt)
+            let (mj, st_ovr, det_ovr, got_fresh) = remote_rt_probe_inline_models(
+                state, remote, mut rt_ext, runtime_id, label, cmd_path, acp_args, fresh, wait_ms, persist_cache,
+            )
+            models_json = mj
+            models_fresh = got_fresh
+            if st_ovr is .Some(sk) {
+                inst_kind = sk
+                if sk == "error" && final_err_code.is_none() { final_err_code = .Some("probe_failed") }
+            }
+            if det_ovr is .Some(d) && !d.is_empty() { detail_opt = .Some(d) }
+        }
+    }
+    let available = inst_kind == "available"
+    let w = std.json.Writer.with_capacity(512 + models_json.len())
+    w.begin_object()
+    w.field_str("id", runtime_id)
+    w.key("brand"); w.begin_object(); w.field_str("name", label); w.field_null("icon"); w.end_object()
+    w.field_str("execution", "acp")
+    w.field_str("placement", "isolated")
+    w.key("installation"); w.begin_object()
+    w.field_str("kind", inst_kind)
+    if cli_opt is .Some(cmd_path) && (inst_kind == "available" || inst_kind == "unauthenticated") {
+        w.field_str("via", "executable"); w.field_str("command", cmd_path)
+    }
+    if detail_opt is .Some(d) && (inst_kind == "error" || inst_kind == "unauthenticated") { w.field_str("detail", d) }
+    w.end_object()
+    if !transport_str.is_empty() { w.field_str("transport", transport_str) }
+    if !source.is_empty() { w.field_str("source", source) }
+    if final_err_code is .Some(ec) { w.field_str("errorCode", ec) }
+    remote_rt_write_config_view(mut w, cfg_opt, detected_local, runtime_id)
+    w.key("models"); w.raw(models_json) ?? { w.begin_array(); w.end_array() }
+    if include_models {
+        w.field_bool("modelsInline", true)
+        if !models_fresh && persist_cache {
+            for job in rt_ext.model_probes {
+                if job.runtime == runtime_id && job.profile.is_none() {
+                    w.field_bool("modelsPending", true)
+                    break
+                }
+            }
+        }
+    }
+    if models_fresh { w.field_bool("modelsFresh", true) }
+    w.key("refusedSessionOptions"); w.begin_object(); w.end_object()
+    w.key("resumedSessionOptions"); w.begin_object(); w.end_object()
+    w.field_str("mcpToolsListChanged", "none")
+    if available {
+        w.key("capabilities"); w.begin_object()
+        w.field_bool("steer", true)
+        w.field_bool("images", runtime_id == "claude" || runtime_id == "codex" || runtime_id == "antigravity")
+        host_json_write_str_array(mut w, "mcpTransports", ["stdio"])
+        w.field_bool("stopTask", true); w.field_bool("fileChanges", true)
+        w.field_bool("nativeSessionFile", runtime_id == "claude" || runtime_id == "codex")
+        w.end_object()
+    }
+    w.key("has"); w.begin_object()
+    w.field_bool("listModels", list_models)
+    w.field_bool("authStatus", !is_custom && remote_rt_has_auth_status(runtime_id))
+    w.field_bool("install", !is_custom)
+    w.field_bool("login", !is_custom && remote_rt_has_auth_status(runtime_id))
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn remote_rt_build_configured_info_json(
+    state: BrokerState,
+    remote: RemoteDaemonExt,
+    mut rt_ext: RemoteRtState,
+    runtime_id: str,
+    cfg_opt: Option<RemoteRuntimeConfig>,
+    test_only: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let item_opt = remote_rt_lookup_runtime(runtime_id)
+    let wait_ms = if test_only { REMOTE_RT_CONFIGURE_PROBE_MS } else { REMOTE_RT_MODEL_FAST_WAIT_MS }
+    remote_rt_build_inventory_entry_json(
+        state, remote, mut rt_ext, runtime_id, item_opt, cfg_opt, true, wait_ms, !test_only, true,
+    )
+}
+
+pub fn remote_rt_handle_inventory(
+    mut state: BrokerState,
+    remote: RemoteDaemonExt,
+    mut rt_ext: RemoteRtState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+    now_ms: i64,
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    remote_rt_tick(mut rt_ext, now_ms)
+    let fresh = acp_json_bool_or(params, "fresh", false)
+    let include_models = acp_json_bool_or(params, "includeModels", true)
+    let is_batch = acp_json_bool_or(params, "batch", false) || acp_json_opt_field(params, "runtimeId").is_none()
+    let configs = match remote_rt_load_configs(state.config.root) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, msg, .None)
+            return
+        },
+    }
+    if is_batch {
+        let out = std.bytes.Bytes.with_capacity(4096)
+        out.push_str("{\"runtimes\":[")
+        let emitted: u64 = 0u64
+        let cat = adapter_catalog_all()
+        for item in move cat {
+            let rid = item.id.clone()
+            let entry = remote_rt_build_inventory_entry_json(
+                state, remote, mut rt_ext, rid, .Some(move item), configs.lookup(rid), fresh, REMOTE_RT_MODEL_FAST_WAIT_MS, true, include_models,
+            )
+            if emitted > 0u64 { out.push_byte(',') }
+            out.push_str(entry); emitted += 1u64
+        }
+        let ckeys = configs.keys()
+        for i in 0..ckeys.len() {
+            let rid = ckeys[i]
+            if !rid.starts_with("acp.") { continue }
+            let entry = remote_rt_build_inventory_entry_json(
+                state, remote, mut rt_ext, rid, .None, configs.lookup(rid), fresh, REMOTE_RT_MODEL_FAST_WAIT_MS, true, include_models,
+            )
+            if emitted > 0u64 { out.push_byte(',') }
+            out.push_str(entry); emitted += 1u64
+        }
+        out.push_str("]}")
+        remote_send_result(mut state, mut client, req_id, out.into_str_lossy())
+        return
+    }
+    let runtime_id = (acp_json_opt_str(params, "runtimeId") ?? "").trim()
+    if runtime_id.is_empty() {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "runtimeId must be a word", .None)
+        return
+    }
+    let item_opt = remote_rt_lookup_runtime(runtime_id)
+    let cfg_opt = configs.lookup(runtime_id)
+    if item_opt.is_none() && !(runtime_id.starts_with("acp.") && cfg_opt.is_some()) {
+        remote_rt_send_unknown_runtime(mut state, mut client, req_id, runtime_id)
+        return
+    }
+    let entry = remote_rt_build_inventory_entry_json(
+        state, remote, mut rt_ext, runtime_id, item_opt, cfg_opt, fresh, REMOTE_RT_MODEL_FAST_WAIT_MS, true, include_models,
+    )
+    remote_send_result(mut state, mut client, req_id, entry)
+}

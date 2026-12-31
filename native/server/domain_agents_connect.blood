@@ -1,0 +1,1323 @@
+namespace yuki_server
+
+// ============================================================================
+// Unified Agent Connection Resolver & `agents.configureRuntime`
+// (`native/server/domain_agents_connect.blood`)
+//
+// Single connection truth shared across `agents.runtimes`, `agents.configureRuntime`,
+// `agents.runtimeAdmin`, `agents.runtimeAccount`, `runtimeProfiles.configureRuntime`,
+// and `runtime_models.blood`:
+//   - Zero new SQLite migrations (`managed_cli_config` + `setting` key
+//     `acp.label.<machine_id>.<runtime>` for optional custom ACP labels)
+//   - GUI/login-shell PATH augmentation (`~/.local/bin`, `~/bin`, `~/.claude/local`,
+//     `~/.kimi-code/bin`, `/opt/homebrew/bin`, `/usr/local/bin`)
+//   - Strict `.Unsupported` filtering (never reports ghost `"available"`)
+//   - W13-01 / PM 225 local CLI opt-in (`local_cli_unapproved` with 1-click approval)
+//   - Full Custom ACP (`acp.<slug>`) enumeration, live `testOnly` probe, and `runtime_in_use` guard
+// ============================================================================
+
+/// Unified connection resolution result for one runtime on a specific machine.
+pub struct AgentConnectResolution {
+    pub machine_id: str
+    pub runtime_id: str
+    pub label: str
+    pub transport: AdapterTransportKind
+    pub status: str
+    pub runnable: bool
+    pub can_lead: bool
+    pub source: Option<str>
+    pub binary_path: Option<str>
+    pub launch_args: Vec<str>
+    pub version: Option<str>
+    pub detail: Option<str>
+    pub error_code: Option<str>
+    pub source_version: str
+    pub explicit_cli_path: Option<str>
+    pub detected_local_path: Option<str>
+    pub reuse_local_cli: bool
+    pub auto_install: bool
+    pub custom_acp_command: Option<str>
+    pub custom_acp_args: Vec<str>
+}
+
+// ============================================================================
+// Augmented GUI / Login-Shell PATH Resolution
+// ============================================================================
+
+priv fn ac_append_path_dir_unique(mut dirs: Vec<str>, dir: str) {
+    let trimmed = host_trim_trailing_slash(dir.trim())
+    if trimmed.is_empty() {
+        return
+    }
+    for i in 0..dirs.len() {
+        if host_trim_trailing_slash(dirs[i]) == trimmed {
+            return
+        }
+    }
+    dirs.push(trimmed)
+}
+
+priv fn ac_split_path_dirs(raw_path: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    let n = raw_path.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && raw_path.byte(end) != ':' {
+            end += 1u64
+        }
+        let seg = host_str_slice(raw_path, pos, end)
+        ac_append_path_dir_unique(mut dirs, seg)
+        pos = end + 1u64
+    }
+    dirs
+}
+
+/// Returns the effective search `PATH` augmented with standard GUI/login-shell user
+/// binary directories (`~/.local/bin`, `~/bin`, `~/.claude/local`, `~/.kimi-code/bin`,
+/// `/opt/homebrew/bin`, `/usr/local/bin`) appended after any existing `PATH` entries.
+pub fn ac_augmented_path_env() -> str needs { std.sys.Env } {
+    let dirs = ac_split_path_dirs(std.sys.Env.var("PATH") ?? "")
+    if std.sys.Env.var("HOME") is .Some(raw_home) {
+        let home = host_trim_trailing_slash(raw_home.trim())
+        if !home.is_empty() {
+            ac_append_path_dir_unique(mut dirs, "$home/.local/bin")
+            ac_append_path_dir_unique(mut dirs, "$home/bin")
+            ac_append_path_dir_unique(mut dirs, "$home/.claude/local")
+            ac_append_path_dir_unique(mut dirs, "$home/.kimi-code/bin")
+        }
+    }
+    ac_append_path_dir_unique(mut dirs, "/opt/homebrew/bin")
+    ac_append_path_dir_unique(mut dirs, "/usr/local/bin")
+    std.text.join(dirs, ":")
+}
+
+/// Searches `command` across the augmented GUI/login-shell `PATH`, optionally excluding
+/// binaries inside `<data_dir>/managed-clis/` so managed installs are never confused
+/// with user-installed local binaries.
+pub fn ac_find_in_augmented_path(
+    command: str,
+    exclude_managed_data_dir: Option<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cmd = command.trim()
+    if cmd.is_empty() || host_str_has_nul(cmd) {
+        return .None
+    }
+    for i in 0..cmd.len() {
+        if cmd.byte(i) == '/' {
+            return if places_is_exec_file(cmd) { .Some(cmd.clone()) } else { .None }
+        }
+    }
+    let norm_managed = match exclude_managed_data_dir {
+        .Some(dd) if !dd.trim().is_empty() => host_trim_trailing_slash(mcli_root_dir(dd)),
+        _ => "",
+    }
+    let managed_slash = if norm_managed.is_empty() { "" } else { "$norm_managed/" }
+    let dirs = ac_split_path_dirs(ac_augmented_path_env())
+    for i in 0..dirs.len() {
+        let dir = dirs[i]
+        if !norm_managed.is_empty() {
+            let norm_dir = host_trim_trailing_slash(dir)
+            if norm_dir == norm_managed || norm_dir.starts_with(managed_slash) {
+                continue
+            }
+        }
+        let cand = std.path.join(dir, cmd)
+        if places_is_exec_file(cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Zero-Migration Custom ACP Label & Enumeration (`managed_cli_config` + `setting`)
+// ============================================================================
+
+pub fn ac_custom_acp_label_key(machine_id: str, runtime: str) -> str {
+    "acp.label.$machine_id.$runtime"
+}
+
+pub fn ac_load_custom_acp_label(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+) -> Option<str> needs { SqliteFfi } {
+    let key = ac_custom_acp_label_key(machine_id, runtime)
+    let .Ok(.Some(row)) = (try host_db_get_setting(db, key)) else { return .None }
+    let cleaned = da_unquote_setting_str(row.value).trim()
+    if cleaned.is_empty() { .None } else { .Some(cleaned) }
+}
+
+pub fn ac_save_custom_acp_label(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+    label_opt: Option<str>,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let key = ac_custom_acp_label_key(machine_id, runtime)
+    match label_opt {
+        .Some(raw) if !raw.trim().is_empty() => {
+            let _ = host_db_set_setting(db, key, std.json.encode<str>(raw.trim()), now_ms)?
+        },
+        _ => {
+            let _ = host_db_delete_setting(db, key)?
+        },
+    }
+}
+
+/// Lists all configured `acp.<slug>` custom ACP runtime IDs for `machine_id` from `managed_cli_config`.
+pub fn ac_list_configured_custom_acp(
+    db: SqliteDb,
+    machine_id: str,
+) -> Vec<str> needs { SqliteFfi } {
+    let out: Vec<str> = []
+    match (try {
+        let stmt = db.prepare(
+            "SELECT runtime FROM managed_cli_config
+             WHERE machine_id = ?1
+               AND runtime LIKE 'acp.%'
+               AND custom_acp_command IS NOT NULL
+               AND trim(custom_acp_command) <> ''
+             ORDER BY runtime ASC;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, machine_id)?
+        while stmt.step()? is .Row {
+            let rt_id = stmt.column_text(0)?.trim()
+            if da_is_valid_acp_slug(rt_id) && !host_vec_contains_str(out, rt_id) {
+                out.push(rt_id)
+            }
+        }
+    }) { .Ok(_) | .Err(_) => () }
+    out
+}
+
+priv fn ac_custom_acp_in_use(
+    db: SqliteDb,
+    machine_id: str,
+    is_primary: bool,
+    runtime: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let primary_flag: i64 = if is_primary { 1i64 } else { 0i64 }
+    {
+        let s = db.prepare(
+            "SELECT 1 FROM agent
+             WHERE runtime = ?1 AND deleted_at IS NULL
+               AND (machine_id = ?2 OR (?3 = 1 AND (machine_id IS NULL OR machine_id = '' OR machine_id = 'primary')))
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        stmt_bind_use_check(s, runtime, machine_id, primary_flag)?
+        if s.step()? is .Row {
+            return true
+        }
+    }
+    {
+        let s = db.prepare(
+            "SELECT 1 FROM schedule
+             WHERE runtime_id = ?1
+               AND (machine_id = ?2 OR (?3 = 1 AND (machine_id IS NULL OR machine_id = '' OR machine_id = 'primary')))
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        stmt_bind_use_check(s, runtime, machine_id, primary_flag)?
+        if s.step()? is .Row {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stmt_bind_use_check(
+    stmt: SqliteStmt,
+    runtime: str,
+    machine_id: str,
+    primary_flag: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    stmt.bind_text(1, runtime)?
+    stmt.bind_text(2, machine_id)?
+    stmt.bind_i64(3, primary_flag)?
+}
+
+priv fn ac_has_active_install_job(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+) -> bool needs { SqliteFfi } {
+    match (try {
+        let stmt = db.prepare(
+            "SELECT state FROM managed_cli_job
+             WHERE machine_id = ?1 AND runtime = ?2
+             ORDER BY updated_at DESC, started_at DESC
+             LIMIT 1;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, machine_id)?
+        stmt.bind_text(2, runtime)?
+        match stmt.step()? {
+            .Row => {
+                let st = stmt.column_text(0)?
+                st == "queued" || st == "downloading" || st == "verifying" || st == "extracting"
+            },
+            .Done => false,
+        }
+    }) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+// ============================================================================
+// Shared W13-01 Config Field Patch Helper (Deduplicates `domain_runtime_profiles.blood`)
+// ============================================================================
+
+/// Applies runtime configuration fields from JSON `doc` onto `cfg`.
+/// Returns `.Ok(true)` when `customAcpCommand` was explicitly set to `null`.
+pub fn ac_apply_mcli_config_doc(
+    mut cfg: McliRuntimeConfig,
+    doc: std.json.Cursor,
+    runtime: str,
+) -> Result<bool, HostApiCallResult> {
+    let custom_cmd_explicit_null = false
+    match host_json_opt_nullable_str(doc, "explicitCliPath") {
+        .Ok(.Some(.Some(p))) => { cfg.explicit_cli_path = .Some(p) },
+        .Ok(.Some(.None)) => { cfg.explicit_cli_path = .None },
+        .Ok(.None) => (),
+        .Err(m) => return .Err(.Err { message: m, problem_code: .Some("invalid_args") }),
+    }
+    match host_json_opt_bool_checked(doc, "reuseLocalCli") {
+        .Ok(.Some(b)) => { cfg.reuse_local_cli = b },
+        .Ok(.None) => (),
+        .Err(m) => return .Err(.Err { message: m.clone(), problem_code: .Some("invalid_args") }),
+    }
+    match host_json_opt_bool_checked(doc, "autoInstall") {
+        .Ok(.Some(b)) => { cfg.auto_install = b },
+        .Ok(.None) => (),
+        .Err(m) => return .Err(.Err { message: m.clone(), problem_code: .Some("invalid_args") }),
+    }
+    match host_json_opt_nullable_str(doc, "pinnedVersion") {
+        .Ok(.Some(.Some(v))) => { cfg.pinned_version = .Some(v) },
+        .Ok(.Some(.None)) => { cfg.pinned_version = .None },
+        .Ok(.None) => (),
+        .Err(m) => return .Err(.Err { message: m, problem_code: .Some("invalid_args") }),
+    }
+    match host_json_opt_nullable_str(doc, "customAcpCommand") {
+        .Ok(.Some(.Some(c))) => { cfg.custom_acp_command = .Some(c) },
+        .Ok(.Some(.None)) => {
+            cfg.custom_acp_command = .None
+            custom_cmd_explicit_null = true
+        },
+        .Ok(.None) => (),
+        .Err(m) => return .Err(.Err { message: m, problem_code: .Some("invalid_args") }),
+    }
+    if acp_json_opt_field(doc, "customAcpArgs") is .Some(arr_field) {
+        let kind = acp_json_kind_or_null(arr_field)
+        if kind == .Null {
+            cfg.custom_acp_args = []
+        } else if kind == .Array {
+            let args: Vec<str> = []
+            let iter = arr_field
+            loop {
+                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                match acp_json_as_str_opt(el) {
+                    .Some(s) => args.push(s),
+                    .None => return .Err(.Err { message: "customAcpArgs entries must be strings", problem_code: .Some("invalid_args") }),
+                }
+                continue
+            }
+            cfg.custom_acp_args = args
+        } else {
+            return .Err(.Err { message: "customAcpArgs must be an array of strings or null", problem_code: .Some("invalid_args") })
+        }
+    }
+    match host_json_opt_nullable_str(doc, "registryBaseUrl") {
+        .Ok(.Some(.Some(u))) => { cfg.registry_base_url = .Some(u) },
+        .Ok(.Some(.None)) => { cfg.registry_base_url = .None },
+        .Ok(.None) => (),
+        .Err(m) => return .Err(.Err { message: m, problem_code: .Some("invalid_args") }),
+    }
+    if acp_json_opt_field(doc, "sourceOverride") is .Some(ov_field) {
+        let kind = acp_json_kind_or_null(ov_field)
+        if kind == .Null {
+            cfg.source_override = .None
+        } else if kind == .Object {
+            let .Some(url) = acp_json_opt_str(ov_field, "url") else {
+                return .Err(.Err { message: "sourceOverride requires url", problem_code: .Some("invalid_args") })
+            }
+            let .Some(sha) = acp_json_opt_str(ov_field, "sha256") else {
+                return .Err(.Err { message: "sourceOverride requires sha256", problem_code: .Some("invalid_args") })
+            }
+            let .Some(ver) = acp_json_opt_str(ov_field, "version") else {
+                return .Err(.Err { message: "sourceOverride requires version", problem_code: .Some("invalid_args") })
+            }
+            cfg.source_override = .Some(McliArtifactSpec {
+                runtime: acp_json_opt_str(ov_field, "runtime") ?? runtime.clone(),
+                platform: acp_json_opt_str(ov_field, "platform") ?? server_platform(),
+                arch: acp_json_opt_str(ov_field, "arch") ?? broker_arch_str(),
+                version: ver,
+                binary_name: acp_json_opt_str(ov_field, "binaryName") ?? mcli_default_binary_name(runtime),
+                url,
+                sha256: sha,
+            })
+        } else {
+            return .Err(.Err { message: "sourceOverride must be an object or null", problem_code: .Some("invalid_args") })
+        }
+    }
+    .Ok(custom_cmd_explicit_null)
+}
+
+// ============================================================================
+// Unified `agent_connect_resolve`
+// ============================================================================
+
+priv fn ac_clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+/// Resolves a runtime on the local machine using a specific candidate `McliRuntimeConfig`
+/// (supports both persisted resolution and non-destructive `testOnly: true` previews).
+pub fn agent_connect_resolve_with_cfg(
+    db: SqliteDb,
+    data_dir: str,
+    machine_id: str,
+    runtime_id: str,
+    cfg: McliRuntimeConfig,
+    label_override: Option<str>,
+) -> AgentConnectResolution needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let .Some(entry) = adapter_catalog_lookup(runtime_id) else {
+        return AgentConnectResolution {
+            machine_id: machine_id.clone(),
+            runtime_id: runtime_id.clone(),
+            label: runtime_id.clone(),
+            transport: .Unsupported,
+            status: "missing",
+            runnable: false,
+            can_lead: false,
+            source: .None,
+            binary_path: .None,
+            launch_args: [],
+            version: .None,
+            detail: .Some("Unknown runtime '$runtime_id'"),
+            error_code: .Some("unknown_runtime"),
+            source_version: "unknown:$runtime_id",
+            explicit_cli_path: .None,
+            detected_local_path: .None,
+            reuse_local_cli: false,
+            auto_install: false,
+            custom_acp_command: .None,
+            custom_acp_args: [],
+        }
+    }
+
+    let label = if entry.transport == .CustomAcp {
+        match label_override {
+            .Some(l) if !l.trim().is_empty() => l.trim(),
+            _ => ac_load_custom_acp_label(db, machine_id, runtime_id) ?? runtime_id.clone(),
+        }
+    } else {
+        entry.label.clone()
+    }
+
+    // Never report `.Unsupported` runtimes (e.g. `pi`, `qwen`, `cursor`) as `"available"`.
+    if entry.transport == .Unsupported {
+        return AgentConnectResolution {
+            machine_id: machine_id.clone(),
+            runtime_id: runtime_id.clone(),
+            label,
+            transport: .Unsupported,
+            status: "missing",
+            runnable: false,
+            can_lead: false,
+            source: .None,
+            binary_path: .None,
+            launch_args: [],
+            version: .None,
+            detail: entry.unsupported_reason,
+            error_code: .None,
+            source_version: "unsupported:$runtime_id",
+            explicit_cli_path: .None,
+            detected_local_path: .None,
+            reuse_local_cli: false,
+            auto_install: false,
+            custom_acp_command: .None,
+            custom_acp_args: [],
+        }
+    }
+
+    if entry.transport == .BundledLodyAdapter {
+        let res = mcli_resolve_runtime(db, data_dir, cfg, .None, .None, false, 0i64)
+        let detected_local = res.detected_local_path
+
+        // 1. Explicit path override (fail-closed if invalid).
+        if cfg.explicit_cli_path is .Some(exp) && !exp.trim().is_empty() {
+            if res.ok && res.binary_path is .Some(bp) {
+                return AgentConnectResolution {
+                    machine_id: machine_id.clone(),
+                    runtime_id: runtime_id.clone(),
+                    label,
+                    transport: .BundledLodyAdapter,
+                    status: "available",
+                    runnable: true,
+                    can_lead: entry.can_lead,
+                    source: .Some("explicit_path"),
+                    binary_path: .Some(bp.clone()),
+                    launch_args: [],
+                    version: .None,
+                    detail: .Some(bp.clone()),
+                    error_code: .None,
+                    source_version: "explicit:$runtime_id:$bp",
+                    explicit_cli_path: cfg.explicit_cli_path.clone(),
+                    detected_local_path: detected_local,
+                    reuse_local_cli: cfg.reuse_local_cli,
+                    auto_install: cfg.auto_install,
+                    custom_acp_command: .None,
+                    custom_acp_args: [],
+                }
+            }
+            return AgentConnectResolution {
+                machine_id: machine_id.clone(),
+                runtime_id: runtime_id.clone(),
+                label,
+                transport: .BundledLodyAdapter,
+                status: "error",
+                runnable: false,
+                can_lead: false,
+                source: .Some("explicit_path"),
+                binary_path: .None,
+                launch_args: [],
+                version: .None,
+                detail: .Some(res.detail ?? "Invalid CLI path: $exp"),
+                error_code: .Some("invalid_cli_path"),
+                source_version: "invalid:$runtime_id:$exp",
+                explicit_cli_path: cfg.explicit_cli_path.clone(),
+                detected_local_path: detected_local,
+                reuse_local_cli: cfg.reuse_local_cli,
+                auto_install: cfg.auto_install,
+                custom_acp_command: .None,
+                custom_acp_args: [],
+            }
+        }
+
+        // 2. Verified managed install.
+        if res.ok && res.source == "managed" && res.binary_path is .Some(bp) {
+            let ver_tag = res.version ?? "active"
+            return AgentConnectResolution {
+                machine_id: machine_id.clone(),
+                runtime_id: runtime_id.clone(),
+                label,
+                transport: .BundledLodyAdapter,
+                status: "available",
+                runnable: true,
+                can_lead: entry.can_lead,
+                source: .Some("managed"),
+                binary_path: .Some(bp.clone()),
+                launch_args: [],
+                version: res.version.clone(),
+                detail: .Some(bp.clone()),
+                error_code: .None,
+                source_version: "managed:$runtime_id:$ver_tag:$bp",
+                explicit_cli_path: .None,
+                detected_local_path: detected_local,
+                reuse_local_cli: cfg.reuse_local_cli,
+                auto_install: cfg.auto_install,
+                custom_acp_command: .None,
+                custom_acp_args: [],
+            }
+        }
+
+        // 3. Opted-in local CLI on augmented PATH.
+        if cfg.reuse_local_cli && detected_local is .Some(lp) {
+            return AgentConnectResolution {
+                machine_id: machine_id.clone(),
+                runtime_id: runtime_id.clone(),
+                label,
+                transport: .BundledLodyAdapter,
+                status: "available",
+                runnable: true,
+                can_lead: entry.can_lead,
+                source: .Some("local_existing"),
+                binary_path: .Some(lp.clone()),
+                launch_args: [],
+                version: .None,
+                detail: .Some(lp.clone()),
+                error_code: .None,
+                source_version: "local:$runtime_id:$lp",
+                explicit_cli_path: .None,
+                detected_local_path: .Some(lp.clone()),
+                reuse_local_cli: true,
+                auto_install: cfg.auto_install,
+                custom_acp_command: .None,
+                custom_acp_args: [],
+            }
+        }
+
+        // 4. Detected local CLI awaiting explicit user opt-in (W13-01 / PM 225 security gate).
+        if !cfg.reuse_local_cli && detected_local is .Some(lp) {
+            return AgentConnectResolution {
+                machine_id: machine_id.clone(),
+                runtime_id: runtime_id.clone(),
+                label,
+                transport: .BundledLodyAdapter,
+                status: "error",
+                runnable: false,
+                can_lead: false,
+                source: .Some("detected_local"),
+                binary_path: .None,
+                launch_args: [],
+                version: .None,
+                detail: .Some("Local CLI detected at $lp; approve local CLI reuse in Settings"),
+                error_code: .Some("local_cli_unapproved"),
+                source_version: "detected:$runtime_id:$lp",
+                explicit_cli_path: .None,
+                detected_local_path: .Some(lp.clone()),
+                reuse_local_cli: false,
+                auto_install: cfg.auto_install,
+                custom_acp_command: .None,
+                custom_acp_args: [],
+            }
+        }
+
+        // 5. In-flight managed install job.
+        if ac_has_active_install_job(db, machine_id, runtime_id) {
+            return AgentConnectResolution {
+                machine_id: machine_id.clone(),
+                runtime_id: runtime_id.clone(),
+                label,
+                transport: .BundledLodyAdapter,
+                status: "error",
+                runnable: false,
+                can_lead: false,
+                source: .Some("managed"),
+                binary_path: .None,
+                launch_args: [],
+                version: .None,
+                detail: .Some("Installing managed CLI for $runtime_id"),
+                error_code: .Some("installing"),
+                source_version: "installing:$runtime_id",
+                explicit_cli_path: .None,
+                detected_local_path: .None,
+                reuse_local_cli: cfg.reuse_local_cli,
+                auto_install: cfg.auto_install,
+                custom_acp_command: .None,
+                custom_acp_args: [],
+            }
+        }
+
+        return AgentConnectResolution {
+            machine_id: machine_id.clone(),
+            runtime_id: runtime_id.clone(),
+            label,
+            transport: .BundledLodyAdapter,
+            status: "missing",
+            runnable: false,
+            can_lead: false,
+            source: .None,
+            binary_path: .None,
+            launch_args: [],
+            version: .None,
+            detail: .None,
+            error_code: .None,
+            source_version: "missing:$runtime_id",
+            explicit_cli_path: .None,
+            detected_local_path: .None,
+            reuse_local_cli: cfg.reuse_local_cli,
+            auto_install: cfg.auto_install,
+            custom_acp_command: .None,
+            custom_acp_args: [],
+        }
+    }
+
+    if entry.transport == .NativeAcpDirect {
+        let detected_local: Option<str> = match ac_find_in_augmented_path(entry.primary_cmd, .None) {
+            .Some(p) => .Some(p),
+            .None => if !entry.alt_cmd.is_empty() { ac_find_in_augmented_path(entry.alt_cmd, .None) } else { .None },
+        }
+        if cfg.explicit_cli_path is .Some(exp) && !exp.trim().is_empty() {
+            return match mcli_validate_explicit_path(exp) {
+                .Ok(bp) => AgentConnectResolution {
+                    machine_id: machine_id.clone(),
+                    runtime_id: runtime_id.clone(),
+                    label,
+                    transport: .NativeAcpDirect,
+                    status: "available",
+                    runnable: true,
+                    can_lead: entry.can_lead,
+                    source: .Some("explicit_path"),
+                    binary_path: .Some(bp.clone()),
+                    launch_args: ac_clone_str_vec(entry.default_args),
+                    version: .None,
+                    detail: .Some(bp.clone()),
+                    error_code: .None,
+                    source_version: "explicit:$runtime_id:$bp",
+                    explicit_cli_path: cfg.explicit_cli_path.clone(),
+                    detected_local_path: detected_local,
+                    reuse_local_cli: cfg.reuse_local_cli,
+                    auto_install: cfg.auto_install,
+                    custom_acp_command: .None,
+                    custom_acp_args: [],
+                },
+                .Err((_, msg)) => AgentConnectResolution {
+                    machine_id: machine_id.clone(),
+                    runtime_id: runtime_id.clone(),
+                    label,
+                    transport: .NativeAcpDirect,
+                    status: "error",
+                    runnable: false,
+                    can_lead: false,
+                    source: .Some("explicit_path"),
+                    binary_path: .None,
+                    launch_args: [],
+                    version: .None,
+                    detail: .Some(msg),
+                    error_code: .Some("invalid_cli_path"),
+                    source_version: "invalid:$runtime_id:$exp",
+                    explicit_cli_path: cfg.explicit_cli_path.clone(),
+                    detected_local_path: detected_local,
+                    reuse_local_cli: cfg.reuse_local_cli,
+                    auto_install: cfg.auto_install,
+                    custom_acp_command: .None,
+                    custom_acp_args: [],
+                },
+            }
+        }
+        if detected_local is .Some(lp) {
+            return AgentConnectResolution {
+                machine_id: machine_id.clone(),
+                runtime_id: runtime_id.clone(),
+                label,
+                transport: .NativeAcpDirect,
+                status: "available",
+                runnable: true,
+                can_lead: entry.can_lead,
+                source: .Some("local_existing"),
+                binary_path: .Some(lp.clone()),
+                launch_args: ac_clone_str_vec(entry.default_args),
+                version: .None,
+                detail: .Some(lp.clone()),
+                error_code: .None,
+                source_version: "native:$runtime_id:$lp",
+                explicit_cli_path: .None,
+                detected_local_path: .Some(lp.clone()),
+                reuse_local_cli: cfg.reuse_local_cli,
+                auto_install: cfg.auto_install,
+                custom_acp_command: .None,
+                custom_acp_args: [],
+            }
+        }
+        return AgentConnectResolution {
+            machine_id: machine_id.clone(),
+            runtime_id: runtime_id.clone(),
+            label,
+            transport: .NativeAcpDirect,
+            status: "missing",
+            runnable: false,
+            can_lead: false,
+            source: .None,
+            binary_path: .None,
+            launch_args: [],
+            version: .None,
+            detail: .None,
+            error_code: .None,
+            source_version: "missing:$runtime_id",
+            explicit_cli_path: .None,
+            detected_local_path: .None,
+            reuse_local_cli: cfg.reuse_local_cli,
+            auto_install: cfg.auto_install,
+            custom_acp_command: .None,
+            custom_acp_args: [],
+        }
+    }
+
+    // Custom ACP (`acp.<slug>`).
+    if cfg.custom_acp_command is .Some(cmd_raw) && !cmd_raw.trim().is_empty() {
+        let cmd_trimmed = cmd_raw.trim()
+        let resolved_bin: Option<str> = if cmd_trimmed.contains("/") {
+            match mcli_validate_explicit_path(cmd_trimmed) {
+                .Ok(p) => .Some(p),
+                .Err(_) => .None,
+            }
+        } else {
+            ac_find_in_augmented_path(cmd_trimmed, .None)
+        }
+        if resolved_bin is .Some(bp) {
+            let args_sig = std.text.join(cfg.custom_acp_args, "\u{1f}")
+            return AgentConnectResolution {
+                machine_id: machine_id.clone(),
+                runtime_id: runtime_id.clone(),
+                label,
+                transport: .CustomAcp,
+                status: "available",
+                runnable: true,
+                can_lead: false,
+                source: .Some("custom_acp"),
+                binary_path: .Some(bp.clone()),
+                launch_args: ac_clone_str_vec(cfg.custom_acp_args),
+                version: .None,
+                detail: .Some(bp.clone()),
+                error_code: .None,
+                source_version: "custom:$runtime_id:$bp:$args_sig",
+                explicit_cli_path: .None,
+                detected_local_path: .None,
+                reuse_local_cli: false,
+                auto_install: false,
+                custom_acp_command: .Some(cmd_trimmed),
+                custom_acp_args: ac_clone_str_vec(cfg.custom_acp_args),
+            }
+        }
+        return AgentConnectResolution {
+            machine_id: machine_id.clone(),
+            runtime_id: runtime_id.clone(),
+            label,
+            transport: .CustomAcp,
+            status: "error",
+            runnable: false,
+            can_lead: false,
+            source: .Some("custom_acp"),
+            binary_path: .None,
+            launch_args: [],
+            version: .None,
+            detail: .Some("Custom ACP command not found or not executable: $cmd_trimmed"),
+            error_code: .Some("invalid_cli_path"),
+            source_version: "custom-invalid:$runtime_id:$cmd_trimmed",
+            explicit_cli_path: .None,
+            detected_local_path: .None,
+            reuse_local_cli: false,
+            auto_install: false,
+            custom_acp_command: .Some(cmd_trimmed),
+            custom_acp_args: ac_clone_str_vec(cfg.custom_acp_args),
+        }
+    }
+
+    AgentConnectResolution {
+        machine_id: machine_id.clone(),
+        runtime_id: runtime_id.clone(),
+        label,
+        transport: .CustomAcp,
+        status: "missing",
+        runnable: false,
+        can_lead: false,
+        source: .Some("custom_acp"),
+        binary_path: .None,
+        launch_args: [],
+        version: .None,
+        detail: .None,
+        error_code: .None,
+        source_version: "custom-missing:$runtime_id",
+        explicit_cli_path: .None,
+        detected_local_path: .None,
+        reuse_local_cli: false,
+        auto_install: false,
+        custom_acp_command: .None,
+        custom_acp_args: [],
+    }
+}
+
+/// Loads persisted `managed_cli_config` for `(machine_id, runtime_id)` and resolves it.
+pub fn agent_connect_resolve(
+    db: SqliteDb,
+    data_dir: str,
+    machine_id: str,
+    runtime_id: str,
+) -> AgentConnectResolution needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let cfg = match try mcli_load_config(db, machine_id, runtime_id) {
+        .Ok(c) => c,
+        .Err(_) => McliRuntimeConfig {
+            machine_id: machine_id.clone(),
+            runtime: runtime_id.clone(),
+            explicit_cli_path: .None,
+            reuse_local_cli: false,
+            auto_install: mcli_is_managed_vendor_runtime(runtime_id),
+            pinned_version: .None,
+            custom_acp_command: .None,
+            custom_acp_args: [],
+            registry_base_url: .None,
+            source_override: .None,
+        },
+    }
+    agent_connect_resolve_with_cfg(db, data_dir, machine_id, runtime_id, cfg, .None)
+}
+
+/// Unified primary CLI binary lookup used by `agents.runtimeAccount` and `agents.runtimeAdmin`.
+pub fn ac_resolve_primary_cli_bin(
+    db: SqliteDb,
+    data_dir: str,
+    machine_id: str,
+    runtime: str,
+) -> Option<str> needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let res = agent_connect_resolve(db, data_dir, machine_id, runtime)
+    // Discovery is display-only until the user authorizes execution.
+    if res.runnable { res.binary_path } else { .None }
+}
+
+/// Unified installed/available check for `agents.create`, `agents.update`, and `agents.resolveRuntime`.
+pub fn ac_runtime_is_installed_primary(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    primary_machine_id: str,
+    runtime: str,
+) -> bool needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let .Some(entry) = adapter_catalog_lookup(runtime) else { return false }
+    if entry.transport == .Unsupported {
+        return false
+    }
+    let res = agent_connect_resolve(db, rt.subs.data_dir, primary_machine_id, runtime)
+    if res.runnable || res.binary_path.is_some() {
+        return true
+    }
+    if entry.transport == .BundledLodyAdapter {
+        if res.explicit_cli_path.is_some() {
+            return false
+        }
+        return res.detected_local_path.is_some() || res.auto_install
+    }
+    if entry.transport == .CustomAcp {
+        if (try mcli_load_config(db, primary_machine_id, "acp")) is .Ok(cfg) {
+            if cfg.custom_acp_command is .Some(c) && !c.trim().is_empty() { return true }
+        }
+        if rt.default_acp_cmd is .Some(c) && !c.trim().is_empty() {
+            return true
+        }
+        if std.sys.Env.var("YUKI_ACP_COMMAND") is .Some(v) && !v.trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// `AgentRuntimeInfo` JSON Encoding & `agents.runtimes` Row Enumeration
+// ============================================================================
+
+priv fn ac_write_config_view(mut w: std.json.Writer, res: AgentConnectResolution) {
+    if res.transport == .Unsupported {
+        return
+    }
+    w.key("config")
+    w.begin_object()
+    host_json_write_opt_str(mut w, "explicitCliPath", res.explicit_cli_path)
+    host_json_write_opt_str(mut w, "detectedLocalPath", res.detected_local_path)
+    w.field_bool("reuseLocalCli", res.reuse_local_cli)
+    w.field_bool("autoInstall", res.auto_install)
+    if res.transport == .CustomAcp {
+        host_json_write_opt_str(mut w, "customAcpCommand", res.custom_acp_command)
+        host_json_write_str_array(mut w, "customAcpArgs", res.custom_acp_args)
+    }
+    w.end_object()
+}
+
+/// Encodes one `AgentRuntimeInfo` JSON object matching `@yuki/client-contracts`.
+pub fn ac_encode_runtime_info_with_probe(
+    res: AgentConnectResolution,
+    cat_opt: Option<HostModelCatalog>,
+    test_outcome_opt: Option<(ModelProbeOutcome, Option<str>)>,
+    models_pending: bool,
+) -> str {
+    let eff_status = res.status.clone()
+    let eff_version = res.version.clone()
+    let eff_detail = res.detail.clone()
+    let eff_error_code = res.error_code.clone()
+    let eff_models = "[]"
+
+    if test_outcome_opt is .Some((outcome, probed_ver)) {
+        if probed_ver is .Some(pv) && !pv.is_empty() {
+            eff_version = .Some(pv.clone())
+        }
+        if outcome.status == "ok" {
+            eff_status = "available"
+            eff_models = outcome.models_json.clone()
+            eff_error_code = .None
+        } else if outcome.status == "unauthenticated" {
+            eff_status = "unauthenticated"
+            eff_models = "[]"
+            eff_error_code = .None
+            if outcome.message is .Some(m) && !m.is_empty() {
+                eff_detail = .Some(m.clone())
+            }
+        } else {
+            eff_status = "error"
+            eff_models = "[]"
+            let msg = outcome.message ?? "Probe failed"
+            let low = host_ascii_lower(msg)
+            eff_error_code = .Some(if low.contains("timed out") { "probe_timeout" } else { "probe_failed" })
+            eff_detail = .Some(msg.clone())
+        }
+    } else if cat_opt is .Some(cat) {
+        if cat.agent_version is .Some(av) && !av.is_empty() {
+            eff_version = .Some(av.clone())
+        }
+        if cat.status == "unauthenticated" {
+            eff_status = "unauthenticated"
+            eff_models = "[]"
+            eff_error_code = .None
+            if cat.detail is .Some(d) && !d.is_empty() {
+                eff_detail = .Some(d.clone())
+            }
+        } else if cat.status == "available" {
+            eff_status = "available"
+            eff_models = cat.json.clone()
+            eff_error_code = .None
+        } else if cat.status == "error" {
+            eff_status = "error"
+            eff_models = cat.json.clone()
+            eff_error_code = match cat.error_code {
+                .Some(ec) => .Some(ec.clone()),
+                .None => .Some("probe_failed"),
+            }
+            if cat.detail is .Some(d) && !d.is_empty() {
+                eff_detail = .Some(d.clone())
+            }
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(320 + eff_models.len())
+    w.begin_object()
+    w.field_str("id", res.runtime_id)
+    w.field_str("label", res.label)
+    w.field_str("status", eff_status)
+    if models_pending { w.field_bool("modelsPending", true) }
+    if eff_version is .Some(v) && !v.is_empty() {
+        w.field_str("version", v)
+    }
+    if eff_detail is .Some(d) && !d.is_empty() {
+        w.field_str("detail", d)
+    }
+    if eff_error_code is .Some(ec) && !ec.is_empty() {
+        w.field_str("errorCode", ec)
+    }
+    if eff_status == "available" {
+        w.field_bool("canLead", res.can_lead)
+    }
+    if res.transport != .Unsupported {
+        w.field_str("transport", res.transport.as_str())
+    }
+    if res.source is .Some(src) && !src.is_empty() {
+        w.field_str("source", src)
+    }
+    ac_write_config_view(mut w, res)
+    w.key("models")
+    w.raw(eff_models) ?? { w.begin_array(); w.end_array() }
+    w.end_object()
+    w.finish()
+}
+
+/// Resolves, looks up or starts non-blocking model probing, and encodes one `AgentRuntimeInfo`.
+pub fn ac_encode_runtime_info(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    machine_id: str,
+    runtime_id: str,
+    profile_override: Option<str>,
+    refresh: Option<bool>,
+) -> str needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let res = agent_connect_resolve(db, subs.data_dir, machine_id, runtime_id)
+    let cat_opt: Option<HostModelCatalog> = if res.runnable && res.binary_path.is_some() {
+        model_catalog_for_resolved(db, mut subs, res, profile_override, refresh)
+    } else {
+        .None
+    }
+    ac_encode_runtime_info_with_probe(res, cat_opt, .None, false)
+}
+
+/// Encodes `{"runtimes":[...]}` for `agents.runtimes` including all 17 built-in entries
+/// AND all configured custom ACP (`acp.<slug>`) entries on the primary machine.
+pub fn ac_runtime_rows_with_profile(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    filter: str,
+    profile_override: Option<str>,
+    refresh: Option<bool>,
+) -> str needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let machine_id = host_db_primary_machine_id(db) ?? "primary"
+    let w = std.json.Writer.with_capacity(2048)
+    w.begin_object()
+    w.key("runtimes")
+    w.begin_array()
+    if !filter.is_empty() && da_is_valid_acp_slug(filter) {
+        w.raw(ac_encode_runtime_info(db, mut subs, machine_id, filter, profile_override, refresh)) ?? ()
+    } else {
+        for item in da_runtime_catalog_17() {
+            if filter.is_empty() || filter == item.id {
+                w.raw(ac_encode_runtime_info(db, mut subs, machine_id, item.id, profile_override, refresh)) ?? ()
+            }
+        }
+        if filter.is_empty() {
+            let custom_ids = ac_list_configured_custom_acp(db, machine_id)
+            for i in 0..custom_ids.len() {
+                w.raw(ac_encode_runtime_info(db, mut subs, machine_id, custom_ids[i], .None, refresh)) ?? ()
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Canonical Wire Op Handler: `agents.configureRuntime`
+// ============================================================================
+
+/// Handles canonical Wire op `agents.configureRuntime`:
+/// - Built-in overrides (`explicitCliPath`, `reuseLocalCli`, `autoInstall`)
+/// - Custom ACP `acp.<slug>` create / edit / remove (`runtime_in_use` guard)
+/// - `testOnly: true` live non-destructive probe (zero DB/cache writes, `events: []`)
+pub fn da_handle_configure_runtime(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let runtime = match host_json_opt_str_checked(doc, "runtime") {
+        .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
+        .Ok(_) => return .Err { message: "agents.configureRuntime requires runtime", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if !domain_agents_is_valid_runtime(runtime) {
+        return .Err { message: "unknown runtime '$runtime'", problem_code: .Some("unknown_runtime") }
+    }
+    let raw_mid: Option<str> = match host_json_opt_nullable_str(doc, "machineId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let (machine_id, is_primary) = match da_resolve_machine_target(db, raw_mid) {
+        .Ok(p) => p,
+        .Err(e) => return e,
+    }
+    if da_check_machine_online(db, rt, machine_id) is .Err(e) {
+        return e
+    }
+    if !is_primary {
+        return da_forward_remote_configure_runtime(db, rt, machine_id, doc, now_ms)
+    }
+
+    let test_only = match host_json_opt_bool_checked(doc, "testOnly") {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let remove_flag = match host_json_opt_bool_checked(doc, "remove") {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let label_arg = match host_json_opt_nullable_str(doc, "label") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let is_custom_acp = da_is_valid_acp_slug(runtime)
+
+    let cfg = match try mcli_load_config(db, machine_id, runtime) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let custom_cmd_explicit_null = match ac_apply_mcli_config_doc(mut cfg, doc, runtime) {
+        .Ok(v) => v,
+        .Err(e) => return e,
+    }
+
+    let wants_remove = remove_flag || (is_custom_acp && custom_cmd_explicit_null)
+    if wants_remove {
+        if !is_custom_acp {
+            return .Err {
+                message: "Built-in runtime '$runtime' cannot be removed",
+                problem_code: .Some("invalid_args"),
+            }
+        }
+        let in_use = match try ac_custom_acp_in_use(db, machine_id, is_primary, runtime) {
+            .Ok(b) => b,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if in_use {
+            return .Err {
+                message: "Runtime '$runtime' is still referenced by an active agent or schedule",
+                problem_code: .Some("runtime_in_use"),
+            }
+        }
+        if test_only {
+            let empty_cfg = McliRuntimeConfig {
+                machine_id: machine_id.clone(),
+                runtime: runtime.clone(),
+                explicit_cli_path: .None,
+                reuse_local_cli: false,
+                auto_install: false,
+                pinned_version: .None,
+                custom_acp_command: .None,
+                custom_acp_args: [],
+                registry_base_url: .None,
+                source_override: .None,
+            }
+            let res = agent_connect_resolve_with_cfg(db, rt.subs.data_dir, machine_id, runtime, empty_cfg, .None)
+            let info_json = ac_encode_runtime_info_with_probe(res, .None, .None, false)
+            return .Ok { result_json: "{\"runtime\":$info_json,\"removed\":true}", events: [] }
+        }
+        let del_res = try db.with_transaction() {
+            let s = db.prepare("DELETE FROM managed_cli_config WHERE machine_id = ?1 AND runtime = ?2;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, machine_id)?
+            s.bind_text(2, runtime)?
+            let _ = s.step()?
+            ac_save_custom_acp_label(db, machine_id, runtime, .None, now_ms)?
+        }
+        if del_res is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        model_catalog_invalidate(mut rt.subs, machine_id, runtime, .None)
+        let res = agent_connect_resolve(db, rt.subs.data_dir, machine_id, runtime)
+        let info_json = ac_encode_runtime_info_with_probe(res, .None, .None, false)
+        let ev_w = std.json.Writer.with_capacity(128)
+        ev_w.begin_object()
+        ev_w.field_str("machineId", machine_id)
+        ev_w.field_str("runtime", runtime)
+        ev_w.field_bool("removed", true)
+        ev_w.end_object()
+        return .Ok {
+            result_json: "{\"runtime\":$info_json,\"removed\":true}",
+            events: [HostWireOutboundEvent {
+                target: "agents",
+                name: "agent:runtime_configured",
+                data_json: ev_w.finish(),
+                at_ms: now_ms,
+            }],
+        }
+    }
+
+    if is_custom_acp {
+        let has_cmd = match cfg.custom_acp_command {
+            .Some(c) if !c.trim().is_empty() => true,
+            _ => false,
+        }
+        if !has_cmd {
+            return .Err {
+                message: "Custom ACP runtime '$runtime' requires customAcpCommand",
+                problem_code: .Some("invalid_args"),
+            }
+        }
+        if adapter_validate_argv_no_credentials(cfg.custom_acp_args) is .Err(e) {
+            return .Err { message: e.message(), problem_code: .Some(e.code()) }
+        }
+    }
+
+    let eff_label_override: Option<str> = match label_arg {
+        .Some(.Some(l)) => .Some(l.clone()),
+        .Some(.None) => .None,
+        .None => if is_custom_acp { ac_load_custom_acp_label(db, machine_id, runtime) } else { .None },
+    }
+
+    if test_only {
+        let res = agent_connect_resolve_with_cfg(
+            db, rt.subs.data_dir, machine_id, runtime, cfg, eff_label_override,
+        )
+        let test_probe: Option<(ModelProbeOutcome, Option<str>)> = if res.runnable && res.binary_path.is_some() {
+            let prof_opt: Option<str> = match try mcli_get_selected_profile(db, machine_id, runtime) {
+                .Ok(p) => p,
+                .Err(_) => .None,
+            }
+            .Some(model_probe_run_sync(rt.subs.data_dir, res, prof_opt))
+        } else {
+            .None
+        }
+        let info_json = ac_encode_runtime_info_with_probe(res, .None, test_probe, false)
+        return .Ok { result_json: "{\"runtime\":$info_json}", events: [] }
+    }
+
+    // Persistent save + cache invalidation + dirty `"agents"` event.
+    let save_res = try db.with_transaction() {
+        mcli_save_config(db, cfg, now_ms)?
+        if is_custom_acp && label_arg is .Some(lbl_opt) {
+            ac_save_custom_acp_label(db, machine_id, runtime, lbl_opt, now_ms)?
+        }
+    }
+    if save_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    model_catalog_invalidate(mut rt.subs, machine_id, runtime, .None)
+
+    // Kick off a fresh non-blocking probe (fast-waiting briefly so fast CLIs populate immediately).
+    let res = agent_connect_resolve(db, rt.subs.data_dir, machine_id, runtime)
+    let cat_opt: Option<HostModelCatalog> = if res.runnable && res.binary_path.is_some() {
+        let c1 = model_catalog_for_resolved(db, mut rt.subs, res, .None, .Some(true))
+        if model_pending(rt.subs, runtime) {
+            let _ = model_poll_bounded(mut rt.subs, runtime, 400u64)
+            model_catalog_for_resolved(db, mut rt.subs, res, .None, .None)
+        } else {
+            c1
+        }
+    } else {
+        .None
+    }
+    let info_json = ac_encode_runtime_info_with_probe(res, cat_opt, .None, model_pending(rt.subs, runtime))
+    let ev_w = std.json.Writer.with_capacity(128)
+    ev_w.begin_object()
+    ev_w.field_str("machineId", machine_id)
+    ev_w.field_str("runtime", runtime)
+    ev_w.end_object()
+    .Ok {
+        result_json: "{\"runtime\":$info_json}",
+        events: [HostWireOutboundEvent {
+            target: "agents",
+            name: "agent:runtime_configured",
+            data_json: ev_w.finish(),
+            at_ms: now_ms,
+        }],
+    }
+}

@@ -139,8 +139,8 @@ pub fn WireSubBaseline.clone_sub(sub: WireSubBaseline) -> WireSubBaseline {
     let keys = sub.revisions.keys()
     for i in 0..keys.len() {
         let k = keys[i]
-        if sub.revisions.lookup(k) is .Some(v) {
-            rev_copy.insert(k.clone(), v.clone())
+        if sub.revisions.get_view(k) is .Some(v) {
+            rev_copy.insert(k.clone(), v.to_owned())
         }
     }
     WireSubBaseline {
@@ -218,7 +218,7 @@ pub fn wire_compute_pending_diff(
     let moved = false
     for i in 0..snap.sections.len() {
         let s = snap.sections[i]
-        let unchanged = match baseline.revisions.lookup(s.name) {
+        let unchanged = match baseline.revisions.get_view(s.name) {
             .Some(prev) => prev == s.revision,
             .None => false,
         }
@@ -239,7 +239,7 @@ pub fn wire_compute_pending_diff(
     let prev_keys = baseline.revisions.keys()
     for i in 0..prev_keys.len() {
         let k = prev_keys[i]
-        if next_revs.lookup(k).is_none() {
+        if !next_revs.contains(k) {
             moved = true
         }
     }
@@ -532,7 +532,7 @@ pub fn WireEventRing.push(
     now_ms: i64,
     retain: bool,
 ) -> HostWireOutboundEvent {
-    let prev_at = ring.last_at.lookup(target) ?? 0i64
+    let prev_at = ring.last_at.get_view(target) ?? 0i64
     let at_ms = if now_ms > prev_at { now_ms } else { prev_at + 1i64 }
     ring.last_at.insert(target.clone(), at_ms)
     let ev = HostWireOutboundEvent {
@@ -579,7 +579,7 @@ pub fn WireEventRing.tail(
     filter: Option<str>,
 ) -> Vec<HostWireOutboundEvent> {
     let out: Vec<HostWireOutboundEvent> = []
-    let .Some(buf) = ring.rings.lookup(target) else { return out }
+    let .Some(buf) = ring.rings.get_view(target) else { return out }
     for i in 0..buf.len() {
         let ev = buf[i]
         if wire_event_matches_filter(ev.name, filter) {
@@ -653,7 +653,7 @@ pub fn WireOpCatalog.register_core_op(mut cat: WireOpCatalog, desc: HostWireOpDe
 }
 
 pub fn WireOpCatalog.has_core_target(cat: WireOpCatalog, target: str) -> bool {
-    cat.core_targets.lookup(target) ?? false
+    cat.core_targets.contains(target)
 }
 
 priv fn ws_target_matches_prefix(target: str, allowed: str) -> bool {
@@ -701,7 +701,7 @@ pub fn WireOpCatalog.register_plugin_ops(
     if generation <= 0i64 {
         fail ServerError.InvalidArg { detail: "plugin generation must be > 0" }
     }
-    let prev_gen = cat.plugin_max_gen.lookup(plugin_id) ?? 0i64
+    let prev_gen = cat.plugin_max_gen.get_view(plugin_id) ?? 0i64
     if generation <= prev_gen {
         fail ServerError.InvalidArg {
             detail: "stale_plugin_generation: plugin '$plugin_id' gen $generation <= high-water $prev_gen",
@@ -909,7 +909,7 @@ pub fn HostStateEngine.drop_conn(mut eng: HostStateEngine, conn_id: u64) {
     if eng.conns.remove(conn_id) is .Some(conn) {
         let targets = conn.subs.keys()
         for i in 0..targets.len() {
-            if conn.subs.lookup(targets[i]) is .Some(sub) {
+            if conn.subs.get_view(targets[i]) is .Some(sub) {
                 eng.timers.set(sub.timer_slot, .None)
             }
         }
@@ -924,7 +924,7 @@ pub fn HostStateEngine.evict_device(mut eng: HostStateEngine, device_id: str) ->
     ws_sort_u64(mut ids)
     for i in 0..ids.len() {
         let cid = ids[i]
-        let matches = match eng.conns.lookup(cid) {
+        let matches = match eng.conns.get_view(cid) {
             .Some(conn) => match conn.caller.device_id {
                 .Some(did) => did == device_id,
                 .None => false,
@@ -945,7 +945,7 @@ pub fn HostStateEngine.build_hello_frame(
     conn_id: u64,
     eager_snapshots: Vec<(str, WireTargetSnapshot)>,
 ) -> Option<str> {
-    let .Some(conn) = eng.conns.lookup(conn_id) else { return .None }
+    let .Some(conn) = eng.conns.get_view(conn_id) else { return .None }
     let ops = eng.catalog.effective_ops(conn.caller)
     let state_json = wire_build_hello_state_json(conn.caller, conn.defer_targets, eager_snapshots)
     .Some(host_wire_encode_hello(ops, state_json))
@@ -960,7 +960,7 @@ pub fn HostStateEngine.enqueue_text(mut eng: HostStateEngine, conn_id: u64, text
 }
 
 pub fn HostStateEngine.conn_outbox_len(eng: HostStateEngine, conn_id: u64) -> u64 {
-    match eng.conns.lookup(conn_id) {
+    match eng.conns.get_view(conn_id) {
         .Some(conn) => conn.outbox.len(),
         .None => 0u64,
     }
@@ -980,13 +980,13 @@ pub fn HostStateEngine.swap_outbox(
 
 /// Either subscription can match, but an event is delivered at most once per connection.
 pub fn HostStateEngine.matches_event(eng: HostStateEngine, conn_id: u64, target: str, name: str) -> bool {
-    let .Some(conn) = eng.conns.lookup(conn_id) else { return false }
-    if conn.subs.lookup(target) is .Some(sub) {
+    let .Some(conn) = eng.conns.get_view(conn_id) else { return false }
+    if conn.subs.get_view(target) is .Some(sub) {
         if wire_event_matches_filter(name, sub.filter) {
             return true
         }
     }
-    if conn.subs.lookup("*") is .Some(wild) {
+    if conn.subs.get_view("*") is .Some(wild) {
         return caller_is_owner(conn.caller) && wire_event_matches_filter(name, wild.filter)
     }
     false
@@ -1003,15 +1003,15 @@ pub fn HostStateEngine.conn_take_outbox(mut eng: HostStateEngine, conn_id: u64) 
 }
 
 pub fn HostStateEngine.conn_is_subscribed(eng: HostStateEngine, conn_id: u64, target: str) -> bool {
-    match eng.conns.lookup(conn_id) {
-        .Some(conn) => conn.subs.lookup(target).is_some(),
+    match eng.conns.get_view(conn_id) {
+        .Some(conn) => conn.subs.contains(target),
         .None => false,
     }
 }
 
 pub fn HostStateEngine.conn_sub_compact(eng: HostStateEngine, conn_id: u64, target: str) -> bool {
-    match eng.conns.lookup(conn_id) {
-        .Some(conn) => match conn.subs.lookup(target) {
+    match eng.conns.get_view(conn_id) {
+        .Some(conn) => match conn.subs.get_view(target) {
             .Some(sub) => sub.compact,
             .None => false,
         },
@@ -1023,7 +1023,7 @@ pub fn HostStateEngine.subscribed_targets_with_prefix(eng: HostStateEngine, pref
     let out: Vec<str> = []
     let ids = eng.conns.keys()
     for i in 0..ids.len() {
-        let .Some(conn) = eng.conns.lookup(ids[i]) else { continue }
+        let .Some(conn) = eng.conns.get_view(ids[i]) else { continue }
         let keys = conn.subs.keys()
         for j in 0..keys.len() {
             let t = keys[j]
@@ -1040,8 +1040,8 @@ pub fn HostStateEngine.conn_baseline(
     conn_id: u64,
     target: str,
 ) -> Option<WireSubBaseline> {
-    let .Some(conn) = eng.conns.lookup(conn_id) else { return .None }
-    match conn.subs.lookup(target) {
+    let .Some(conn) = eng.conns.get_view(conn_id) else { return .None }
+    match conn.subs.get_view(target) {
         .Some(sub) => .Some(sub.clone_sub()),
         .None => .None,
     }
@@ -1049,7 +1049,7 @@ pub fn HostStateEngine.conn_baseline(
 
 pub fn HostStateEngine.conn_pending_targets(eng: HostStateEngine, conn_id: u64) -> Vec<str> {
     let out: Vec<str> = []
-    let .Some(conn) = eng.conns.lookup(conn_id) else { return out }
+    let .Some(conn) = eng.conns.get_view(conn_id) else { return out }
     for i in 0..conn.pending_state_targets.len() {
         out.push(conn.pending_state_targets[i].clone())
     }
@@ -1173,7 +1173,7 @@ pub fn HostStateEngine.subscribe(
             }
             conn.subs.insert(target.clone(), move existing)
             if filter_changed {
-                let through = eng.event_ring.last_at.lookup(target) ?? 0i64
+                let through = eng.event_ring.last_at.get_view(target) ?? 0i64
                 if !ws_replay_events(eng.event_ring, mut conn.outbox, target, filter, through) {
                     eng.conns.insert(conn_id, move conn)
                     return .HardCapOverflow
@@ -1201,7 +1201,7 @@ pub fn HostStateEngine.subscribe(
         compact,
         next_allowed_ns: 0u64,
         pending_flush: false,
-        replay_through_ms: eng.event_ring.last_at.lookup(target) ?? 0i64,
+        replay_through_ms: eng.event_ring.last_at.get_view(target) ?? 0i64,
         timer_slot,
         baseline_gen,
     }
@@ -1250,8 +1250,8 @@ pub fn HostStateEngine.unsubscribe(mut eng: HostStateEngine, conn_id: u64, targe
 /// Returns `true` when `(conn_id, target)` is currently inside its `FramePacer` quiet window
 /// so a non-immediate dirty mark can arm the pacer timer without projecting a snapshot yet.
 pub fn HostStateEngine.conn_should_pace(eng: HostStateEngine, conn_id: u64, target: str, now_ns: u64) -> bool {
-    let .Some(conn) = eng.conns.lookup(conn_id) else { return false }
-    match conn.subs.lookup(target) {
+    let .Some(conn) = eng.conns.get_view(conn_id) else { return false }
+    match conn.subs.get_view(target) {
         .Some(sub) => sub.has_baseline && now_ns < sub.next_allowed_ns,
         .None => false,
     }
@@ -1318,10 +1318,10 @@ pub fn HostStateEngine.next_paced_wait_ns(eng: HostStateEngine, now_ns: u64) -> 
     let best: Option<u64> = .None
     let ids = eng.conns.keys()
     for i in 0..ids.len() {
-        let .Some(conn) = eng.conns.lookup(ids[i]) else { continue }
+        let .Some(conn) = eng.conns.get_view(ids[i]) else { continue }
         let targets = conn.subs.keys()
         for j in 0..targets.len() {
-            if conn.subs.lookup(targets[j]) is .Some(sub) {
+            if conn.subs.get_view(targets[j]) is .Some(sub) {
                 if sub.pending_flush {
                     let wait = if now_ns >= sub.next_allowed_ns { 0u64 } else { sub.next_allowed_ns - now_ns }
                     best = match best {
@@ -1342,11 +1342,11 @@ pub fn HostStateEngine.due_paced_targets(eng: HostStateEngine, now_ns: u64) -> V
     ws_sort_u64(mut ids)
     for i in 0..ids.len() {
         let cid = ids[i]
-        let .Some(conn) = eng.conns.lookup(cid) else { continue }
+        let .Some(conn) = eng.conns.get_view(cid) else { continue }
         let targets = conn.subs.keys()
         for j in 0..targets.len() {
             let tgt = targets[j]
-            if conn.subs.lookup(tgt) is .Some(sub) {
+            if conn.subs.get_view(tgt) is .Some(sub) {
                 if sub.pending_flush && now_ns >= sub.next_allowed_ns {
                     due.push((cid, tgt.clone()))
                 }
@@ -1637,7 +1637,7 @@ pub fn host_kernel_run_probe(work_dir: str) -> str needs { SqliteFfi } fails { S
         fail ServerError.Assertion { detail: "dirty dedup/precedence mismatch" }
     }
     host_tx_apply_overlay_effects(mut overlay, move bundle.overlay_effects)
-    if overlay.drafts.lookup("c1").is_none() || overlay.live_sessions.lookup("s1").is_none() {
+    if !overlay.drafts.contains("c1") || !overlay.live_sessions.contains("s1") {
         fail ServerError.Assertion { detail: "overlay apply failed" }
     }
 

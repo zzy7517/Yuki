@@ -43,7 +43,7 @@ priv struct HostHttpConn {
     ws_frag: HostWsFragmenter
     ws_deferred: Vec<str>
     ordered_queue: Vec<HostWsOrderedFrame>
-    model_replies: Vec<(str, str)>
+    model_replies: Vec<(str, Option<str>, str)>
     quota_replies: Vec<(str, str)>
     auth_device_id: Option<str>
     auth_scopes: Option<Vec<str>>
@@ -264,6 +264,15 @@ priv fn host_ws_target_action_params(target: str, action: str) -> str {
     w.finish()
 }
 
+// Only primary probes complete via model_poll. An SSH reply is already final.
+priv fn host_local_model_query(db: SqliteDb, args_raw: str) -> Option<(str, Option<str>)> needs { SqliteFfi } {
+    let args = std.json.Cursor.new(args_raw)
+    if acp_json_bool_or(args, "ids", false) { return .None }
+    let mid = ext_str(args, "machineId").trim()
+    if !mid.is_empty() && !(host_sql_is_primary_machine(db, mid) ?? false) { return .None }
+    .Some((ext_str(args, "runtime").trim(), acp_json_opt_str(args, "profileId")))
+}
+
 priv fn host_ws_execute_call(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -275,7 +284,7 @@ priv fn host_ws_execute_call(
     request_id: Option<str>,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> bool needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let max_out = meta.ws_max_outbox_bytes
     let call_now_ms = host_now_ms()
     let call_caller = host_conn_caller_context(conn, call_now_ms)
@@ -294,16 +303,14 @@ priv fn host_ws_execute_call(
     }
     match host_registry_dispatch(db, mut rt, target, action, args_raw, call_caller, call_now_ms) {
         .Ok { result_json, events } => {
-            if target == "agents" && action == "runtimes" && !rt.subs.model_probes.is_empty() {
-                let args = std.json.Cursor.new(args_raw)
-                let filter = ext_str(args, "runtime").trim()
-                if !acp_json_bool_or(args, "ids", false) && model_pending(rt.subs, filter) {
-                    if request_id is .Some(rid) {
-                        if conn.model_replies.len() >= 128 { return false }
-                        conn.model_replies.push((filter, rid.clone()))
-                    }
-                    return true
+            if target == "agents" && action == "runtimes" && !rt.subs.model_probes.is_empty()
+                && host_local_model_query(db, args_raw) is .Some((filter, profile))
+                && model_pending(rt.subs, filter) {
+                if request_id is .Some(rid) {
+                    if conn.model_replies.len() >= 128 { return false }
+                    conn.model_replies.push((filter, profile, rid.clone()))
                 }
+                return true
             }
             if target == "subscription" && (action == "refresh" || action == "setMagpie") {
                 let mid = ext_str(std.json.Cursor.new(result_json), "machineId")
@@ -365,7 +372,7 @@ priv fn host_ws_execute_ordered_frame(
     frame: HostWsOrderedFrame,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> bool needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let max_out = meta.ws_max_outbox_bytes
     match frame {
         .Subscribe { target, filter, compact } => {
@@ -413,7 +420,7 @@ priv fn host_ws_drain_ordered_queue(
     limit: u64,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> bool needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if conn.ordered_queue.is_empty() || conn.ws_closing {
         return true
     }
@@ -443,7 +450,7 @@ priv fn host_ws_handle_text(
     defer_ordered: bool,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> bool needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let max_out = meta.ws_max_outbox_bytes
     let parsed = match try host_wire_decode_client_frame(text) {
         .Ok(f) => f,
@@ -572,7 +579,7 @@ priv fn host_process_ws_frames(
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> bool needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     // Pass 1: decode all complete frames currently in `inbox`. Fast-lane frames (`Ping` and
     // unordered ops) execute immediately; ordered frames append strictly FIFO to `ordered_queue`
     // so pipelined fast-lane ops never stall behind ordered work.
@@ -634,7 +641,7 @@ priv fn host_try_handle_http(
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> HostHttpHandleStep needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll } {
+) -> HostHttpHandleStep needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll } {
     if conn.mode == .WebSocket {
         return if host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events, mut out_dirty) {
             .Keep
@@ -957,7 +964,7 @@ priv fn host_flush_conn(
     mut poll: std.sys.Poller,
     fd: i32,
     mut conn: HostHttpConn,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
+) -> bool needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
     let sent: HostFdIoStep = loop (at: u64 = 0) {
         if at == conn.outbox.len() {
             break .Done { n: at }
@@ -998,7 +1005,7 @@ priv fn host_evict_revoked_conns(
     now_ns: u64,
     wall_ms: i64,
     mut out_events: Vec<HostWireOutboundEvent>,
-) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
+) needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
     let revoked = host_subsystems_take_revoked_devices(mut rt.subs)
     if revoked.is_empty() || conns.is_empty() {
         return
@@ -1044,7 +1051,7 @@ priv fn host_resume_state(
     now_ns: u64,
     wall_ms: i64,
     max_out: u64,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+) -> bool needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     if !conn.ws_negotiated || conn.ws_closing || conn.outbox.len() >= WIRE_OUTBOX_LOW_WATERMARK_BYTES { return true }
     let targets = rt.wire.conn_pending_targets(conn.conn_id)
     if targets.is_empty() { return true }
@@ -1110,7 +1117,7 @@ priv fn host_flush_due_paced_targets(
     max_outbox: u64,
     now_ns: u64,
     wall_ms: i64,
-) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
+) needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
     let due = rt.wire.due_paced_targets(now_ns)
     if due.is_empty() || conns.is_empty() {
         return
@@ -1123,7 +1130,8 @@ priv fn host_flush_due_paced_targets(
             cid_to_fd.insert(c.conn_id, fd)
         }
     }
-    let snapshots: Map<str, Option<WireTargetSnapshot>> = Map.new()
+    let snapshots: std.SecureMap<str, Option<WireTargetSnapshot>> =
+        std.SecureMap.new() ?? std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16]))
     for i in 0..due.len() {
         let (cid, target) = due[i]
         let .Some(fd) = cid_to_fd.lookup(cid) else { continue }
@@ -1132,11 +1140,11 @@ priv fn host_flush_due_paced_targets(
         if conn.mode == .WebSocket && conn.ws_negotiated && !conn.ws_closing {
             let compact = rt.wire.conn_sub_compact(cid, target)
             let cache_key = if compact { "1:$target" } else { "0:$target" }
-            if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && snapshots.lookup(cache_key).is_none() {
+            if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && !snapshots.contains(cache_key) {
                 let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
                 snapshots.insert(cache_key.clone(), move proj)
             }
-            let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.lookup(cache_key) {
+            let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.get_view(cache_key) {
                 .Some(.Some(s)) => (.Some(s.clone_snap()), false),
                 .Some(.None) => (.None, true),
                 .None => (.None, false),
@@ -1178,7 +1186,7 @@ priv fn host_pump_ordered_ws(
     wall_ms: i64,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
+) -> bool needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
     let any_remaining = false
     let fds = conns.keys()
     for i in 0..fds.len() {
@@ -1220,7 +1228,7 @@ priv fn host_sweep_conns(
     max_outbox: u64,
     sweep_now: u64,
     wall_ms: i64,
-) needs { SqliteFfi, PtyFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
+) needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
     if conns.is_empty() {
         return
     }
@@ -1271,7 +1279,7 @@ priv fn host_fanout_events(
     max_outbox: u64,
     now_ns: u64,
     wall_ms: i64,
-) needs { SqliteFfi, PtyFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
+) needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
     // 1. Resolve unicast owners (`ev.conn_id` or `browserHost.commands.<nodeId>` owner) and record
     //    every broadcast event in `rt.wire.event_ring` EVEN when 0 clients are connected (`M-011`)
     //    so reconnecting clients replay missed ring events cleanly!
@@ -1321,7 +1329,8 @@ priv fn host_fanout_events(
     if conns.len() == 0 {
         return
     }
-    let snapshots: Map<str, Option<WireTargetSnapshot>> = Map.new()
+    let snapshots: std.SecureMap<str, Option<WireTargetSnapshot>> =
+        std.SecureMap.new() ?? std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16]))
     let fds = conns.keys()
     for i in 0..fds.len() {
         let fd = fds[i]
@@ -1346,12 +1355,12 @@ priv fn host_fanout_events(
                         queued_any = keep
                     }
                     if !conn.model_replies.is_empty() {
-                        for (filter, rid) in move std.mem.take(mut conn.model_replies) {
+                        for (filter, profile, rid) in move std.mem.take(mut conn.model_replies) {
                             if model_pending(rt.subs, filter) {
-                                conn.model_replies.push((filter.clone(), rid.clone()))
+                                conn.model_replies.push((filter, profile, rid))
                                 continue
                             }
-                            let rows = da_runtime_rows(db, mut rt.subs, filter, .None)
+                            let rows = ac_runtime_rows_with_profile(db, mut rt.subs, filter, profile, .None)
                             let reply = host_wire_encode_reply_ok(rid, rows)
                             if !host_ws_queue_text(mut conn.outbox, reply, max_outbox) {
                                 keep = false
@@ -1402,11 +1411,11 @@ priv fn host_fanout_events(
                             if !rt.wire.conn_is_subscribed(conn.conn_id, target) { continue }
                             let compact = rt.wire.conn_sub_compact(conn.conn_id, target)
                             let cache_key = if compact { "1:$target" } else { "0:$target" }
-                            if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && snapshots.lookup(cache_key).is_none() {
+                            if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && !snapshots.contains(cache_key) {
                                 let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
                                 snapshots.insert(cache_key.clone(), move proj)
                             }
-                            let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.lookup(cache_key) {
+                            let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.get_view(cache_key) {
                                 .Some(.Some(s)) => (.Some(s.clone_snap()), false),
                                 .Some(.None) => (.None, true),
                                 .None => (.None, false),
@@ -1435,11 +1444,11 @@ priv fn host_fanout_events(
                             }
                             let compact = rt.wire.conn_sub_compact(conn.conn_id, target)
                             let cache_key = if compact { "1:$target" } else { "0:$target" }
-                            if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && snapshots.lookup(cache_key).is_none() {
+                            if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && !snapshots.contains(cache_key) {
                                 let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
                                 snapshots.insert(cache_key.clone(), move proj)
                             }
-                            let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.lookup(cache_key) {
+                            let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.get_view(cache_key) {
                                 .Some(.Some(s)) => (.Some(s.clone_snap()), false),
                                 .Some(.None) => (.None, true),
                                 .None => (.None, false),

@@ -183,7 +183,7 @@ pub fn AcpSessionMachine.control_response(
         if !m.steers.contains(id) || m.approval_gate.active_turn_id != .Some(pending.turn.clone()) { return [] }
         let steer_method = match m.capabilities.selected_transport("steer") {
             .Some(tx) => tx.method,
-            .None => if m.capabilities.features.lookup("transport") == .Some("\"prompt\"") { "session/prompt" } else { "_lody/session/steer" },
+            .None => if m.capabilities.features.get_view("transport") is .Some(tv) && tv == "\"prompt\"" { "session/prompt" } else { "_lody/session/steer" },
         }
         let prompt = steer_method == "session/prompt"
         let standard = steer_method == "session/steer"

@@ -419,7 +419,7 @@ pub fn host_tx_apply_overlay_effects(mut state: HostTxOverlayState, move effects
                 state.task_cleanup_locks.insert(task_id, lock_gen)
             },
             .ReleaseTaskCleanupLock { task_id, lock_gen } => {
-                if state.task_cleanup_locks.lookup(task_id) is .Some(cur) && cur == lock_gen {
+                if state.task_cleanup_locks.get_view(task_id) is .Some(cur) && cur == lock_gen {
                     let _ = state.task_cleanup_locks.remove(task_id)
                 }
             },
@@ -430,7 +430,7 @@ pub fn host_tx_apply_overlay_effects(mut state: HostTxOverlayState, move effects
                 let _ = state.browser_nodes.remove(node_id)
             },
             .SetPluginCatalog { plugin_id, generation, active } => {
-                let prev = state.plugin_generations.lookup(plugin_id) ?? 0i64
+                let prev = state.plugin_generations.get_view(plugin_id) ?? 0i64
                 if generation >= prev {
                     state.plugin_generations.insert(plugin_id.clone(), generation)
                     if active {

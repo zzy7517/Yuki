@@ -740,8 +740,8 @@ liveDescribe(
       const opNames = ops.map((entry) =>
         isRecord(entry) && typeof entry.name === "string" ? entry.name : "",
       );
-      expect(opNames.length).toBe(331);
-      expect(new Set(opNames).size).toBe(331);
+      expect(opNames.length).toBe(332);
+      expect(new Set(opNames).size).toBe(332);
       expect(opNames).toContain("agents.resolveRuntime");
       expect(opNames).toContain("conversations.ensureGlobalLeader");
       expect(opNames).toContain("sshHosts.add");

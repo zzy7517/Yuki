@@ -2,7 +2,13 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { expect, it } from "vitest";
-import { createBufferPool, type BloodWasmBufferApi } from "../src/runtime.mjs";
+import { createFrameRuntime, type FrameWasmExports } from "../src/frame.mjs";
+import {
+  createBufferPool,
+  createSharedRuntime,
+  type BloodWasmBufferApi,
+} from "../src/runtime.mjs";
+import { createTransportRuntime } from "../src/transport.mjs";
 
 interface CoreTrapExports extends BloodWasmBufferApi {
   readonly __wasm_call_ctors?: () => void;
@@ -18,22 +24,37 @@ interface CoreTrapExports extends BloodWasmBufferApi {
   readonly yuki_cpu: (busy: number, total: number, logical: number) => number;
 }
 
+interface FrameTrapExports extends FrameWasmExports {
+  readonly __wasm_call_ctors?: () => void;
+}
+
+interface TransportTrapExports {
+  readonly __wasm_call_ctors?: () => void;
+  readonly yuki_route: (
+    fallback: number,
+    attached: number,
+    network: number,
+  ) => number;
+}
+
+type AnyTrapExports = CoreTrapExports & FrameTrapExports & TransportTrapExports;
+
 declare const WebAssembly: {
   readonly Module: new (bytes: Uint8Array) => object;
   readonly Instance: new (
     mod: object,
   ) => {
-    readonly exports: CoreTrapExports;
+    readonly exports: AnyTrapExports;
   };
   readonly RuntimeError: new (message?: string) => Error;
 };
 
-function loadCoreFactory(): () => CoreTrapExports {
-  const coreSource = readFileSync(
-    join(import.meta.dirname, "../src/core.gen.mjs"),
-    "utf8",
-  );
-  const payloadMatch = /export const core =\s*"([^"]+)";/u.exec(coreSource);
+function loadWasmFactory(
+  relPath: string,
+  pattern: RegExp,
+): () => AnyTrapExports {
+  const source = readFileSync(join(import.meta.dirname, relPath), "utf8");
+  const payloadMatch = pattern.exec(source);
   expect(payloadMatch?.[1]).toBeDefined();
   const wasmBytes = inflateRawSync(
     Buffer.from(payloadMatch?.[1] ?? "", "base64"),
@@ -45,6 +66,13 @@ function loadCoreFactory(): () => CoreTrapExports {
     initialize?.();
     return api;
   };
+}
+
+function loadCoreFactory(): () => CoreTrapExports {
+  return loadWasmFactory(
+    "../src/core.gen.mjs",
+    /export const core =\s*"([^"]+)";/u,
+  );
 }
 
 it("retires a trapped Blood 0.0.28 wasm32 instance without calling blood_free and recovers", () => {
@@ -207,4 +235,135 @@ it("does not retire the pooled instance when a >1MiB disposable instance traps",
   expect(pool.withBuffer(64, (api) => api.id)).toBe(1);
   expect(freed).toEqual([1, 1]);
   expect(created).toBe(2);
+});
+
+it("retires and recreates the shared singleton and scratch views after a genuine wasm trap", () => {
+  const instantiate = loadCoreFactory();
+  let created = 0;
+  const { shared, scratch } = createSharedRuntime(() => {
+    created += 1;
+    return instantiate();
+  });
+
+  const outScratch = scratch(Float64Array, 3);
+  const beforeView = outScratch();
+  expect(shared.yuki_cpu(50, 100, 4)).toBe(2);
+  expect(created).toBe(1);
+
+  // Trigger a genuine Blood 0.0.28 freestanding wasm32 trap on `shared`.
+  const oobPtr = 2_147_483_632;
+  expect(() => {
+    shared.yuki_order(oobPtr, 100, oobPtr, 10, oobPtr, 10);
+  }).toThrow(WebAssembly.RuntimeError);
+
+  // Next call lazily instantiates a fresh core Wasm instance and re-allocates scratch views.
+  const afterView = outScratch();
+  expect(created).toBe(2);
+  expect(afterView.buffer).not.toBe(beforeView.buffer);
+  expect(shared.yuki_cpu(25, 100, 8)).toBe(2);
+});
+
+it("retires and recreates frame singleton and scratch buffers after a wasm trap", () => {
+  const instantiateFrame: () => FrameTrapExports = loadWasmFactory(
+    "../src/frame.gen.mjs",
+    /export const frame =\s*"([^"]+)";/u,
+  );
+
+  let created = 0;
+  let shouldTrapNextWrite = false;
+  const runtime = createFrameRuntime(() => {
+    created += 1;
+    const raw = instantiateFrame();
+    let retired = false;
+    return {
+      memory: raw.memory,
+      blood_alloc(length, align) {
+        if (retired) {
+          throw new WebAssembly.RuntimeError("retired frame blood_alloc");
+        }
+        return raw.blood_alloc(length, align);
+      },
+      yuki_frame_write(ptr, len, type, id, ack, bodyLen) {
+        if (retired) {
+          throw new WebAssembly.RuntimeError("retired frame write");
+        }
+        if (shouldTrapNextWrite) {
+          shouldTrapNextWrite = false;
+          retired = true;
+          throw new WebAssembly.RuntimeError("simulated frame trap");
+        }
+        return raw.yuki_frame_write(ptr, len, type, id, ack, bodyLen);
+      },
+      yuki_frame_read(ptr, len, available, outPtr, outLen) {
+        if (retired) {
+          throw new WebAssembly.RuntimeError("retired frame read");
+        }
+        return raw.yuki_frame_read(ptr, len, available, outPtr, outLen);
+      },
+    };
+  });
+
+  const payload = Buffer.from("ping");
+  const encodedBefore = runtime.frameBytes(1, 7, 3, payload);
+  expect(encodedBefore).toBeDefined();
+  expect(created).toBe(1);
+
+  shouldTrapNextWrite = true;
+  expect(() => runtime.frameBytes(1, 8, 3, payload)).toThrow(
+    WebAssembly.RuntimeError,
+  );
+
+  // Subsequent frameBytes + frameSize recover on a fresh instance with fresh scratch buffers.
+  const encodedAfter = runtime.frameBytes(1, 9, 4, payload);
+  expect(created).toBe(2);
+  expect(encodedAfter).toBeDefined();
+  if (encodedAfter === undefined) {
+    throw new Error("expected frameBytes recovery buffer");
+  }
+  const fields = new Uint32Array(4);
+  const size = runtime.frameSize(encodedAfter, 0, encodedAfter.length, fields);
+  expect(size).toBe(encodedAfter.length);
+  expect([...fields]).toEqual([1, 9, 4, payload.length]);
+});
+
+it("retires and recreates transport singleton after a wasm trap", () => {
+  const instantiateTransport: () => TransportTrapExports = loadWasmFactory(
+    "../src/transport.gen.mjs",
+    /export const transport =\s*"([^"]+)";/u,
+  );
+
+  let created = 0;
+  let shouldTrapNext = false;
+  const transportApi = createTransportRuntime(() => {
+    created += 1;
+    const raw = instantiateTransport();
+    let retired = false;
+    return {
+      yuki_route(fallback: number, attached: number, network: number) {
+        if (retired) {
+          throw new WebAssembly.RuntimeError("retired transport instance");
+        }
+        if (shouldTrapNext) {
+          shouldTrapNext = false;
+          retired = true;
+          throw new WebAssembly.RuntimeError("simulated transport trap");
+        }
+        return raw.yuki_route(fallback, attached, network);
+      },
+    };
+  });
+
+  const before = transportApi.yuki_route(0, 1, 1);
+  expect(typeof before).toBe("number");
+  expect(created).toBe(1);
+
+  shouldTrapNext = true;
+  expect(() => transportApi.yuki_route(0, 1, 1)).toThrow(
+    WebAssembly.RuntimeError,
+  );
+
+  // Next call lazily instantiates a fresh transport instance and returns the same result.
+  const after = transportApi.yuki_route(0, 1, 1);
+  expect(created).toBe(2);
+  expect(after).toBe(before);
 });

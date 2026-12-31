@@ -514,96 +514,49 @@ priv enum HostPathDecode {
 }
 
 priv fn host_url_decode_path(raw: str) -> HostPathDecode {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let i: u64 = 0
-    while i < raw.len() {
-        let b = raw.byte(i)
-        if b == 0u8 || b == '\\' {
+    let bytes = try {
+        std.enc.percent_decode_bytes(raw)?
+    } catch {
+        std.Malformed { at } => {
+            let lim = if at > raw.len() { raw.len() } else { at }
+            for i in 0..lim {
+                let b = raw.byte(i)
+                if b == 0u8 || b == '\\' {
+                    return .Forbidden
+                }
+            }
+            return .BadRequest
+        },
+    }
+    let b = std.bytes.Bytes.from_vec(move bytes)
+    for i in 0..b.len() {
+        let ch = b.byte(i)
+        if ch == 0u8 || ch == '\\' {
             return .Forbidden
         }
-        if b == '%' {
-            if i + 2 >= raw.len() {
-                return .BadRequest
-            }
-            let hi = host_boot_hex_val(raw.byte(i + 1))
-            let lo = host_boot_hex_val(raw.byte(i + 2))
-            if hi < 0 || lo < 0 {
-                return .BadRequest
-            }
-            let decoded_b = ((hi << 4) | lo).to_u8()
-            if decoded_b == 0u8 || decoded_b == '\\' {
-                return .Forbidden
-            }
-            out.push_byte(decoded_b)
-            i += 3
-        } else {
-            out.push_byte(b)
-            i += 1
-        }
     }
-    if !host_is_valid_utf8(out.view_of()) {
-        return .BadRequest
+    let decoded = try {
+        b.into_str()?
+    } catch {
+        std.Malformed { .. } => return .BadRequest,
     }
-    .Ok { decoded: out.into_str_lossy() }
+    .Ok { decoded }
 }
 
 priv fn host_url_decode_param(raw: str) -> Option<str> {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let i: u64 = 0
-    while i < raw.len() {
-        let b = raw.byte(i)
-        if b == '+' {
-            out.push_byte(' ')
-            i += 1
-        } else if b == '%' {
-            if i + 2 >= raw.len() {
-                return .None
-            }
-            let hi = host_boot_hex_val(raw.byte(i + 1))
-            let lo = host_boot_hex_val(raw.byte(i + 2))
-            if hi < 0 || lo < 0 {
-                return .None
-            }
-            out.push_byte(((hi << 4) | lo).to_u8())
-            i += 3
-        } else {
-            out.push_byte(b)
-            i += 1
-        }
+    let out = ""
+    try {
+        std.enc.push_percent_decode_form(mut out, raw)?
+    } catch {
+        std.Malformed { .. } => return .None,
     }
-    if !host_is_valid_utf8(out.view_of()) {
-        return .None
-    }
-    .Some(out.into_str_lossy())
-}
-
-priv fn host_base64url_encode(src: [u8]) -> str {
-    let std_b64 = host_base64_encode(src)
-    let out = std.bytes.Bytes.with_capacity(std_b64.len())
-    for i in 0..std_b64.len() {
-        let c = std_b64.byte(i)
-        if c == '+' {
-            out.push_byte('-')
-        } else if c == '/' {
-            out.push_byte('_')
-        } else if c != '=' {
-            out.push_byte(c)
-        }
-    }
-    out.into_str_lossy()
+    .Some(out)
 }
 
 /// 43-char base64url SHA-256 of `"yuki-cookie:<token>"` (exact interop with `apps/host/src/access.ts:148-150`).
 priv fn host_cookie_secret(master_token: str) -> str {
-    let input = std.bytes.Bytes.with_capacity(12 + master_token.len())
-    input.push_str("yuki-cookie:")
-    input.push_str(master_token)
-    let digest = std.crypto.sha256(input.view_of())
-    let db = std.bytes.Bytes.with_capacity(32)
-    for i in 0u64..32u64 {
-        db.push_byte(digest[i])
-    }
-    host_base64url_encode(db.view_of())
+    let digest = std.crypto.sha256("yuki-cookie:$master_token")
+    std.enc.base64_str(digest, .UrlNoPad)
 }
 
 priv fn host_extract_cookie(headers_text: str, target_name: str) -> Option<str> {
@@ -1245,8 +1198,7 @@ priv fn host_json_error(msg: str) -> str {
 }
 
 priv fn host_handle_commit_turn(db: SqliteDb, body: str) -> (u16, str, str) needs { SqliteFfi } {
-    let raw = host_str_bytes(body)
-    let c = std.json.Cursor.new(raw.view_of())
+    let c = std.json.Cursor.new(body)
     let commit = try {
         let session_id = c.field("sessionId")?.as_str()?
         let entry_id = c.field("entryId")?.as_str()?
@@ -1305,8 +1257,7 @@ priv fn host_handle_commit_turn(db: SqliteDb, body: str) -> (u16, str, str) need
 }
 
 priv fn host_handle_create_project(db: SqliteDb, body: str) -> (u16, str, str) needs { SqliteFfi } {
-    let raw = host_str_bytes(body)
-    let c = std.json.Cursor.new(raw.view_of())
+    let c = std.json.Cursor.new(body)
     let seed = try {
         let project_id = c.field("projectId")?.as_str()?
         let project_name = c.field("projectName")?.as_str()?
@@ -1404,13 +1355,12 @@ priv fn host_dispatch_http(
     cors_origin: Option<str>,
     mut out: std.bytes.Bytes,
     mut out_events: Vec<HostWireOutboundEvent>,
-) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let method = req.method
     let path = req.path
     let is_head = method == "HEAD"
     if (method == "GET" || is_head) && path == "/up" {
-        let up_bytes = host_str_bytes("ok\n")
-        host_write_http_bytes_response(mut out, 200u16, "OK", "text/plain; charset=utf-8", up_bytes.view_of(), is_head, "no-store", cors_origin)
+        host_write_http_bytes_response(mut out, 200u16, "OK", "text/plain; charset=utf-8", "ok\n", is_head, "no-store", cors_origin)
         return
     }
     if method == "GET" && path == "/health" {
@@ -1444,8 +1394,8 @@ priv fn host_dispatch_http(
         w.field_str("worktreesDir", meta.worktrees_dir)
         w.field_str("sqliteVersion", meta.sqlite_version)
         w.end_object()
-        let vbytes = host_str_bytes(w.finish())
-        host_write_http_bytes_response(mut out, 200u16, "OK", "application/json; charset=utf-8", vbytes.view_of(), is_head, "no-store", cors_origin)
+        let version_json = w.finish()
+        host_write_http_bytes_response(mut out, 200u16, "OK", "application/json; charset=utf-8", version_json, is_head, "no-store", cors_origin)
         return
     }
     if method == "GET" && path == "/ready" {

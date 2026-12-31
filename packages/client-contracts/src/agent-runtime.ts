@@ -49,20 +49,51 @@ export interface AgentRuntimeModel {
   effortsUnknown?: boolean | undefined;
 }
 
+/** Transport mechanism used to connect to an agent runtime. */
+export type AgentRuntimeTransport =
+  | "bundled-lody-adapter"
+  | "native-acp-direct"
+  | "custom-acp";
+
+/** How the runtime executable was resolved on the machine. */
+export type AgentRuntimeSource =
+  | "managed"
+  | "explicit_path"
+  | "local_existing"
+  | "detected_local"
+  | "custom_acp";
+
+/** Machine-scoped connection configuration summary for an agent runtime. */
+export interface AgentRuntimeConfigView {
+  explicitCliPath?: string | null;
+  detectedLocalPath?: string | null;
+  reuseLocalCli?: boolean;
+  autoInstall?: boolean;
+  customAcpCommand?: string | null;
+  customAcpArgs?: string[];
+}
+
 /** An external runtime, as a machine has it. */
 export interface AgentRuntimeInfo {
   /** `claude`, `codex`, ... or `acp.<id>`. */
   id: AgentRuntime;
   label: string;
+  /** The machine is still probing. A single-runtime read joins the existing probe. */
+  modelsPending?: boolean;
   /** Installed and signed in; installed and not signed in; not installed; or asking failed. */
   status: "available" | "unauthenticated" | "missing" | "error";
   version?: string;
   detail?: string;
+  /** Machine-readable diagnostic code (`"local_cli_unapproved"`, `"invalid_cli_path"`, `"missing_bundle"`, `"installing"`, `"probe_timeout"`, `"probe_failed"`). */
+  errorCode?: string;
   /**
    * Whether a session on it can be a Leader's, by what the runtime declares here: the same word
    * as `AgentView.canLead`. Absent on an older host, and on a row that cannot run.
    */
   canLead?: boolean;
+  transport?: AgentRuntimeTransport;
+  source?: AgentRuntimeSource;
+  config?: AgentRuntimeConfigView;
   models: AgentRuntimeModel[];
 }
 

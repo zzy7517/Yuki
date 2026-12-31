@@ -113,7 +113,7 @@ test "W13-02 catalog maps all 17 built-in runtimes and custom acp.<slug> with ze
     assert all[0].id == "claude" && all[0].transport == .BundledLodyAdapter && all[0].can_lead && all[0].lody_extensions
     assert all[1].id == "codex" && all[1].transport == .BundledLodyAdapter && all[1].can_lead && all[1].lody_extensions
     assert all[2].id == "opencode" && all[2].transport == .NativeAcpDirect && !all[2].lody_extensions
-    assert all[3].id == "pi" && all[3].transport == .Unsupported && all[3].unsupported_reason.is_some()
+    assert all[3].id == "pi" && all[3].transport == .Unsupported && !all[3].bundled_runtime && all[3].unsupported_reason.is_some()
     assert all[4].id == "antigravity" && all[4].transport == .NativeAcpDirect && all[4].can_lead
     assert all[5].id == "grok" && all[5].transport == .NativeAcpDirect
     assert all[8].id == "vibe" && all[8].transport == .NativeAcpDirect
@@ -740,4 +740,31 @@ test "W13-02 standalone to_driver_open_request forwards forkNativeId, forkTurnId
         bad_req.config_option_values_json = .Some("[1,2,3]")
         assert adapter_build_launch_config(move bad_req) is .Err(.InvalidLaunchConfig { .. })
     }
+}
+
+test "Track2: Lody-exact native auth subcommands for claude, codex, antigravity, grok, and kimi" {
+    let cl_st = da_native_auth_status_args("claude")
+    assert cl_st.len() == 3 && cl_st[0] == "auth" && cl_st[1] == "status" && cl_st[2] == "--json"
+    let cx_st = da_native_auth_status_args("codex")
+    assert cx_st.len() == 2 && cx_st[0] == "login" && cx_st[1] == "status"
+
+    let cl_in = da_native_login_args_for("claude", .None, .None, false)
+    assert cl_in.len() == 3 && cl_in[0] == "auth" && cl_in[1] == "login" && cl_in[2] == "--claudeai"
+    let cx_local = da_native_login_args_for("codex", .None, .None, false)
+    assert cx_local.len() == 1 && cx_local[0] == "login"
+    let cx_ssh = da_native_login_args_for("codex", .None, .None, true)
+    assert cx_ssh.len() == 2 && cx_ssh[0] == "login" && cx_ssh[1] == "--device-auth"
+    let agy_in = da_native_login_args_for("antigravity", .None, .None, false)
+    assert agy_in.len() == 3 && agy_in[0] == "acp" && agy_in[1] == "--login" && agy_in[2] == "--disable-telemetry"
+    let grok_in = da_native_login_args_for("grok", .None, .None, false)
+    assert grok_in.len() == 2 && grok_in[0] == "login" && grok_in[1] == "--device-auth"
+    let kimi_in = da_native_login_args_for("kimi", .None, .None, false)
+    assert kimi_in.len() == 2 && kimi_in[0] == "acp" && kimi_in[1] == "--login"
+
+    let cl_out = da_native_logout_args("claude", .None)
+    assert cl_out.len() == 2 && cl_out[0] == "auth" && cl_out[1] == "logout"
+    let cx_out = da_native_logout_args("codex", .None)
+    assert cx_out.len() == 1 && cx_out[0] == "logout"
+    let grok_out = da_native_logout_args("grok", .None)
+    assert grok_out.len() == 1 && grok_out[0] == "logout"
 }

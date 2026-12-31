@@ -73,7 +73,7 @@ pub fn domain_relay_devbox_dispatch(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> Option<HostApiCallResult> needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Random } {
     if target != "relay" {
         return .None
     }
@@ -136,7 +136,7 @@ pub fn domain_relay_devbox_project_state(
     target: str,
     compact: bool,
     now_ms: i64,
-) -> Option<WireTargetSnapshot> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> Option<WireTargetSnapshot> needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Random } {
     if target != "relay" {
         return .None
     }
@@ -348,7 +348,7 @@ priv fn drelay_save_config(
     drelay_save_config_with_connect(db, cfg, .None, now_ms)?
 }
 
-priv fn drelay_load_identity(data_dir: str) -> HostRelayIdentity needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+priv fn drelay_load_identity(data_dir: str) -> HostRelayIdentity needs { TlsFfi, std.sys.Fs, std.sys.Random } fails { ServerError } {
     host_relay_load_or_create_identity(data_dir)?
 }
 
@@ -377,7 +377,7 @@ priv fn drelay_build_status_json(
     db: SqliteDb,
     rt: HostRuntimeState,
     data_dir: str,
-) -> str needs { SqliteFfi, std.sys.Fs, std.sys.Random } fails { ServerError } {
+) -> str needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Random } fails { ServerError } {
     let cfg = drelay_load_config(db)?
     let identity = drelay_load_identity(data_dir)?
     if rt.relay_live is .Some(live) {
@@ -654,7 +654,7 @@ priv fn drelay_plan_ssh_host(
     mac_data_dir: str,
     info: DrelaySshHostInfo,
     now_ms: i64,
-) -> Option<str> needs { SqliteFfi, std.sys.Fs, std.sys.Random } fails { ServerError } {
+) -> Option<str> needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Random } fails { ServerError } {
     if info.machine_status != "online" || info.ssh_last_test_ok != .Some(true) {
         return .None
     }
@@ -791,7 +791,7 @@ priv fn drelay_handle_status(
     db: SqliteDb,
     rt: HostRuntimeState,
     data_dir: str,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Random } {
     match try drelay_build_status_json(db, rt, data_dir) {
         .Ok(json) => .Ok { result_json: json, events: [] },
         .Err(err) => .Err { message: err.format(), problem_code: .Some("relay_error") },
@@ -811,7 +811,7 @@ priv fn drelay_handle_configure(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let url_patch: Option<str> = match host_json_opt_nullable_str(doc, "url") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => .None,
@@ -894,7 +894,7 @@ priv fn drelay_handle_start_local(
     rt: HostRuntimeState,
     data_dir: str,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let identity = match try drelay_load_identity(data_dir) {
         .Ok(id) => id,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("relay_error") },
@@ -1020,7 +1020,7 @@ priv fn drelay_handle_create_pairing_code(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let mode = match host_json_opt_str_checked(doc, "mode") {
         .Ok(.None) => "relay-only",
         .Ok(.Some(m)) if m == "auto" || m == "relay-only" => m,
@@ -1445,7 +1445,7 @@ priv fn drelay_handle_devbox_pair(
     doc: std.json.Cursor,
     caller: CallerContext,
     now_ms: i64,
-) -> HostApiCallResult needs { std.sys.Env, std.sys.Process, std.sys.Clock, SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> HostApiCallResult needs { std.sys.Env, std.sys.Process, std.sys.Clock, SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Random } {
     if caller.device_id.is_some() {
         return .Err {
             message: "Pair a phone from the local desktop",

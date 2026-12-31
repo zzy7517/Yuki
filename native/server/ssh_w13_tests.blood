@@ -729,22 +729,22 @@ test "D05 domain_ssh_ops exports exact 13 canonical P1 ops (including sessions/s
     for i in 0..ops.len() {
         assert ops[i].target == "sshHosts"
         assert ops[i].name == "sshHosts.${ops[i].action}"
-        assert seen.lookup(ops[i].name).is_none()
+        assert !seen.contains(ops[i].name)
         seen.insert(ops[i].name.clone(), true)
     }
-    assert seen.lookup("sshHosts.add").is_some()
-    assert seen.lookup("sshHosts.update").is_some()
-    assert seen.lookup("sshHosts.remove").is_some()
-    assert seen.lookup("sshHosts.connect").is_some()
-    assert seen.lookup("sshHosts.disconnect").is_some()
-    assert seen.lookup("sshHosts.submit").is_some()
-    assert seen.lookup("sshHosts.details").is_some()
-    assert seen.lookup("sshHosts.sessions").is_some()
-    assert seen.lookup("sshHosts.stopSession").is_some()
-    assert seen.lookup("sshHosts.test").is_some()
-    assert seen.lookup("sshHosts.configHosts").is_some()
-    assert seen.lookup("sshHosts.resolveConfigHost").is_some()
-    assert seen.lookup("sshHosts.importConfig").is_some()
+    assert seen.contains("sshHosts.add")
+    assert seen.contains("sshHosts.update")
+    assert seen.contains("sshHosts.remove")
+    assert seen.contains("sshHosts.connect")
+    assert seen.contains("sshHosts.disconnect")
+    assert seen.contains("sshHosts.submit")
+    assert seen.contains("sshHosts.details")
+    assert seen.contains("sshHosts.sessions")
+    assert seen.contains("sshHosts.stopSession")
+    assert seen.contains("sshHosts.test")
+    assert seen.contains("sshHosts.configHosts")
+    assert seen.contains("sshHosts.resolveConfigHost")
+    assert seen.contains("sshHosts.importConfig")
 }
 
 test "D05 domain_ssh: all 11 P1 ops, sshHosts state target, delete-refusal guards, and config import" {

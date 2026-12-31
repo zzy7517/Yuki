@@ -221,7 +221,7 @@ priv fn w3a4_pump_devbox_until_done(
 // ============================================================================
 
 test "W3A4 M-011: event_ring records offline events for reconnect replay and FramePacer paces deltas until due_paced_targets" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         if sqlite_version_number()? < HOST_MIN_SQLITE_VERSION_NUMBER { return }
         let tmp = std.r#test.TempDir.with_prefix("ys-w3a4-m011")?
         defer tmp.close_quiet()
@@ -364,7 +364,7 @@ test "W3A4 M-011: event_ring records offline events for reconnect replay and Fra
 // ============================================================================
 
 test "W3A4 M-012: /artifacts/{_libs,_blob,<id>/vN/<name>} headers/ETag/304/SVG-sandbox and HEAD /attachments Content-Length" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         if sqlite_version_number()? < HOST_MIN_SQLITE_VERSION_NUMBER { return }
         let tmp = std.r#test.TempDir.with_prefix("ys-w3a4-m012")?
         defer tmp.close_quiet()
@@ -795,7 +795,7 @@ test "W3A4 M-014: auto-token defaults to 0600 <dataDir>/access-token for --devbo
 // ============================================================================
 
 test "W3A4 M-015: 8 MiB WS cap, op:native broadcast, problem.params, 15s handshake 1002, unicast conn_id, unordered fast-lane" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         if sqlite_version_number()? < HOST_MIN_SQLITE_VERSION_NUMBER { return }
         // 1. 8 MiB WS frame cap: 4 MiB frame decodes cleanly!
         assert HOST_WS_DEFAULT_MAX_FRAME_BYTES == 8_388_608u64
@@ -921,7 +921,7 @@ test "W3A4 M-015: 8 MiB WS cap, op:native broadcast, problem.params, 15s handsha
         conns.insert(s3_fd, move conn3)
         // At +14s, still alive!
         host_sweep_conns(db, mut poll, mut rt, mut conns, 5_000_000_000u64, 60_000_000_000u64, 15_000_000_000u64, WIRE_OUTBOX_HARD_CAP_BYTES, 15_000_000_000u64, 15000i64)
-        assert conns.lookup(s3_fd).is_some()
+        assert conns.contains(s3_fd)
         // At +15s, sends `protocol_mismatch` error JSON + WS Close `1002`!
         host_sweep_conns(db, mut poll, mut rt, mut conns, 5_000_000_000u64, 60_000_000_000u64, 15_000_000_000u64, WIRE_OUTBOX_HARD_CAP_BYTES, 16_000_000_000u64, 16000i64)
         let hs_bytes = w3a4_drain_fd(c3_fd)
@@ -966,7 +966,7 @@ test "W3A4 M-015: 8 MiB WS cap, op:native broadcast, problem.params, 15s handsha
 // ============================================================================
 
 test "W3A4 M-016: static .br/.gz + Vary + immutable + ETag/304, /version commit, Origin /ws-only gate, and announce.ts banner" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         if sqlite_version_number()? < HOST_MIN_SQLITE_VERSION_NUMBER { return }
         let tmp = std.r#test.TempDir.with_prefix("ys-w3a4-m016")?
         defer tmp.close_quiet()

@@ -77,7 +77,7 @@ pub struct RemoteBrwState {
     pub next_tab_seq: u64
     pub in_flight_commands: u64
     pub disposed: bool
-    tabs: Vec<RemoteBrwTab>
+    pub tabs: Vec<RemoteBrwTab>
 }
 
 pub fn remote_brw_state_new(

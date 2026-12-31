@@ -877,7 +877,7 @@ priv fn dpl_recent_parent_paths(
     let seen: Map<str, bool> = Map.new()
     for i in 0..recent_rows.len() {
         let p = recent_rows[i].path
-        if seen.lookup(p).is_none() {
+        if !seen.contains(p) {
             seen.insert(p.clone(), true)
             merged.push((p.clone(), recent_rows[i].used_at))
         }
@@ -896,7 +896,7 @@ priv fn dpl_recent_parent_paths(
         while stmt.step()? is .Row {
             let ppath = stmt.column_text(0)?
             let created = stmt.column_i64(1)
-            if seen.lookup(ppath).is_none() {
+            if !seen.contains(ppath) {
                 seen.insert(ppath.clone(), true)
                 merged.push((ppath, created))
             }
@@ -911,7 +911,7 @@ priv fn dpl_recent_parent_paths(
     let cap = if merged.len() < max_n { merged.len() } else { max_n }
     for i in 0..cap {
         if places_parent_path(merged[i].0) is .Some(up) {
-            if seen_parents.lookup(up).is_none() {
+            if !seen_parents.contains(up) {
                 seen_parents.insert(up.clone(), true)
                 parents.push(up)
             }
@@ -1275,7 +1275,7 @@ pub fn domain_places_project_state(
     let seen: Map<str, bool> = Map.new()
     for i in 0..recent_rows.len() {
         let r = recent_rows[i]
-        if seen.lookup(r.path).is_some() {
+        if seen.contains(r.path) {
             continue
         }
         seen.insert(r.path.clone(), true)
@@ -1302,7 +1302,7 @@ pub fn domain_places_project_state(
             let pid = stmt.column_text(0)?
             let ppath = stmt.column_text(1)?
             let created = stmt.column_i64(2)
-            if seen.lookup(ppath).is_none() {
+            if !seen.contains(ppath) {
                 seen.insert(ppath.clone(), true)
                 merged.push(DplRecentProjectEntry {
                     path: ppath,

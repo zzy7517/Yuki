@@ -1,0 +1,470 @@
+namespace yuki_server
+
+// ============================================================================
+// Regression Tests: Native Mistral Vibe, Antigravity, and Cursor Quota Probes
+// (Primary Host + Remote Daemon `runtime.accountUsage` + `remote.login_env` PATH)
+//
+// Strictly isolated TempDir + loopback mock HTTP servers only.
+// NEVER touches `~/.yuki`, `~/.vibe`, `~/.cursor`, or external internet!
+// ============================================================================
+
+test "subscription_providers: Antigravity usage JSON projection, zero/exhausted bounds, error classification, and AccountRead round-trip" {
+    let raw = r#"{
+      "conversation_id": "",
+      "status": "SUCCESS",
+      "command": {
+        "name": "usage",
+        "data": {
+          "groups": [
+            {
+              "name": "Gemini Models",
+              "buckets": [
+                {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.75, "reset_time": "2027-01-06T15:47:21Z"},
+                {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 1.0, "reset_time": "2026-12-31T06:14:06Z"},
+                {"id": "gemini-missing", "name": "Unknown", "window": "5h"}
+              ]
+            },
+            {
+              "name": "Claude and GPT models",
+              "buckets": [
+                {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.2, "reset_time": "2027-01-06T19:59:10Z"},
+                {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0, "reset_time": "2026-12-31T06:34:48Z"}
+              ]
+            }
+          ]
+        }
+      }
+    }"#
+    let r = dsub_idle_reading("antigravity", .None, .None)
+    assert dsub_agy_parse_usage(mut r, raw) == ""
+    assert r.status == "ok"
+    assert !r.rate_limited
+    assert r.pools_json.contains("\"name\":\"Gemini Models\"")
+    assert r.pools_json.contains("\"name\":\"Claude and GPT models\"")
+    assert !r.pools_json.contains("gemini-missing")
+    // Shortest window (5h = 18000000ms) sorted before weekly (604800000ms), and exact 0% used preserved.
+    let i_5h = r.pools_json.find("gemini-5h") ?? 99999u64
+    let i_wk = r.pools_json.find("gemini-weekly") ?? 0u64
+    assert i_5h < i_wk
+    assert r.pools_json.contains("\"usedRatio\":0")
+    assert r.pools_json.contains("\"usedRatio\":0.25")
+    assert r.pools_json.contains("\"usedRatio\":1")
+    assert r.pools_json.contains("\"durationMs\":18000000")
+    assert r.pools_json.contains("\"durationMs\":604800000")
+
+    // Round-trip across remote daemon `AccountRead` wire format preserves pools, durations, resetsAt, and zero.
+    let wire = dsub_encode_account_read(r, "")
+    let dst = dsub_idle_reading("antigravity", .None, .None)
+    assert dsub_apply_account_read(mut dst, wire) == ""
+    assert dst.status == "ok"
+    assert dst.pools_json.contains("\"name\":\"Gemini Models\"")
+    assert dst.pools_json.contains("\"name\":\"Claude and GPT models\"")
+    assert dst.pools_json.contains("\"usedRatio\":0")
+    assert dst.pools_json.contains("\"durationMs\":18000000")
+    assert dst.pools_json.contains("\"durationMs\":604800000")
+
+    // Rate-limited only when EVERY reported pool has an exhausted bucket.
+    let exhausted = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+      {"name":"Gemini Models","buckets":[{"id":"g-5h","name":"5h","window":"5h","remaining_fraction":0}]},
+      {"name":"Claude and GPT models","buckets":[{"id":"c-5h","name":"5h","window":"5h","remaining_fraction":0}]}
+    ]}}}"#
+    let r_lim = dsub_idle_reading("antigravity", .None, .None)
+    assert dsub_agy_parse_usage(mut r_lim, exhausted) == ""
+    assert r_lim.rate_limited
+
+    // Empty groups or all-invalid buckets -> usage_unsupported (never 0% used).
+    let empty_g = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"bad","name":"Bad","remaining_fraction":1.5}]}]}}}"#
+    let r_empty = dsub_idle_reading("antigravity", .None, .None)
+    assert dsub_agy_parse_usage(mut r_empty, empty_g) == "usage_unsupported"
+
+    // Error classification from stderr / status error text.
+    assert dsub_agy_classify_error_text("Error: Please sign in to view account usage.") == "not_signed_in"
+    assert dsub_agy_classify_error_text("Error: unknown command \"usage\" for \"agy\"") == "usage_unsupported"
+    assert dsub_agy_classify_error_text("Unsupported auth mode: API key has no subscription") == "no_subscription"
+    assert dsub_agy_classify_error_text("HTTP 429 rate limit exceeded") == "rate_limited"
+    assert dsub_agy_classify_error_text("opaque crash") == "provider_error"
+}
+
+test "subscription_providers: Mistral Vibe budget projection, dotenv parser, and AccountRead round-trip" {
+    let raw = r#"{
+      "vibe_budget": {"usage_percentage": 12.5, "initial_budget": 200, "reset_at": "2027-01-10T00:00:00.000Z", "payg_enabled": false},
+      "email": "redacted@example.invalid",
+      "other_budget": {"usage_percentage": 90}
+    }"#
+    let r = dsub_idle_reading("vibe", .None, .None)
+    assert dsub_vibe_project_budget(mut r, raw) == ""
+    assert r.status == "ok"
+    assert !r.rate_limited
+    assert r.pools_json.contains("\"id\":\"vibe-budget\"")
+    assert r.pools_json.contains("\"label\":\"Vibe Code\"")
+    assert r.pools_json.contains("\"usedRatio\":0.125")
+    assert r.pools_json.contains("\"resetsAt\":")
+    assert !r.pools_json.contains("example.invalid")
+
+    // Round-trip across remote daemon `AccountRead`.
+    let wire = dsub_encode_account_read(r, "")
+    let dst = dsub_idle_reading("vibe", .None, .None)
+    assert dsub_apply_account_read(mut dst, wire) == ""
+    assert dst.status == "ok"
+    assert dst.pools_json.contains("\"id\":\"vibe-budget\"")
+    assert dst.pools_json.contains("\"label\":\"Vibe Code\"")
+    assert dst.pools_json.contains("\"usedRatio\":0.125")
+
+    // Zero preserved, overage capped, rateLimited respects payg_enabled.
+    let r_zero = dsub_idle_reading("vibe", .None, .None)
+    assert dsub_vibe_project_budget(mut r_zero, r#"{"vibe_budget":{"usage_percentage":0,"initial_budget":1,"payg_enabled":false}}"#) == ""
+    assert !r_zero.rate_limited && r_zero.pools_json.contains("\"usedRatio\":0")
+
+    let r_over_payg = dsub_idle_reading("vibe", .None, .None)
+    assert dsub_vibe_project_budget(mut r_over_payg, r#"{"vibe_budget":{"usage_percentage":120,"initial_budget":1,"payg_enabled":true}}"#) == ""
+    assert !r_over_payg.rate_limited && r_over_payg.pools_json.contains("\"usedRatio\":1")
+
+    let r_over_cap = dsub_idle_reading("vibe", .None, .None)
+    assert dsub_vibe_project_budget(mut r_over_cap, r#"{"vibe_budget":{"usage_percentage":100,"initial_budget":1,"payg_enabled":false}}"#) == ""
+    assert r_over_cap.rate_limited
+
+    // Null or zero initial_budget -> usage_unsupported; missing usage_percentage -> unreadable.
+    let r_null = dsub_idle_reading("vibe", .None, .None)
+    assert dsub_vibe_project_budget(mut r_null, r#"{"vibe_budget":null}"#) == "usage_unsupported"
+    let r_zero_init = dsub_idle_reading("vibe", .None, .None)
+    assert dsub_vibe_project_budget(mut r_zero_init, r#"{"vibe_budget":{"initial_budget":0}}"#) == "usage_unsupported"
+    let r_bad = dsub_idle_reading("vibe", .None, .None)
+    assert dsub_vibe_project_budget(mut r_bad, r#"{"vibe_budget":{"initial_budget":1}}"#) == "unreadable"
+
+    // Dotenv parsing handles comments, export, quotes, inline comment after quotes, CRLF, and last-wins semantics.
+    let dotenv = "# comment\r\nMISTRAL_API_KEY='first'\r\nexport MISTRAL_API_KEY=\"second-key\" # prod\r\nOTHER=1\n"
+    assert dsub_vibe_parse_dotenv_key(dotenv, "MISTRAL_API_KEY") == .Some("second-key")
+    let dotenv_unquoted = "MISTRAL_API_KEY = bare-key # trailing\n"
+    assert dsub_vibe_parse_dotenv_key(dotenv_unquoted, "MISTRAL_API_KEY") == .Some("bare-key")
+    assert dsub_vibe_parse_dotenv_key("# MISTRAL_API_KEY=ignored\n", "MISTRAL_API_KEY").is_none()
+
+    // Verbatim real-CLI shapes: unified `cursor-agent usage --json` + `agy usage --json`.
+    let cur_raw = r#"{"status":"ok","plan":"Ultra","period":"monthly","usedPercent":33.29714285714286,"resetsAt":"2027-01-12T11:31:18Z","payAsYouGo":{"mode":"disabled"},"partialFailure":null}"#
+    let cr = dsub_idle_reading("cursor", .None, .None)
+    assert dsub_cursor_parse_unified(mut cr, cur_raw) == ""
+    assert cr.plan == .Some("ultra")
+    assert cr.pools_json.contains("0.33297")
+    let cur_wire = dsub_encode_account_read(cr, "")
+    let cur_dst = dsub_idle_reading("cursor", .None, .None)
+    assert dsub_apply_account_read(mut cur_dst, cur_wire) == ""
+    assert cur_dst.plan == .Some("ultra")
+    assert cur_dst.pools_json.contains("0.33297")
+
+    let agy_live_shape = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t76%\t2027-01-06T15:47:21Z\n","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"description":"Within each group...","groups":[{"name":"Gemini Models","description":"Models...","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"...","window":"weekly","remaining_fraction":0.7626780867576599,"reset_time":"2027-01-06T15:47:21Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","description":"...","window":"5h","remaining_fraction":0.8642470240592957,"reset_time":"2026-12-31T06:14:06Z"}]},{"name":"Claude and GPT models","description":"Models...","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","description":"...","window":"weekly","remaining_fraction":0.780188798904419,"reset_time":"2027-01-06T19:59:10Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","description":"...","window":"5h","remaining_fraction":0.6564813256263733,"reset_time":"2026-12-31T06:34:48Z"}]}]}}}"#
+    let agy_live = dsub_idle_reading("antigravity", .None, .None)
+    assert dsub_agy_parse_usage(mut agy_live, agy_live_shape) == ""
+    assert agy_live.status == "ok" && !agy_live.rate_limited
+    let agy_live_wire = dsub_encode_account_read(agy_live, "")
+    let agy_live_dst = dsub_idle_reading("antigravity", .None, .None)
+    assert dsub_apply_account_read(mut agy_live_dst, agy_live_wire) == ""
+    assert agy_live_dst.pools_json.contains("Gemini Models")
+    assert agy_live_dst.pools_json.contains("Claude and GPT models")
+    assert agy_live_dst.pools_json.contains("gemini-5h")
+    assert agy_live_dst.pools_json.contains("3p-5h")
+}
+
+test "subscription_providers: Primary host Antigravity CLI and Mistral Vibe HTTP probes" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("sub-prov-prim")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = host_now_ms()
+        dsub_set_magpie_enabled(db, "primary", false, now)?
+
+        // 1. Primary Antigravity: `agy usage --json` succeeds with two model pools.
+        let mock_agy = std.path.join(tmp.path(), "mock-agy")
+        w3c11_write_file(
+            mock_agy,
+            r#"#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.76,"reset_time":"2027-01-06T15:47:21Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.86,"reset_time":"2026-12-31T06:14:06Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.66,"reset_time":"2026-12-31T06:34:48Z"}]}]}}}'
+  exit 0
+fi
+exit 2
+"#,
+        )?
+        w3c11_chmod_exec(mock_agy)?
+        let _ = host_db_set_setting(db, DSUB_AGY_SETTING_CLI, mock_agy, now)?
+        let _ = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"antigravity\",\"force\":true}", caller, now,
+        )
+        w3c11_poll_dsub_until_idle(db, mut rt, "primary", now)
+        let c_agy = dsub_load_cache(db, "primary")?
+        let .Some(agy_r) = dsub_find_cached(c_agy, "antigravity", .None) else { assert false; return }
+        assert agy_r.status == "ok"
+        assert agy_r.pools_json.contains("Gemini Models")
+        assert agy_r.pools_json.contains("Claude and GPT models")
+        assert agy_r.pools_json.contains("18000000")
+
+        // 2. Primary Antigravity signed out -> unavailable / not_signed_in (clears pools).
+        let mock_agy_out = std.path.join(tmp.path(), "mock-agy-out")
+        w3c11_write_file(
+            mock_agy_out,
+            r#"#!/bin/sh
+echo "Error: Please sign in to view account usage." >&2
+exit 1
+"#,
+        )?
+        w3c11_chmod_exec(mock_agy_out)?
+        let _ = host_db_set_setting(db, DSUB_AGY_SETTING_CLI, mock_agy_out, now + 40_000i64)?
+        let _ = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"antigravity\",\"force\":true}", caller, now + 40_000i64,
+        )
+        w3c11_poll_dsub_until_idle(db, mut rt, "primary", now + 40_000i64)
+        let c_agy2 = dsub_load_cache(db, "primary")?
+        let .Some(agy_r2) = dsub_find_cached(c_agy2, "antigravity", .None) else { assert false; return }
+        assert agy_r2.status == "unavailable"
+        assert agy_r2.reason == .Some("not_signed_in")
+        assert agy_r2.pools_json == "[]"
+
+        // 3. Primary Mistral Vibe: loopback HTTP budget server + auth_mechanism.json + mid-flight key switch.
+        let srv_js = std.path.join(tmp.path(), "vibe-mock.mjs")
+        let auth_log = std.path.join(tmp.path(), "vibe-auth.txt")
+        let vibe_home = std.path.join(tmp.path(), "vibe-home")
+        std.sys.Fs.make_dir_all(vibe_home)?
+        let vibe_env_file = std.path.join(vibe_home, ".env")
+        let js_src = """
+import http from 'node:http';
+import fs from 'node:fs';
+const logPath = process.argv[2];
+const envFile = process.argv[3];
+const srv = http.createServer((req, res) => {
+  fs.writeFileSync(logPath, String(req.headers.authorization || ''), 'utf8');
+  if (req.url === '/ok') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      vibe_budget: { usage_percentage: 85.0, initial_budget: 300, reset_at: '2027-01-01T00:00:00Z', payg_enabled: false },
+    }));
+    return;
+  }
+  if (req.url === '/switch') {
+    fs.writeFileSync(envFile, 'MISTRAL_API_KEY=rotated-key\\n', 'utf8');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      vibe_budget: { usage_percentage: 10.0, initial_budget: 300 },
+    }));
+    return;
+  }
+  if (req.url === '/403') { res.writeHead(403); res.end('scope'); return; }
+  if (req.url === '/429') { res.writeHead(429); res.end('slow'); return; }
+  res.writeHead(401); res.end('bad');
+});
+srv.listen(0, '127.0.0.1', () => process.stdout.write('READY:' + srv.address().port + '\\n'));
+setTimeout(() => process.exit(0), 20000);
+"""
+        w3c11_write_file(srv_js, js_src)?
+        let scmd = std.sys.command("node")
+        std.sys.arg(mut scmd, srv_js)
+        std.sys.arg(mut scmd, auth_log)
+        std.sys.arg(mut scmd, vibe_env_file)
+        let srv = std.sys.spawn_io(scmd, piped_own_group_options())?
+        defer srv.abort()
+        let out_b = std.bytes.Bytes.with_capacity(64)
+        let err_b = BoundedStderr.new(256)
+        let ready = read_child_line(mut srv, mut out_b, mut err_b, 64, 5000)?
+        assert ready.starts_with("READY:")
+        let port = std.num.parse_u64(ready[6..ready.len()])?.to_u16()
+
+        w3c11_write_file(vibe_env_file, "MISTRAL_API_KEY=\"vibe-test-key\"\n")?
+        w3c11_write_file(std.path.join(vibe_home, "auth_mechanism.json"), "{\"version\":1,\"mechanism\":\"api_key\"}\n")?
+        let _ = host_db_set_setting(db, DSUB_VIBE_SETTING_HOME, vibe_home, now)?
+        let _ = host_db_set_setting(db, DSUB_VIBE_SETTING_URL, "http://127.0.0.1:$port/ok", now)?
+
+        let _ = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"vibe\",\"force\":true}", caller, now,
+        )
+        w3c11_poll_dsub_until_idle(db, mut rt, "primary", now)
+        let c_v1 = dsub_load_cache(db, "primary")?
+        let .Some(v1) = dsub_find_cached(c_v1, "vibe", .None) else { assert false; return }
+        assert v1.status == "ok"
+        assert v1.pools_json.contains("Vibe Code")
+        assert v1.pools_json.contains("0.85")
+        assert std.sys.Fs.read_text(auth_log)? == "Bearer vibe-test-key"
+
+        // 429 keeps prior Vibe pools.
+        let _ = host_db_set_setting(db, DSUB_VIBE_SETTING_URL, "http://127.0.0.1:$port/429", now + 40_000i64)?
+        let _ = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"vibe\",\"force\":true}", caller, now + 40_000i64,
+        )
+        w3c11_poll_dsub_until_idle(db, mut rt, "primary", now + 40_000i64)
+        let c_v2 = dsub_load_cache(db, "primary")?
+        let .Some(v2) = dsub_find_cached(c_v2, "vibe", .None) else { assert false; return }
+        assert v2.status == "error" && v2.reason == .Some("rate_limited") && v2.pools_json.contains("Vibe Code")
+
+        // Mid-flight key rotation discards response as credentials_missing.
+        let _ = host_db_set_setting(db, DSUB_VIBE_SETTING_URL, "http://127.0.0.1:$port/switch", now + 80_000i64)?
+        let _ = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"vibe\",\"force\":true}", caller, now + 80_000i64,
+        )
+        w3c11_poll_dsub_until_idle(db, mut rt, "primary", now + 80_000i64)
+        let c_v3 = dsub_load_cache(db, "primary")?
+        let .Some(v3) = dsub_find_cached(c_v3, "vibe", .None) else { assert false; return }
+        assert v3.status == "unavailable" && v3.reason == .Some("credentials_missing") && v3.pools_json == "[]"
+
+        // OIDC auth_mechanism.json refuses leftover .env key without hitting server.
+        w3c11_write_file(std.path.join(vibe_home, "auth_mechanism.json"), "{\"version\":1,\"mechanism\":\"oidc\"}\n")?
+        let _ = host_db_set_setting(db, DSUB_VIBE_SETTING_URL, "http://127.0.0.1:$port/ok", now + 120_000i64)?
+        let r_oidc = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"vibe\",\"force\":true}", caller, now + 120_000i64,
+        )
+        let .Some(.Ok { result_json: oidc_j, .. }) = r_oidc else { assert false; return }
+        assert oidc_j.contains("\"reason\":\"credentials_missing\"")
+    }
+}
+
+priv fn sub_prov_poll_remote_quota_until_idle(
+    mut state: BrokerState,
+    mut remote: RemoteDaemonExt,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 8_000_000_000u64
+    while !remote.pending_quota.is_empty() && std.sys.Clock.now() < deadline {
+        remote_poll_quota(mut state, mut remote)
+        if !remote.pending_quota.is_empty() {
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+    }
+}
+
+test "subscription_providers: Remote daemon runtime.accountUsage resolves cursor, antigravity, and vibe via remote.login_env" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("sub-prov-rem")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-sub-prov-rem")
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 2346u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+
+        // Put mock CLIs ONLY in `fake_bin` and expose it ONLY through `remote.login_env.overlay["PATH"]`!
+        let fake_bin = std.path.join(tmp.path(), "login-bin")
+        let fake_home = std.path.join(tmp.path(), "remote-home")
+        std.sys.Fs.make_dir_all(fake_bin)?
+        std.sys.Fs.make_dir_all(std.path.join(fake_home, ".vibe"))?
+
+        let mock_cur = std.path.join(fake_bin, "cursor-agent")
+        w3c11_write_file(
+            mock_cur,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'grok 2.0.25 (abc) [unified]'; exit 0; fi
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  echo '{"status":"ok","plan":"Ultra","period":"monthly","usedPercent":33.5,"resetsAt":"2027-01-12T11:31:18Z"}'
+  exit 0
+fi
+exit 1
+"#,
+        )?
+        w3c11_chmod_exec(mock_cur)?
+
+        let mock_agy = std.path.join(fake_bin, "agy")
+        w3c11_write_file(
+            mock_agy,
+            r#"#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.7,"reset_time":"2027-01-06T15:47:21Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.5,"reset_time":"2026-12-31T06:34:48Z"}]}]}}}'
+  exit 0
+fi
+exit 1
+"#,
+        )?
+        w3c11_chmod_exec(mock_agy)?
+
+        let mock_vibe = std.path.join(fake_bin, "vibe-acp")
+        w3c11_write_file(mock_vibe, "#!/bin/sh\nexit 0\n")?
+        w3c11_chmod_exec(mock_vibe)?
+        w3c11_write_file(std.path.join(fake_home, ".vibe/.env"), "MISTRAL_API_KEY=rem-vibe-key\n")?
+
+        let srv_js = std.path.join(tmp.path(), "rem-vibe-mock.mjs")
+        w3c11_write_file(
+            srv_js,
+            """
+import http from 'node:http';
+const srv = http.createServer((req, res) => {
+  if (req.headers.authorization === 'Bearer rem-vibe-key') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ vibe_budget: { usage_percentage: 42.0, initial_budget: 200, reset_at: '2027-01-01T00:00:00Z' } }));
+    return;
+  }
+  res.writeHead(401); res.end('no');
+});
+srv.listen(0, '127.0.0.1', () => process.stdout.write('READY:' + srv.address().port + '\\n'));
+setTimeout(() => process.exit(0), 20000);
+""",
+        )?
+        let scmd = std.sys.command("node")
+        std.sys.arg(mut scmd, srv_js)
+        let srv = std.sys.spawn_io(scmd, piped_own_group_options())?
+        defer srv.abort()
+        let out_b = std.bytes.Bytes.with_capacity(64)
+        let err_b = BoundedStderr.new(256)
+        let ready = read_child_line(mut srv, mut out_b, mut err_b, 64, 5000)?
+        let port = std.num.parse_u64(ready[6..ready.len()])?.to_u16()
+
+        let base_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        remote.login_env.overlay.insert("PATH", "$fake_bin:$base_path")
+        remote.login_env.overlay.insert("HOME", fake_home.clone())
+        remote.login_env.overlay.insert("YUKI_VIBE_USAGE_URL", "http://127.0.0.1:$port/v1/billing/budget")
+
+        let cli = BrokerClient.new(1u64, 12i32, now_ms)
+        state.clients.insert(12i32, move cli)
+
+        // Dispatch all three remote `runtime.accountUsage` RPCs asynchronously.
+        let reqs: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"runtime.accountUsage\",\"params\":{\"runtimeId\":\"cursor\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"runtime.accountUsage\",\"params\":{\"runtimeId\":\"antigravity\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"runtime.accountUsage\",\"params\":{\"runtimeId\":\"vibe\"}}",
+        ]
+        for i in 0..reqs.len() {
+            let .Some(c) = state.clients.remove(12i32) else { assert false; return }
+            let rb = host_str_bytes(reqs[i])
+            remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut c, rb.view_of())
+            state.clients.insert(12i32, move c)
+        }
+        assert remote.pending_quota.len() == 3u64
+        sub_prov_poll_remote_quota_until_idle(mut state, mut remote)
+        assert remote.pending_quota.is_empty()
+
+        let .Some(c_done) = state.clients.remove(12i32) else { assert false; return }
+        let replies: Map<i64, str> = Map.new()
+        loop {
+            let .Ready { frame, consumed } = decode_wire_frame(c_done.outbox, WIRE_MAX_PAYLOAD_BYTES)? else { break }
+            c_done.outbox.consume(consumed)
+            let p = frame.payload.into_str_lossy()
+            let cur = std.json.Cursor.new(p)
+            if acp_json_opt_i64(cur, "id") is .Some(rid) {
+                replies.insert(rid, p)
+            }
+        }
+        assert replies.len() == 3u64
+        let cur_reply = replies.lookup(10i64) ?? ""
+        assert cur_reply.contains("\"kind\":\"available\"")
+        assert cur_reply.contains("\"plan\":\"ultra\"")
+        assert cur_reply.contains("0.335")
+
+        let agy_reply = replies.lookup(11i64) ?? ""
+        assert agy_reply.contains("\"kind\":\"available\"")
+        assert agy_reply.contains("Gemini Models")
+        assert agy_reply.contains("Claude and GPT models")
+        assert agy_reply.contains("0.3")
+        assert agy_reply.contains("0.5")
+
+        let vibe_reply = replies.lookup(12i64) ?? ""
+        assert vibe_reply.contains("\"kind\":\"available\"")
+        assert vibe_reply.contains("Vibe Code")
+        assert vibe_reply.contains("0.42")
+    }
+}

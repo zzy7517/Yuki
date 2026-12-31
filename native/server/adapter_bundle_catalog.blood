@@ -356,7 +356,7 @@ pub fn adapter_catalog_all() -> Vec<AdapterRuntimeCatalogEntry> {
         isolated_env_var: .None,
         lody_extensions: false,
         can_lead: false,
-        bundled_runtime: true,
+        bundled_runtime: false,
         unsupported_reason: .Some("Pi uses an in-process SDK / RPC transport rather than standard ACP stdio; use a custom acp.<slug> bridge if ACP is needed"),
     })
     out.push(AdapterRuntimeCatalogEntry {

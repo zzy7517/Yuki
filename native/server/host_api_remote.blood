@@ -77,79 +77,6 @@ priv fn api_ssh_clear_pending_dispatch(db: SqliteDb, host_id: str, now_ms: i64) 
     }
 }
 
-priv fn api_resolve_remote_ssh_spec(
-    db: SqliteDb,
-    rt: HostRuntimeState,
-    machine_id: str,
-    owner_host_id: str,
-    ssh_conn_gen: u64,
-) -> Result<HostRemoteSshSpec, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
-    let rec = match try dssh_find_host_by_machine(db, machine_id) {
-        .Ok(.Some(h)) => h,
-        .Ok(.None) => return .Err(("machine_offline", "remote machine '$machine_id' has no registered SSH host")),
-        .Err(err) => return .Err(("db_error", err.format())),
-    }
-    let conn = match try dssh_get_connection(db, rec.id, rec.created_at) {
-        .Ok(c) => c,
-        .Err(err) => return .Err(("db_error", err.format())),
-    }
-    if conn.status != "connected" {
-        return .Err(("machine_offline", "SSH host '${rec.host}' is not connected (status: ${conn.status})"))
-    }
-    let cur_gen = match try domain_ssh_read_conn_gen(db, rec.id) {
-        .Ok(g) => g,
-        .Err(err) => return .Err(("db_error", err.format())),
-    }
-    if cur_gen == 0u64 || (ssh_conn_gen > 0u64 && cur_gen != ssh_conn_gen) {
-        return .Err(("machine_offline", "SSH connection generation changed for '${rec.host}'"))
-    }
-    let .Some(ssh_bin) = places_find_in_path("ssh") else {
-        return .Err(("machine_offline", "The ssh binary is not available on this host"))
-    }
-    let config_dir = dssh_config_dir(rt)
-    let cfg_file = std.path.join(config_dir, "config")
-    let cfg_opt: Option<str> = if dssh_is_confined_file_no_symlink(config_dir, cfg_file) {
-        .Some(cfg_file)
-    } else {
-        .None
-    }
-    let pinned_fp: Option<str> = match try dssh_get_machine_fingerprint(db, rec.machine_id) {
-        .Ok(fp) => fp,
-        .Err(_) => .None,
-    }
-    let require_known = pinned_fp.is_some() || dssh_has_nonempty_known_hosts(config_dir)
-    let base_args = dssh_connect_args(rec, config_dir, cfg_opt, require_known)
-
-    let default_root = match std.sys.Env.var("YUKI_SSH_REMOTE_ROOT") {
-        .Some(v) if !v.trim().is_empty() => v.trim(),
-        _ => "${rec.machine_home ?? "."}/.yuki-remote",
-    }
-    let remote_root = default_root.clone()
-    let socket_path = std.path.join(std.path.join(default_root, "blood"), "agent.sock")
-    let binary_path = std.path.join(std.path.join(std.path.join(default_root, "versions"), "current"), "yuki-server")
-    if api_ssh_read_remote_meta(db, rec.id) is .Some(meta_raw) {
-        let mb = host_str_bytes(meta_raw)
-        let mcur = std.json.Cursor.new(mb.view_of())
-        if (try mcur.next_doc()) is .Ok(.Some(mdoc)) {
-            if acp_json_opt_str(mdoc, "remoteRoot") is .Some(v) && !v.is_empty() { remote_root = v }
-            if acp_json_opt_str(mdoc, "socketPath") is .Some(v) && !v.is_empty() { socket_path = v }
-            if acp_json_opt_str(mdoc, "binaryPath") is .Some(v) && !v.is_empty() { binary_path = v }
-        }
-    }
-    .Ok(HostRemoteSshSpec {
-        machine_id: machine_id.clone(),
-        ssh_host_id: rec.id.clone(),
-        owner_host_id: owner_host_id.clone(),
-        ssh_conn_gen: cur_gen,
-        ssh_bin,
-        base_args,
-        remote_root,
-        socket_path,
-        binary_path,
-        remote_home: rec.machine_home.clone(),
-    })
-}
-
 priv fn api_remote_drain_stderr(mut child: std.sys.IoChild, mut stderr_buf: AcpRedactedStderr) {
     let scratch = std.bytes.Bytes.with_capacity(2048)
     for _ in 0..16 {
@@ -595,9 +522,9 @@ priv fn api_remote_client_to_bridge(
 }
 
 priv fn api_remote_spawn_bridge_once(
-    spec: HostRemoteSshSpec,
+    spec: HostRemoteSshSpec, sha: Option<str>, env: Vec<str>,
 ) -> Option<HostRemoteBridge> needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
-    match ssh_client_open_bridge(spec, .None, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS)? {
+    match ssh_client_open_bridge(spec, .Some(env.clone()), sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS)? {
         .Some(client) => .Some(api_remote_client_to_bridge(
             move client,
             "",
@@ -608,101 +535,6 @@ priv fn api_remote_spawn_bridge_once(
             -1i64,
         )),
         .None => .None,
-    }
-}
-
-priv fn api_remote_ensure_daemon_started(
-    spec: HostRemoteSshSpec,
-) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
-    let q_root = ssh_shell_quote(spec.remote_root)
-    let q_sock = ssh_shell_quote(spec.socket_path)
-    let q_bin = ssh_shell_quote(spec.binary_path)
-    let script = "ROOT=$q_root; SOCK=$q_sock; BIN=$q_bin; if [ ! -x \"$$BIN\" ]; then BIN=\"$$ROOT/versions/current/yuki-server\"; fi; if [ ! -x \"$$BIN\" ]; then printf 'YUKI_START_ERR\\tmissing_binary\\n'; exit 1; fi; mkdir -p \"$$ROOT/blood\" \"$$ROOT/run\" || exit 1; if [ ! -S \"$$SOCK\" ]; then setsid \"$$BIN\" remote-daemon --root \"$$ROOT\" --socket \"$$SOCK\" </dev/null >/dev/null 2>&1 & i=0; while [ \"$$i\" -lt 60 ] && [ ! -S \"$$SOCK\" ]; do sleep 0.05; i=$$((i + 1)); done; fi; if [ -S \"$$SOCK\" ]; then printf 'YUKI_START_OK\\t%s\\n' \"$$BIN\"; else printf 'YUKI_START_ERR\\tsocket_timeout\\n'; exit 1; fi"
-    let cmd = std.sys.command(spec.ssh_bin)
-    for i in 0..spec.base_args.len() {
-        std.sys.arg(mut cmd, spec.base_args[i])
-    }
-    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
-    let spawn_opts = std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: .Capture,
-        stderr: .Capture,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: false,
-    }
-    let child = match try std.sys.spawn_io(cmd, spawn_opts) {
-        .Ok(c) => move c,
-        .Err(err) => return .Err("failed to spawn ssh remote-daemon starter: ${err.kind.message()}"),
-    }
-    let child_pid = child.pid()
-    let out_buf = std.bytes.Bytes.with_capacity(512)
-    let err_buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
-    let scratch = std.bytes.Bytes.with_capacity(1024)
-    let deadline = std.sys.Clock.now() + 10_000_000_000u64
-    let exit_code: Option<i32> = .None
-    let eof_stdout = false
-    loop {
-        api_remote_drain_stderr(mut child, mut err_buf)
-        if !eof_stdout {
-            scratch.clear()
-            let now_ns = std.sys.Clock.now()
-            let rem = if deadline > now_ns { deadline - now_ns } else { 0u64 }
-            let slice = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
-            let got: i64 = try {
-                child.read_stdout_within(mut scratch, slice)?.to_i64()
-            } catch {
-                std.sys.IoError { kind: .TimedOut, .. } => -1i64,
-                std.sys.IoError { .. } => 0i64,
-            }
-            if got > 0i64 {
-                out_buf.push_bytes(scratch.view_of())
-            } else if got == 0i64 {
-                eof_stdout = true
-            }
-        }
-        if (try child.try_wait()) is .Ok(.Some(status)) {
-            exit_code = .Some(match status {
-                .Code { code } => code.to_i32(),
-                .Signal { number } => -(number.to_i32()),
-                _ => -1i32,
-            })
-            // Drain any final buffered output after child exit.
-            for _ in 0..8 {
-                scratch.clear()
-                let n: i64 = try {
-                    child.read_stdout_within(mut scratch, 0u64)?.to_i64()
-                } catch {
-                    std.sys.IoError { .. } => 0i64,
-                }
-                if n <= 0i64 { break }
-                out_buf.push_bytes(scratch.view_of())
-            }
-            api_remote_drain_stderr(mut child, mut err_buf)
-            break
-        }
-        if std.sys.Clock.now() >= deadline {
-            break
-        }
-        continue
-    }
-    if exit_code.is_none() {
-        child.abort()
-        let _ = wait_pid_gone(child_pid, 500)
-        return .Err("remote daemon start timed out")
-    }
-    child.abort()
-    let _ = wait_pid_gone(child_pid, 200)
-    let stdout = out_buf.into_str_lossy()
-    let code = exit_code ?? -1i32
-    if code == 0i32 && stdout.contains("YUKI_START_OK\t") {
-        return .Ok(())
-    }
-    let err_tail = err_buf.redacted_text()
-    if !err_tail.is_empty() {
-        .Err(err_tail)
-    } else {
-        .Err("remote daemon start failed (code=$code)")
     }
 }
 
@@ -1068,7 +900,7 @@ pub fn host_api_verify_remote_daemon_live(
 }
 
 priv struct RemoteLaunchPlan {
-    pub executable: str
+    pub executable: Option<str>
     pub args: Vec<str>
     pub env_pairs: Vec<str>
     pub has_profile_env: bool
@@ -1118,7 +950,7 @@ priv fn api_resolve_remote_launch(
         }
         env_pairs.push("$ADAPTER_LEADER_ENV_MARKER=1")
         return .Ok(RemoteLaunchPlan {
-            executable: spec.binary_path.clone(),
+            executable: .Some(spec.binary_path.clone()),
             args,
             env_pairs,
             has_profile_env,
@@ -1128,11 +960,18 @@ priv fn api_resolve_remote_launch(
 
     if cfg.custom_acp_command is .Some(custom_cmd) && !custom_cmd.trim().is_empty() {
         return .Ok(RemoteLaunchPlan {
-            executable: custom_cmd.trim(),
+            executable: .Some(custom_cmd.trim()),
             args: cfg.custom_acp_args.clone(),
             env_pairs,
             has_profile_env,
             restricted: false,
+        })
+    }
+
+    // A custom command lives on the execution machine. Let session.start resolve it.
+    if da_is_valid_acp_slug(runtime) {
+        return .Ok(RemoteLaunchPlan {
+            executable: .None, args: [], env_pairs, has_profile_env, restricted: false,
         })
     }
 
@@ -1143,7 +982,7 @@ priv fn api_resolve_remote_launch(
                 _ => entry.primary_cmd.clone(),
             }
             return .Ok(RemoteLaunchPlan {
-                executable: bin,
+                executable: .Some(bin),
                 args: entry.default_args.clone(),
                 env_pairs,
                 has_profile_env,
@@ -1153,7 +992,7 @@ priv fn api_resolve_remote_launch(
     }
     if runtime == "codex" {
         return .Ok(RemoteLaunchPlan {
-            executable: "acp-extension-codex",
+            executable: .Some("acp-extension-codex"),
             args: [],
             env_pairs,
             has_profile_env,
@@ -1162,7 +1001,7 @@ priv fn api_resolve_remote_launch(
     }
     if runtime == "claude" {
         return .Ok(RemoteLaunchPlan {
-            executable: "acp-extension-claude",
+            executable: .Some("acp-extension-claude"),
             args: [],
             env_pairs,
             has_profile_env,
@@ -1171,7 +1010,7 @@ priv fn api_resolve_remote_launch(
     }
     if cfg.explicit_cli_path is .Some(bin) && !bin.trim().is_empty() {
         return .Ok(RemoteLaunchPlan {
-            executable: bin.trim(),
+            executable: .Some(bin.trim()),
             args: [],
             env_pairs,
             has_profile_env,
@@ -1293,7 +1132,7 @@ priv fn api_open_remote_session(
     if row.last_seq > 0 && row.native_id.is_none() {
         fail ServerError.InvalidArg { detail: "cannot resume session without native id" }
     }
-    let spec = match api_resolve_remote_ssh_spec(db, rt, remote.machine_id, remote.owner_host_id, remote.ssh_conn_gen) {
+    let (spec, expected_sha, ssh_env) = match ssh_resolve_connected_spec(db, ssh_route_dirs(rt), remote.machine_id, remote.owner_host_id, remote.ssh_conn_gen) {
         .Ok(s) => s,
         .Err((_, msg)) => fail ServerError.InvalidArg { detail: msg },
     }
@@ -1320,7 +1159,7 @@ priv fn api_open_remote_session(
 
     let launch_plan = if rt.default_acp_cmd is .Some(program) {
         RemoteLaunchPlan {
-            executable: program.clone(),
+            executable: .Some(program.clone()),
             args: rt.default_acp_args.clone(),
             env_pairs: [],
             has_profile_env: false,
@@ -1340,7 +1179,6 @@ priv fn api_open_remote_session(
     let restricted = launch_plan.restricted
 
     // Optional staged remote transfers / MCP bridge config carried in `ssh_host_runtime.remote_meta_json`.
-    let expected_sha: Option<str> = .None
     let mcp_bridge = SshMcpBridge.new()
     let registered_bridge_id: Option<str> = .None
     let _ = ssh_mcp_idempotency_sweep(db, now_ms, SSH_MCP_IDEMPOTENCY_TTL_MS)
@@ -1348,7 +1186,6 @@ priv fn api_open_remote_session(
         let mb = host_str_bytes(meta_raw)
         let mc = std.json.Cursor.new(mb.view_of())
         if (try mc.next_doc()) is .Ok(.Some(md)) {
-            expected_sha = acp_json_opt_str(md, "expectedSha256")
             if acp_json_opt_str(md, "pendingLayerPackageDir") is .Some(ldir)
                 && acp_json_opt_str(md, "pendingLayerPackageDigest") is .Some(ldig) {
                 let _ = ssh_send_layer_package(spec, ldir, ldig, SSH_TRANSFER_TIMEOUT_MS)
@@ -1369,17 +1206,9 @@ priv fn api_open_remote_session(
         }
     }
 
-    let client = match ssh_client_open_bridge(spec, expected_sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS)? {
-        .Some(c) => move c,
-        .None => {
-            if api_remote_ensure_daemon_started(spec) is .Err(msg) {
-                fail ServerError.Process { detail: "remote daemon unavailable: $msg" }
-            }
-            match ssh_client_open_bridge(spec, expected_sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS)? {
-                .Some(c2) => move c2,
-                .None => fail ServerError.Process { detail: "remote daemon still unavailable after start" },
-            }
-        },
+    let client = match ssh_open_connected_bridge(spec, expected_sha, ssh_env, true) {
+        .Ok(c) => move c,
+        .Err((_, msg)) => fail ServerError.Process { detail: msg },
     }
 
     let session_map = SshRemoteSessionMap.new()
@@ -1497,8 +1326,10 @@ priv fn api_open_remote_session(
         sw.field_str("purpose", if purpose == .Task { "task" } else { "chat" })
         sw.field_str("driverProtocol", "acp")
         if restricted { sw.field_bool("restricted", true) }
-        sw.field_str("acpCommand", acp_cmd)
-        host_json_write_str_array(mut sw, "acpArgs", acp_args)
+        if acp_cmd is .Some(cmd) {
+            sw.field_str("acpCommand", cmd)
+            host_json_write_str_array(mut sw, "acpArgs", acp_args)
+        }
         sw.field_u64("timeoutMs", 10_000u64)
         sw.end_object()
         if !env_pairs.is_empty() || has_profile_env {

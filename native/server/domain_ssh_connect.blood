@@ -446,18 +446,40 @@ priv struct DsshStartDaemonSpec {
     force_restart: bool
 }
 
+// The socket can change owners after no-daemon. Only the daemon holding
+// BrokerStartupLock may retire it. The starter just observes readiness.
+priv fn dssh_start_script(spec: DsshStartDaemonSpec) -> str {
+    let q_root = ssh_shell_quote(spec.remote_root)
+    let q_sock = ssh_shell_quote(spec.socket_path)
+    let q_bin = ssh_shell_quote(spec.binary_path)
+    let fingerprint = if spec.fingerprint_sha.is_empty() { "" } else { " --fingerprint ${ssh_shell_quote(spec.fingerprint_sha)}" }
+    let force = if spec.force_restart { "1" } else { "0" }
+    let socket_id = "stat -c %d:%i:%z \"$$SOCK\" 2>/dev/null || stat -f %d:%i:%c \"$$SOCK\" 2>/dev/null || true"
+    let run = "env -i HOME=\"$$HOME\" USER=\"$$(id -un)\" SHELL=\"$$SHELL\" PATH=\"$$PATH\" $${YUKI_TEST_REMOTE_EXEC:+YUKI_TEST_REMOTE_EXEC=\"$$YUKI_TEST_REMOTE_EXEC\"} \"$$BIN\" remote-daemon --root \"$$ROOT\" --socket \"$$SOCK\"$fingerprint </dev/null >>\"$$ROOT/daemon.log\" 2>&1"
+    std.text.join([
+        "umask 077; ROOT=$q_root; SOCK=$q_sock; BIN=$q_bin; FORCE=$force",
+        "if [ ! -x \"$$BIN\" ]; then CUR=\"$$ROOT/versions/current\"; if [ -f \"$$CUR\" ] && [ -x \"$$CUR\" ]; then BIN=\"$$CUR\"; elif [ -x \"$$CUR/yuki-server\" ]; then BIN=\"$$CUR/yuki-server\"; fi; fi",
+        "if [ ! -x \"$$BIN\" ]; then printf 'YUKI_START_ERR\\tmissing_binary\\n'; exit 1; fi",
+        "mkdir -p \"$$ROOT/blood\" \"$$ROOT/run\" && chmod 700 \"$$ROOT/blood\" \"$$ROOT/run\" || exit 1",
+        "if [ \"$$FORCE\" = 1 ] || [ ! -S \"$$SOCK\" ]; then",
+        "  OLD=$$($socket_id)",
+        "  (trap '' HUP; if command -v setsid >/dev/null 2>&1; then exec setsid $run; else exec $run; fi) &",
+        "  i=0; while [ \"$$i\" -lt 100 ]; do",
+        "    if [ -S \"$$SOCK\" ] && [ \"$$($socket_id)\" != \"$$OLD\" ]; then break; fi",
+        "    sleep 0.05; i=$$((i + 1))",
+        "  done",
+        "fi",
+        "if [ -S \"$$SOCK\" ]; then printf 'YUKI_START_OK\\t%s\\n' \"$$BIN\"; else printf 'YUKI_START_ERR\\tsocket_timeout\\n'; exit 1; fi",
+    ], "\n")
+}
+
 priv fn dssh_spawn_start_daemon(
     ssh_bin: str,
     ssh_env: Vec<str>,
     base_args: Vec<str>,
     spec: DsshStartDaemonSpec,
 ) -> Result<DsshAsyncProc, str> needs { std.sys.Process, std.sys.Clock } {
-    let q_root = ssh_shell_quote(spec.remote_root)
-    let q_sock = ssh_shell_quote(spec.socket_path)
-    let q_bin = ssh_shell_quote(spec.binary_path)
-    let q_sha = ssh_shell_quote(if !spec.fingerprint_sha.is_empty() { spec.fingerprint_sha } else { "blood-remote" })
-    let force_flag = if spec.force_restart { "1" } else { "0" }
-    let script = "umask 077; ROOT=$q_root; SOCK=$q_sock; BIN=$q_bin; SHA=$q_sha; FORCE=$force_flag; if [ ! -x \"$$BIN\" ]; then CUR=\"$$ROOT/versions/current\"; if [ -f \"$$CUR\" ] && [ -x \"$$CUR\" ]; then BIN=\"$$CUR\"; elif [ -x \"$$CUR/yuki-server\" ]; then BIN=\"$$CUR/yuki-server\"; fi; fi; if [ ! -x \"$$BIN\" ]; then printf 'YUKI_START_ERR\\tmissing_binary\\n'; exit 1; fi; mkdir -p \"$$ROOT/blood\" \"$$ROOT/run\" && chmod 700 \"$$ROOT/blood\" \"$$ROOT/run\" || exit 1; if [ \"$$FORCE\" = 1 ] || [ ! -S \"$$SOCK\" ]; then OLD=$$(stat -c %d:%i:%z \"$$SOCK\" 2>/dev/null || stat -f %d:%i:%c \"$$SOCK\" 2>/dev/null || true); [ \"$$FORCE\" = 1 ] && rm -f \"$$SOCK\" 2>/dev/null || true; (trap '' HUP; if command -v setsid >/dev/null 2>&1; then exec setsid env -i HOME=\"$$HOME\" USER=\"$$(id -un)\" SHELL=\"$$SHELL\" PATH=\"$$PATH\" $${YUKI_TEST_REMOTE_EXEC:+YUKI_TEST_REMOTE_EXEC=\"$$YUKI_TEST_REMOTE_EXEC\"} \"$$BIN\" remote-daemon --root \"$$ROOT\" --socket \"$$SOCK\" --fingerprint \"$$SHA\" </dev/null >>\"$$ROOT/daemon.log\" 2>&1; else exec env -i HOME=\"$$HOME\" USER=\"$$(id -un)\" SHELL=\"$$SHELL\" PATH=\"$$PATH\" $${YUKI_TEST_REMOTE_EXEC:+YUKI_TEST_REMOTE_EXEC=\"$$YUKI_TEST_REMOTE_EXEC\"} \"$$BIN\" remote-daemon --root \"$$ROOT\" --socket \"$$SOCK\" --fingerprint \"$$SHA\" </dev/null >>\"$$ROOT/daemon.log\" 2>&1; fi) & i=0; while [ \"$$i\" -lt 100 ]; do if [ -S \"$$SOCK\" ] && [ \"$$(stat -c %d:%i:%z \"$$SOCK\" 2>/dev/null || stat -f %d:%i:%c \"$$SOCK\" 2>/dev/null || true)\" != \"$$OLD\" ]; then break; fi; sleep 0.05; i=$$((i + 1)); done; fi; if [ -S \"$$SOCK\" ]; then printf 'YUKI_START_OK\\t%s\\n' \"$$BIN\"; else printf 'YUKI_START_ERR\\tsocket_timeout\\n'; exit 1; fi"
+    let script = dssh_start_script(spec)
     let cmd = std.sys.command(ssh_bin)
     for i in 0..base_args.len() { std.sys.arg(mut cmd, base_args[i]) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
@@ -485,9 +507,7 @@ priv fn dssh_build_bridge_cmd(
     binary_path: str,
     socket_path: str,
 ) -> std.sys.Command {
-    let q_bin = ssh_shell_quote(binary_path)
-    let q_sock = ssh_shell_quote(socket_path)
-    let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then CUR=$$(dirname \"$$SOCK\")/../versions/current; if [ -f \"$$CUR\" ] && [ -x \"$$CUR\" ]; then BIN=\"$$CUR\"; else BIN=\"$$CUR/yuki-server\"; fi; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
+    let bridge_script = ssh_bridge_remote_script(binary_path, socket_path)
     let cmd = std.sys.command(ssh_bin)
     for i in 0..base_args.len() { std.sys.arg(mut cmd, base_args[i]) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(bridge_script)}")

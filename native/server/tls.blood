@@ -24,16 +24,27 @@ pub const TLS_EOF: i32 = 3
 pub const TLS_ERR_UNAVAILABLE: i32 = -1
 pub const TLS_ERR_CA_LOAD: i32 = -4
 pub const TLS_ERR_VERIFY: i32 = -6
+pub const TLS_ERR_CRYPTO_LOW_ORDER: i32 = -10
 
-shareable extern service TlsFfi {
+pub shareable extern service TlsFfi {
     fn init() -> i32 = "yuki_tls_init"
     fn version(mut out: [u8]) -> i32 = "yuki_tls_version"
-    fn client_new(fd: i32, host: [u8], ca_file: [u8], @ptr mut out_conn: [u64]) -> i32 = "yuki_tls_client_new"
+    fn client_new(fd: i32, host: [u8], ca_file: [u8], mut out_conn: u64) -> i32 = "yuki_tls_client_new"
     fn handshake(conn: u64) -> i32 = "yuki_tls_handshake"
-    fn read(conn: u64, mut buf: [u8], @ptr mut out_n: [u32]) -> i32 = "yuki_tls_read"
-    fn write(conn: u64, buf: [u8], @ptr mut out_n: [u32]) -> i32 = "yuki_tls_write"
+    fn read(conn: u64, mut buf: [u8], mut out_n: u32) -> i32 = "yuki_tls_read"
+    fn write(conn: u64, buf: [u8], mut out_n: u32) -> i32 = "yuki_tls_write"
     fn last_error(conn: u64, mut out: [u8]) -> i32 = "yuki_tls_last_error"
     fn close(conn: u64) -> i32 = "yuki_tls_close"
+    fn crypto_init() -> i32 = "yuki_tls_crypto_init"
+    fn crypto_sha256(data: [u8], mut out: [u8]) -> i32 = "yuki_tls_crypto_sha256"
+    fn crypto_x25519_public(priv_key: [u8], mut pub_out: [u8]) -> i32 = "yuki_tls_crypto_x25519_public"
+    fn crypto_x25519_shared(priv_key: [u8], peer_pub: [u8], mut out: [u8]) -> i32 = "yuki_tls_crypto_x25519_shared"
+    fn crypto_ed25519_public(priv_key: [u8], mut pub_out: [u8]) -> i32 = "yuki_tls_crypto_ed25519_public"
+    fn crypto_ed25519_sign(priv_key: [u8], msg: [u8], mut sig_out: [u8]) -> i32 = "yuki_tls_crypto_ed25519_sign"
+    fn crypto_ed25519_verify(pub_key: [u8], msg: [u8], sig: [u8]) -> i32 = "yuki_tls_crypto_ed25519_verify"
+    fn crypto_hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], mut okm: [u8]) -> i32 = "yuki_tls_crypto_hkdf_sha256"
+    fn crypto_aes256gcm_seal(key: [u8], iv: [u8], aad: [u8], plain: [u8], mut out: [u8]) -> i32 = "yuki_tls_crypto_aes256gcm_seal"
+    fn crypto_aes256gcm_open(key: [u8], iv: [u8], aad: [u8], sealed: [u8], mut plain_out: [u8]) -> i32 = "yuki_tls_crypto_aes256gcm_open"
 }
 
 /// Non-blocking TLS handshake step outcome.
@@ -64,12 +75,6 @@ pub enum TlsWriteStep {
     Failed
 }
 
-priv fn tls_str_bytes(s: str) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    b.push_str(s)
-    b
-}
-
 /// Returns `true` when OpenSSL 3 (`libssl.so.3` / `libssl.3.dylib` / `YUKI_TLS_LIB`)
 /// is dynamically loadable and exposes all required TLS 1.2+ verification symbols.
 pub fn tls_is_available() -> bool needs { TlsFfi } {
@@ -96,12 +101,10 @@ pub fn tls_last_error_raw(conn: u64) -> str needs { TlsFfi } {
 /// Caller retains ownership of `fd` and MUST call `tls_close_raw(conn)` before closing `fd`.
 /// Pass `ca_file = ""` to use `YUKI_TLS_CA_FILE` (if set) or system default trust roots.
 pub fn tls_client_new_raw(fd: i32, host: str, ca_file: str) -> u64 needs { TlsFfi } fails { ServerError } {
-    let hbytes = tls_str_bytes(host)
-    let cbytes = tls_str_bytes(ca_file)
-    let out_conn: Vec<u64> = [0u64]
-    let rc = TlsFfi.client_new(fd, hbytes.view_of(), cbytes.view_of(), mut out_conn.slice_mut(0, 1))
-    if rc == TLS_OK && out_conn[0] != 0 {
-        return out_conn[0]
+    let out_conn: u64 = 0u64
+    let rc = TlsFfi.client_new(fd, host, ca_file, mut out_conn)
+    if rc == TLS_OK && out_conn != 0 {
+        return out_conn
     }
     if rc == TLS_ERR_UNAVAILABLE {
         fail ServerError.InvalidArg {
@@ -150,10 +153,10 @@ pub fn tls_read_into_raw(conn: u64, mut into: std.bytes.Bytes, max_bytes: u64) -
     }
     let chunk = std.bytes.Bytes.new()
     chunk.resize(max_bytes, 0)
-    let out_n: Vec<u32> = [0u32]
-    let rc = TlsFfi.read(conn, mut chunk.slice_mut(0, max_bytes), mut out_n.slice_mut(0, 1))
+    let out_n: u32 = 0u32
+    let rc = TlsFfi.read(conn, mut chunk.slice_mut(0, max_bytes), mut out_n)
     if rc == TLS_OK {
-        let got = out_n[0].to_u64()
+        let got = out_n.to_u64()
         let take = if got > max_bytes { max_bytes } else { got }
         if take > 0 {
             into.push_bytes(chunk.view_range(0, take))
@@ -181,10 +184,10 @@ pub fn tls_write_from_raw(conn: u64, tx: std.bytes.Bytes, from: u64) -> TlsWrite
         return .Moved { n: 0u64 }
     }
     let view_slice = tx.view_range(from, tx.len())
-    let out_n: Vec<u32> = [0u32]
-    let rc = TlsFfi.write(conn, view_slice, mut out_n.slice_mut(0, 1))
+    let out_n: u32 = 0u32
+    let rc = TlsFfi.write(conn, view_slice, mut out_n)
     if rc == TLS_OK {
-        return .Moved { n: out_n[0].to_u64() }
+        return .Moved { n: out_n.to_u64() }
     }
     if rc == TLS_WANT_WRITE {
         return .WantWrite
@@ -205,6 +208,132 @@ pub fn tls_close_raw(conn: u64) needs { TlsFfi } {
         return
     }
     let _ = TlsFfi.close(conn)
+}
+
+// ============================================================================
+// Audited OpenSSL 3 libcrypto E2EE Primitives (`TlsFfi.crypto_*`)
+// ============================================================================
+
+/// Returns `true` when OpenSSL 3 `libcrypto` is dynamically loaded for audited E2EE.
+pub fn tls_crypto_is_available() -> bool needs { TlsFfi } {
+    TlsFfi.crypto_init() == TLS_OK
+}
+
+/// Computes SHA-256 via OpenSSL 3 `EVP_Digest(EVP_sha256())`.
+pub fn tls_crypto_sha256(data: [u8]) -> [u8; 32] needs { TlsFfi } fails { ServerError } {
+    let out: [u8; 32] = [0u8; 32]
+    let rc = TlsFfi.crypto_sha256(data, mut out)
+    if rc != TLS_OK {
+        fail ServerError.Io { context: "tls.crypto.sha256", detail: "OpenSSL 3 SHA-256 failed (code $rc)" }
+    }
+    out
+}
+
+/// Derives raw 32-byte X25519 public key from a 32-byte private key via OpenSSL 3.
+pub fn tls_crypto_x25519_public(priv_key: [u8]) -> [u8; 32] needs { TlsFfi } fails { ServerError } {
+    let out: [u8; 32] = [0u8; 32]
+    let rc = TlsFfi.crypto_x25519_public(priv_key, mut out)
+    if rc != TLS_OK {
+        fail ServerError.Io { context: "tls.crypto.x25519_pub", detail: "OpenSSL 3 X25519 public key derivation failed (code $rc)" }
+    }
+    out
+}
+
+/// Computes X25519 ECDH shared secret via OpenSSL 3, returning a `std.crypto.Secret<[u8; 32]>`
+/// and rejecting low-order peer keys in constant time.
+pub fn tls_crypto_x25519_shared(priv_key: [u8], peer_pub: [u8]) -> std.crypto.Secret<[u8; 32]> needs { TlsFfi } fails { ServerError } {
+    let raw: [u8; 32] = [0u8; 32]
+    let rc = TlsFfi.crypto_x25519_shared(priv_key, peer_pub, mut raw)
+    if rc == TLS_ERR_CRYPTO_LOW_ORDER {
+        std.mem.volatile_zero(mut raw)
+        fail ServerError.InvalidArg { detail: "low-order client ephemeral X25519 key" }
+    }
+    if rc != TLS_OK {
+        std.mem.volatile_zero(mut raw)
+        fail ServerError.Io { context: "tls.crypto.x25519_shared", detail: "OpenSSL 3 X25519 derive failed (code $rc)" }
+    }
+    std.crypto.Secret.from_mut(mut raw)
+}
+
+/// Derives raw 32-byte Ed25519 public key from a 32-byte private seed via OpenSSL 3.
+pub fn tls_crypto_ed25519_public(priv_key: [u8]) -> [u8; 32] needs { TlsFfi } fails { ServerError } {
+    let out: [u8; 32] = [0u8; 32]
+    let rc = TlsFfi.crypto_ed25519_public(priv_key, mut out)
+    if rc != TLS_OK {
+        fail ServerError.Io { context: "tls.crypto.ed25519_pub", detail: "OpenSSL 3 Ed25519 public key derivation failed (code $rc)" }
+    }
+    out
+}
+
+/// Signs `msg` with a 32-byte Ed25519 private key via OpenSSL 3.
+pub fn tls_crypto_ed25519_sign(priv_key: [u8], msg: [u8]) -> [u8; 64] needs { TlsFfi } fails { ServerError } {
+    let sig: [u8; 64] = [0u8; 64]
+    let rc = TlsFfi.crypto_ed25519_sign(priv_key, msg, mut sig)
+    if rc != TLS_OK {
+        fail ServerError.Io { context: "tls.crypto.ed25519_sign", detail: "OpenSSL 3 Ed25519 sign failed (code $rc)" }
+    }
+    sig
+}
+
+/// Verifies a 64-byte Ed25519 signature over `msg` using a 32-byte raw public key via OpenSSL 3.
+pub fn tls_crypto_ed25519_verify(pub_key: [u8], msg: [u8], sig: [u8]) -> bool needs { TlsFfi } {
+    TlsFfi.crypto_ed25519_verify(pub_key, msg, sig) == 1
+}
+
+/// Derives `okm_len` bytes via OpenSSL 3 RFC 5869 HKDF-SHA256, wrapped in `std.crypto.Secret<Vec<u8>>`.
+pub fn tls_crypto_hkdf_sha256(
+    salt: [u8],
+    ikm: [u8],
+    info: [u8],
+    okm_len: u64,
+) -> std.crypto.Secret<Vec<u8>> needs { TlsFfi } fails { ServerError } {
+    let raw = Vec.zeroed_u8(okm_len)
+    let rc = TlsFfi.crypto_hkdf_sha256(salt, ikm, info, mut raw.slice_mut(0, okm_len))
+    if rc != TLS_OK {
+        raw.zeroize()
+        fail ServerError.Io { context: "tls.crypto.hkdf", detail: "OpenSSL 3 HKDF-SHA256 failed (code $rc)" }
+    }
+    std.crypto.Secret.from_mut(mut raw)
+}
+
+/// Seals `plain` with AES-256-GCM (12-byte IV, AAD) via OpenSSL 3, appending `ciphertext || 16B tag` to `out`.
+pub fn tls_crypto_aes256gcm_seal(
+    key: [u8],
+    iv: [u8],
+    aad: [u8],
+    plain: [u8],
+    mut out: std.bytes.Bytes,
+) needs { TlsFfi } fails { ServerError } {
+    let base = out.len()
+    let added = plain.len + 16u64
+    out.resize(base + added, 0u8)
+    let rc = TlsFfi.crypto_aes256gcm_seal(key, iv, aad, plain, mut out.slice_mut(base, base + added))
+    if rc != TLS_OK {
+        out.truncate_zeroize(base)
+        fail ServerError.Assertion { detail: "OpenSSL 3 AES-256-GCM seal failed (code $rc)" }
+    }
+}
+
+/// Opens `sealed` (`ciphertext || 16B tag`) with AES-256-GCM via OpenSSL 3 into `plain_out`.
+pub fn tls_crypto_aes256gcm_open(
+    key: [u8],
+    iv: [u8],
+    aad: [u8],
+    sealed: [u8],
+    mut plain_out: std.bytes.Bytes,
+) -> bool needs { TlsFfi } {
+    if sealed.len < 16u64 {
+        return false
+    }
+    let pt_len = sealed.len - 16u64
+    let base = plain_out.len()
+    plain_out.resize(base + pt_len, 0u8)
+    let rc = TlsFfi.crypto_aes256gcm_open(key, iv, aad, sealed, mut plain_out.slice_mut(base, base + pt_len))
+    if rc != TLS_OK {
+        plain_out.truncate_zeroize(base)
+        return false
+    }
+    true
 }
 
 // ============================================================================
@@ -266,8 +395,7 @@ test "tls loopback verified-CA wss:// handshake succeeds and untrusted cert / ho
         let srv_crt = std.path.join(tmp.path(), "srv.crt")
         let ext_file = std.path.join(tmp.path(), "srv.ext")
 
-        let ext_bytes = tls_str_bytes("subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
-        std.sys.Fs.write_atomic(ext_file, ext_bytes.view_of())?
+        std.sys.Fs.write_atomic(ext_file, "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")?
 
         // Generate isolated test CA + untrusted CA + signed server cert for localhost & 127.0.0.1.
         let openssl_cmds: Vec<Vec<str>> = [
@@ -289,8 +417,7 @@ test "tls loopback verified-CA wss:// handshake succeeds and untrusted cert / ho
         // and wait deterministically on its stdout `READY:<port>` line (zero sleeps!).
         let srv_js = std.path.join(tmp.path(), "tls-server.mjs")
         let js_src = "import tls from 'node:tls'; import fs from 'node:fs'; import crypto from 'node:crypto';\nconst srv = tls.createServer({ key: fs.readFileSync(process.argv[2]), cert: fs.readFileSync(process.argv[3]), minVersion: 'TLSv1.2' }, (sock) => {\n  let buf = '';\n  sock.on('data', (chunk) => {\n    buf += chunk.toString('utf8');\n    const idx = buf.indexOf('\\r\\n\\r\\n');\n    if (idx !== -1) {\n      const hdrs = buf.slice(0, idx);\n      const m = /Sec-WebSocket-Key:\\s*([^\\r\\n]+)/i.exec(hdrs);\n      const accept = m ? crypto.createHash('sha1').update(m[1].trim() + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64') : '';\n      sock.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: ' + accept + '\\r\\n\\r\\n');\n      sock.end();\n    }\n  });\n  sock.on('error', () => {});\n});\nsrv.on('tlsClientError', () => {});\nsrv.listen(0, '127.0.0.1', () => { const a = srv.address(); process.stdout.write('READY:' + String(a.port) + '\\n'); });\nsetTimeout(() => process.exit(0), 15000);\n"
-        let js_bytes = tls_str_bytes(js_src)
-        std.sys.Fs.write_atomic(srv_js, js_bytes.view_of())?
+        std.sys.Fs.write_atomic(srv_js, js_src)?
 
         let cmd = std.sys.command("node")
         std.sys.arg(mut cmd, srv_js)

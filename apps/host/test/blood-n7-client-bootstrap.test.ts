@@ -433,7 +433,7 @@ describe.skipIf(!hasBloodBin)(
       clients.push(client1);
       await client1.greeted;
 
-      // 1. 325 canonical core ops + 6 default-enabled built-in plugin ops = 331; `agents.resolveRuntime` MUST be advertised so <Onboard /> never traps.
+      // 1. 326 canonical core ops + 6 default-enabled built-in plugin ops = 332; `agents.resolveRuntime` MUST be advertised so <Onboard /> never traps.
       const helloState = client1.state();
       const defaultPluginOps = new Set([
         "generativeUi.resolveDiff",
@@ -443,7 +443,7 @@ describe.skipIf(!hasBloodBin)(
         "codeReview.pullRequests",
         "codeReview.reviewPullRequests",
       ]);
-      expect(helloState.ops.length).toBe(331);
+      expect(helloState.ops.length).toBe(332);
       expect(
         helloState.ops.filter(
           (op) => !CANONICAL_OP_SET.has(op) && !defaultPluginOps.has(op),

@@ -442,7 +442,7 @@ describe.skipIf(process.platform === "win32")(
       const advertisedOps = arrayField(hello, "ops").map((entry) =>
         stringField(asRecord(entry, "op"), "name"),
       );
-      expect(advertisedOps).toHaveLength(325);
+      expect(advertisedOps).toHaveLength(326);
       expect(advertisedOps.filter((op) => !ALL_CANONICAL_OPS.has(op))).toEqual(
         [],
       );

@@ -1,0 +1,965 @@
+namespace yuki_server
+
+// ============================================================================
+// Shared Native Subscription Quota Probes (Primary Host & Remote Daemon)
+//
+// Provides single-source-of-truth non-ACP quota probing for:
+//   1. Mistral Vibe (`vibe`): HTTPS GET `https://api.mistral.ai/v1/billing/budget`
+//      matching `packages/runtimes/src/vibe-account-usage.ts`.
+//   2. Antigravity (`antigravity`): async `agy usage --json` CLI probe projecting
+//      `command.data.groups[].buckets[]` (`remaining_fraction` -> `usedRatio`).
+//   3. Cursor (`cursor`): shared unified (`cursor-agent usage --json`) and legacy
+//      (`auth.json` + `https://cursor.com/api/usage-summary`) probes for both
+//      primary host and remote daemon.
+//
+// Also resolves executables against an explicit env `PATH` (so remote daemons
+// launched over non-interactive SSH honor `remote.login_env`'s `PATH`).
+// ============================================================================
+
+priv const DSUB_VIBE_BUDGET_URL: str = "https://api.mistral.ai/v1/billing/budget"
+priv const DSUB_VIBE_TIMEOUT_NS: u64 = 15_000_000_000u64
+priv const DSUB_VIBE_MAX_BODY_BYTES: u64 = 65_536u64
+priv const DSUB_VIBE_SETTING_URL: str = "subscription.vibeUsageUrl"
+priv const DSUB_VIBE_SETTING_HOME: str = "subscription.vibeHome"
+priv const DSUB_VIBE_SETTING_CLI: str = "subscription.vibeCliBin"
+
+priv const DSUB_AGY_TIMEOUT_NS: u64 = 30_000_000_000u64
+priv const DSUB_AGY_MAX_BODY_BYTES: u64 = 1_048_576u64
+priv const DSUB_AGY_MAX_STDERR_BYTES: u64 = 8_192u64
+priv const DSUB_AGY_SETTING_CLI: str = "subscription.antigravityCliBin"
+
+priv const DSUB_CURSOR_UNIFIED_TIMEOUT_NS: u64 = 30_000_000_000u64
+priv const DSUB_CURSOR_HTTP_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+priv struct DsubVibeCheckCtx {
+    env_pairs: Vec<str>
+    home_override: Option<str>
+    key_hash: str
+}
+
+priv struct DsubStartedProbe {
+    kind: DsubProbeKind
+    child: std.sys.IoChild
+    deadline: u64
+    vibe_ctx: Option<DsubVibeCheckCtx>
+}
+
+// ============================================================================
+// Env & PATH Helpers
+// ============================================================================
+
+priv fn dsub_env_get(env_pairs: Vec<str>, key: str) -> Option<str> {
+    let prefix = "$key="
+    let found: Option<str> = .None
+    for i in 0..env_pairs.len() {
+        let entry = env_pairs[i]
+        if entry.starts_with(prefix) {
+            found = .Some(host_str_slice(entry, prefix.len(), entry.len()))
+        }
+    }
+    found
+}
+
+priv fn dsub_find_in_path_str(command: str, path_env: str) -> Option<str> needs { std.sys.Fs } {
+    if command.is_empty() {
+        return .None
+    }
+    for i in 0..command.len() {
+        if command.byte(i) == '/' {
+            return if places_is_exec_file(command) { .Some(command.clone()) } else { .None }
+        }
+    }
+    let n = path_env.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = pos
+        while end < n && path_env.byte(end) != ':' {
+            end += 1
+        }
+        let dir = host_str_slice(path_env, pos, end)
+        if !dir.is_empty() {
+            let cand = std.path.join(dir, command)
+            if places_is_exec_file(cand) {
+                return .Some(cand)
+            }
+        }
+        pos = end + 1
+    }
+    .None
+}
+
+priv fn dsub_find_in_env_path(command: str, env_pairs: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if dsub_env_get(env_pairs, "PATH") is .Some(p) && !p.is_empty() {
+        if dsub_find_in_path_str(command, p) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    places_find_in_path(command)
+}
+
+priv fn dsub_drain_stderr_bounded(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cap: u64) {
+    let scratch = std.bytes.Bytes.with_capacity(512)
+    for _ in 0..8 {
+        scratch.clear()
+        let got = try {
+            child.read_stderr_within(mut scratch, 0)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if got == 0 {
+            break
+        }
+        if buf.len() < cap {
+            let room = cap - buf.len()
+            let take = if scratch.len() <= room { scratch.len() } else { room }
+            buf.push_bytes(scratch.view_range(0u64, take))
+        }
+    }
+}
+
+priv fn dsub_parse_rfc3339_ms(raw: str) -> Option<i64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let t = magpie_time(trimmed)
+    if t > 0i64 {
+        return .Some(t)
+    }
+    native_usage_parse_iso_ms(trimmed)
+}
+
+priv fn dsub_timeout_secs_str(timeout_ns: u64) -> str {
+    let secs = (timeout_ns + 999_999_999u64) / 1_000_000_000u64
+    let clamped = if secs < 1u64 { 1u64 } else if secs > 30u64 { 30u64 } else { secs }
+    "$clamped"
+}
+
+// ============================================================================
+// Antigravity (`agy usage --json`) Native Quota Probe
+// ============================================================================
+
+priv fn dsub_agy_parse_window_duration_ms(raw_win: str, raw_id: str, raw_name: str) -> Option<i64> {
+    let w = host_ascii_lower(raw_win.trim())
+    if w == "5h" || w == "5 hours" || w == "5 hrs" { return .Some(18_000_000i64) }
+    if w == "weekly" || w == "7d" || w == "7 days" { return .Some(604_800_000i64) }
+    if w == "daily" || w == "24h" || w == "1d" { return .Some(86_400_000i64) }
+    if w == "1h" || w == "hourly" { return .Some(3_600_000i64) }
+    if w.len() >= 2u64 && w.len() <= 5u64 {
+        let unit = w.byte(w.len() - 1u64)
+        let num_str = host_str_slice(w, 0u64, w.len() - 1u64)
+        let n = std.num.parse_i64(num_str) ?? 0i64
+        if n > 0i64 && n <= 365i64 {
+            if unit == 'h' { return .Some(n * 3_600_000i64) }
+            if unit == 'd' { return .Some(n * 86_400_000i64) }
+            if unit == 'm' { return .Some(n * 60_000i64) }
+        }
+    }
+    let id_l = host_ascii_lower(raw_id.trim())
+    let name_l = host_ascii_lower(raw_name.trim())
+    if id_l.ends_with("-5h") || name_l.contains("five hour") || name_l.contains("5 hour") || name_l.contains("5h") {
+        return .Some(18_000_000i64)
+    }
+    if id_l.ends_with("-weekly") || name_l.contains("weekly") || name_l.contains("7 day") {
+        return .Some(604_800_000i64)
+    }
+    if id_l.ends_with("-daily") || name_l.contains("daily") || name_l.contains("24 hour") {
+        return .Some(86_400_000i64)
+    }
+    .None
+}
+
+priv fn dsub_agy_classify_error_text(text: str) -> str {
+    let lower = host_ascii_lower(text)
+    if lower.contains("please sign in")
+        || lower.contains("not signed in")
+        || lower.contains("not authenticated")
+        || lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("must sign in")
+    {
+        return "not_signed_in"
+    }
+    if lower.contains("token expired") || lower.contains("credentials expired") || lower.contains("session expired") {
+        return "credentials_expired"
+    }
+    if lower.contains("api key") || lower.contains("unsupported auth") || lower.contains("no subscription") {
+        return "no_subscription"
+    }
+    if lower.contains("unknown command")
+        || lower.contains("unknown subcommand")
+        || lower.contains("flag provided but not defined")
+        || lower.contains("not supported")
+    {
+        return "usage_unsupported"
+    }
+    if lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("429") {
+        return "rate_limited"
+    }
+    "provider_error"
+}
+
+/// Parses `agy usage --json` stdout into `DsubReading`.
+/// Converts `remaining_fraction` (`1.0` untouched, `0.0` exhausted) into `usedRatio = 1.0 - remaining`.
+/// Absent or out-of-range `remaining_fraction` is skipped (never treated as 0% used).
+priv fn dsub_agy_parse_usage(mut r: DsubReading, raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "unreadable" }
+    let bytes = host_str_bytes(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return "unreadable" }
+    let .Some(root) = doc_opt else { return "unreadable" }
+    if acp_json_kind_or_null(root) != .Object { return "unreadable" }
+
+    if acp_json_opt_str(root, "status") is .Some(st) {
+        if !std.text.eq_ignore_ascii_case(st.trim(), "SUCCESS") && !std.text.eq_ignore_ascii_case(st.trim(), "OK") {
+            let err_txt = acp_json_opt_str(root, "error") ?? acp_json_opt_str(root, "response") ?? ""
+            if !err_txt.is_empty() {
+                return dsub_agy_classify_error_text(err_txt)
+            }
+            return "provider_error"
+        }
+    }
+
+    let data_obj = root
+    let groups_opt: Option<std.json.Cursor> = match acp_json_opt_field(root, "command") {
+        .Some(cmd_c) if acp_json_kind_or_null(cmd_c) == .Object => {
+            if acp_json_opt_str(cmd_c, "name") is .Some(cname) && cname != "usage" {
+                return "unreadable"
+            }
+            match acp_json_opt_field(cmd_c, "data") {
+                .Some(dc) if acp_json_kind_or_null(dc) == .Object => {
+                    data_obj = dc
+                    acp_json_opt_field(dc, "groups")
+                },
+                _ => .None,
+            }
+        },
+        _ => acp_json_opt_field(root, "groups"),
+    }
+    let .Some(groups) = groups_opt else { return "unreadable" }
+    if acp_json_kind_or_null(groups) != .Array { return "unreadable" }
+
+    let pools = std.json.Writer.with_capacity(512)
+    pools.begin_array()
+    let pool_count: u64 = 0
+    let all_pools_exhausted = true
+
+    loop {
+        let .Some(group) = acp_json_next_elem(mut groups) else { break }
+        if acp_json_kind_or_null(group) != .Object { continue }
+        let .Some(buckets) = acp_json_opt_field(group, "buckets") else { continue }
+        if acp_json_kind_or_null(buckets) != .Array { continue }
+
+        let windows: Vec<(i64, str)> = []
+        let pool_exhausted = false
+        loop {
+            let .Some(bucket) = acp_json_next_elem(mut buckets) else { break }
+            if acp_json_kind_or_null(bucket) != .Object { continue }
+            let .Some(rem) = dsub_cursor_num(bucket, "remaining_fraction") else { continue }
+            if !rem.is_finite() || rem < 0.0 || rem > 1.0 { continue }
+            if windows.len() >= 128u64 { return "unreadable" }
+
+            let used = 1.0 - rem
+            if used < 0.0 { used = 0.0 }
+            if used > 1.0 { used = 1.0 }
+            if used >= 1.0 { pool_exhausted = true }
+
+            let raw_id = ext_str(bucket, "id")
+            let raw_name = ext_str(bucket, "name")
+            let raw_win = ext_str(bucket, "window")
+            let duration = dsub_agy_parse_window_duration_ms(raw_win, raw_id, raw_name)
+            let resets_at: Option<i64> = match acp_json_opt_str(bucket, "reset_time") {
+                .Some(ts) => dsub_parse_rfc3339_ms(ts),
+                .None => .None,
+            }
+
+            let safe_id = dsub_display(raw_id, "")
+            let wid = if !safe_id.is_empty() {
+                safe_id
+            } else if duration is .Some(ms) {
+                "window:$ms"
+            } else {
+                "window:${windows.len()}"
+            }
+            let label = dsub_display(raw_name, wid)
+
+            let w = std.json.Writer.with_capacity(160)
+            w.begin_object()
+            w.field_str("id", wid)
+            w.field_str("label", label)
+            w.field_f64("usedRatio", used)
+            if duration is .Some(ms) { w.field_i64("durationMs", ms) }
+            if resets_at is .Some(ms) { w.field_i64("resetsAt", ms) }
+            w.end_object()
+
+            let sort_key = duration ?? 9_007_199_254_740_991i64
+            let idx = windows.len()
+            windows.push((sort_key, w.finish()))
+            while idx > 0 && windows[idx - 1].0 > sort_key {
+                let tmp_json = windows[idx - 1].1.clone()
+                let tmp_key = windows[idx - 1].0
+                windows[idx - 1] = (sort_key, windows[idx].1.clone())
+                windows[idx] = (tmp_key, tmp_json)
+                idx -= 1
+            }
+        }
+
+        if windows.is_empty() { continue }
+        if pool_count >= 64u64 { return "unreadable" }
+        if !pool_exhausted { all_pools_exhausted = false }
+
+        let group_name = dsub_display(ext_str(group, "name"), "")
+        pools.begin_object()
+        if !group_name.is_empty() {
+            pools.field_str("scope", "models")
+            pools.field_str("name", group_name)
+            pools.field_str("id", "models:$group_name")
+        } else {
+            pools.field_str("scope", "unknown")
+            pools.field_str("id", if pool_count == 0u64 { "unknown" } else { "unknown:$pool_count" })
+        }
+        pools.key("windows")
+        pools.begin_array()
+        for (_, json) in windows { pools.raw(json) ?? () }
+        pools.end_array()
+        pools.end_object()
+        pool_count += 1u64
+    }
+
+    if pool_count == 0u64 { return "usage_unsupported" }
+    pools.end_array()
+    r.status = "ok"
+    r.reason = .None
+    r.pools_json = pools.finish()
+    r.rate_limited = all_pools_exhausted
+    r.plan = match dsub_cursor_plan_name(acp_json_opt_str(data_obj, "plan")) {
+        .Some(p) => .Some(p),
+        .None => dsub_cursor_plan_name(acp_json_opt_str(data_obj, "tier")),
+    }
+    ""
+}
+
+priv fn dsub_start_antigravity_probe(
+    env_pairs: Vec<str>,
+    cli_override: Option<str>,
+    timeout_ns: u64,
+) -> Result<DsubStartedProbe, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cli_bin: Option<str> = match cli_override {
+        .Some(p) if !p.trim().is_empty() => {
+            let trimmed = p.trim().clone()
+            if places_is_exec_file(trimmed) { .Some(trimmed) } else { .None }
+        },
+        _ => dsub_find_in_env_path("agy", env_pairs),
+    }
+    let .Some(bin) = cli_bin else {
+        return .Err("not_installed")
+    }
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "usage")
+    std.sys.arg(mut cmd, "--json")
+    cmd.env = .Some(env_pairs.clone())
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return .Err("provider_error"),
+    }
+    .Ok(DsubStartedProbe {
+        kind: .AntigravityCli,
+        child: move child,
+        deadline: std.sys.Clock.now() + timeout_ns,
+        vibe_ctx: .None,
+    })
+}
+
+priv fn dsub_step_antigravity_io(
+    mut child: std.sys.IoChild,
+    mut output: std.bytes.Bytes,
+    mut stderr_buf: std.bytes.Bytes,
+    mut initialized: bool,
+    mut reading: DsubReading,
+) -> Option<str> {
+    dsub_drain_stderr_bounded(mut child, mut stderr_buf, DSUB_AGY_MAX_STDERR_BYTES)
+    if initialized {
+        return match try child.try_wait() {
+            .Ok(.Some(.Code { code: 0u8 })) => {
+                let full_b = std.mem.replace(mut output, std.bytes.Bytes.new())
+                .Some(dsub_agy_parse_usage(mut reading, full_b.into_str_lossy()))
+            },
+            .Ok(.Some(_)) => {
+                dsub_drain_stderr_bounded(mut child, mut stderr_buf, DSUB_AGY_MAX_STDERR_BYTES)
+                let err_s = std.mem.replace(mut stderr_buf, std.bytes.Bytes.new()).into_str_lossy()
+                let out_s = std.mem.replace(mut output, std.bytes.Bytes.new()).into_str_lossy()
+                let combined = if err_s.is_empty() { out_s } else { "$err_s\n$out_s" }
+                .Some(dsub_agy_classify_error_text(combined))
+            },
+            .Ok(.None) => .None,
+            .Err(_) => .Some("provider_error"),
+        }
+    }
+    for _ in 0..32 {
+        let got = try {
+            child.read_stdout_within(mut output, 0)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None,
+            std.sys.IoError { .. } => return .Some("provider_error"),
+        }
+        if output.len() > DSUB_AGY_MAX_BODY_BYTES {
+            return .Some("unreadable")
+        }
+        if got == 0 {
+            initialized = true
+            dsub_drain_stderr_bounded(mut child, mut stderr_buf, DSUB_AGY_MAX_STDERR_BYTES)
+            return match try child.try_wait() {
+                .Ok(.Some(.Code { code: 0u8 })) => {
+                    let full_b = std.mem.replace(mut output, std.bytes.Bytes.new())
+                    .Some(dsub_agy_parse_usage(mut reading, full_b.into_str_lossy()))
+                },
+                .Ok(.Some(_)) => {
+                    let err_s = std.mem.replace(mut stderr_buf, std.bytes.Bytes.new()).into_str_lossy()
+                    let out_s = std.mem.replace(mut output, std.bytes.Bytes.new()).into_str_lossy()
+                    let combined = if err_s.is_empty() { out_s } else { "$err_s\n$out_s" }
+                    .Some(dsub_agy_classify_error_text(combined))
+                },
+                .Ok(.None) => .None,
+                .Err(_) => .Some("provider_error"),
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Mistral Vibe (`https://api.mistral.ai/v1/billing/budget`) Native Quota Probe
+// ============================================================================
+
+priv fn dsub_vibe_parse_dotenv_key(raw: str, want_key: str) -> Option<str> {
+    let found: Option<str> = .None
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("export ") || line.starts_with("export\t") {
+            line = line[7..line.len()].trim()
+        }
+        let .Some(eq) = host_str_find_byte(line, '=', 0u64) else { continue }
+        let k = host_str_slice(line, 0u64, eq).trim()
+        if k != want_key { continue }
+        let v = host_str_slice(line, eq + 1u64, line.len()).trim()
+        if v.len() >= 2u64 && (v.byte(0) == '"' || v.byte(0) == '\'') {
+            let q = v.byte(0)
+            if host_str_find_byte(v, q, 1u64) is .Some(close_q) {
+                v = host_str_slice(v, 1u64, close_q).trim()
+            } else {
+                v = host_str_slice(v, 1u64, v.len()).trim()
+            }
+        } else if host_str_find_byte(v, '#', 0u64) is .Some(hash_idx) {
+            v = host_str_slice(v, 0u64, hash_idx).trim()
+        }
+        found = if v.is_empty() { .None } else { .Some(v) }
+    }
+    found
+}
+
+priv fn dsub_vibe_resolve_home(env_pairs: Vec<str>, home_override: Option<str>) -> str {
+    if home_override is .Some(h) && !h.trim().is_empty() {
+        return h.trim().clone()
+    }
+    if dsub_env_get(env_pairs, "VIBE_HOME") is .Some(h) && !h.trim().is_empty() {
+        return h.trim().clone()
+    }
+    if dsub_env_get(env_pairs, "HOME") is .Some(h) && !h.trim().is_empty() {
+        return std.path.join(h.trim(), ".vibe")
+    }
+    if dsub_env_get(env_pairs, "USERPROFILE") is .Some(h) && !h.trim().is_empty() {
+        return std.path.join(h.trim(), ".vibe")
+    }
+    ""
+}
+
+/// Reads Mistral Vibe API key matching `packages/runtimes/src/vibe-account-usage.ts`.
+/// Refuses leftover `.env` keys when `VIBE_CUSTOM_CONSOLE_URL` is set or `auth_mechanism.json`
+/// records a non-`api_key` mechanism (e.g., OIDC).
+priv fn dsub_vibe_read_api_key(
+    env_pairs: Vec<str>,
+    home_override: Option<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    if dsub_env_get(env_pairs, "VIBE_CUSTOM_CONSOLE_URL") is .Some(u) && !u.trim().is_empty() {
+        return .None
+    }
+    let home = dsub_vibe_resolve_home(env_pairs, home_override)
+    let auth_mech_env = dsub_env_get(env_pairs, "VIBE_AUTH_MECHANISM") ?? ""
+    if auth_mech_env != "api_key" && !home.is_empty() {
+        let auth_path = std.path.join(home, "auth_mechanism.json")
+        match try std.sys.Fs.stat(auth_path) {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+            .Err(_) => return .None,
+            .Ok(_) => {
+                let .Ok(bytes) = ab_read_file_bounded(auth_path, 8_192u64) else { return .None }
+                let raw = bytes.into_str_lossy()
+                let cur = std.json.Cursor.new(raw)
+                let .Ok(.Some(doc)) = try cur.next_doc() else { return .None }
+                if acp_json_kind_or_null(doc) != .Object { return .None }
+                if acp_json_opt_str(doc, "mechanism") != .Some("api_key") {
+                    return .None
+                }
+            },
+        }
+    }
+    if dsub_env_get(env_pairs, "MISTRAL_API_KEY") is .Some(k) && !k.trim().is_empty() {
+        return .Some(k.trim().clone())
+    }
+    if home.is_empty() {
+        return .None
+    }
+    let env_path = std.path.join(home, ".env")
+    let .Ok(bytes) = ab_read_file_bounded(env_path, 65_536u64) else { return .None }
+    dsub_vibe_parse_dotenv_key(bytes.into_str_lossy(), "MISTRAL_API_KEY")
+}
+
+priv fn dsub_vibe_json_number(c: std.json.Cursor, key: str) -> Option<f64> {
+    let .Some(f) = acp_json_opt_field(c, key) else { return .None }
+    if acp_json_kind_or_null(f) != .Number { return .None }
+    match try f.as_f64() {
+        .Ok(v) if v.is_finite() => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Projects `https://api.mistral.ai/v1/billing/budget` JSON into `DsubReading`,
+/// matching `projectVibeBudget` in `packages/runtimes/src/vibe-account-usage.ts`.
+priv fn dsub_vibe_project_budget(mut r: DsubReading, raw: str) -> str {
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return "unreadable" }
+    let .Some(root) = doc_opt else { return "unreadable" }
+    if acp_json_kind_or_null(root) != .Object { return "unreadable" }
+    let budget = try {
+        root.field("vibe_budget")?
+    } catch {
+        std.json.Bad { .. } => return "unreadable",
+    }
+    let bkind = acp_json_kind_or_null(budget)
+    if bkind == .Null { return "usage_unsupported" }
+    if bkind != .Object { return "unreadable" }
+
+    let .Some(initial_budget) = dsub_vibe_json_number(budget, "initial_budget") else {
+        return "unreadable"
+    }
+    if initial_budget <= 0.0 { return "usage_unsupported" }
+    let .Some(ratio) = dsub_cursor_percent_ratio(dsub_vibe_json_number(budget, "usage_percentage")) else {
+        return "unreadable"
+    }
+    let resets_at: Option<i64> = match acp_json_opt_str(budget, "reset_at") {
+        .Some(ts) => dsub_parse_rfc3339_ms(ts),
+        .None => .None,
+    }
+
+    let pools = std.json.Writer.with_capacity(256)
+    pools.begin_array()
+    pools.begin_object()
+    pools.field_str("scope", "account")
+    pools.field_str("id", "account")
+    pools.key("windows")
+    pools.begin_array()
+    pools.begin_object()
+    pools.field_str("id", "vibe-budget")
+    pools.field_str("label", "Vibe Code")
+    pools.field_f64("usedRatio", ratio)
+    if resets_at is .Some(ms) { pools.field_i64("resetsAt", ms) }
+    pools.end_object()
+    pools.end_array()
+    pools.end_object()
+    pools.end_array()
+
+    r.status = "ok"
+    r.reason = .None
+    r.pools_json = pools.finish()
+    r.rate_limited = ratio >= 1.0 && acp_json_opt_bool(budget, "payg_enabled") == .Some(false)
+    r.plan = .None
+    ""
+}
+
+priv fn dsub_start_vibe_probe(
+    env_pairs: Vec<str>,
+    url_override: Option<str>,
+    home_override: Option<str>,
+    cli_override: Option<str>,
+    timeout_ns: u64,
+) -> Result<DsubStartedProbe, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let installed = match cli_override {
+        .Some(p) if !p.trim().is_empty() => places_is_exec_file(p.trim()),
+        _ => dsub_find_in_env_path("vibe-acp", env_pairs).is_some()
+            || dsub_find_in_env_path("vibe", env_pairs).is_some(),
+    }
+    if !installed && url_override.is_none() && home_override.is_none() {
+        return .Err("not_installed")
+    }
+    let .Some(key) = dsub_vibe_read_api_key(env_pairs, home_override) else {
+        return .Err("credentials_missing")
+    }
+    if !dsub_cursor_safe_header_token(key) {
+        return .Err("credentials_rejected")
+    }
+    let eff_url = match url_override {
+        .Some(u) if !u.trim().is_empty() => u.trim().clone(),
+        _ => match dsub_env_get(env_pairs, "YUKI_VIBE_USAGE_URL") {
+            .Some(u) if !u.trim().is_empty() => u.trim().clone(),
+            _ => DSUB_VIBE_BUDGET_URL,
+        },
+    }
+    let is_loopback = dsub_cursor_is_loopback_url(eff_url)
+    if !is_loopback && !eff_url.starts_with("https://") {
+        return .Err("provider_error")
+    }
+    if !dsub_cursor_safe_header_token(eff_url) {
+        return .Err("provider_error")
+    }
+    let .Some(curl_bin) = dsub_find_in_env_path("curl", env_pairs) else {
+        return .Err("provider_error")
+    }
+    let cmd = std.sys.command(curl_bin)
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "--silent")
+    if is_loopback {
+        std.sys.arg(mut cmd, "--noproxy")
+        std.sys.arg(mut cmd, "*")
+    } else {
+        std.sys.arg(mut cmd, "--proto")
+        std.sys.arg(mut cmd, "=https")
+        std.sys.arg(mut cmd, "--tlsv1.2")
+    }
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "0")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, dsub_timeout_secs_str(timeout_ns))
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "65536")
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    cmd.env = .Some(env_pairs.clone())
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return .Err("provider_error"),
+    }
+    // Pass URL and Bearer API key exclusively via stdin (`-K -`) so credentials never appear in `ps`.
+    let cfg = "url = \"$eff_url\"\nheader = \"Accept: application/json\"\nheader = \"Authorization: Bearer $key\"\n"
+    let cfg_bytes = host_str_bytes(cfg)
+    if (try child.write_all(cfg_bytes.view_of())) is .Err(_) {
+        child.abort()
+        return .Err("provider_error")
+    }
+    child.close_stdin()
+    let ctx = DsubVibeCheckCtx {
+        env_pairs: env_pairs.clone(),
+        home_override: home_override.clone(),
+        key_hash: host_sha256_str(key),
+    }
+    .Ok(DsubStartedProbe {
+        kind: .VibeHttp,
+        child: move child,
+        deadline: std.sys.Clock.now() + timeout_ns,
+        vibe_ctx: .Some(move ctx),
+    })
+}
+
+priv fn dsub_step_vibe_io(
+    mut child: std.sys.IoChild,
+    mut output: std.bytes.Bytes,
+    vibe_ctx: Option<DsubVibeCheckCtx>,
+    mut reading: DsubReading,
+) -> Option<str> needs { std.sys.Fs } {
+    for _ in 0..32 {
+        let got = try {
+            child.read_stdout_within(mut output, 0)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None,
+            std.sys.IoError { .. } => return .Some("provider_error"),
+        }
+        if output.len() > DSUB_VIBE_MAX_BODY_BYTES + 64u64 {
+            return .Some("unreadable")
+        }
+        if got == 0 {
+            if vibe_ctx is .Some(ctx) {
+                let current_key = dsub_vibe_read_api_key(ctx.env_pairs, ctx.home_override)
+                let still_same = match current_key {
+                    .Some(k) => host_sha256_str(k) == ctx.key_hash,
+                    .None => false,
+                }
+                if !still_same {
+                    return .Some("credentials_missing")
+                }
+            }
+            let full_b = std.mem.replace(mut output, std.bytes.Bytes.new())
+            let full = full_b.into_str_lossy()
+            let last_nl: Option<u64> = .None
+            for i in 0..full.len() {
+                if full.byte(i) == '\n' { last_nl = .Some(i) }
+            }
+            let .Some(nl) = last_nl else { return .Some("provider_error") }
+            let body = host_str_slice(full, 0u64, nl)
+            let code_str = host_str_slice(full, nl + 1u64, full.len()).trim()
+            let code = std.num.parse_i64(code_str) ?? 0i64
+            if code == 0i64 {
+                if (try child.try_wait()) is .Ok(.Some(.Code { code: 28u8 })) {
+                    return .Some("timeout")
+                }
+                return .Some("provider_error")
+            }
+            if code == 401i64 { return .Some("credentials_rejected") }
+            if code == 403i64 { return .Some("scope_missing") }
+            if code == 429i64 { return .Some("rate_limited") }
+            if code != 200i64 { return .Some("provider_error") }
+            return .Some(dsub_vibe_project_budget(mut reading, body))
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Shared Cursor Probe (Primary Host & Remote Daemon)
+// ============================================================================
+
+priv fn dsub_start_cursor_probe(
+    env_pairs: Vec<str>,
+    url_override: Option<str>,
+    auth_override: Option<str>,
+    cli_override: Option<str>,
+    unified_timeout_ns: u64,
+    http_timeout_ns: u64,
+) -> Result<DsubStartedProbe, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let eff_url_override: Option<str> = match url_override {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim().clone()),
+        _ => match dsub_env_get(env_pairs, "YUKI_CURSOR_USAGE_URL") {
+            .Some(v) if !v.trim().is_empty() => .Some(v.trim().clone()),
+            _ => .None,
+        },
+    }
+    let eff_auth_override: Option<str> = match auth_override {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim().clone()),
+        _ => .None,
+    }
+    let cli_bin: Option<str> = match cli_override {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim().clone()),
+        _ => dsub_find_in_env_path("cursor-agent", env_pairs),
+    }
+    if cli_bin.is_none() && eff_url_override.is_none() && eff_auth_override.is_none() {
+        return .Err("not_installed")
+    }
+
+    // Unified cursor-agent (`grok ... [unified]`): query `usage --json` asynchronously.
+    if eff_url_override.is_none() && eff_auth_override.is_none() {
+        if cli_bin is .Some(bin) {
+            let vcmd = std.sys.command(bin)
+            std.sys.arg(mut vcmd, "--version")
+            vcmd.env = .Some(env_pairs.clone())
+            std.sys.timeout(mut vcmd, 5_000_000_000u64)
+            let is_unified = match try std.sys.Process.run_status(vcmd) {
+                .Ok(out) => dsub_cursor_is_unified_version(out.stdout)
+                    || (out.stdout.trim().is_empty() && dsub_cursor_is_unified_version(out.stderr)),
+                .Err(_) => false,
+            }
+            if is_unified {
+                let ucmd = std.sys.command(bin)
+                std.sys.arg(mut ucmd, "usage")
+                std.sys.arg(mut ucmd, "--json")
+                ucmd.env = .Some(env_pairs.clone())
+                let child = try {
+                    std.sys.spawn_io(ucmd, std.sys.SpawnOptions {
+                        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false,
+                    })?
+                } catch {
+                    std.sys.IoError { .. } => return .Err("provider_error"),
+                }
+                return .Ok(DsubStartedProbe {
+                    kind: .CursorUnified,
+                    child: move child,
+                    deadline: std.sys.Clock.now() + unified_timeout_ns,
+                    vibe_ctx: .None,
+                })
+            }
+        }
+    }
+
+    // Legacy Cursor sign-in file lookup + dashboard usage-summary API.
+    let files: Vec<str> = match eff_auth_override {
+        .Some(p) => [p],
+        .None => dsub_cursor_sign_in_files(
+            dsub_env_get(env_pairs, "HOME"),
+            dsub_env_get(env_pairs, "XDG_CONFIG_HOME"),
+            dsub_env_get(env_pairs, "APPDATA"),
+        ),
+    }
+    let token_opt: Option<str> = .None
+    for i in 0..files.len() {
+        if dsub_cursor_read_token_from_file(files[i]) is .Some(t) {
+            token_opt = .Some(t)
+            break
+        }
+    }
+    let .Some(token) = token_opt else {
+        return .Err("credentials_missing")
+    }
+    let now_ms = host_now_ms()
+    if dsub_cursor_token_expired(token, now_ms) {
+        return .Err("credentials_expired")
+    }
+    if !dsub_cursor_safe_header_token(token) {
+        return .Err("credentials_rejected")
+    }
+    let target_url = eff_url_override ?? DSUB_CURSOR_USAGE_URL
+    let is_loopback = dsub_cursor_is_loopback_url(target_url)
+    if !is_loopback && !target_url.starts_with("https://") {
+        return .Err("provider_error")
+    }
+    if !dsub_cursor_safe_header_token(target_url) {
+        return .Err("provider_error")
+    }
+    let cookie = match dsub_cursor_subject(token) {
+        .Some(sub) => "WorkosCursorSessionToken=${lib_dom_url_encode_component(sub)}%3A%3A$token",
+        .None => "WorkosCursorSessionToken=${lib_dom_url_encode_component(token)}",
+    }
+    let .Some(curl_bin) = dsub_find_in_env_path("curl", env_pairs) else {
+        return .Err("provider_error")
+    }
+    let cmd = std.sys.command(curl_bin)
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "--silent")
+    if is_loopback {
+        std.sys.arg(mut cmd, "--noproxy")
+        std.sys.arg(mut cmd, "*")
+    } else {
+        std.sys.arg(mut cmd, "--proto")
+        std.sys.arg(mut cmd, "=https")
+        std.sys.arg(mut cmd, "--tlsv1.2")
+    }
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "0")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, dsub_timeout_secs_str(http_timeout_ns))
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "1048576")
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    cmd.env = .Some(env_pairs.clone())
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return .Err("provider_error"),
+    }
+    // Pass URL and session cookie exclusively over stdin (`-K -`) so tokens never appear in `ps`.
+    let cfg = "url = \"$target_url\"\nheader = \"Accept: application/json\"\nheader = \"Origin: https://cursor.com\"\nheader = \"Referer: https://cursor.com/dashboard\"\nheader = \"Cookie: $cookie\"\n"
+    let cfg_bytes = host_str_bytes(cfg)
+    if (try child.write_all(cfg_bytes.view_of())) is .Err(_) {
+        child.abort()
+        return .Err("provider_error")
+    }
+    child.close_stdin()
+    .Ok(DsubStartedProbe {
+        kind: .CursorHttp,
+        child: move child,
+        deadline: std.sys.Clock.now() + http_timeout_ns,
+        vibe_ctx: .None,
+    })
+}
+
+priv fn dsub_step_cursor_io(
+    kind: DsubProbeKind,
+    mut child: std.sys.IoChild,
+    mut output: std.bytes.Bytes,
+    mut stderr_buf: std.bytes.Bytes,
+    mut initialized: bool,
+    mut reading: DsubReading,
+) -> Option<str> {
+    if kind == .CursorUnified {
+        dsub_drain_stderr_bounded(mut child, mut stderr_buf, DSUB_AGY_MAX_STDERR_BYTES)
+    }
+    if kind == .CursorUnified && initialized {
+        return match try child.try_wait() {
+            .Ok(.Some(.Code { code: 0u8 })) => {
+                let full_b = std.mem.replace(mut output, std.bytes.Bytes.new())
+                .Some(dsub_cursor_parse_unified(mut reading, full_b.into_str_lossy()))
+            },
+            .Ok(.Some(_)) => {
+                dsub_drain_stderr_bounded(mut child, mut stderr_buf, DSUB_AGY_MAX_STDERR_BYTES)
+                let err_s = std.mem.replace(mut stderr_buf, std.bytes.Bytes.new()).into_str_lossy()
+                let lower = host_ascii_lower(err_s)
+                if lower.contains("not logged in") || lower.contains("not signed in")
+                    || lower.contains("please sign in") || lower.contains("not authenticated")
+                {
+                    .Some("not_signed_in")
+                } else {
+                    .Some("provider_error")
+                }
+            },
+            .Ok(.None) => .None,
+            .Err(_) => .Some("provider_error"),
+        }
+    }
+    for _ in 0..32 {
+        let got = try {
+            child.read_stdout_within(mut output, 0)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None,
+            std.sys.IoError { .. } => return .Some("provider_error"),
+        }
+        if output.len() > DSUB_CURSOR_MAX_BODY_BYTES + 64u64 {
+            return .Some("unreadable")
+        }
+        if got == 0 {
+            if kind == .CursorUnified {
+                initialized = true
+                dsub_drain_stderr_bounded(mut child, mut stderr_buf, DSUB_AGY_MAX_STDERR_BYTES)
+                return match try child.try_wait() {
+                    .Ok(.Some(.Code { code: 0u8 })) => {
+                        let full_b = std.mem.replace(mut output, std.bytes.Bytes.new())
+                        .Some(dsub_cursor_parse_unified(mut reading, full_b.into_str_lossy()))
+                    },
+                    .Ok(.Some(_)) => {
+                        let err_s = std.mem.replace(mut stderr_buf, std.bytes.Bytes.new()).into_str_lossy()
+                        let lower = host_ascii_lower(err_s)
+                        if lower.contains("not logged in") || lower.contains("not signed in")
+                            || lower.contains("please sign in") || lower.contains("not authenticated")
+                        {
+                            .Some("not_signed_in")
+                        } else {
+                            .Some("provider_error")
+                        }
+                    },
+                    .Ok(.None) => .None,
+                    .Err(_) => .Some("provider_error"),
+                }
+            }
+            let full_b = std.mem.replace(mut output, std.bytes.Bytes.new())
+            let full = full_b.into_str_lossy()
+            let last_nl: Option<u64> = .None
+            for i in 0..full.len() {
+                if full.byte(i) == '\n' { last_nl = .Some(i) }
+            }
+            let .Some(nl) = last_nl else { return .Some("provider_error") }
+            let body = host_str_slice(full, 0u64, nl)
+            let code_str = host_str_slice(full, nl + 1u64, full.len()).trim()
+            let code = std.num.parse_i64(code_str) ?? 0i64
+            if code == 0i64 {
+                if (try child.try_wait()) is .Ok(.Some(.Code { code: 28u8 })) {
+                    return .Some("timeout")
+                }
+                return .Some("provider_error")
+            }
+            if code == 401i64 || code == 403i64 { return .Some("credentials_rejected") }
+            if code == 429i64 { return .Some("rate_limited") }
+            if code < 200i64 || code >= 300i64 { return .Some("provider_error") }
+            return .Some(dsub_cursor_project_usage(mut reading, body))
+        }
+    }
+    .None
+}

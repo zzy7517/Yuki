@@ -26,7 +26,7 @@ priv struct Usage {
 
 priv fn parent_of(current: Entry, table: Map<u64, Entry>) -> Option<Entry> {
     if current.parent <= 1 { return .None }
-    let .Some(parent) = table.lookup(current.parent) else { return .None }
+    let .Some(parent) = table.get_view(current.parent) else { return .None }
     if parent.started > current.started { return .None }
     .Some(parent)
 }
@@ -35,13 +35,13 @@ priv fn resolve(q: Query, daemon: u64, table: Map<u64, Entry>) -> u64 {
     let start = q.parent
     if start <= 1 || start == daemon {
         if q.shim <= 1 || q.shim == daemon { return 0 }
-        let .Some(shim) = table.lookup(q.shim) else { return 0 }
+        let .Some(shim) = table.get_view(q.shim) else { return 0 }
         let .Some(parent) = parent_of(shim, table) else { return 0 }
         start = parent.pid
     }
     if start <= 1 || start == daemon { return 0 }
-    let .Some(first) = table.lookup(start) else { return 0 }
-    let current = first
+    let .Some(first) = table.get_view(start) else { return 0 }
+    let current: Entry = first.to_owned()
     let seen: Set<u64> = Set.new()
     while current.parent != daemon && seen.insert(current.pid) {
         let .Some(parent) = parent_of(current, table) else { break }
@@ -52,13 +52,13 @@ priv fn resolve(q: Query, daemon: u64, table: Map<u64, Entry>) -> u64 {
 }
 
 priv fn owner(first: Entry, roots: Map<u64, u64>, table: Map<u64, Entry>) -> Option<u64> {
-    if roots.lookup(first.pid) is .Some(id) { return .Some(id) }
-    if roots.lookup(first.group) is .Some(id) { return .Some(id) }
+    if roots.get_view(first.pid) is .Some(id) { return .Some(id) }
+    if roots.get_view(first.group) is .Some(id) { return .Some(id) }
     let current = first
     let seen: Set<u64> = Set.new()
     while seen.insert(current.pid) {
         let .Some(parent) = parent_of(current, table) else { break }
-        if roots.lookup(parent.pid) is .Some(id) { return .Some(id) }
+        if roots.get_view(parent.pid) is .Some(id) { return .Some(id) }
         current = parent
     }
     .None
@@ -77,7 +77,7 @@ priv fn aggregate(queries: Vec<Query>, daemon: u64, table: Map<u64, Entry>) -> V
         rows.push(Usage { root })
     }
     for pid in table.keys_view() {
-        let .Some(item) = table.lookup(pid) else { continue }
+        let .Some(item) = table.get_view(pid) else { continue }
         let .Some(i) = owner(item, roots, table) else { continue }
         rows[i].count += 1
         rows[i].micros += item.micros

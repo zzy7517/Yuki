@@ -836,32 +836,7 @@ pub fn mcli_detect_local_cli(
     data_dir: str,
     runtime: str,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let bin_name = mcli_default_binary_name(runtime)
-    if bin_name.is_empty() { return .None }
-    let norm_managed = host_trim_trailing_slash(mcli_root_dir(data_dir))
-    let managed_slash = "$norm_managed/"
-    let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
-    let n = path_env.len()
-    let pos: u64 = 0
-    while pos < n {
-        let end = pos
-        while end < n && path_env.byte(end) != ':' {
-            end += 1
-        }
-        let dir = host_str_slice(path_env, pos, end)
-        if !dir.is_empty() {
-            let norm_dir = host_trim_trailing_slash(dir)
-            let inside_managed = norm_dir == norm_managed || norm_dir.starts_with(managed_slash)
-            if !inside_managed {
-                let cand = std.path.join(dir, bin_name)
-                if places_is_exec_file(cand) {
-                    return .Some(cand)
-                }
-            }
-        }
-        pos = end + 1
-    }
-    .None
+    ac_find_in_augmented_path(mcli_default_binary_name(runtime), .Some(data_dir.clone()))
 }
 
 /// Executes the strict W13-01 execution-machine runtime resolution order:
@@ -1036,7 +1011,7 @@ pub fn mcli_resolve_runtime(
                     .Err(_) => .None,
                 }
             } else {
-                places_find_in_path(cmd_trimmed)
+                ac_find_in_augmented_path(cmd_trimmed, .None)
             }
             if resolved_cmd is .Some(bin_path) {
                 return McliResolutionResult {

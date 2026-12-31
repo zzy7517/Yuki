@@ -6,6 +6,8 @@ priv enum DsubProbeKind {
     DaemonRpc
     CursorHttp
     CursorUnified
+    AntigravityCli
+    VibeHttp
     UpgradeChild
 }
 
@@ -22,6 +24,8 @@ priv struct DsubProbe {
     bridge_ready: bool
     child: std.sys.IoChild
     output: std.bytes.Bytes
+    stderr_buf: std.bytes.Bytes
+    vibe_ctx: Option<DsubVibeCheckCtx>
 }
 
 priv struct DsubRemoteMeta {
@@ -196,7 +200,6 @@ priv fn dsub_snapshot(mut r: DsubReading, doc: std.json.Cursor) -> str {
 // ============================================================================
 
 priv const DSUB_CURSOR_USAGE_URL: str = "https://cursor.com/api/usage-summary"
-priv const DSUB_CURSOR_TIMEOUT_NS: u64 = 10_000_000_000u64
 priv const DSUB_CURSOR_MAX_BODY_BYTES: u64 = 1_048_576u64
 priv const DSUB_CURSOR_SETTING_URL: str = "subscription.cursorUsageUrl"
 priv const DSUB_CURSOR_SETTING_AUTH: str = "subscription.cursorAuthFile"
@@ -512,215 +515,154 @@ priv fn dsub_probe_cursor_primary(
     }
     let url_override: Option<str> = match host_db_get_setting(db, DSUB_CURSOR_SETTING_URL)? {
         .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
-        _ => match std.sys.Env.var("YUKI_CURSOR_USAGE_URL") {
-            .Some(v) if !v.trim().is_empty() => .Some(v.trim().clone()),
-            _ => .None,
-        },
+        _ => .None,
     }
     let auth_override: Option<str> = match host_db_get_setting(db, DSUB_CURSOR_SETTING_AUTH)? {
         .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
         _ => .None,
     }
-    let cli_bin: Option<str> = match host_db_get_setting(db, DSUB_CURSOR_SETTING_CLI)? {
+    let cli_override: Option<str> = match host_db_get_setting(db, DSUB_CURSOR_SETTING_CLI)? {
         .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
-        _ => places_find_in_path("cursor-agent"),
+        _ => mcli_load_config(db, mid, "cursor")?.explicit_cli_path,
     }
-    if cli_bin.is_none() && url_override.is_none() && auth_override.is_none() {
-        return "not_installed"
+    let env_pairs = domain_upgrade_sanitized_child_env()
+    match dsub_start_cursor_probe(
+        env_pairs,
+        url_override,
+        auth_override,
+        cli_override,
+        DSUB_CURSOR_UNIFIED_TIMEOUT_NS,
+        DSUB_CURSOR_HTTP_TIMEOUT_NS,
+    ) {
+        .Ok(DsubStartedProbe { kind, child, deadline, .. }) => {
+            rt.subs.quota_probes.push(DsubProbe {
+                machine_id: mid.clone(),
+                is_primary: true,
+                connection_at: .None,
+                reading: dsub_clone_reading(r),
+                deadline,
+                initialized: false,
+                kind,
+                bridge_ready: false,
+                child: move child,
+                output: std.bytes.Bytes.with_capacity(4096),
+                stderr_buf: std.bytes.Bytes.new(),
+                vibe_ctx: .None,
+            })
+            ""
+        },
+        .Err(reason) => reason,
     }
-
-    // Unified cursor-agent (`grok ... [unified]`): query `usage --json` asynchronously.
-    if url_override.is_none() && auth_override.is_none() {
-        if cli_bin is .Some(bin) {
-            let vcmd = std.sys.command(bin)
-            std.sys.arg(mut vcmd, "--version")
-            vcmd.env = .Some(domain_upgrade_sanitized_child_env())
-            std.sys.timeout(mut vcmd, 2_000_000_000u64)
-            let is_unified = match try std.sys.Process.run_status(vcmd) {
-                .Ok(out) => dsub_cursor_is_unified_version(out.stdout),
-                .Err(_) => false,
-            }
-            if is_unified {
-                let ucmd = std.sys.command(bin)
-                std.sys.arg(mut ucmd, "usage")
-                std.sys.arg(mut ucmd, "--json")
-                ucmd.env = .Some(domain_upgrade_sanitized_child_env())
-                let child = try {
-                    std.sys.spawn_io(ucmd, std.sys.SpawnOptions {
-                        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
-                    })?
-                } catch {
-                    std.sys.IoError { .. } => return "provider_error",
-                }
-                rt.subs.quota_probes.push(DsubProbe {
-                    machine_id: mid.clone(),
-                    is_primary: true,
-                    connection_at: .None,
-                    reading: dsub_clone_reading(r),
-                    deadline: std.sys.Clock.now() + DSUB_CURSOR_TIMEOUT_NS,
-                    initialized: false,
-                    kind: .CursorUnified,
-                    bridge_ready: false,
-                    child: move child,
-                    output: std.bytes.Bytes.with_capacity(4096),
-                })
-                return ""
-            }
-        }
-    }
-
-    // Legacy Cursor sign-in file lookup + dashboard usage-summary API.
-    let files: Vec<str> = match auth_override {
-        .Some(p) => [p],
-        .None => dsub_cursor_sign_in_files(
-            std.sys.Env.var("HOME"),
-            std.sys.Env.var("XDG_CONFIG_HOME"),
-            std.sys.Env.var("APPDATA"),
-        ),
-    }
-    let token_opt: Option<str> = .None
-    for i in 0..files.len() {
-        if dsub_cursor_read_token_from_file(files[i]) is .Some(t) {
-            token_opt = .Some(t)
-            break
-        }
-    }
-    let .Some(token) = token_opt else {
-        return "credentials_missing"
-    }
-    let now_ms = host_now_ms()
-    if dsub_cursor_token_expired(token, now_ms) {
-        return "credentials_expired"
-    }
-    if !dsub_cursor_safe_header_token(token) {
-        return "credentials_rejected"
-    }
-    let target_url = url_override ?? DSUB_CURSOR_USAGE_URL
-    let is_loopback = dsub_cursor_is_loopback_url(target_url)
-    if !is_loopback && !target_url.starts_with("https://") {
-        return "provider_error"
-    }
-    if !dsub_cursor_safe_header_token(target_url) {
-        return "provider_error"
-    }
-    let cookie = match dsub_cursor_subject(token) {
-        .Some(sub) => "WorkosCursorSessionToken=${lib_dom_url_encode_component(sub)}%3A%3A$token",
-        .None => "WorkosCursorSessionToken=${lib_dom_url_encode_component(token)}",
-    }
-    let .Some(curl_bin) = places_find_in_path("curl") else {
-        return "provider_error"
-    }
-    let cmd = std.sys.command(curl_bin)
-    std.sys.arg(mut cmd, "-q")
-    std.sys.arg(mut cmd, "--silent")
-    if is_loopback {
-        std.sys.arg(mut cmd, "--noproxy")
-        std.sys.arg(mut cmd, "*")
-    } else {
-        std.sys.arg(mut cmd, "--proto")
-        std.sys.arg(mut cmd, "=https")
-        std.sys.arg(mut cmd, "--tlsv1.2")
-    }
-    std.sys.arg(mut cmd, "--max-redirs")
-    std.sys.arg(mut cmd, "0")
-    std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, "10")
-    std.sys.arg(mut cmd, "--max-filesize")
-    std.sys.arg(mut cmd, "1048576")
-    std.sys.arg(mut cmd, "--write-out")
-    std.sys.arg(mut cmd, "\n%{http_code}")
-    std.sys.arg(mut cmd, "-K")
-    std.sys.arg(mut cmd, "-")
-    cmd.env = .Some(domain_upgrade_sanitized_child_env())
-    let child = try {
-        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
-        })?
-    } catch {
-        std.sys.IoError { .. } => return "provider_error",
-    }
-    // Pass URL and session cookie exclusively over stdin (`-K -`) so tokens never appear in `ps`.
-    let cfg = "url = \"$target_url\"\nheader = \"Accept: application/json\"\nheader = \"Origin: https://cursor.com\"\nheader = \"Referer: https://cursor.com/dashboard\"\nheader = \"Cookie: $cookie\"\n"
-    let cfg_bytes = host_str_bytes(cfg)
-    if (try child.write_all(cfg_bytes.view_of())) is .Err(_) {
-        child.abort()
-        return "provider_error"
-    }
-    child.close_stdin()
-    rt.subs.quota_probes.push(DsubProbe {
-        machine_id: mid.clone(),
-        is_primary: true,
-        connection_at: .None,
-        reading: dsub_clone_reading(r),
-        deadline: std.sys.Clock.now() + DSUB_CURSOR_TIMEOUT_NS,
-        initialized: false,
-        kind: .CursorHttp,
-        bridge_ready: false,
-        child: move child,
-        output: std.bytes.Bytes.with_capacity(4096),
-    })
-    ""
 }
 
-priv fn dsub_step_cursor(mut job: DsubProbe) -> Option<str> {
-    if job.kind == .CursorUnified && job.initialized {
-        return match try job.child.try_wait() {
-            .Ok(.Some(.Code { code: 0u8 })) => {
-                let full_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
-                .Some(dsub_cursor_parse_unified(mut job.reading, full_b.into_str_lossy()))
-            },
-            .Ok(.Some(_)) => .Some("provider_error"),
-            .Ok(.None) => .None,
-            .Err(_) => .Some("provider_error"),
-        }
+priv fn dsub_probe_antigravity_primary(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mid: str,
+    r: DsubReading,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if r.profile_id.is_some() {
+        return "usage_unsupported"
     }
-    for _ in 0..32 {
-        let got = try {
-            job.child.read_stdout_within(mut job.output, 0)?
-        } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => return .None,
-            std.sys.IoError { .. } => return .Some("provider_error"),
-        }
-        if job.output.len() > DSUB_CURSOR_MAX_BODY_BYTES + 64u64 {
-            return .Some("unreadable")
-        }
-        if got == 0 {
-            if job.kind == .CursorUnified {
-                job.initialized = true
-                return match try job.child.try_wait() {
-                    .Ok(.Some(.Code { code: 0u8 })) => {
-                        let full_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
-                        .Some(dsub_cursor_parse_unified(mut job.reading, full_b.into_str_lossy()))
-                    },
-                    .Ok(.Some(_)) => .Some("provider_error"),
-                    .Ok(.None) => .None,
-                    .Err(_) => .Some("provider_error"),
-                }
-            }
-            let full_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
-            let full = full_b.into_str_lossy()
-            // Split trailing `\n<http_code>` appended by `--write-out "\n%{http_code}"`.
-            let last_nl: Option<u64> = .None
-            for i in 0..full.len() {
-                if full.byte(i) == '\n' { last_nl = .Some(i) }
-            }
-            let .Some(nl) = last_nl else { return .Some("provider_error") }
-            let body = host_str_slice(full, 0u64, nl)
-            let code_str = host_str_slice(full, nl + 1u64, full.len()).trim()
-            let code = std.num.parse_i64(code_str) ?? 0i64
-            if code == 401i64 || code == 403i64 { return .Some("credentials_rejected") }
-            if code == 429i64 { return .Some("rate_limited") }
-            if code < 200i64 || code >= 300i64 { return .Some("provider_error") }
-            return .Some(dsub_cursor_project_usage(mut job.reading, body))
-        }
+    let cli_override: Option<str> = match host_db_get_setting(db, DSUB_AGY_SETTING_CLI)? {
+        .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
+        _ => mcli_load_config(db, mid, "antigravity")?.explicit_cli_path,
     }
-    .None
+    let env_pairs = domain_upgrade_sanitized_child_env()
+    match dsub_start_antigravity_probe(env_pairs, cli_override, DSUB_AGY_TIMEOUT_NS) {
+        .Ok(DsubStartedProbe { kind, child, deadline, .. }) => {
+            rt.subs.quota_probes.push(DsubProbe {
+                machine_id: mid.clone(),
+                is_primary: true,
+                connection_at: .None,
+                reading: dsub_clone_reading(r),
+                deadline,
+                initialized: false,
+                kind,
+                bridge_ready: false,
+                child: move child,
+                output: std.bytes.Bytes.with_capacity(4096),
+                stderr_buf: std.bytes.Bytes.new(),
+                vibe_ctx: .None,
+            })
+            ""
+        },
+        .Err(reason) => reason,
+    }
 }
 
-priv fn dsub_step(mut job: DsubProbe) -> Option<str> needs { std.sys.Clock } {
+priv fn dsub_probe_vibe_primary(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mid: str,
+    r: DsubReading,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if r.profile_id.is_some() {
+        return "usage_unsupported"
+    }
+    let url_override: Option<str> = match host_db_get_setting(db, DSUB_VIBE_SETTING_URL)? {
+        .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
+        _ => .None,
+    }
+    let home_override: Option<str> = match host_db_get_setting(db, DSUB_VIBE_SETTING_HOME)? {
+        .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
+        _ => .None,
+    }
+    let cli_override: Option<str> = match host_db_get_setting(db, DSUB_VIBE_SETTING_CLI)? {
+        .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
+        _ => mcli_load_config(db, mid, "vibe")?.explicit_cli_path,
+    }
+    let env_pairs = domain_upgrade_sanitized_child_env()
+    match dsub_start_vibe_probe(env_pairs, url_override, home_override, cli_override, DSUB_VIBE_TIMEOUT_NS) {
+        .Ok(DsubStartedProbe { kind, child, deadline, vibe_ctx }) => {
+            rt.subs.quota_probes.push(DsubProbe {
+                machine_id: mid.clone(),
+                is_primary: true,
+                connection_at: .None,
+                reading: dsub_clone_reading(r),
+                deadline,
+                initialized: false,
+                kind,
+                bridge_ready: false,
+                child: move child,
+                output: std.bytes.Bytes.with_capacity(4096),
+                stderr_buf: std.bytes.Bytes.new(),
+                vibe_ctx: move vibe_ctx,
+            })
+            ""
+        },
+        .Err(reason) => reason,
+    }
+}
+
+priv fn dsub_step(mut job: DsubProbe) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     if std.sys.Clock.now() >= job.deadline { return .Some("timeout") }
     if job.kind == .CursorHttp || job.kind == .CursorUnified {
-        return dsub_step_cursor(mut job)
+        return dsub_step_cursor_io(
+            job.kind,
+            mut job.child,
+            mut job.output,
+            mut job.stderr_buf,
+            mut job.initialized,
+            mut job.reading,
+        )
+    }
+    if job.kind == .AntigravityCli {
+        return dsub_step_antigravity_io(
+            mut job.child,
+            mut job.output,
+            mut job.stderr_buf,
+            mut job.initialized,
+            mut job.reading,
+        )
+    }
+    if job.kind == .VibeHttp {
+        return dsub_step_vibe_io(
+            mut job.child,
+            mut job.output,
+            job.vibe_ctx,
+            mut job.reading,
+        )
     }
     if job.kind == .DaemonRpc {
         return match dsub_bridge_step(mut job.child, mut job.output, mut job.bridge_ready) {
@@ -1128,8 +1070,6 @@ priv fn dsub_probe_source(
     let adapter = match src {
         "codex" => "acp-extension-codex",
         "claude" => "acp-extension-claude",
-        "antigravity" => "agy",
-        "vibe" => "vibe-acp",
         _ => "",
     }
     let args: Vec<str> = []
@@ -1140,6 +1080,12 @@ priv fn dsub_probe_source(
     if is_primary {
         if src == "cursor" {
             return dsub_probe_cursor_primary(db, mut rt, mid, r)?
+        }
+        if src == "antigravity" {
+            return dsub_probe_antigravity_primary(db, mut rt, mid, r)?
+        }
+        if src == "vibe" {
+            return dsub_probe_vibe_primary(db, mut rt, mid, r)?
         }
         if r.profile_id is .Some(id) {
             match dsub_verify_isolated_profile(rt.subs.data_dir, src, id) {
@@ -1175,7 +1121,6 @@ priv fn dsub_probe_source(
             return if places_find_in_path(dsub_binary_for_source(src)).is_some() { "usage_unsupported" } else { "not_installed" }
         }
         bin = path
-        if src == "antigravity" { args.push("acp") }
     } else {
         let .Some((h, at)) = dsub_remote(db, mid)? else { return "machine_offline" }
         generation = .Some(at)
@@ -1220,6 +1165,8 @@ priv fn dsub_probe_source(
                 bridge_ready: false,
                 child: move child,
                 output: std.bytes.Bytes.with_capacity(4096),
+                stderr_buf: std.bytes.Bytes.new(),
+                vibe_ctx: .None,
             })
             return ""
         }
@@ -1230,7 +1177,7 @@ priv fn dsub_probe_source(
         args = move batch_args
         // Only allowlisted constants go to the remote shell. No local account,
         // profile directory, adapter path or caller-supplied argument is sent.
-        let command = if src == "antigravity" { "agy acp" } else { adapter.clone() }
+        let command = adapter.clone()
         let absent = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"data":{"reason":"not_installed"}}}"#
         args.push("if command -v $adapter >/dev/null; then exec $command; else printf '%s\\n' '$absent'; fi")
         env = dsub_ssh_env()
@@ -1260,6 +1207,7 @@ priv fn dsub_spawn(
         deadline: std.sys.Clock.now() + 30_000_000_000u64, initialized: false,
         kind: .Acp, bridge_ready: false,
         child: move child, output: std.bytes.Bytes.with_capacity(4096),
+        stderr_buf: std.bytes.Bytes.new(), vibe_ctx: .None,
     })
     ""
 }

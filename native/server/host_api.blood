@@ -1074,6 +1074,8 @@ priv fn api_open_live_session(
                 if resolved.source == "managed" && resolved.version is .Some(v) { managed = .Some((v, bin.clone())) }
                 request.vendor_cli_path = .Some(bin)
             }
+        } else if adapter_catalog_lookup(row.runtime) is .Some(entry) && entry.transport == .NativeAcpDirect {
+            request.vendor_cli_path = ac_resolve_primary_cli_bin(db, rt.subs.data_dir, primary, row.runtime)
         }
         let launch = match adapter_build_launch_config(move request) {
             .Ok(c) => c,
@@ -1346,8 +1348,8 @@ pub fn host_api_reattach_remote_dispatches(
         } else { false }
         if already_live { continue }
         let .Some(srow) = host_db_get_session(db, rec.run_ref.session_id)? else { continue }
-        let .Ok(spec) = api_resolve_remote_ssh_spec(db, rt, machine_id, owner_host_id, ssh_conn_gen) else { continue }
-        let bridge = match try api_remote_spawn_bridge_once(spec) {
+        let .Ok((spec, sha, env)) = ssh_resolve_connected_spec(db, ssh_route_dirs(rt), machine_id, owner_host_id, ssh_conn_gen) else { continue }
+        let bridge = match try api_remote_spawn_bridge_once(spec, sha, env) {
             .Ok(.Some(b)) => move b,
             .Ok(.None) => continue,
             .Err(_) => continue,
@@ -1592,7 +1594,7 @@ pub fn host_api_try_http(
     body: str,
     caller: CallerContext,
     mut out_events: Vec<HostWireOutboundEvent>,
-) -> Option<(u16, str, str)> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<(u16, str, str)> needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let now_ms = host_now_ms()
     if method == "GET" && path == "/api/v1/ops" {
         let out = std.bytes.Bytes.with_capacity(2048)

@@ -204,7 +204,7 @@ test "W3A-5 persistent SshRemoteClient framing, ack flow control, keepalive, Ses
         }
 
         // 1. Open persistent framed bridge with MOTD preamble + sha256 verification.
-        let opened_opt = ssh_client_open_bridge(spec, .Some(good_sha), 10u64, 5_000u64)?
+        let opened_opt = ssh_client_open_bridge(spec, .None, .Some(good_sha), 10u64, 5_000u64)?
         let .Some(client) = move opened_opt else { assert false; return }
         assert client.hello.protocol == 1u64
         assert client.hello.conn_gen == 7u64

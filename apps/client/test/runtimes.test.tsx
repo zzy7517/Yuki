@@ -5,7 +5,7 @@ import { providerLogos } from "../src/components/provider-logos.gen";
 import { runtimeLogo } from "../src/components/runtime-logos";
 import { LOGIN_COMMANDS } from "../src/pages/settings/runtimes/status";
 
-// The agent editor's Runtime field and Settings › Runtimes over the scripted host of
+// The agent editor's Runtime field and Settings -> Runtimes over the scripted host of
 // fixtures/runtimes.tsx: no real runtime or account is asked.
 
 const sizes = [
@@ -15,7 +15,7 @@ const sizes = [
 ] as const;
 
 for (const [width, height] of sizes) {
-  test(`the picker says in a few words why a runtime cannot be picked at ${width}`, async () => {
+  test(`the picker explains runtime statuses and keeps hard failures disabled at ${width}`, async () => {
     const app = await open("./fixtures/runtimes.tsx", {
       width,
       height,
@@ -24,14 +24,16 @@ for (const [width, height] of sizes) {
     });
     await app.press("label:Runtime");
     const texts = app.texts();
-    for (const [runtime, reason] of [
-      ["Codex", "Not signed in"],
-      ["OpenCode", "Probe timed out (30s)"],
-      ["Antigravity", "Not signed in"],
-      ["Gemini CLI", "Probe failed"],
-    ]) {
+    for (const [runtime, reason, enabled] of [
+      ["Codex", "Needs sign-in", true],
+      ["Grok Build", "Local CLI detected", true],
+      ["OpenCode", "Probe timed out (30s)", false],
+      ["Antigravity", "Needs sign-in", true],
+      ["Gemini CLI", "Probe failed", false],
+      ["Private ACP", "Needs sign-in", false],
+    ] as const) {
       expect(texts[texts.indexOf(runtime) + 1]).toBe(reason);
-      expect(app.enabled(`label:${runtime}`)).toBe(false);
+      expect(app.enabled(`label:${runtime}`)).toBe(enabled);
     }
     expect(app.enabled("label:Claude Code")).toBe(true);
     // Uninstalled runtimes are hidden from the picker.
@@ -50,7 +52,6 @@ test("the field keeps the other runtimes' own words out of it", async () => {
     urlScheme: "yuki://fixture/new",
   });
   const words = app.texts().join("\n");
-  // A runtime that answers says nothing under the field, and no other runtime speaks for it.
   expect(words).not.toContain("timed out after 30000ms");
   expect(words).not.toContain("command not found on PATH");
   expect(words).not.toContain("Details");
@@ -66,7 +67,6 @@ test("an agent left on a runtime this machine lacks says so in one line", async 
   const words = app.texts().join("\n");
   expect(words).toContain("Pi isn't installed on this machine");
   expect(words).toContain("Retry");
-  // The host's own words stay out of the field.
   expect(words).not.toContain("command not found on PATH");
 });
 
@@ -91,103 +91,244 @@ test("Retry asks the machine again with fresh: true", async () => {
       'agents.runtimes {"runtime":"opencode","fresh":true,"machineId":"m-primary"}',
     ),
   );
-  // The fresh answer replaces the list: OpenCode answered this time.
   await app.press("label:Runtime");
   expect(app.enabled("label:OpenCode")).toBe(true);
 });
 
-test("an agent on a runtime that is signed out says how to sign it in", async () => {
+test("AgentEditor supports in-place Sign in without losing typed form state and auto-populates models", async () => {
   const app = await open("./fixtures/runtimes.tsx", {
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "yuki://fixture/editor",
+    urlScheme: "yuki://fixture/new",
   });
-  expect(app.texts()).toContain(
-    "Codex isn't signed in: run codex login in a terminal on its machine, then retry.",
+  await app.type("label:Name", "Reviewer");
+  await app.press("label:Runtime");
+  await app.press("label:Codex");
+  await app.waitFor("label:Sign in…");
+  await app.press("label:Sign in…");
+  // Direct 1-click sign-in dialog opens without extra Confirm step.
+  await app.waitFor("text:ABCD-1234");
+  expect(app.shows("label:Open sign-in page")).toBe(true);
+  expect(app.shows("label:Copy link")).toBe(true);
+  await app.type("label:Enter the login code", "123456");
+  await app.press("label:Submit code");
+  await app.waitFor("text:Completed · logged_in");
+  await app.press("label:Close >> nth=0");
+  // Form state is preserved and newly discovered Codex models populate the Model menu.
+  await app.waitUntil(() => app.shows("label:Model"));
+  await app.press("label:Model");
+  await app.waitFor("label:GPT-5");
+  await app.press("label:GPT-5");
+  await app.press("label:Next");
+  await app.press("label:Create");
+  await app.waitUntil(() =>
+    expectPresent(app.texts()[0]).includes("agents.create "),
   );
-  await app.press("label:See it in Runtimes");
-  expect(app.texts()[0]).toBe("open Runtimes");
+  const log = expectPresent(app.texts()[0]);
+  expect(log).toContain('"name":"Reviewer"');
+  expect(log).toContain('"runtime":"codex"');
+  expect(log).toContain('"model":"codex:gpt-5"');
+});
+
+test("AgentEditor supports 1-click Use local CLI in place without losing form state", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/new",
+  });
+  await app.type("label:Name", "Grokker");
+  await app.press("label:Runtime");
+  await app.press("label:Grok Build");
+  await app.waitFor("label:Use local CLI");
+  await app.press("label:Use local CLI");
+  await app.waitUntil(() =>
+    expectPresent(app.texts()[0]).includes(
+      'agents.configureRuntime {"runtime":"grok","reuseLocalCli":true}',
+    ),
+  );
+  await app.press("label:Model");
+  await app.waitFor("label:Grok Code");
+});
+
+test("AgentEditor falls back to terminal command hint when host lacks agents.runtimeAdmin", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/no-admin",
+  });
+  await app.press("label:Runtime");
+  // Without runtimeAdmin, unauthenticated runtimes cannot be resolved in-place.
+  expect(app.enabled("label:Codex")).toBe(false);
 });
 
 for (const [width, height] of sizes) {
-  test(`Settings › Runtimes lists every machine's runtimes at ${width}`, async () => {
+  test(`Settings -> Runtimes uses single-machine Edit host tabs and lazy probing at ${width}`, async () => {
     const app = await open("./fixtures/runtimes.tsx", {
       width,
       height,
       locale: "en-US",
     });
-    const texts = app.texts();
-    // Read the group headings below the host tabs.
-    const after = (heading: string) => texts.slice(texts.lastIndexOf(heading));
-    expect(texts.lastIndexOf("studio")).toBeLessThan(
-      texts.lastIndexOf("gpu-box"),
+    // AppKit reads the system language. The in-memory renderer uses the requested locale.
+    const zh = app.shows("text:运行方式");
+    const editHost = zh ? "编辑目标" : "Edit host";
+    expect(app.accessibility(`label:${editHost}`)?.role).toBe("tablist");
+    expect(app.shows(zh ? "role:tab[全部主机]" : "role:tab[All hosts]")).toBe(
+      false,
     );
-    expect(texts.lastIndexOf("gpu-box")).toBeLessThan(
-      texts.lastIndexOf("attic"),
-    );
-    expect(after("studio")).toContain("primary · 5 runtimes");
-    expect(after("gpu-box")).toContain("2 runtimes");
-    for (const runtime of [
-      "Claude Code, Available",
-      "Codex, Not signed in",
-      "OpenCode, Probe timed out (30s)",
-      "Antigravity, Not signed in",
-      "Gemini CLI, Probe failed",
-    ]) {
-      expect(app.count(`label:${runtime}`)).toBeGreaterThan(0);
+    expect(app.accessibility("role:tab[studio]")?.selected).toBe(true);
+    // Only primary (studio) is probed on open; gpu-box is NOT probed until clicked!
+    const initialCalls = expectPresent(app.texts()[0]);
+    expect(initialCalls).toContain("agents.runtimes {}");
+    expect(initialCalls).not.toContain('"machineId":"m-gpu"');
+
+    for (const [runtime, en, cn] of [
+      ["Claude Code", "Available", "可用"],
+      ["Codex", "Needs sign-in", "需要登录"],
+      ["Grok Build", "Local CLI detected", "检测到本机程序"],
+      ["OpenCode", "Probe timed out (30s)", "探测超时（30 秒）"],
+      ["Antigravity", "Needs sign-in", "需要登录"],
+      ["Gemini CLI", "Probe failed", "探测失败"],
+    ] as const) {
+      const status = zh ? cn : en;
+      expect(app.count(`label:${runtime}, ${status}`)).toBe(1);
+      expect(app.texts()).toContain(status);
     }
-    // Uninstalled runtimes are hidden across all hosts.
-    expect(app.count("label:Pi, Not installed")).toBe(0);
-    expect(texts).not.toContain("Pi");
-    expect(texts).not.toContain("Not installed");
-    expect(app.count("label:Codex, Available")).toBe(1);
-    expect(texts).toContain(
-      "The runtimes on attic are listed here once it's back online.",
+    const approve = expectPresent(
+      app.layout(zh ? "label:使用本机 CLI" : "label:Use local CLI"),
     );
-    expect(texts).toContain("Built-in · v2.1.311");
-    expect(texts).toContain("Custom");
+    const name = expectPresent(app.layout("text:Grok Build"));
+    expect(name.x + name.width).toBeLessThanOrEqual(approve.x);
+    expect(approve.x + approve.width).toBeLessThanOrEqual(width);
+    const missing = zh ? "label:未安装 · 1" : "label:Not installed · 1";
+    expect(app.shows(missing)).toBe(true);
+    expect(app.shows("text:Pi")).toBe(false);
+    await app.press(missing);
+    await app.waitFor("text:Pi");
+    expect(app.shows(zh ? "label:配置路径…" : "label:Configure path…")).toBe(
+      true,
+    );
   });
 }
 
-test("a custom runtime keeps its diagnostics without linking to a separate editor", async () => {
+test("Settings -> Runtimes opens unified RuntimeConnectionDialog for built-in and custom ACP", async () => {
   const app = await open("./fixtures/runtimes.tsx", {
     width: 1440,
     height: 900,
     locale: "en-US",
   });
-  await app.press("label:Gemini CLI, Probe failed");
-  await app.waitFor("text:spawn gemini --experimental-acp: exited with code 1");
-  expect(app.shows("label:Edit in External agents")).toBe(false);
-});
-
-test("an open runtime shows its sign-in, plan usage, models and token usage", async () => {
-  const app = await open("./fixtures/runtimes.tsx", {
-    width: 1440,
-    height: 900,
-    locale: "en-US",
-  });
-  await app.press("label:Claude Code, Available >> nth=0");
+  await app.press("label:Claude Code, Available");
   await app.waitFor("text:Signed in · ada@example.com · max · claude.ai");
   const texts = app.texts();
   expect(texts).toContain("5h · 42% used · Remaining 58%");
   expect(texts).toContain("7d · 18% used · Remaining 82%");
-  expect(texts).toContain(
-    "Sonnet · sonnet · default · Thinking: low / medium / high",
-  );
-  expect(texts).toContain(
-    "48.2k tokens in the last 7 days, every machine together",
-  );
+  expect(texts).toContain("Sonnet");
+  expect(texts).toContain("Thinking: low / medium / high");
+  expect(app.shows("label:Executable path")).toBe(true);
   expect(texts.at(0)).toContain('agents.runtimeAccount {"runtime":"claude"}');
+  await app.press("label:Close >> nth=0");
 
-  await app.press("label:Codex, Not signed in");
-  await app.waitFor(
-    "text:Not signed in. Run codex login in a terminal on studio to sign in.",
+  await app.press("label:Gemini CLI, Probe failed");
+  await app.waitFor("text:spawn gemini --experimental-acp: exited with code 1");
+  expect(app.shows("label:Edit in External agents")).toBe(false);
+  expect(app.shows("label:Remove…")).toBe(true);
+  // Refreshing models inside an existing Custom ACP dialog updates shownModels & subtitle live.
+  await app.press("label:Refresh models >> nth=0");
+  await app.waitFor("text:Gemini 2.5 Pro");
+  expect(app.texts()).toContain("studio · Available");
+  await app.press("label:Close >> nth=0");
+
+  // Approving local CLI inside BuiltinDialogBody syncs BuiltinPathSection's reuseLocal toggle
+  // so saving the path afterward keeps `reuseLocalCli: true` instead of reverting to `false`.
+  await app.press("label:Grok Build, Local CLI detected");
+  await app.waitFor("label:Executable path");
+  expect(app.texts()[0]).not.toContain(
+    'agents.runtimeAccount {"runtime":"grok"}',
   );
-  expect(app.texts()).toContain("Sign in again to read usage · not_logged_in");
+  await app.press("label:Use local CLI >> nth=0");
+  await app.waitFor("text:Grok Code");
+  await app.press("label:Executable path");
+  await app.press("label:Save path");
+  await app.waitUntil(() =>
+    expectPresent(app.texts()[0]).includes(
+      'agents.configureRuntime {"runtime":"grok","explicitCliPath":null,"reuseLocalCli":true}',
+    ),
+  );
 });
 
-test("hosts without agents.runtimes never offer a probe in groups or the page header", async () => {
+test("1-click Use local CLI approves local CLI and updates the row immediately", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  expect(app.texts()).toContain("Detected at /usr/local/bin/grok");
+  await app.press("label:Use local CLI");
+  await app.waitFor("label:Grok Build, Available");
+  expect(app.texts()[0]).toContain(
+    'agents.configureRuntime {"runtime":"grok","reuseLocalCli":true}',
+  );
+});
+
+test("1-click Sign in launches auth flow directly without extra Confirm step and supports Cancel", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.press("label:Sign in >> nth=0");
+  await app.waitFor("text:Enter the login code");
+  expect(app.texts()).toContain("ABCD-1234");
+  expect(app.shows("label:Open sign-in page")).toBe(true);
+  expect(app.shows("label:Copy link")).toBe(true);
+  expect(app.shows("label:Copy code")).toBe(true);
+  // No contradictory terminal nagging when in-app sign-in is available.
+  expect(app.texts().join("\n")).not.toContain("Run codex login in a terminal");
+  await app.press("label:Cancel");
+  expect(app.texts()[0]).toContain('"action":"cancel","ticket":"id"');
+});
+
+test("Add custom ACP tests connection live (testOnly: true) and saves into the runtime list", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.press("label:Add custom ACP");
+  await app.waitFor("label:Save custom ACP");
+  await app.type("label:Runtime ID", "deepseek");
+  await app.type("label:Display name", "DeepSeek ACP");
+  await app.type("label:Command", "/usr/local/bin/deepseek-acp");
+  await app.type("label:Arguments", "--acp --stdio");
+  await app.press("label:Test connection");
+  await app.waitFor("text:Connected · 1 model");
+  expect(app.texts()[0]).toContain('"testOnly":true');
+  await app.type("label:Arguments", " --quiet");
+  expect(app.shows("text:Connected · 1 model")).toBe(false);
+  await app.press("label:Save custom ACP");
+  await app.waitFor("label:DeepSeek ACP, Available");
+  expect(app.texts().join("\n")).toContain(
+    "/usr/local/bin/deepseek-acp --acp --stdio",
+  );
+});
+
+test("hosts without agents.configureRuntime gracefully hide custom ACP, local approval, and path controls", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/no-config",
+  });
+  expect(app.shows("label:Add custom ACP")).toBe(false);
+  expect(app.shows("label:Use local CLI")).toBe(false);
+  await app.press("label:Claude Code, Available");
+  await app.waitFor("text:Signed in · ada@example.com · max · claude.ai");
+  expect(app.shows("label:Executable path")).toBe(false);
+});
+
+test("hosts without agents.runtimes never offer a probe in the page header", async () => {
   const app = await open("./fixtures/beta-settings.tsx", {
     platform: "macos",
     width: 1280,
@@ -198,50 +339,89 @@ test("hosts without agents.runtimes never offer a probe in groups or the page he
   await app.press("label:Runtimes");
   await app.waitFor("role:tab[MacBook]");
   expect(app.shows("label:Check again")).toBe(false);
-  await app.press("role:tab[MacBook]");
   expect(app.texts().join("\n")).toContain("This host can't list runtimes yet");
-  expect(app.shows("label:Check again")).toBe(false);
   app.dispose();
 });
 
-test("Check again asks that machine with fresh: true", async () => {
+test("Check again asks the selected machine with fresh: true", async () => {
   const app = await open("./fixtures/runtimes.tsx", {
     width: 1440,
     height: 900,
     locale: "en-US",
   });
   expect(app.count("label:OpenCode, Probe timed out (30s)")).toBe(1);
-  await app.press("label:Check again >> nth=1");
-  expect(app.texts()[0]).toContain(
-    'agents.runtimes {"fresh":true,"machineId":"m-gpu"}',
-  );
-  await app.press("label:Check again >> nth=0");
+  await app.press("label:Check again");
   await app.waitFor("label:OpenCode, Available");
   expect(app.texts()[0]).toContain('agents.runtimes {"fresh":true}');
 });
 
-test("installed runtimes that cannot run here are offered after available ones, while missing runtimes are hidden", async () => {
+test("switching host tabs probes gpu-box lazily and shows calm offline banner for attic", async () => {
   const app = await open("./fixtures/runtimes.tsx", {
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "yuki://fixture/new",
   });
+  expect(app.texts()[0]).not.toContain('"machineId":"m-gpu"');
+  await app.press("role:tab[gpu-box]");
+  await app.waitFor("label:Codex, Available");
+  expect(app.texts()[0]).toContain('agents.runtimes {"machineId":"m-gpu"}');
+  await app.press("label:Claude Code, Available");
+  await app.waitUntil(() =>
+    expectPresent(app.texts()[0]).includes(
+      'agents.runtimeAccount {"runtime":"claude","machineId":"m-gpu"}',
+    ),
+  );
+  await app.press("label:Close >> nth=0");
+  await app.press("role:tab[attic]");
+  expect(app.texts()).toContain(
+    "The runtimes on attic are listed here once it's back online.",
+  );
+  expect(app.shows("label:Check again")).toBe(false);
+  expect(app.shows("label:Add custom ACP")).toBe(false);
+});
+
+test("checking for an upgrade makes no change until confirmed", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.press("label:Codex, Needs sign-in");
+  await app.waitFor("label:Check for updates");
+  await app.press("label:Check for updates");
+  await app.waitFor("text:0.167.2 → 0.170.0");
+  expect(app.texts()[0]).not.toContain('"action":"upgrade"');
+  await app.press("label:Confirm");
+  await app.waitUntil(() =>
+    expectPresent(app.texts()[0]).includes(
+      '"action":"upgrade","confirmed":true',
+    ),
+  );
+});
+
+test("Settings -> Runtimes shows an empty notice when a machine has only missing runtimes and reveals newly installed ones on Check again", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/empty",
+  });
+  await app.waitFor("text:No runtimes found on studio");
+  await app.press("label:Check again");
+  await app.waitFor("label:Claude Code, Available");
+});
+
+test("a new agent moves off an uninstalled default onto an installed runtime needing sign-in", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/new-signed-out",
+  });
+  await app.waitFor("text:Codex needs sign-in on this machine");
   await app.press("label:Runtime");
-  const texts = app.texts();
-  // Available runtimes come first, followed by installed runtimes that need sign-in or failed probing.
-  // Runtimes confirmed as not installed (`missing`) are hidden instead of cluttering the menu.
-  expect(texts.slice(texts.lastIndexOf("Claude Code"))).toEqual([
-    "Claude Code",
-    "Codex",
-    "Not signed in",
-    "OpenCode",
-    "Probe timed out (30s)",
-    "Antigravity",
-    "Not signed in",
-    "Gemini CLI",
-    "Probe failed",
-  ]);
+  expect(app.shows("label:Claude Code")).toBe(false);
+  expect(app.texts()).not.toContain("Not installed");
 });
 
 test("an agent's own runtime stays in the field and in the menu when it cannot run here", async () => {
@@ -251,23 +431,16 @@ test("an agent's own runtime stays in the field and in the menu when it cannot r
     locale: "en-US",
     urlScheme: "yuki://fixture/pi",
   });
-  // The field still names the runtime the agent is on, and says why it cannot run here.
   const texts = app.texts();
   const field = texts.slice(texts.indexOf("Runtime"));
   expect(field).toContain("Pi isn't installed on this machine");
   expect(field.indexOf("Pi")).toBeLessThan(field.indexOf("Model"));
-  // Sorting by availability does not drop it: it is still offered, at the end with its reason,
-  // and readable as the agent's own choice rather than disabled.
   await app.press("label:Runtime");
   const menu = app.texts().slice(app.texts().lastIndexOf("Claude Code"));
   expect(menu.indexOf("Pi")).toBeGreaterThan(menu.indexOf("Claude Code"));
   expect(menu[menu.indexOf("Pi") + 1]).toBe("Not installed");
-  // The item is the innermost view called "Pi": the dialog itself carries the agent's name too.
   expect(app.enabled("label:Pi >> nth=2")).toBe(true);
-  // Other uninstalled runtimes stay hidden while installed-but-unusable ones remain disabled.
-  expect(app.shows("label:Grok Build")).toBe(false);
   expect(app.shows("label:Cursor CLI")).toBe(false);
-  expect(app.enabled("label:Codex")).toBe(false);
   expect(app.enabled("label:Gemini CLI")).toBe(false);
 });
 
@@ -341,149 +514,50 @@ test("external runtimes prefer their id and recognize known runtime labels", () 
   expect(runtimeLogo("unknown", "Claude Code")).toBe(undefined);
 });
 
-test("Antigravity uses agy acp --login and its bundled mark", async () => {
+test("Antigravity uses agy acp --login fallback and its bundled mark", async () => {
   expect(LOGIN_COMMANDS.antigravity).toBe("agy acp --login");
   const logo = runtimeLogo("antigravity", "Antigravity");
   expect(runtimeLogo("acp.antigravity", "Antigravity")).toBe(logo);
   expect(runtimeLogo("acp.custom", "agy")).toBe(logo);
-
-  const editor = await open("./fixtures/runtimes.tsx", {
-    width: 1440,
-    height: 900,
-    locale: "en-US",
-    urlScheme: "yuki://fixture/antigravity",
-  });
-  expect(editor.texts()).toContain(
-    "Antigravity isn't signed in: run agy acp --login in a terminal on its machine, then retry.",
-  );
 
   const settings = await open("./fixtures/runtimes.tsx", {
     width: 1440,
     height: 900,
     locale: "en-US",
   });
-  await settings.press("label:Antigravity, Not signed in");
+  await settings.press("label:Antigravity, Needs sign-in");
   await settings.waitFor(
-    "text:Not signed in. Run agy acp --login in a terminal on studio to sign in.",
+    "text:Not signed in Run agy acp --login in a terminal on studio to sign in.",
   );
 });
 
-test("checking for an upgrade makes no change until confirmed", async () => {
-  const app = await open("./fixtures/runtimes.tsx", {
-    width: 1440,
-    height: 900,
-    locale: "en-US",
-  });
-  await app.press("label:Codex, Not signed in");
-  await app.waitFor("label:Check for updates");
-  await app.press("label:Check for updates");
-  await app.waitFor("text:0.167.2 → 0.170.0");
-  expect(app.texts()[0]).not.toContain('"action":"upgrade"');
-  await app.press("label:Confirm");
-  expect(app.texts()[0]).toContain('"action":"upgrade","confirmed":true');
-});
-
-test("Settings › Runtimes shows an empty notice when a machine has only missing runtimes and reveals newly installed ones on Check again", async () => {
-  const app = await open("./fixtures/runtimes.tsx", {
-    width: 1440,
-    height: 900,
-    locale: "en-US",
-    urlScheme: "yuki://fixture/empty",
-  });
-  await app.waitFor("text:No runtimes found on studio");
-  expect(app.texts()).not.toContain("Not installed");
-  expect(app.count("label:Pi, Not installed")).toBe(0);
-  await app.press("label:Check again >> nth=0");
-  await app.waitFor("label:Claude Code, Available");
-  expect(app.count("label:Pi, Not installed")).toBe(0);
-});
-
-test("a new agent moves off an uninstalled default onto an installed runtime needing sign-in", async () => {
-  const app = await open("./fixtures/runtimes.tsx", {
-    width: 1440,
-    height: 900,
-    locale: "en-US",
-    urlScheme: "yuki://fixture/new-signed-out",
-  });
-  await app.waitFor(
-    "text:Codex isn't signed in: run codex login in a terminal on its machine, then retry.",
-  );
-  await app.press("label:Runtime");
-  expect(app.shows("label:Claude Code")).toBe(false);
-  expect(app.texts()).not.toContain("Not installed");
-});
-
-test("the selected machine owns its login and cancellation", async () => {
-  const app = await open("./fixtures/runtimes.tsx", {
-    width: 1440,
-    height: 900,
-    locale: "en-US",
-  });
-  await app.press("label:Codex, Not signed in");
-  await app.waitFor("label:Sign in");
-  await app.press("label:Sign in");
-  await app.waitFor("text:Sign in · codex · studio");
-  await app.press("label:Confirm");
-  await app.waitFor("text:Enter the login code");
-  await app.press("label:Cancel");
-  expect(app.texts()[0]).toContain('"action":"cancel","ticket":"id"');
-});
-
-test("host selection limits runtimes and account requests to the selected machine", async () => {
-  const app = await open("./fixtures/runtimes.tsx", {
-    width: 1440,
-    height: 900,
-    locale: "en-US",
-  });
-  expect(app.accessibility("label:View hosts")?.role).toBe("tablist");
-  expect(app.accessibility("role:tab[All hosts]")?.selected).toBe(true);
-  const local = expectPresent(app.layout("role:tab[studio]"));
-  const remote = expectPresent(app.layout("role:tab[gpu-box]"));
-  expect(remote.y).toBe(local.y);
-  expect(remote.x).toBeGreaterThan(local.x);
-  expect(remote.y + remote.height).toBeLessThanOrEqual(
-    expectPresent(app.layout("label:Claude Code, Available >> nth=0")).y,
-  );
-  await app.press("role:tab[gpu-box]");
-  expect(app.accessibility("role:tab[gpu-box]")?.selected).toBe(true);
-  expect(app.accessibility("role:tab[All hosts]")?.selected).toBe(false);
-  expect(app.count("text:gpu-box")).toBe(1);
-  expect(expectPresent(app.layout("label:Check again")).y).toBeLessThan(
-    remote.y,
-  );
-  expect(app.count("label:Claude Code, Available")).toBe(1);
-  expect(app.count("label:Pi, Not installed")).toBe(0);
-  await app.press("label:Claude Code, Available");
-  expect(app.texts()[0]).toContain(
-    'agents.runtimeAccount {"runtime":"claude","machineId":"m-gpu"}',
-  );
-  expect(app.texts().join("\n")).not.toContain("every machine together");
-  await app.press("role:tab[attic]");
-  expect(app.texts()).toContain(
-    "The runtimes on attic are listed here once it's back online.",
-  );
-  expect(app.count("label:Claude Code, Available")).toBe(0);
-});
-
-test("returning to a narrow page reveals the selected host beyond the first screen", async () => {
+test("returning to a narrow page preserves the selected host tab", async () => {
   const app = await open("./fixtures/runtimes.tsx", {
     width: 320,
     height: 720,
     platform: "ios",
     locale: "en-US",
   });
-  const last = "role:tab[gpu-box]";
-  expect(app.layout(last)?.clipped).toBe(true);
-  await app.drag("role:tab[studio]", { x: -100 });
-  await app.press(last);
+  const target = "role:tab[attic]";
+  await app.press(target);
   await app.press("label:Back");
   await app.press("label:Runtimes");
-  expect(app.accessibility(last)?.selected).toBe(true);
-  expect(app.layout(last)?.clipped).toBe(false);
-  expect(app.layout("role:tab[All hosts]")?.clipped).toBe(true);
-  await app.setViewport(520, 720);
-  expect(app.layout("role:tab[All hosts]")?.clipped).toBe(false);
-  await app.setViewport(320, 720);
-  expect(app.layout(last)?.clipped).toBe(false);
+  expect(app.accessibility(target)?.selected).toBe(true);
+  expect(app.layout(target)?.clipped).toBe(false);
   app.dispose();
+});
+
+test("After approval a slow probe finishes on the same machine without a manual refresh", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/pending",
+  });
+  expect(app.texts()).toContain("Needs sign-in");
+  await app.press("label:Use local CLI");
+  await app.waitFor("label:Grok Build, Available");
+  expect(app.texts()[0]).toContain('agents.runtimes {"runtime":"grok"}');
+  await app.press("label:Grok Build, Available");
+  await app.waitFor("text:Grok Code");
 });

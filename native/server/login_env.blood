@@ -321,7 +321,7 @@ pub fn login_env_merge_path(segments: Vec<str>, current: Option<str>, delimiter:
 pub fn login_env_overlay_of(captured: Map<str, str>, current: Map<str, str>) -> Map<str, str> {
     let overlay: Map<str, str> = Map.new()
     captured.for_each { k, v =>
-        if k != "PATH" && !v.is_empty() && !login_env_is_probe_marker(k) && current.lookup(k) != .Some(v.clone()) {
+        if k != "PATH" && !v.is_empty() && !login_env_is_probe_marker(k) && !(current.get_view(k) is .Some(cv) && cv == v) {
             overlay.insert(k.clone(), v.clone())
         }
     }
@@ -587,7 +587,7 @@ pub fn login_env_capture(
     }
     let changed: Vec<str> = []
     parsed.for_each { k, v =>
-        if !login_env_is_probe_marker(k) && current.lookup(k) != .Some(v.clone()) {
+        if !login_env_is_probe_marker(k) && !(current.get_view(k) is .Some(cv) && cv == v) {
             changed.push(k.clone())
         }
     }
@@ -788,7 +788,7 @@ pub fn login_env_inject_acp_session_start(
         if existing_pairs.is_empty() {
             return .None
         }
-        if login.overlay.lookup("PATH").is_none() {
+        if !login.overlay.contains("PATH") {
             return .None
         }
         login_env_overlay_path_only(existing_pairs, login)

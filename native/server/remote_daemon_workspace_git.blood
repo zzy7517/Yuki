@@ -378,8 +378,8 @@ priv fn rws_handle_status(
     let limit = if truncated { DWS_CHANGES_MAX } else { parsed.entries.len() }
     for i in 0..limit {
         let item = parsed.entries[i]
-        let (p, m) = match counted.lookup(item.path) {
-            .Some(pair) => pair,
+        let (p, m) = match counted.get_view(item.path) {
+            .Some(pair) => (pair.0, pair.1),
             .None => if item.change == "untracked" || (head_sha.is_none() && item.change == "added") {
                 match dws_count_file_lines_local(where.path, item.path) {
                     .Some(pair) => pair,
@@ -432,7 +432,10 @@ priv fn rws_handle_status(
             let merged: Vec<DwsChangeItem> = Vec.with_capacity(rlist.len())
             for ri in 0..rlist.len() {
                 let it = rlist[ri]
-                let (p, m) = nmap.lookup(it.path) ?? (0i64, 0i64)
+                let (p, m) = match nmap.get_view(it.path) {
+                    .Some(pair) => (pair.0, pair.1),
+                    .None => (0i64, 0i64),
+                }
                 merged.push(DwsChangeItem {
                     path: it.path.clone(),
                     from: it.from.clone(),
@@ -476,9 +479,9 @@ priv fn rws_handle_status(
                     for ni in 0..nkeys.len() {
                         let k = nkeys[ni]
                         net_paths.insert(k.clone(), true)
-                        if net_map.lookup(k) is .Some((p, m)) {
-                            if p > 0 { net_plus += p }
-                            if m > 0 { net_minus += m }
+                        if net_map.get_view(k) is .Some(pair) {
+                            if pair.0 > 0 { net_plus += pair.0 }
+                            if pair.1 > 0 { net_minus += pair.1 }
                         }
                     }
                 },
@@ -945,7 +948,11 @@ priv fn rws_run_cli_json(
     env.insert("GH_PROMPT_DISABLED", "1")
     env.insert("GLAB_NO_PROMPT", "1")
     env.insert("GIT_TERMINAL_PROMPT", "0")
-    let cmd = std.sys.command(rws_resolve_cmd_in_path(command, env.lookup("PATH") ?? ""))
+    let resolved_cmd = match env.get_view("PATH") {
+        .Some(pv) => rws_resolve_cmd_in_path(command, pv),
+        .None => rws_resolve_cmd_in_path(command, ""),
+    }
+    let cmd = std.sys.command(resolved_cmd)
     for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
     std.sys.in_dir(mut cmd, cwd)
     cmd.env = .Some(remote_rust_map_to_env_pairs(env))

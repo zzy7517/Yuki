@@ -1,35 +1,93 @@
-// The SSH relay imports only this codec. Its two functions never allocate
-// in Wasm, so this instance's scratch views stay valid for its lifetime.
+// The SSH relay imports only this codec. Lazily retire and recreate the
+// freestanding wasm32 instance + scratch views on any escaping RuntimeError.
 import { frame } from "./frame.gen.mjs";
 import { factory } from "./wasm.mjs";
 
-const api = factory(frame)();
-const ptr = api.blood_alloc(32, 16) >>> 0;
-if (!ptr) {
-  throw new RangeError("Blood allocation failed");
-}
-const header = Buffer.from(api.memory.buffer, ptr, 13);
-const words = new Uint32Array(api.memory.buffer, ptr + 16, 4);
+export function createFrameRuntime(createInstance) {
+  let state = null;
 
-export function frameBytes(type, id, ack, body) {
-  if (
-    body.length > 2 ** 32 - 1 ||
-    !api.yuki_frame_write(ptr, header.length, type, id, ack, body.length)
-  ) {
-    return;
+  function ensureState() {
+    if (state === null) {
+      const api = createInstance();
+      try {
+        const ptr = api.blood_alloc(32, 16) >>> 0;
+        if (!ptr) {
+          throw new RangeError("Blood allocation failed");
+        }
+        state = {
+          api,
+          ptr,
+          header: Buffer.from(api.memory.buffer, ptr, 13),
+          words: new Uint32Array(api.memory.buffer, ptr + 16, 4),
+        };
+      } catch (error) {
+        if (error instanceof WebAssembly.RuntimeError) {
+          state = null;
+        }
+        throw error;
+      }
+    } else if (
+      state.header.buffer !== state.api.memory.buffer ||
+      !state.header.byteLength
+    ) {
+      state.header = Buffer.from(state.api.memory.buffer, state.ptr, 13);
+      state.words = new Uint32Array(state.api.memory.buffer, state.ptr + 16, 4);
+    }
+    return state;
   }
-  return Buffer.concat([header, body]);
+
+  function frameBytes(type, id, ack, body) {
+    if (body.length > 2 ** 32 - 1) {
+      return;
+    }
+    const s = ensureState();
+    let ok = 0;
+    try {
+      ok = s.api.yuki_frame_write(
+        s.ptr,
+        s.header.length,
+        type,
+        id,
+        ack,
+        body.length,
+      );
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) {
+        state = null;
+      }
+      throw error;
+    }
+    if (!ok) {
+      return;
+    }
+    const current = ensureState();
+    return Buffer.concat([current.header, body]);
+  }
+
+  function frameSize(bytes, offset, available, fields) {
+    const s = ensureState();
+    bytes.copy(s.header, 0, offset, offset + s.header.length);
+    let size = 0;
+    try {
+      size = s.api.yuki_frame_read(
+        s.ptr,
+        s.header.length,
+        available,
+        s.ptr + 16,
+        s.words.length,
+      );
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) {
+        state = null;
+      }
+      throw error;
+    }
+    const current = ensureState();
+    fields.set(current.words);
+    return size;
+  }
+
+  return { frameBytes, frameSize };
 }
 
-export function frameSize(bytes, offset, available, fields) {
-  bytes.copy(header, 0, offset, offset + header.length);
-  const size = api.yuki_frame_read(
-    ptr,
-    header.length,
-    available,
-    ptr + 16,
-    words.length,
-  );
-  fields.set(words);
-  return size;
-}
+export const { frameBytes, frameSize } = createFrameRuntime(factory(frame));

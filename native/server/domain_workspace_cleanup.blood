@@ -1085,7 +1085,7 @@ priv fn dws_handle_workspaces_scan(
                     if (try std.sys.Fs.list(bucket_path)) is .Ok(wt_dirs) {
                         for wi in 0..wt_dirs.len() {
                             let cand = std.path.join(bucket_path, wt_dirs[wi].name)
-                            if claimed_paths.lookup(cand).is_some() {
+                            if claimed_paths.contains(cand) {
                                 continue
                             }
                             if (try std.sys.Fs.lstat(cand)) is .Ok(cst) && cst.kind == .Dir {
@@ -1163,7 +1163,7 @@ priv fn dws_handle_workspaces_scan(
                         let .Some(el) = acp_json_next_elem(mut liter) else { break }
                         let lpath = acp_json_opt_str(el, "path") ?? ""
                         let ldir = acp_json_opt_str(el, "directoryId") ?? ""
-                        if lpath.is_empty() || claimed_paths.lookup(lpath).is_some() { continue }
+                        if lpath.is_empty() || claimed_paths.contains(lpath) { continue }
                         let lkey = dws_leftover_key(rmid, lpath)
                         let lfacts = dws_inspect_worktree_any(db, rt, rmid, primary_id, lpath, .None, .None)
                         let _ = dws_cache_facts(db, lkey, lfacts, now_ms)

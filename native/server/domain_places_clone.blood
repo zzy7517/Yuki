@@ -312,7 +312,7 @@ priv fn dpl_spawn_remote_async_clone(
     db: SqliteDb,
     rt: HostRuntimeState,
     req: DplRemoteCloneSpawn,
-) -> Result<i64, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<i64, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let machine_id = req.machine_id
     let clone_dir = req.clone_dir
     let op_json = req.op_json
@@ -328,7 +328,7 @@ priv fn dpl_spawn_remote_async_clone(
             return .Err(.Err { message: msg, problem_code: .Some(code) })
         },
     }
-    let spec = match api_resolve_remote_ssh_spec(db, rt, machine_id, owner_host_id, ssh_conn_gen) {
+    let (spec, _, ssh_env) = match ssh_resolve_connected_spec(db, ssh_route_dirs(rt), machine_id, owner_host_id, ssh_conn_gen) {
         .Ok(s) => s,
         .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }
@@ -355,9 +355,7 @@ priv fn dpl_spawn_remote_async_clone(
     let exit_file = std.path.join(clone_dir, "exit")
     let _ = std.sys.Fs.write_atomic(req_file, wire_req.view_of()) ?? ()
 
-    let q_bin = ssh_shell_quote(spec.binary_path)
-    let q_sock = ssh_shell_quote(spec.socket_path)
-    let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then BIN=$$(dirname \"$$SOCK\")/../versions/current/yuki-server; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
+    let bridge_script = ssh_bridge_remote_script(spec.binary_path, spec.socket_path)
 
     // Keep ssh stdin open via a read-write FIFO so the remote daemon does NOT observe
     // immediate stdin EOF (which would cancel the in-flight `places.serve` call!).
@@ -367,6 +365,7 @@ priv fn dpl_spawn_remote_async_clone(
         mut wrapper,
         "req=\"$$1\"; fifo=\"$$2\"; out=\"$$3\"; err=\"$$4\"; tmp=\"$$5\"; fin=\"$$6\"; shift 6; rm -f \"$$fifo\" && mkfifo \"$$fifo\"; exec 3<>\"$$fifo\"; cat \"$$req\" >&3; \"$$@\" <&3 >\"$$out\" 2>\"$$err\"; rc=$$?; exec 3>&-; rm -f \"$$fifo\"; printf '%d\\n' \"$$rc\" >\"$$tmp\" && mv -f \"$$tmp\" \"$$fin\"",
     )
+    wrapper.env = .Some(ssh_env)
     std.sys.arg(mut wrapper, "yuki-remote-clone")
     std.sys.arg(mut wrapper, req_file)
     std.sys.arg(mut wrapper, fifo_file)

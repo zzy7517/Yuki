@@ -446,7 +446,7 @@ priv fn dssh_load_config_hosts(config_dir: str, home: str) -> (Vec<SshConfigHost
     let dedup: Vec<SshConfigHost> = []
     for i in 0..all.len() {
         let k = dssh_norm_alias(all[i].host)
-        if !k.is_empty() && seen.lookup(k).is_none() {
+        if !k.is_empty() && !seen.contains(k) {
             seen.insert(k, true)
             let h = all[i]
             dedup.push(SshConfigHost {
@@ -828,12 +828,6 @@ priv fn dssh_known_hosts_args(config_dir: str) -> Vec<str> needs { std.sys.Env, 
     out
 }
 
-/// Deprecated bug shim (`M-021`): kept solely for external caller `host_api_remote.blood:120`
-/// so non-empty `~/.ssh/known_hosts` NEVER forces `StrictHostKeyChecking=yes` on brand-new hosts.
-priv fn dssh_has_nonempty_known_hosts(_config_dir: str) -> bool {
-    false
-}
-
 priv fn dssh_connect_args(
     rec: DsshHostRow,
     config_dir: str,
@@ -1098,8 +1092,8 @@ priv fn dssh_handle_config_hosts(
         let port = e.port ?? DSSH_DEFAULT_PORT
         let username = e.user ?? ""
         let rk = if i < wanted_routes.len() { wanted_routes[i].clone() } else { "" }
-        let already = existing_aliases.lookup(key).is_some()
-            || (!rk.is_empty() && existing_routes.lookup(rk).is_some())
+        let already = existing_aliases.contains(key)
+            || (!rk.is_empty() && existing_routes.contains(rk))
         w.begin_object()
         w.field_str("alias", e.host)
         w.field_str("hostname", hostname)
@@ -1115,7 +1109,7 @@ priv fn dssh_handle_config_hosts(
             w.field_str("jumpHost", pj)
         }
         w.field_bool("alreadyAdded", already)
-        if !already && forgotten.lookup(key).is_some() {
+        if !already && forgotten.contains(key) {
             w.field_bool("previouslyRemoved", true)
         }
         w.end_object()
@@ -1344,7 +1338,7 @@ priv fn dssh_handle_import_config(
             let (ent, fields) = validated[i]
             let key = dssh_norm_alias(ent.host)
             // Skip previously removed aliases during bulk import.
-            if forgotten.lookup(key).is_some() {
+            if forgotten.contains(key) {
                 continue
             }
             let rk = if i < wanted_rks.len() { wanted_rks[i].clone() } else { "" }

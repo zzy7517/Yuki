@@ -40,10 +40,9 @@ pub fn host_json_parse_object(mut cur: std.json.Cursor) -> Result<std.json.Curso
 /// buffer remains alive. Returns `.None` if `raw` is empty or invalid JSON.
 pub fn host_json_with_doc<T>(
     raw: str,
-    body: (std.json.Cursor) -> T fails E,
+    body: std.json.Cursor -> T fails E,
 ) -> Option<T> fails E {
-    let bytes = host_str_bytes(raw)
-    let cur = std.json.Cursor.new(bytes.view_of())
+    let cur = std.json.Cursor.new(raw)
     let doc_opt = try {
         cur.next_doc()?
     } catch {
@@ -59,10 +58,9 @@ pub fn host_json_with_doc<T>(
 /// buffer remains alive. Returns `.Err(...)` on invalid JSON or non-object root.
 pub fn host_json_with_object<T>(
     raw: str,
-    body: (std.json.Cursor) -> T fails E,
+    body: std.json.Cursor -> T fails E,
 ) -> Result<T, str> fails E {
-    let bytes = host_str_bytes(raw)
-    let cur = std.json.Cursor.new(bytes.view_of())
+    let cur = std.json.Cursor.new(raw)
     let doc = match host_json_parse_object(mut cur) {
         .Ok(d) => d,
         .Err(msg) => return .Err(msg),

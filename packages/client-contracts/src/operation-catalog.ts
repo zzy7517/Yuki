@@ -34,6 +34,7 @@ export const OPERATION_ACTIONS = {
     "runtimes",
     "runtimeAccount",
     "runtimeAdmin",
+    "configureRuntime",
   ],
   artifacts: [
     "list",

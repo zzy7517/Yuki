@@ -619,9 +619,9 @@ pub enum RelayWsEvent {
 
 /// Fragment reassembler supporting both Text (strict UTF-8) and Binary WebSocket messages.
 pub struct RelayWsFragmenter {
-    in_progress: bool
-    is_binary: bool
-    buf: std.bytes.Bytes
+    pub in_progress: bool
+    pub is_binary: bool
+    pub buf: std.bytes.Bytes
 }
 
 pub fn RelayWsFragmenter.new() -> RelayWsFragmenter {

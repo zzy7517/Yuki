@@ -768,10 +768,10 @@ test "D13 P1 domain_sessions_ops exports exact 15 active ops including P1 and Me
         assert ops[i].target == "sessions"
         seen.insert(ops[i].name.clone(), true)
     }
-    assert seen.lookup("sessions.fork").is_some()
-    assert seen.lookup("sessions.exportVoyage").is_some()
-    assert seen.lookup("sessions.nativeActions").is_some()
-    assert seen.lookup("sessions.structuredOutput").is_some()
+    assert seen.contains("sessions.fork")
+    assert seen.contains("sessions.exportVoyage")
+    assert seen.contains("sessions.nativeActions")
+    assert seen.contains("sessions.structuredOutput")
 }
 
 test "D13 P1 sessions nativeActions, fork, exportVoyage redaction, and structuredOutput schema validation" {

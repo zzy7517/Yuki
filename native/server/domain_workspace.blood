@@ -1497,14 +1497,14 @@ pub fn domain_workspace_project_state(
             }
             list_buf.push_str(",\"updatedAt\":")
             list_buf.push_i64(one.updated_at)
-            match facts_raw.lookup(key) {
-                .Some((fjson, cat)) => {
+            match facts_raw.get_view(key) {
+                .Some(fr) => {
                     list_buf.push_str(",\"facts\":")
-                    list_buf.push_str(fjson)
+                    list_buf.push_str(fr.0)
                     list_buf.push_str(",\"checkedAt\":")
-                    list_buf.push_i64(cat)
+                    list_buf.push_i64(fr.1)
                     list_buf.push_str(",\"verdict\":")
-                    match dws_parse_cached_facts(fjson) {
+                    match dws_parse_cached_facts(fr.0) {
                         .Some(pf) => {
                             let vc = dws_auto_verdict_code(
                                 false,
@@ -1565,14 +1565,14 @@ pub fn domain_workspace_project_state(
             list_buf.push_str(",\"path\":")
             list_buf.push_str(std.json.encode<str>(lpath))
             list_buf.push_str(",\"branch\":null,\"updatedAt\":null")
-            match facts_raw.lookup(lkey) {
-                .Some((fjson, cat)) => {
+            match facts_raw.get_view(lkey) {
+                .Some(fr) => {
                     list_buf.push_str(",\"facts\":")
-                    list_buf.push_str(fjson)
+                    list_buf.push_str(fr.0)
                     list_buf.push_str(",\"checkedAt\":")
-                    list_buf.push_i64(cat)
+                    list_buf.push_i64(fr.1)
                     list_buf.push_str(",\"verdict\":")
-                    match dws_parse_cached_facts(fjson) {
+                    match dws_parse_cached_facts(fr.0) {
                         .Some(pf) => {
                             let vc = dws_auto_verdict_code(true, true, pf, "", false, false, false, 0, settings, now_ms)
                             list_buf.push_str(dws_encode_verdict(vc, 0, settings, now_ms))
