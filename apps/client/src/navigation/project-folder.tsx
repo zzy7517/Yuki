@@ -259,7 +259,6 @@ export function ProjectHeading(props: {
       <If when={props.onManageProject}>
         <ActionMenu
           label={uiText("projectActions")}
-          noCaret
           icon="more"
           iconSize={icon.sm}
           triggerStyle={{
