@@ -2,11 +2,7 @@ import {
   type TextFace,
   type TextVariant,
   colors,
-  fontFamily,
-  readingFont,
-  Fonts,
   inCompact,
-  monoFontFamily,
   textFaces,
   textSmoothing,
   textStyle,
@@ -38,7 +34,7 @@ import {
   referenceDocument,
   referenceIcon,
 } from "./editor/plugins/github-references";
-import { readingStyles, tableStyles } from "./editor/look";
+import { readingStyles, tableStyles, useTextTheme } from "./editor/look";
 
 export function Markdown(props: {
   value?: string;
@@ -65,14 +61,14 @@ export function Markdown(props: {
   onSelectionChange?: (event: TextViewSelectionEvent) => void;
 }): JSX.Element {
   const c = colors();
-  const fonts = Fonts();
+  const theme = computed(useTextTheme());
   const type = textFaces();
   const compact = inCompact();
   // Its selection, for an editor that keeps the focus meanwhile (editor/shown-selection).
   const self = {};
   takeShownCopies(self);
   const code = (): { fontFamily: string } => ({
-    fontFamily: monoFontFamily(fonts()),
+    fontFamily: theme().mono,
   });
   const base =
     props.dense === true || props.compactHeadings === true
@@ -154,14 +150,10 @@ export function Markdown(props: {
       }
       styles={{
         ...(chat()
-          ? readingStyles(
-              c(),
-              fontFamily(fonts().interface, readingFont),
-              monoFontFamily(fonts()),
-            )
+          ? readingStyles(theme())
           : {
               root: {
-                fontFamily: fontFamily(fonts().interface),
+                fontFamily: theme().font,
                 fontSize: body().size,
                 lineHeight: props.dense === true ? body().line : body().prose,
                 fontSmoothing: textSmoothing(),

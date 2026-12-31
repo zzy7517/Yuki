@@ -79,6 +79,7 @@ export {
   inCompact,
   textSmoothing,
   readingFont,
+  inlineCodeFont,
   readingFaces,
   dark,
   media,

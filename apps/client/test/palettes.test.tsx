@@ -86,14 +86,17 @@ test("the built-in pair keeps warm light surfaces and softens dark reading contr
   }
 });
 
-test("prose keeps platform strokes while dark controls use lighter smoothing", () => {
+test("only dark macOS prose skips extra stroke darkening", () => {
   try {
-    setColorScheme("dark");
-    expect(textSmoothing()).toBe("antialiased");
-    expect(textSmoothing("prose")).toBe("auto");
-    setColorScheme("light");
-    expect(textSmoothing()).toBe("auto");
-    expect(textSmoothing("prose")).toBe("auto");
+    for (const mode of modes) {
+      setColorScheme(mode);
+      const smoothing = mode === "dark" ? "antialiased" : "auto";
+      expect(textSmoothing()).toBe(smoothing);
+      expect(textSmoothing("prose", "macos")).toBe(smoothing);
+      for (const os of ["ios", "windows", "linux", "android", "web"] as const) {
+        expect(textSmoothing("prose", os)).toBe("auto");
+      }
+    }
   } finally {
     setColorScheme("system");
   }

@@ -1,3 +1,4 @@
+import { inlineCodeLink } from "./inline-code-link";
 import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import {
@@ -80,7 +81,7 @@ test("streaming replies avoid TextView.parse until settled, and mounting many Me
   // Settling the stream flips streaming -> false, running replyFiles linking so files are clickable.
   await app.press("label:Finish stream");
   await app.waitUntil(() => readCount("parse:") > initialParses);
-  await app.press("label:Streamed reply >> text:src/app.ts:42");
+  await app.press(`label:Streamed reply >> ${inlineCodeLink("src/app.ts:42")}`);
   await app.waitFor("text:files:stream:src/app.ts:42");
 
   // Settling the streaming Message activates open-in-center computed file refs.
@@ -98,12 +99,12 @@ test("streaming replies avoid TextView.parse until settled, and mounting many Me
   for (let cycle = 0; cycle < 5; cycle++) {
     await app.press("label:Cycle messages");
   }
-  await app.waitFor("text:src/b5-m0.ts");
+  await app.waitFor(inlineCodeLink("src/b5-m0.ts"));
   await app.press("label:Read cache");
   expect(readCount("cache:")).toBe(initialCacheSize);
 
   // Shared stable plugins still route mention & file callbacks to each row's own handlers.
-  await app.press("id:message-batch >> text:src/b5-m0.ts");
+  await app.press(`id:message-batch >> ${inlineCodeLink("src/b5-m0.ts")}`);
   await app.waitFor("text:files:stream:src/app.ts:42,b5-m0:src/b5-m0.ts");
   await app.press("id:message-batch >> label:Open Ada >> nth=0");
   await app.waitFor("text:members:b5-m0:ada");
