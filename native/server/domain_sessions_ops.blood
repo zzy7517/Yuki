@@ -1444,8 +1444,8 @@ priv fn domain_sess_handle_resources(
                 if pid > 1u32 {
                     sampled_pid = .Some(pid)
                     let table = sysmon_read_proc_table()
-                    let root_opt: Option<SysmonProcEntry> = match table.lookup(pid) {
-                        .Some(e) => .Some(e),
+                    let root_opt: Option<SysmonProcEntry> = match table.get_view(pid) {
+                        .Some(e) => .Some(e.to_owned()),
                         .None => sysmon_read_proc_stat(pid),
                     }
                     if root_opt is .Some(re) {

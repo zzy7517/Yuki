@@ -880,7 +880,7 @@ priv fn lfs_save_install_chats(db: SqliteDb, map: Map<str, str>, now_ms: i64) ne
     let ks = map.keys()
     for i in 0..ks.len() {
         let k = ks[i]
-        if map.lookup(k) is .Some(v) && !v.is_empty() {
+        if map.get_view(k) is .Some(v) && !v.is_empty() {
             w.field_str(k, v)
         }
     }
@@ -958,7 +958,7 @@ priv fn lfs_handle_install_chat(
 
     // Reuse existing non-archived install chat if steward is still eligible
     let chats = lfs_read_install_chats(db)
-    if chats.lookup(machine_id) is .Some(existing_cid) && !existing_cid.is_empty() {
+    if chats.get_view(machine_id) is .Some(existing_cid) && !existing_cid.is_empty() {
         let existing_steward: Option<str> = match try host_sql_query_opt_text_1(
             db,
             "SELECT steward_id FROM conversation WHERE id = ?1 AND archived = 0 AND deleted_at IS NULL LIMIT 1;",
@@ -1126,7 +1126,7 @@ pub fn domain_layerfs_on_reply(
     let ks = chats.keys()
     for i in 0..ks.len() {
         let k = ks[i]
-        if chats.lookup(k) == .Some(conversation_id.clone()) {
+        if chats.get_view(k) is .Some(v) && v == conversation_id {
             machine_id = .Some(k.clone())
             break
         }
@@ -1164,7 +1164,8 @@ pub fn domain_layerfs_on_reply(
         .Err(_) => return [],
     }
     // Re-check mapping is still bound to this conversation_id (PM 084)
-    if lfs_read_install_chats(db).lookup(mid) != .Some(conversation_id.clone()) {
+    let current_chats = lfs_read_install_chats(db)
+    if !(current_chats.get_view(mid) is .Some(v) && v == conversation_id) {
         return []
     }
     let machine_label = match lfs_machine_info(db, mid) {

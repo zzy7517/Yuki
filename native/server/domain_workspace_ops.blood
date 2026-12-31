@@ -158,8 +158,8 @@ priv fn dws_handle_status_for_where(
     let limit = if truncated { DWS_CHANGES_MAX } else { parsed.entries.len() }
     for i in 0..limit {
         let item = parsed.entries[i]
-        let (p, m) = match counted.lookup(item.path) {
-            .Some(pair) => pair,
+        let (p, m) = match counted.get_view(item.path) {
+            .Some(pair) => (pair.0, pair.1),
             .None => if item.change == "untracked" || (head_sha.is_none() && item.change == "added") {
                 match dws_count_file_lines_local(where.path, item.path) {
                     .Some(pair) => pair,
@@ -222,7 +222,10 @@ priv fn dws_handle_status_for_where(
             let merged: Vec<DwsChangeItem> = Vec.with_capacity(rlist.len())
             for ri in 0..rlist.len() {
                 let it = rlist[ri]
-                let (p, m) = nmap.lookup(it.path) ?? (0, 0)
+                let (p, m) = match nmap.get_view(it.path) {
+                    .Some(pair) => (pair.0, pair.1),
+                    .None => (0i64, 0i64),
+                }
                 merged.push(DwsChangeItem {
                     path: it.path.clone(),
                     from: match it.from { .Some(f) => .Some(f.clone()), .None => .None },
@@ -272,9 +275,9 @@ priv fn dws_handle_status_for_where(
                     for ni in 0..nkeys.len() {
                         let k = nkeys[ni]
                         net_paths.insert(k.clone(), true)
-                        if net_map.lookup(k) is .Some((p, m)) {
-                            if p > 0 { net_plus += p }
-                            if m > 0 { net_minus += m }
+                        if net_map.get_view(k) is .Some(pair) {
+                            if pair.0 > 0 { net_plus += pair.0 }
+                            if pair.1 > 0 { net_minus += pair.1 }
                         }
                     }
                 },
@@ -500,7 +503,7 @@ priv fn dws_handle_set_comparison(
                 }
             }
             let parsed = ws_parse_remote_refs(refs_out)
-            if parsed.ref_oids.lookup(br).is_none() {
+            if !parsed.ref_oids.contains(br) {
                 return .Err { message: "Unknown remote branch", problem_code: .Some("bad_args") }
             }
             if (try host_db_set_setting(db, where.compare_key, std.json.encode<str>(br), now_ms)) is .Err(err) {
@@ -878,7 +881,7 @@ priv fn dws_handle_diff_batch(
     for i in 0..lim {
         let (path, from_opt) = raw_items[i]
         let key = dws_diff_batch_key(path, from_opt)
-        if seen.lookup(key).is_some() {
+        if seen.contains(key) {
             continue
         }
         seen.insert(key.clone(), true)

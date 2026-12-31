@@ -75,20 +75,20 @@ test "W3D1-1: canonical 325-op registry mounts layerfs, rustAcceleration, sshHos
         let seen: Map<str, bool> = Map.new()
         for i in 0..ops.len() {
             assert ops[i].name == "${ops[i].target}.${ops[i].action}"
-            assert seen.lookup(ops[i].name).is_none()
+            assert !seen.contains(ops[i].name)
             seen.insert(ops[i].name.clone(), true)
         }
         // Top-level layerfs (6 ops)
         for act in ["status", "guide", "install", "disable", "setLimit", "installChat"] {
-            assert seen.lookup("layerfs.$act").is_some()
+            assert seen.contains("layerfs.$act")
         }
         // Top-level rustAcceleration (6 ops)
         for act in ["status", "setEnabled", "install", "update", "rollback", "uninstall"] {
-            assert seen.lookup("rustAcceleration.$act").is_some()
+            assert seen.contains("rustAcceleration.$act")
         }
         // Canonical sshHosts.sessions & sshHosts.stopSession
-        assert seen.lookup("sshHosts.sessions").is_some()
-        assert seen.lookup("sshHosts.stopSession").is_some()
+        assert seen.contains("sshHosts.sessions")
+        assert seen.contains("sshHosts.stopSession")
 
         // Top-level dispatch for `layerfs.*` and `rustAcceleration.*` succeeds (never unknown_op!).
         let pmid = host_db_primary_machine_id(db)?

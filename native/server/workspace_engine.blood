@@ -873,7 +873,7 @@ pub fn ws_project_remove_directory(
         fail ServerError.InvalidArg { detail: "not_your_home: an agent home directory is private" }
     }
     let use_key = "$project_id:$dir_id"
-    if store.directory_uses.lookup(use_key) is .Some(cnt) {
+    if store.directory_uses.get_view(use_key) is .Some(cnt) {
         if cnt > 0 {
             fail ServerError.InvalidArg { detail: "directory_in_use: $dir_id has $cnt active uses" }
         }
@@ -900,9 +900,9 @@ priv fn ws_enforce_schedule_guard(
     action: WsScheduleGuardAction,
     schedule_guard: (str, WsScheduleGuardAction) -> WsScheduleGuardVerdict,
 ) fails { ServerError } {
-    if store.ssh_schedules_by_project.lookup(project_id) is .Some(plans) {
+    if store.ssh_schedules_by_project.get_view(project_id) is .Some(plans) {
         for i in 0..plans.len() {
-            let plan_id = plans[i]
+            let plan_id = plans[i].clone()
             match schedule_guard(plan_id, action) {
                 .Verified => (),
                 .Offline { reason } => fail ServerError.InvalidArg {

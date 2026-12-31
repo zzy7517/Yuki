@@ -921,7 +921,7 @@ test "W3A4 M-015: 8 MiB WS cap, op:native broadcast, problem.params, 15s handsha
         conns.insert(s3_fd, move conn3)
         // At +14s, still alive!
         host_sweep_conns(db, mut poll, mut rt, mut conns, 5_000_000_000u64, 60_000_000_000u64, 15_000_000_000u64, WIRE_OUTBOX_HARD_CAP_BYTES, 15_000_000_000u64, 15000i64)
-        assert conns.lookup(s3_fd).is_some()
+        assert conns.contains(s3_fd)
         // At +15s, sends `protocol_mismatch` error JSON + WS Close `1002`!
         host_sweep_conns(db, mut poll, mut rt, mut conns, 5_000_000_000u64, 60_000_000_000u64, 15_000_000_000u64, WIRE_OUTBOX_HARD_CAP_BYTES, 16_000_000_000u64, 16000i64)
         let hs_bytes = w3a4_drain_fd(c3_fd)

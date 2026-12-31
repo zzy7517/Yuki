@@ -1087,7 +1087,7 @@ pub fn ssh_expand_env_vars(input: str, env_map: Map<str, str>) -> Option<str> {
             }
             if end_opt is .Some(end) && end > i + 2u64 {
                 let name = input[(i + 2u64)..end].clone()
-                let .Some(val) = env_map.lookup(name) else {
+                let .Some(val) = env_map.get_view(name) else {
                     return .None
                 }
                 out.push_str(val)
@@ -1188,7 +1188,7 @@ pub fn ssh_expand_identity_file_tokens(
             }
             let .Some(end) = end_opt else { return value.clone() }
             let name = value[(i + 2u64)..end].clone()
-            let .Some(ev) = env_map.lookup(name) else { return value.clone() }
+            let .Some(ev) = env_map.get_view(name) else { return value.clone() }
             out.push_str(ev)
             i = end + 1u64
             continue
@@ -1545,7 +1545,7 @@ pub fn ssh_offending_files(stderr: str) -> Vec<str> {
                     } else { true }
                     if all_digits {
                         let fpath = line[path_start..colon].clone()
-                        if !fpath.is_empty() && seen.lookup(fpath).is_none() {
+                        if !fpath.is_empty() && !seen.contains(fpath) {
                             seen.insert(fpath.clone(), true)
                             out.push(fpath)
                         }

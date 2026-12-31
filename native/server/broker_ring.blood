@@ -36,19 +36,19 @@ pub struct BrokerRingPushResult {
 /// Journal directories are always allocated via independent random UUIDs so colliding
 /// external session identifiers never overwrite each other (postmortem 095).
 pub struct BrokerRing {
-    records: Vec<BrokerRecord>
-    head: u64
+    pub records: Vec<BrokerRecord>
+    pub head: u64
     pub mem_bytes: u64
     pub max_mem_bytes: u64
     pub memory_first_seq: i64
     pub journal_dir: Option<str>
-    journal_ready: bool
+    pub journal_ready: bool
     pub max_disk_bytes: u64
     pub segment_bytes: u64
-    segments: Vec<BrokerDiskSegment>
+    pub segments: Vec<BrokerDiskSegment>
     pub disk_bytes: u64
     pub cached_seg_file: str
-    cached_seg_records: Vec<BrokerRecord>
+    pub cached_seg_records: Vec<BrokerRecord>
     pub first_seq: i64
     pub last_seq: i64
 }

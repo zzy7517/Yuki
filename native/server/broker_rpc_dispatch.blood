@@ -578,7 +578,7 @@ priv fn broker_parse_codex_jsonl_usage(
             tokens,
             removed: false,
         }
-        match cp_idx_by_key.lookup(cp_key) {
+        match cp_idx_by_key.get_view(cp_key) {
             .Some(existing_i) => {
                 checkpoints[existing_i] = move cp_row
             },
@@ -977,7 +977,7 @@ priv fn broker_handle_session_members(
         }
         w.end_object()
     }
-    if state.session_native_files.lookup(session.session_id) is .Some(nsf) {
+    if state.session_native_files.get_view(session.session_id) is .Some(nsf) {
         w.field_str("nativeSessionFile", nsf)
     }
     let sess_effort: Option<str> = match state.session_efforts.lookup(session.session_id) {

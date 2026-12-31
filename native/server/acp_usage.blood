@@ -3,9 +3,9 @@ namespace yuki_server
 // Core counters are disjoint per scope/model. Fold takes one cumulative
 // stream per session and expects both cache buckets inside input.
 pub struct AcpMeter {
-    counts: SessionTokenTotals
-    searches: i64
-    cost: Option<f64>
+    pub counts: SessionTokenTotals
+    pub searches: i64
+    pub cost: Option<f64>
 }
 
 pub fn acp_empty_counts() -> SessionTokenTotals {
@@ -60,25 +60,27 @@ pub fn AcpSessionMachine.meter_usage(mut m: AcpSessionMachine, c: std.json.Curso
     let names = batch.keys_view()
     for i in 0..names.len() {
         let model = names[i]
-        let .Some(row) = batch.lookup(model) else { continue }
+        let .Some(row) = batch.get_view(model) else { continue }
         let n = scope_id.len()
         let key = "$n:$scope_id$model"
-        let prev = m.meters.lookup(key) ?? AcpMeter { counts: acp_empty_counts(), searches: 0, cost: .Some(0.0) }
-        let before = prev.counts
+        let (before, prev_searches, prev_cost): (SessionTokenTotals, i64, Option<f64>) = match m.meters.get_view(key) {
+            .Some(prev) => (prev.counts, prev.searches, prev.cost),
+            .None => (acp_empty_counts(), 0i64, .Some(0.0)),
+        }
         let after = row.counts
         let input = after.input - before.input
         let output = after.output - before.output
         let read = (after.cache_read ?? 0) - (before.cache_read ?? 0)
         let write = (after.cache_write ?? 0) - (before.cache_write ?? 0)
         let reasoning = (after.reasoning ?? 0) - (before.reasoning ?? 0)
-        let searches = row.searches - prev.searches
+        let searches = row.searches - prev_searches
         if input < 0 || output < 0 || read < 0 || write < 0 || reasoning < 0 || searches < 0 { continue }
-        let cost = (row.cost ?? 0.0) - (prev.cost ?? 0.0)
+        let cost = (row.cost ?? 0.0) - (prev_cost ?? 0.0)
         if row.cost.is_some() && cost < 0.0 { continue }
         let totals = m.meter_totals
         if totals.input + input + read + write > 9007199254740991 || totals.output + output > 9007199254740991
             || (totals.reasoning ?? 0) + reasoning > 9007199254740991 { continue }
-        m.meters.insert(key, row.clone())
+        m.meters.insert(key, row.to_owned())
         if input + output + read + write + reasoning + searches == 0 && cost <= 0.0 { continue }
         totals.input += input + read + write
         totals.output += output
@@ -96,7 +98,7 @@ pub fn AcpSessionMachine.meter_usage(mut m: AcpSessionMachine, c: std.json.Curso
         if after.cache_write.is_some() { w.field_i64("cacheWrite",write) }
         if after.reasoning.is_some() { w.field_i64("reasoning",reasoning) }
         w.field_i64("webSearchRequests",searches)
-        let provider_cost: Option<f64> = if prev.cost.is_some() && row.cost.is_some() { .Some(cost) } else { .None }
+        let provider_cost: Option<f64> = if prev_cost.is_some() && row.cost.is_some() { .Some(cost) } else { .None }
         if provider_cost is .Some(amount) { w.field_f64("costUSD",amount) }
         w.end_object()
         let meter = SessionMeter { model: model.clone(), provider_cost }

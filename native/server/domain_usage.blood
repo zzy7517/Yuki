@@ -736,7 +736,7 @@ priv fn dusage_build_state_snapshot(
             .None => "0:",
         }
         let hkey = "$hour|$ag_tag|${r.provider}|${r.model}"
-        if hourly_idx.lookup(hkey) is .Some(idx) {
+        if hourly_idx.get_view(hkey) is .Some(idx) {
             dusage_acc_add(mut hourly_list[idx].acc, r, ev)
         } else {
             let acc = dusage_acc_empty()
@@ -774,7 +774,7 @@ priv fn dusage_build_state_snapshot(
 
         // Days
         let day = dusage_utc_day_of(r.at)
-        if day_idx.lookup(day) is .Some(idx) {
+        if day_idx.get_view(day) is .Some(idx) {
             dusage_acc_add(mut day_list[idx].acc, r, ev)
         } else {
             let acc = dusage_acc_empty()
@@ -786,7 +786,7 @@ priv fn dusage_build_state_snapshot(
 
         // Models
         let mkey = "${r.provider}|${r.model}"
-        if model_idx.lookup(mkey) is .Some(idx) {
+        if model_idx.get_view(mkey) is .Some(idx) {
             dusage_acc_add(mut model_list[idx].acc, r, ev)
         } else {
             let acc = dusage_acc_empty()
@@ -802,7 +802,7 @@ priv fn dusage_build_state_snapshot(
         }
 
         // Providers
-        let p_i = match prov_idx.lookup(r.provider) {
+        let p_i = match prov_idx.get_view(r.provider) {
             .Some(idx) => idx,
             .None => {
                 let idx = prov_list.len()
@@ -827,7 +827,7 @@ priv fn dusage_build_state_snapshot(
             .Some(a) => "1:$a",
             .None => "0:",
         }
-        let a_i = match agent_idx.lookup(akey) {
+        let a_i = match agent_idx.get_view(akey) {
             .Some(idx) => idx,
             .None => {
                 let idx = agent_list.len()
@@ -980,7 +980,7 @@ priv fn dusage_build_state_snapshot(
     for i in 0..hourly_list.len() {
         let h = hourly_list[i]
         let pm_key = "${h.provider}|${h.model}"
-        if seen_pm.lookup(pm_key).is_some() {
+        if seen_pm.contains(pm_key) {
             continue
         }
         seen_pm.insert(pm_key, true)

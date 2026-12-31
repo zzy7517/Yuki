@@ -1603,13 +1603,13 @@ pub fn SessionRetirementQueue.new() -> SessionRetirementQueue {
 }
 
 pub fn SessionRetirementQueue.begin_run(mut q: SessionRetirementQueue, conversation_id: str) {
-    let prev = q.active_runs.lookup(conversation_id) ?? 0u64
+    let prev = q.active_runs.get_view(conversation_id) ?? 0u64
     q.active_runs.insert(conversation_id.clone(), prev + 1u64)
 }
 
 /// Decrements active run refcount; returns `true` iff this conversation now has a due deferred release.
 pub fn SessionRetirementQueue.end_run(mut q: SessionRetirementQueue, conversation_id: str) -> bool {
-    let prev = q.active_runs.lookup(conversation_id) ?? 0u64
+    let prev = q.active_runs.get_view(conversation_id) ?? 0u64
     if prev > 1u64 {
         q.active_runs.insert(conversation_id.clone(), prev - 1u64)
         return false
@@ -1619,12 +1619,12 @@ pub fn SessionRetirementQueue.end_run(mut q: SessionRetirementQueue, conversatio
 }
 
 pub fn SessionRetirementQueue.begin_open(mut q: SessionRetirementQueue, conversation_id: str) {
-    let prev = q.opening_convs.lookup(conversation_id) ?? 0u64
+    let prev = q.opening_convs.get_view(conversation_id) ?? 0u64
     q.opening_convs.insert(conversation_id.clone(), prev + 1u64)
 }
 
 pub fn SessionRetirementQueue.end_open(mut q: SessionRetirementQueue, conversation_id: str, failed: bool) -> bool {
-    let prev = q.opening_convs.lookup(conversation_id) ?? 0u64
+    let prev = q.opening_convs.get_view(conversation_id) ?? 0u64
     if prev > 1u64 {
         q.opening_convs.insert(conversation_id.clone(), prev - 1u64)
         return false
@@ -1634,8 +1634,8 @@ pub fn SessionRetirementQueue.end_open(mut q: SessionRetirementQueue, conversati
 }
 
 pub fn SessionRetirementQueue.defer_conversation_release(mut q: SessionRetirementQueue, conversation_id: str) -> bool {
-    if (q.active_runs.lookup(conversation_id) ?? 0u64) > 0u64
-        || (q.opening_convs.lookup(conversation_id) ?? 0u64) > 0u64
+    if (q.active_runs.get_view(conversation_id) ?? 0u64) > 0u64
+        || (q.opening_convs.get_view(conversation_id) ?? 0u64) > 0u64
     {
         q.deferred_convs.insert(conversation_id.clone())
         return true
@@ -1645,8 +1645,8 @@ pub fn SessionRetirementQueue.defer_conversation_release(mut q: SessionRetiremen
 
 pub fn SessionRetirementQueue.can_flush_deferred_conversation(q: SessionRetirementQueue, conversation_id: str) -> bool {
     q.deferred_convs.contains(conversation_id)
-        && (q.active_runs.lookup(conversation_id) ?? 0u64) == 0u64
-        && (q.opening_convs.lookup(conversation_id) ?? 0u64) == 0u64
+        && (q.active_runs.get_view(conversation_id) ?? 0u64) == 0u64
+        && (q.opening_convs.get_view(conversation_id) ?? 0u64) == 0u64
 }
 
 pub fn SessionRetirementQueue.consume_deferred_conversation(mut q: SessionRetirementQueue, conversation_id: str) -> bool {

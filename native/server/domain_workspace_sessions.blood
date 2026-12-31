@@ -21,7 +21,7 @@ priv fn dws_match_swarm_candidate(
         }
     }
     for i in 0..task_wss.len() {
-        if allowed.lookup(task_wss[i].directory_id).is_none() { continue }
+        if !allowed.contains(task_wss[i].directory_id) { continue }
         if task_wss[i].path is .Some(tp) && !tp.trim().is_empty() {
             let root = dws_comparable_path(tp, is_local)
             if ws_is_under_dir(cand, root) && root.len() >= best_len {

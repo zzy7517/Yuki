@@ -12,12 +12,12 @@ test "D20 P1 domain_tasks_ops exports exact 25 active ops including P1 and Mega-
         assert ops[i].target == "tasks"
         seen.insert(ops[i].name.clone(), true)
     }
-    assert seen.lookup("tasks.linkPullRequest").is_some()
-    assert seen.lookup("tasks.skipBugReview").is_some()
-    assert seen.lookup("tasks.link").is_some()
-    assert seen.lookup("tasks.usage").is_some()
-    assert seen.lookup("tasks.attachment").is_some()
-    assert seen.lookup("tasks.workspaceFor").is_some()
+    assert seen.contains("tasks.linkPullRequest")
+    assert seen.contains("tasks.skipBugReview")
+    assert seen.contains("tasks.link")
+    assert seen.contains("tasks.usage")
+    assert seen.contains("tasks.attachment")
+    assert seen.contains("tasks.workspaceFor")
 }
 
 test "D20 P1 tasks linkPullRequest, skipBugReview, link, usage, attachment, and workspaceFor" {

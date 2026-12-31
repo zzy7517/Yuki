@@ -376,7 +376,7 @@ pub fn adapter_build_minimal_env(
     let keys = env_map.keys_view()
     for i in 0..keys.len() {
         let k = keys[i]
-        if env_map.lookup(k) is .Some(v) {
+        if env_map.get_view(k) is .Some(v) {
             pairs.push("$k=$v")
         }
     }

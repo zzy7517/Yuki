@@ -220,7 +220,7 @@ priv fn remote_dispatch_json_frame_core(
         let is_probe = acp_json_bool_or(params, "readOnly", false)
             || acp_json_bool_or(params, "probe", false)
             || acp_json_opt_str(params, "mode") == .Some("probe")
-            || remote.client_wire_kinds.lookup(client.id) == .Some("probe")
+            || (remote.client_wire_kinds.get_view(client.id) is .Some(wk) && wk == "probe")
         if !is_probe {
             state.conn_gen += 1
             client.conn_gen = state.conn_gen
@@ -410,7 +410,7 @@ priv fn remote_dispatch_json_frame_core(
         let (dk_opt, rt_opt, ho_opt) = remote_extract_dispatch_meta(params)
         // Enforce sealed runToken regardless of whether dispatchKey was supplied or changed!
         if rt_opt is .Some(rtok) && !rtok.is_empty() {
-            if remote.sealed_tokens.lookup(rtok).is_some() {
+            if remote.sealed_tokens.contains(rtok) {
                 remote_send_error(
                     mut state,
                     mut client,
@@ -522,7 +522,7 @@ priv fn remote_dispatch_json_frame_core(
             }
             let outbox_before = client.outbox.len()
             broker_dispatch_json_frame(mut state, mut drivers, mut client, payload)
-            if client.attached.lookup(sid).is_some() && client.conn_gen > owner_gen {
+            if client.attached.contains(sid) && client.conn_gen > owner_gen {
                 remote.session_owner_gens.insert(sid.clone(), client.conn_gen)
             }
             if state.sessions.get_view(sid) is .Some(s) {
@@ -546,7 +546,7 @@ priv fn remote_dispatch_json_frame_core(
             let (dk_opt, rt_opt, ho_opt) = remote_extract_dispatch_meta(params)
             // Enforce sealed runToken regardless of whether dispatchKey was supplied or changed!
             if rt_opt is .Some(rtok) && !rtok.is_empty() {
-                if remote.sealed_tokens.lookup(rtok).is_some() {
+                if remote.sealed_tokens.contains(rtok) {
                     remote_send_error(
                         mut state,
                         mut client,
@@ -1502,7 +1502,7 @@ priv fn remote_cli_env_output(
         out.push_str(k)
         if show_values {
             out.push_byte('=')
-            out.push_str(env.lookup(k) ?? "")
+            if env.get_view(k) is .Some(v) { out.push_str(v) }
         }
         out.push_byte('\n')
     }

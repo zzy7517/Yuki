@@ -196,7 +196,7 @@ priv fn remote_sched_can_start(st: RemoteSchedState, spec: RemoteSchedSpec, manu
     let latest = st.schedules[idx]
     if latest.cwd != spec.cwd { return false }
     if manual { return true }
-    let aborted = st.claims.lookup(spec.id) ?? true
+    let aborted = st.claims.get_view(spec.id) ?? true
     !aborted && latest.status == "active"
 }
 
@@ -1058,10 +1058,7 @@ pub fn remote_sched_poll_jobs(
 
     for job in move std.mem.take(mut st.in_flight) {
         // 1. Check if claim was aborted externally (e.g. pause/delete/sync).
-        let claim_aborted = match st.claims.lookup(job.schedule_id) {
-            .Some(flag) => flag,
-            .None => true,
-        }
+        let claim_aborted = st.claims.get_view(job.schedule_id) ?? true
         if claim_aborted || job.aborted_reason.is_some() {
             let reason = match job.aborted_reason {
                 .Some(r) => r.clone(),
@@ -1202,7 +1199,7 @@ pub fn remote_sched_tick(
         if st.stopped { return }
         let .Some(idx) = remote_sched_find_idx(st, order[i]) else { continue }
         let spec = st.schedules[idx].clone()
-        let in_flight = st.claims.lookup(spec.id).is_some()
+        let in_flight = st.claims.contains(spec.id)
         let guarded = remote_sched_is_guarded(st, spec.id)
         let plan = remote_sched_to_plan(spec, in_flight, guarded)
         let decision = sched_tick_decision(

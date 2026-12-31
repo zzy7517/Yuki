@@ -463,7 +463,7 @@ pub fn rp_sync_shared_host_assets(
     let marker_by_rel: Map<str, (str, RpSharedMarker)> = Map.new()
     for pair in move existing_markers {
         let (mp, mk) = move pair
-        let keep = match active_by_rel.lookup(mk.target_rel_path) {
+        let keep = match active_by_rel.get_view(mk.target_rel_path) {
             .Some(act) => act.source_path == mk.source_path,
             .None => false,
         }
@@ -489,13 +489,14 @@ pub fn rp_sync_shared_host_assets(
             .Ok(st) => (true, st.kind == .File),
             .Err(_) => (false, false),
         }
-        match marker_by_rel.lookup(entry.target_rel_path) {
+        match marker_by_rel.get_view(entry.target_rel_path) {
             .None => {
                 // Never overwrite native or user-created files without a Yuki marker.
                 if dest_exists { continue }
                 rp_copy_and_mark(entry, dest, profile_home, mpath)?
             },
-            .Some((_, mk)) => {
+            .Some(pair) => {
+                let mk = pair.1
                 if !dest_exists {
                     rp_copy_and_mark(entry, dest, profile_home, mpath)?
                     continue

@@ -1584,8 +1584,8 @@ pub fn consolidate_legacy_device_dbs(
         for i in 0..legacy_bearer_rows.len() {
             let b = legacy_bearer_rows[i]
             let fallback_name = match b.invite_id {
-                .Some(iid) => match invite_labels.lookup(iid) {
-                    .Some(lbl) => lbl.clone(),
+                .Some(iid) => match invite_labels.get_view(iid) {
+                    .Some(lbl) => lbl.to_owned(),
                     .None => "",
                 },
                 .None => "",

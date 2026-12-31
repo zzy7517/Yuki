@@ -459,7 +459,7 @@ pub fn dt_orch_flush_leader_outbox_tx(
         let it = deduped[di]
         let .Some(rep_txt) = it.report else { continue }
         let .Some(trow) = host_db_get_task(db, it.task_id)? else { continue }
-        let cnt = per_task_cnt.lookup(it.task_id) ?? 0i64
+        let cnt = per_task_cnt.get_view(it.task_id) ?? 0i64
         per_task_cnt.insert(it.task_id.clone(), cnt + 1i64)
         let iid = if cnt == 0i64 { "report:${it.task_id}:$msg_id" } else { "report:${it.task_id}:$msg_id:$cnt" }
         let ni = db.prepare(

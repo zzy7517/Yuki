@@ -771,25 +771,25 @@ test "domain_browser catalog exposes exact 14 P1 ops and ordering guarantees" {
     for i in 0..ops.len() {
         let op = ops[i]
         assert op.name == "${op.target}.${op.action}"
-        assert seen.lookup(op.name).is_none()
+        assert !seen.contains(op.name)
         seen.insert(op.name.clone(), true)
     }
     // 3 browserHost.* ops
-    assert seen.lookup("browserHost.register").is_some()
-    assert seen.lookup("browserHost.unregister").is_some()
-    assert seen.lookup("browserHost.reply").is_some()
+    assert seen.contains("browserHost.register")
+    assert seen.contains("browserHost.unregister")
+    assert seen.contains("browserHost.reply")
     // 11 taskWorkspace.browser* ops
-    assert seen.lookup("taskWorkspace.browserNodes").is_some()
-    assert seen.lookup("taskWorkspace.browserList").is_some()
-    assert seen.lookup("taskWorkspace.browserOpen").is_some()
-    assert seen.lookup("taskWorkspace.browserClose").is_some()
-    assert seen.lookup("taskWorkspace.browserAttach").is_some()
-    assert seen.lookup("taskWorkspace.browserDetach").is_some()
-    assert seen.lookup("taskWorkspace.browserFrameAck").is_some()
-    assert seen.lookup("taskWorkspace.browserNavigate").is_some()
-    assert seen.lookup("taskWorkspace.browserInput").is_some()
-    assert seen.lookup("taskWorkspace.browserControl").is_some()
-    assert seen.lookup("taskWorkspace.browserConsole").is_some()
+    assert seen.contains("taskWorkspace.browserNodes")
+    assert seen.contains("taskWorkspace.browserList")
+    assert seen.contains("taskWorkspace.browserOpen")
+    assert seen.contains("taskWorkspace.browserClose")
+    assert seen.contains("taskWorkspace.browserAttach")
+    assert seen.contains("taskWorkspace.browserDetach")
+    assert seen.contains("taskWorkspace.browserFrameAck")
+    assert seen.contains("taskWorkspace.browserNavigate")
+    assert seen.contains("taskWorkspace.browserInput")
+    assert seen.contains("taskWorkspace.browserControl")
+    assert seen.contains("taskWorkspace.browserConsole")
 
     // Ordered ops (MUST be false!)
     assert !domain_browser_is_unordered("taskWorkspace", "browserAttach")

@@ -167,7 +167,7 @@ priv fn magpie_pools(source: str, quota: std.json.Cursor, spans_raw: str, now: i
         let span = acp_json_next_elem(mut spans) ?? std.json.Cursor.new("{}")
         let .Some(win) = magpie_window(source, entry, span, now) else { continue }
         let id = if win.name.is_empty() { win.scope.clone() } else { "${win.scope}:${win.name}" }
-        let idx = match indexes.lookup(id) {
+        let idx = match indexes.get_view(id) {
             .Some(i) => i,
             .None => {
                 let i = pools.len()
@@ -235,7 +235,7 @@ priv fn magpie_cards(raw: str, gateway: bool, now_ms: i64) -> Option<Vec<DsubRea
         let q = if gateway { saved } else { acp_json_opt_field(saved, "quota") ?? std.json.Cursor.new("{}") }
         let provider = magpie_label(ext_str(q, "provider"))
         if provider.is_empty() || provider == "vibe" || provider == "mistral" || provider == "mistral-vibe" { continue }
-        let g = match indexes.lookup(provider) {
+        let g = match indexes.get_view(provider) {
             .Some(i) => i,
             .None => {
                 let i = groups.len()
@@ -253,7 +253,7 @@ priv fn magpie_cards(raw: str, gateway: bool, now_ms: i64) -> Option<Vec<DsubRea
             _ => match acp_json_opt_field(q, "routing") { .Some(values) => ext_raw(values), _ => "[]" },
         }
         let row = MagpieCard { id: id.clone(), at, quota: ext_raw(q), spans }
-        if groups[g].indexes.lookup(id) is .Some(i) {
+        if groups[g].indexes.get_view(id) is .Some(i) {
             if groups[g].cards[i].at < at { groups[g].cards[i] = row }
         } else {
             let i = groups[g].cards.len()
@@ -467,7 +467,7 @@ priv fn magpie_pools_from_account_windows(wins: std.json.Cursor) -> Option<str> 
         if resets_at is .Some(ms) && ms > 0 { w.field_i64("resetsAt", ms) }
         w.end_object()
         let pool_id = if name.is_empty() { scope.clone() } else { "$scope:$name" }
-        let idx = match indexes.lookup(pool_id) {
+        let idx = match indexes.get_view(pool_id) {
             .Some(i) => i,
             .None => {
                 if pools.len() >= 64 { return .None }

@@ -1164,7 +1164,7 @@ priv fn dt_handle_update(
                 for i in 0..confirmed.len() { seen.insert(confirmed[i].clone(), 1u32) }
                 if seen.len() != ids.len() - 1 { return .SubtasksChanged }
                 for i in 1..ids.len() {
-                    if seen.lookup(ids[i]).is_none() { return .SubtasksChanged }
+                    if !seen.contains(ids[i]) { return .SubtasksChanged }
                 }
             }
             for i in 0..ids.len() {
@@ -1646,10 +1646,10 @@ priv fn dt_handle_set_parent(
             let nodes = host_db_list_task_graph_nodes(db)?
             let idx_by_id: Map<str, u32> = Map.new()
             for i in 0..nodes.len() { idx_by_id.insert(nodes[i].id.clone(), i.to_u32()) }
-            let .Some(subj_idx) = idx_by_id.lookup(tid) else {
+            let .Some(subj_idx) = idx_by_id.get_view(tid) else {
                 return .Err(("not_found", "task '$tid' not found"))
             }
-            let .Some(targ_idx) = idx_by_id.lookup(npid) else {
+            let .Some(targ_idx) = idx_by_id.get_view(npid) else {
                 return .Err(("not_found", "parent task '$npid' not found"))
             }
             let n = nodes.len()
@@ -1657,7 +1657,7 @@ priv fn dt_handle_set_parent(
             let rwc: Vec<u32> = Vec.with_capacity(n)
             for i in 0..n {
                 let p_idx = match nodes[i].parent_id {
-                    .Some(pid) => idx_by_id.lookup(pid) ?? TASK_NO_PARENT,
+                    .Some(pid) => idx_by_id.get_view(pid) ?? TASK_NO_PARENT,
                     .None => TASK_NO_PARENT,
                 }
                 parents.push(p_idx)
@@ -1666,8 +1666,8 @@ priv fn dt_handle_set_parent(
             let deps = host_db_list_task_dependencies(db)?
             let edges: Vec<u32> = []
             for i in 0..deps.len() {
-                if idx_by_id.lookup(deps[i].task_id) is .Some(si) {
-                    if idx_by_id.lookup(deps[i].depends_on_id) is .Some(ti) {
+                if idx_by_id.get_view(deps[i].task_id) is .Some(si) {
+                    if idx_by_id.get_view(deps[i].depends_on_id) is .Some(ti) {
                         edges.push(si)
                         edges.push(ti)
                     }
