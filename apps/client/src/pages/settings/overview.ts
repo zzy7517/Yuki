@@ -61,7 +61,7 @@ export const sections = [
     title: "runtimes",
     group: "settingsExecution",
     hint: "runtimesHint",
-    scope: "view",
+    scope: "edit",
   },
   {
     name: "MCP servers",
@@ -337,6 +337,13 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   const editId = signal<string>();
   const viewed = computed(() => choices().find((item) => item.id === viewId()));
   const target = computed(() => resolveDefaultHost(choices(), editId()));
+  // Probe only the active single-host target lazily instead of every SSH host on open.
+  effect(() => {
+    const current = target();
+    if (current !== undefined) {
+      runtimes.ensureLoaded(current);
+    }
+  });
   // When a selected edit target disappears, fall back via the same rule so
   // re-adding that host later never hijacks the active selection.
   effect(() => {
@@ -517,7 +524,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
       case "Runtimes":
         return {
           text: uiText("runtimesAvailableCount", {
-            count: runtimes.available(viewed()),
+            count: runtimes.available(target()),
           }),
         };
       case "Archived": {

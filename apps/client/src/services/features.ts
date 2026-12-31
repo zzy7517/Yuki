@@ -50,6 +50,8 @@ export interface Features {
   machineResources: () => boolean;
   /** Per-machine isolated account profiles for built-in runtimes (`runtimeProfiles.create`). */
   runtimeProfiles: () => boolean;
+  /** Per-machine runtime path overrides and custom ACP runtimes (`agents.configureRuntime`). */
+  runtimeConfig: () => boolean;
   /** Task Swarm collaboration panels, status strips, and sidebar worker navigation (`swarms.get`). */
   swarms: () => boolean;
 }
@@ -101,6 +103,7 @@ export function useFeatures(): Features {
     machineResources: () => host.can("machines.resources"),
     runtimeProfiles: () =>
       has("runtimeProfiles") || host.can("runtimeProfiles.create"),
+    runtimeConfig: () => host.can("agents.configureRuntime"),
     // Explicitly gated on hello.ops (never `!everConnected()`), so pre-hello and legacy hosts
     // never subscribe to `swarms` or render Swarm chrome.
     swarms: () => host.can("swarms.get"),

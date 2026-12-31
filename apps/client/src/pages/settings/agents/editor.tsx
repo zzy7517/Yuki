@@ -17,15 +17,42 @@ import {
   space,
   weight,
 } from "../../../ui";
+import type { AgentRuntimeInfo, MachineView } from "@yuki/client-contracts";
 import { type AgentEditorProps, createAgentForm } from "./form";
 import { signal, View, type JSX } from "nsh";
 
 import { AgentFace } from "../../../components/agent-face";
 
 import { localizedText, uiText } from "../../../i18n";
+import { RuntimeConnectionDialog } from "../runtimes/connection-dialog";
+import { createRuntimeListing } from "../runtimes/listing";
 
 import { AgentGeneral } from "./general";
 import { AgentInstructions } from "./instructions";
+
+function InPlaceRuntimeBridge(props: {
+  runtime: AgentRuntimeInfo;
+  machine: MachineView;
+  phone: boolean;
+  onUpdated: () => void;
+  onClose: () => void;
+}): JSX.Element {
+  const listing = createRuntimeListing();
+  return (
+    <RuntimeConnectionDialog
+      mode={{
+        kind: "builtin",
+        runtime: props.runtime,
+        autoStartSignIn: props.runtime.status === "unauthenticated",
+      }}
+      machine={props.machine}
+      listing={listing}
+      phone={props.phone}
+      onUpdated={props.onUpdated}
+      onClose={props.onClose}
+    />
+  );
+}
 
 /** The editor dialog's height off phones, its header (taller on phones and when creating), its
  * tab column and a tab, and the footer when creating. */
@@ -61,6 +88,7 @@ export function AgentEditor(props: AgentEditorProps): JSX.Element {
   const tab = signal<AgentTab>("general");
   const step = signal<1 | 2>(1);
   const deleting = signal(false);
+  const connectRuntime = signal<AgentRuntimeInfo | undefined>();
   const title = (): string =>
     form.runtimeOnly
       ? localizedText("Runtime configuration", "运行配置")
@@ -277,7 +305,13 @@ export function AgentEditor(props: AgentEditorProps): JSX.Element {
             <View style={grow}>
               <SmoothScroll style={grow} scrollbar={false}>
                 <If when={tab() === "general"}>
-                  <AgentGeneral form={form} onRuntimes={props.onRuntimes} />
+                  <AgentGeneral
+                    form={form}
+                    onRuntimes={props.onRuntimes}
+                    onSignIn={(rt) => {
+                      connectRuntime.set(rt);
+                    }}
+                  />
                   {deleteRow()}
                 </If>
                 <If when={tab() === "instructions"}>
@@ -346,7 +380,13 @@ export function AgentEditor(props: AgentEditorProps): JSX.Element {
           scrollbar={false}
         >
           <If when={step() === 1} else={<AgentInstructions form={form} />}>
-            <AgentGeneral form={form} onRuntimes={props.onRuntimes} />
+            <AgentGeneral
+              form={form}
+              onRuntimes={props.onRuntimes}
+              onSignIn={(rt) => {
+                connectRuntime.set(rt);
+              }}
+            />
           </If>
         </SmoothScroll>
       </If>
@@ -431,6 +471,25 @@ export function AgentEditor(props: AgentEditorProps): JSX.Element {
           />
         </If>
       </View>
+      <If when={connectRuntime()}>
+        {(rt) => (
+          <If when={form.selectedMachine()}>
+            {(targetMachine) => (
+              <InPlaceRuntimeBridge
+                runtime={rt()}
+                machine={targetMachine()}
+                phone={props.phone}
+                onUpdated={() => {
+                  void form.reprobe();
+                }}
+                onClose={() => {
+                  connectRuntime.set(undefined);
+                }}
+              />
+            )}
+          </If>
+        )}
+      </If>
       <If when={deleting()}>
         <Modal
           title={localizedText("Delete agent?", "删除智能体？")}
