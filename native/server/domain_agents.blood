@@ -1,11 +1,11 @@
 namespace yuki_server
 
 // ============================================================================
-// D12: Agents (`agents.*` — 9/9 P0 Canonical Ops + `agents` State Target)
+// D12: Agents (`agents.*` — 10/10 Canonical Ops + `agents` State Target)
 //
-// Implements ALL 9 canonical ops:
+// Implements ALL 10 canonical ops:
 //   create, update, delete, setDefault, resolveRuntime, runtimes,
-//   library, runtimeAccount, runtimeAdmin
+//   configureRuntime, library, runtimeAccount, runtimeAdmin
 // - Zero-OAR 17-runtime Yuki catalog (`AGENT_RUNTIMES`) with real `PATH` `S_IFREG + 0o111` probes
 // - `agents.resolveRuntime` + `agents.runtimes` unlock `<GlobalLeaderHome />` and eliminate
 //   the legacy `<Onboard />` trap!
@@ -17,13 +17,14 @@ priv const DA_MAX_AVATAR_SEEDS: u64 = 8
 priv const DA_RUNTIME_BINDINGS_KEY: str = "runtime.bindings"
 
 pub fn domain_agents_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(9)
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(10)
     ops.push(HostWireOpDesc { name: "agents.create", target: "agents", action: "create", description: "Create a configured agent, its workspace directory, and its home project" })
     ops.push(HostWireOpDesc { name: "agents.update", target: "agents", action: "update", description: "Update an agent's metadata, instructions, runtime, model, profile, or avatar seed" })
     ops.push(HostWireOpDesc { name: "agents.delete", target: "agents", action: "delete", description: "Soft-delete an idle agent after verifying system, leader, settings, and schedule guards" })
     ops.push(HostWireOpDesc { name: "agents.setDefault", target: "agents", action: "setDefault", description: "Set or clear the persisted default agent in setting('chat.defaultAgent')" })
     ops.push(HostWireOpDesc { name: "agents.resolveRuntime", target: "agents", action: "resolveRuntime", description: "Resolve or create an immutable runtime-only agent binding for direct runtime launches" })
-    ops.push(HostWireOpDesc { name: "agents.runtimes", target: "agents", action: "runtimes", description: "List Yuki's zero-OAR 17-runtime catalog with real PATH executable probes" })
+    ops.push(HostWireOpDesc { name: "agents.runtimes", target: "agents", action: "runtimes", description: "List Yuki's zero-OAR 17-runtime catalog plus configured custom ACP runtimes" })
+    ops.push(HostWireOpDesc { name: "agents.configureRuntime", target: "agents", action: "configureRuntime", description: "Configure a built-in runtime override or manage a custom acp.<slug> runtime" })
     ops.push(HostWireOpDesc { name: "agents.library", target: "agents", action: "library", description: "Read an MCP or skills library snapshot for a machine" })
     ops.push(HostWireOpDesc { name: "agents.runtimeAccount", target: "agents", action: "runtimeAccount", description: "Read sign-in and account status for a built-in runtime" })
     ops.push(HostWireOpDesc { name: "agents.runtimeAdmin", target: "agents", action: "runtimeAdmin", description: "Query or administer a runtime's installation, plan, providers, or sign-in state" })
@@ -104,48 +105,8 @@ pub fn domain_agents_can_lead(runtime: str) -> bool {
     runtime == "claude" || runtime == "codex" || runtime == "antigravity"
 }
 
-// A PATH hit reports installation. Only the same explicit, managed or opted-in
-// local binary that a prompt may launch can be executed for model discovery.
-priv fn da_runtime_command(db: SqliteDb, data_dir: str, item: DaRuntimeCatalogItem) -> (Option<str>, bool)
-    needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    if mcli_is_managed_vendor_runtime(item.id) {
-        let mid = host_db_primary_machine_id(db) ?? { return (.None, false) }
-        let cfg = mcli_load_config(db, mid, item.id) ?? { return (.None, false) }
-        let result = mcli_resolve_runtime(db, data_dir, cfg, .None, .None, false, 0)
-        if result.binary_path.is_some() || cfg.explicit_cli_path.is_some() { return (result.binary_path, result.ok) }
-        return (result.detected_local_path, false)
-    }
-    let path = ab_resolve_vendor_cli(item.id, item.primary_cmd, item.alt_cmd, .None, ab_collect_safe_process_env())
-    (path, false)
-}
-
-priv fn da_encode_runtime_info(
-    db: SqliteDb, mut subs: HostSubsystemsState, item: DaRuntimeCatalogItem, refresh: Option<bool>,
-) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    let (probed, runnable) = da_runtime_command(db, subs.data_dir, item)
-    let models = if runnable && probed is .Some(path) {
-        model_catalog(db, mut subs, item.id, path, refresh)
-    } else { "[]" }
-    let available = probed.is_some() || item.bundled
-    let status = if available { "available" } else { "missing" }
-    let w = std.json.Writer.with_capacity(224)
-    w.begin_object()
-    w.field_str("id", item.id)
-    w.field_str("label", item.label)
-    w.field_str("status", status)
-    if available {
-        w.field_bool("canLead", item.can_lead)
-    }
-    if probed is .Some(p) {
-        w.field_str("detail", p)
-    } else if item.bundled {
-        w.field_str("detail", "bundled")
-    }
-    w.key("models")
-    w.raw(models) ?? ()
-    w.end_object()
-    w.finish()
-}
+// Runtime resolution and `AgentRuntimeInfo` encoding live in `domain_agents_connect.blood`
+// (`agent_connect_resolve`, `ac_encode_runtime_info`, `ac_runtime_rows_with_profile`).
 
 // ============================================================================
 // Parsing, Validation & DB Row Helpers
@@ -1546,6 +1507,11 @@ priv fn da_handle_runtimes(
         .Ok(v) => v,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
+    let profile_override: Option<str> = match host_json_opt_nullable_str(doc, "profileId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
     let filter = (runtime_filter ?? "").trim()
     let fresh = acp_json_bool_or(doc, "fresh", false)
 
@@ -1555,6 +1521,7 @@ priv fn da_handle_runtimes(
 
     let catalog = da_runtime_catalog_17()
     if ids_only {
+        let custom_ids = ac_list_configured_custom_acp(db, machine_id)
         let w = std.json.Writer.with_capacity(256)
         w.begin_object()
         w.key("runtimes")
@@ -1565,6 +1532,9 @@ priv fn da_handle_runtimes(
         for i in 0..catalog.len() {
             w.str(catalog[i].id)
         }
+        for i in 0..custom_ids.len() {
+            w.str(custom_ids[i])
+        }
         w.end_array()
         w.end_object()
         return .Ok { result_json: w.finish(), events: [] }
@@ -1572,29 +1542,22 @@ priv fn da_handle_runtimes(
     if !filter.is_empty() && !domain_agents_is_valid_runtime(filter) {
         return .Err { message: "unknown runtime '$filter'", problem_code: .Some("unknown_runtime") }
     }
-    if !filter.is_empty() && da_is_valid_acp_slug(filter) {
-        let acp_info = da_encode_acp_runtime_info(db, rt, machine_id, filter)
-        return .Ok { result_json: "{\"runtimes\":[$acp_info]}", events: [] }
+    let result = ac_runtime_rows_with_profile(db, mut rt.subs, filter, profile_override, .Some(fresh))
+    // Fast bounded wait on single-runtime queries so fast probes populate immediately
+    // while slow probes stay non-blocking in `rt.subs.model_probes`.
+    if !filter.is_empty() && model_pending(rt.subs, filter) {
+        let _ = model_poll_bounded(mut rt.subs, filter, 200u64)
+        if !model_pending(rt.subs, filter) {
+            result = ac_runtime_rows_with_profile(db, mut rt.subs, filter, profile_override, .None)
+        }
     }
-    let result = da_runtime_rows(db, mut rt.subs, filter, .Some(fresh))
     .Ok { result_json: result, events: [] }
 }
 
 priv fn da_runtime_rows(
     db: SqliteDb, mut subs: HostSubsystemsState, filter: str, refresh: Option<bool>,
 ) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    let w = std.json.Writer.with_capacity(2048)
-    w.begin_object()
-    w.key("runtimes")
-    w.begin_array()
-    for item in da_runtime_catalog_17() {
-        if filter.is_empty() || filter == item.id {
-            w.raw(da_encode_runtime_info(db, mut subs, item, refresh)) ?? ()
-        }
-    }
-    w.end_array()
-    w.end_object()
-    w.finish()
+    ac_runtime_rows_with_profile(db, mut subs, filter, .None, refresh)
 }
 
 priv fn da_handle_library(
@@ -1702,6 +1665,7 @@ pub fn domain_agents_dispatch(
     if action == "setDefault" { return .Some(da_handle_set_default(db, doc, now_ms)) }
     if action == "resolveRuntime" { return .Some(da_handle_resolve_runtime(db, rt, doc, now_ms)) }
     if action == "runtimes" { return .Some(da_handle_runtimes(db, mut rt, doc)) }
+    if action == "configureRuntime" { return .Some(da_handle_configure_runtime(db, mut rt, doc, now_ms)) }
     if action == "library" { return .Some(da_handle_library(db, rt, doc)) }
     if action == "runtimeAccount" { return .Some(da_handle_runtime_account_v2(db, mut rt, doc, now_ms)) }
     if action == "runtimeAdmin" { return .Some(da_handle_runtime_admin_v2(db, mut rt, doc, now_ms)) }

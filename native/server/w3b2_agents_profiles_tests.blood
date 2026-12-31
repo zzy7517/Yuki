@@ -405,7 +405,7 @@ test "M-039: interactive PTY runtimeAdmin (login/poll/answer/cancel/logout/provi
         cli_b.push_str("  echo '[{\"id\":\"openai\",\"name\":\"OpenAI\",\"configured\":true,\"methods\":[\"oauth\",\"api_key\"],\"canLogout\":true}]'\n")
         cli_b.push_str("  exit 0\n")
         cli_b.push_str("fi\n")
-        cli_b.push_str("if [ \"$$1\" = \"auth\" ] && [ \"$$2\" = \"status\" ]; then\n")
+        cli_b.push_str("if [ \"$$1\" = \"login\" ] && [ \"$$2\" = \"status\" ]; then\n")
         cli_b.push_str("  if [ -f \"$$HOME_DIR/session.txt\" ]; then\n")
         cli_b.push_str("    ACCT=$$(cat \"$$HOME_DIR/session.txt\")\n")
         cli_b.push_str("    echo \"{\\\"loggedIn\\\":true,\\\"email\\\":\\\"$$ACCT\\\",\\\"plan\\\":\\\"pro\\\",\\\"method\\\":\\\"oauth\\\"}\"\n")
@@ -1084,5 +1084,351 @@ test "M-042: primary stateful CPU delta + disk + process-tree metrics, remote SS
         assert ssh_v.get("protocol")?.as_i64() == .Some(1i64)
         assert ssh_v.get("build")?.as_str() == .Some("outdated")
         assert ssh_v.get("resources")?.get("cpu")?.get("logicalCores")?.as_u64() == .Some(8u64)
+    }
+}
+
+// ============================================================================
+// Test 6: Track 2 #1 — Local CLI Unapproved Gate, `pi` Missing & `reuseLocalCli` Flip
+// ============================================================================
+
+test "Track2-1: local CLI unapproved gate, pi missing, augmented PATH discovery, and reuseLocalCli flip to models" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t2-local")?
+        defer tmp.close_quiet()
+        let db = w3b2_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_767_100_000_000i64)
+        let now = 1_767_100_000_000i64
+
+        // Place mock `claude` in `$HOME/.local/bin` (testing augmented GUI/login-shell PATH!)
+        // and mock `codex` in a clean `bin` directory on PATH.
+        let fake_home = std.path.join(tmp.path(), "home")
+        let local_bin = std.path.join(fake_home, ".local/bin")
+        let path_bin = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.make_dir_all(local_bin)?
+        std.sys.Fs.make_dir_all(path_bin)?
+        let logged_in_flag = std.path.join(tmp.path(), "claude-logged-in")
+
+        let claude_script = std.bytes.Bytes.with_capacity(512)
+        claude_script.push_str("#!/bin/sh\n")
+        claude_script.push_str("if [ \"$$1\" = \"auth\" ] && [ \"$$2\" = \"status\" ]; then\n")
+        claude_script.push_str("  if [ -f ${ssh_shell_quote(logged_in_flag)} ]; then\n")
+        claude_script.push_str("    echo '{\"loggedIn\":true,\"email\":\"dev@local.test\"}'\n")
+        claude_script.push_str("    exit 0\n")
+        claude_script.push_str("  fi\n")
+        claude_script.push_str("  echo '{\"loggedIn\":false,\"detail\":\"Not signed in\"}'\n")
+        claude_script.push_str("  exit 2\n")
+        claude_script.push_str("fi\n")
+        claude_script.push_str("if [ \"$$1\" = \"--print\" ]; then\n")
+        claude_script.push_str("  read -r _line\n")
+        claude_script.push_str("  printf '%s\\n' '{\"type\":\"control_response\",\"response\":{\"request_id\":\"1\",\"subtype\":\"success\",\"response\":{\"models\":[{\"value\":\"claude-opus-4-6\",\"displayName\":\"Claude Opus 4.6\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]},{\"value\":\"claude-sonnet-4-6\",\"displayName\":\"Claude Sonnet 4.6\",\"supportedEffortLevels\":[\"low\",\"high\",\"max\"]}]}}}'\n")
+        claude_script.push_str("  exit 0\n")
+        claude_script.push_str("fi\n")
+        claude_script.push_str("exit 0\n")
+        let fake_claude = w3b2_write_exec(local_bin, "claude", claude_script.into_str_lossy())?
+        let _ = w3b2_write_exec(path_bin, "codex", "#!/bin/sh\nexit 0\n")?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            std.sys.Env.Test.set("PATH", "$path_bin:/usr/bin:/bin")
+
+            // 1. Unapproved local `claude` in `~/.local/bin` reports `status: "error"`,
+            //    `errorCode: "local_cli_unapproved"`, `source: "detected_local"`, `models: []` (NOT false `"available"`!).
+            let .Some(.Ok { result_json: r_cl0, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes", "{\"runtime\":\"claude\"}", caller, now,
+            ) else { assert false; return }
+            let cl0 = std.json.Value.parse(r_cl0)?.get("runtimes")?.at(0)?
+            assert cl0.get("status")?.as_str() == .Some("error")
+            assert cl0.get("errorCode")?.as_str() == .Some("local_cli_unapproved")
+            assert cl0.get("source")?.as_str() == .Some("detected_local")
+            assert cl0.get("transport")?.as_str() == .Some("bundled-lody-adapter")
+            assert cl0.get("config")?.get("detectedLocalPath")?.as_str() == .Some(fake_claude)
+            assert cl0.get("config")?.get("reuseLocalCli")?.as_bool() == .Some(false)
+            assert cl0.get("models")?.len() == 0u64
+
+            // 2. `pi` (.Unsupported, bundled_runtime: false) MUST report `"missing"`, NEVER ghost `"available"`!
+            let .Some(.Ok { result_json: r_pi, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes", "{\"runtime\":\"pi\"}", caller, now + 1i64,
+            ) else { assert false; return }
+            let pi0 = std.json.Value.parse(r_pi)?.get("runtimes")?.at(0)?
+            assert pi0.get("id")?.as_str() == .Some("pi")
+            assert pi0.get("status")?.as_str() == .Some("missing")
+
+            // 3. Approve local CLI via `agents.configureRuntime({ runtime: "claude", reuseLocalCli: true })`:
+            //    because `auth status --json` exits logged-out, status flips immediately to `"unauthenticated"`.
+            let .Some(.Ok { result_json: cfg_res, events: cfg_evs }) = domain_agents_dispatch(
+                db, mut rt, "agents", "configureRuntime",
+                "{\"runtime\":\"claude\",\"reuseLocalCli\":true}",
+                caller, now + 2i64,
+            ) else { assert false; return }
+            assert !cfg_evs.is_empty() && cfg_evs[0].target == "agents"
+            let cl1 = std.json.Value.parse(cfg_res)?.get("runtime")?
+            assert cl1.get("status")?.as_str() == .Some("unauthenticated")
+            assert cl1.get("source")?.as_str() == .Some("local_existing")
+            assert cl1.get("config")?.get("reuseLocalCli")?.as_bool() == .Some(true)
+
+            // 4. Sign in -> `agents.runtimes({ runtime: "claude", fresh: true })` flips to `"available"` with models & efforts!
+            std.sys.Fs.write_atomic(logged_in_flag, host_str_bytes("1").view_of())?
+            let .Some(.Ok { result_json: r_cl2, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes", "{\"runtime\":\"claude\",\"fresh\":true}", caller, now + 3i64,
+            ) else { assert false; return }
+            let cl2 = std.json.Value.parse(r_cl2)?.get("runtimes")?.at(0)?
+            assert cl2.get("status")?.as_str() == .Some("available")
+            assert cl2.get("models")?.len() == 2u64
+            assert cl2.get("models")?.at(0)?.get("id")?.as_str() == .Some("claude-opus-4-6")
+            assert cl2.get("models")?.at(0)?.get("efforts")?.len() == 3u64
+        }
+    }
+}
+
+// ============================================================================
+// Test 7: Track 2 #2 — Universal ACP Probe & Custom ACP `acp.mock` Lifecycle
+// ============================================================================
+
+test "Track2-2: Universal ACP probe, custom acp.mock testOnly -> save -> models/efforts -> -32000 unauth -> remove guard" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t2-acp")?
+        defer tmp.close_quiet()
+        let db = w3b2_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_767_200_000_000i64)
+        let now = 1_767_200_000_000i64
+        let fake_home = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(fake_home)?
+
+        let unauth_flag = std.path.join(tmp.path(), "acp-unauth")
+        let acp_b = std.bytes.Bytes.with_capacity(1024)
+        acp_b.push_str("#!/bin/sh\n")
+        acp_b.push_str("while IFS= read -r line; do\n")
+        acp_b.push_str("  case \"$$line\" in\n")
+        acp_b.push_str("    *'\"initialize\"'*)\n")
+        acp_b.push_str("      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"MockACP\",\"version\":\"2.3.4\"}}}'\n")
+        acp_b.push_str("      ;;\n")
+        acp_b.push_str("    *'\"session/new\"'*)\n")
+        acp_b.push_str("      if [ -f ${ssh_shell_quote(unauth_flag)} ]; then\n")
+        acp_b.push_str("        printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}'\n")
+        acp_b.push_str("      else\n")
+        acp_b.push_str("        printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"probe-1\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"mock-pro\",\"options\":[{\"value\":\"mock-pro\",\"name\":\"Mock Pro\"},{\"value\":\"mock-fast\",\"name\":\"Mock Fast\"}]},{\"id\":\"thought_level\",\"category\":\"thought_level\",\"currentValue\":\"medium\",\"options\":[{\"value\":\"low\",\"name\":\"Low\"},{\"value\":\"medium\",\"name\":\"Medium\"},{\"value\":\"high\",\"name\":\"High\"}]}]}}'\n")
+        acp_b.push_str("      fi\n")
+        acp_b.push_str("      exit 0\n")
+        acp_b.push_str("      ;;\n")
+        acp_b.push_str("  esac\n")
+        acp_b.push_str("done\n")
+        let mock_acp = w3b2_write_exec(tmp.path(), "mock-acp", acp_b.into_str_lossy())?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+
+            // 1. `testOnly: true` runs live ACP probe WITHOUT saving or emitting events!
+            let .Some(.Ok { result_json: t_json, events: t_evs }) = domain_agents_dispatch(
+                db, mut rt, "agents", "configureRuntime",
+                "{\"runtime\":\"acp.mock\",\"label\":\"Mock ACP\",\"customAcpCommand\":${std.json.encode<str>(mock_acp)},\"customAcpArgs\":[\"--acp\"],\"testOnly\":true}",
+                caller, now,
+            ) else { assert false; return }
+            assert t_evs.is_empty()
+            let t_rt = std.json.Value.parse(t_json)?.get("runtime")?
+            assert t_rt.get("id")?.as_str() == .Some("acp.mock")
+            assert t_rt.get("label")?.as_str() == .Some("Mock ACP")
+            assert t_rt.get("status")?.as_str() == .Some("available")
+            assert t_rt.get("version")?.as_str() == .Some("2.3.4")
+            assert t_rt.get("transport")?.as_str() == .Some("custom-acp")
+            assert t_rt.get("source")?.as_str() == .Some("custom_acp")
+            assert t_rt.get("models")?.len() == 2u64
+            assert t_rt.get("models")?.at(0)?.get("id")?.as_str() == .Some("mock-pro")
+            assert t_rt.get("models")?.at(0)?.get("default")?.as_bool() == .Some(true)
+            assert t_rt.get("models")?.at(0)?.get("efforts")?.len() == 3u64
+
+            // Confirm `testOnly` did NOT persist `acp.mock` into `agents.runtimes`!
+            let .Some(.Ok { result_json: before_save, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes", "{}", caller, now + 1i64,
+            ) else { assert false; return }
+            assert !before_save.contains("\"acp.mock\"")
+
+            // 2. Save `acp.mock` -> enumerated in `agents.runtimes` with models & efforts!
+            let .Some(.Ok { events: s_evs, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "configureRuntime",
+                "{\"runtime\":\"acp.mock\",\"label\":\"Mock ACP\",\"customAcpCommand\":${std.json.encode<str>(mock_acp)},\"customAcpArgs\":[\"--acp\"]}",
+                caller, now + 2i64,
+            ) else { assert false; return }
+            assert !s_evs.is_empty() && s_evs[0].target == "agents"
+
+            let .Some(.Ok { result_json: after_save, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes", "{}", caller, now + 3i64,
+            ) else { assert false; return }
+            assert after_save.contains("\"id\":\"acp.mock\"")
+            assert after_save.contains("\"label\":\"Mock ACP\"")
+            assert after_save.contains("\"mock-pro\"")
+            assert after_save.contains("\"high\"")
+
+            // 3. `-32000` JSON-RPC error maps directly to `status: "unauthenticated"`.
+            std.sys.Fs.write_atomic(unauth_flag, host_str_bytes("1").view_of())?
+            let .Some(.Ok { result_json: r_unauth, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes", "{\"runtime\":\"acp.mock\",\"fresh\":true}", caller, now + 4i64,
+            ) else { assert false; return }
+            let u_rt = std.json.Value.parse(r_unauth)?.get("runtimes")?.at(0)?
+            assert u_rt.get("status")?.as_str() == .Some("unauthenticated")
+            assert u_rt.get("models")?.len() == 0u64
+            std.sys.Fs.remove(unauth_flag) ?? ()
+
+            // 4. Bind an active agent to `acp.mock` -> `remove: true` MUST refuse with `runtime_in_use`!
+            let .Some(.Ok { result_json: ag_cr, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "create",
+                "{\"name\":\"MockWorker\",\"runtime\":\"acp.mock\"}",
+                caller, now + 5i64,
+            ) else { assert false; return }
+            let .Some(ag_id) = da_test_extract_agent_id(ag_cr) else { assert false; return }
+
+            let .Some(rem_refused) = domain_agents_dispatch(
+                db, mut rt, "agents", "configureRuntime",
+                "{\"runtime\":\"acp.mock\",\"remove\":true}",
+                caller, now + 6i64,
+            ) else { assert false; return }
+            assert rem_refused is .Err { problem_code: .Some("runtime_in_use"), .. }
+
+            // 5. Delete agent -> `remove: true` succeeds and removes `acp.mock` from `agents.runtimes`!
+            let .Some(.Ok { .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "delete",
+                "{\"agentId\":\"$ag_id\"}",
+                caller, now + 7i64,
+            ) else { assert false; return }
+            let .Some(.Ok { result_json: rem_ok, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "configureRuntime",
+                "{\"runtime\":\"acp.mock\",\"remove\":true}",
+                caller, now + 8i64,
+            ) else { assert false; return }
+            assert rem_ok.contains("\"removed\":true")
+
+            let .Some(.Ok { result_json: after_rem, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes", "{}", caller, now + 9i64,
+            ) else { assert false; return }
+            assert !after_rem.contains("\"acp.mock\"")
+        }
+    }
+}
+
+// ============================================================================
+// Test 8: Track 2 #3 — Composite `ModelCatalog` Profile Isolation & Non-Degrading Timeout
+// ============================================================================
+
+test "Track2-3: composite ModelCatalog isolates prof-a vs prof-b and preserves cached models on transient timeout" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t2-cache")?
+        defer tmp.close_quiet()
+        let db = w3b2_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_767_300_000_000i64)
+        let now = 1_767_300_000_000i64
+        let fake_home = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(fake_home)?
+
+        // Create two isolated claude profiles: `prof-a` (signed in) and `prof-b` (signed out).
+        let .Some(.Ok { result_json: ca, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"claude\",\"label\":\"ProfA\"}",
+            caller, now,
+        ) else { assert false; return }
+        let prof_a = std.json.Value.parse(ca)?.get("profile")?.get("id")?.as_str() ?? ""
+        let .Some(.Ok { result_json: cb, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"claude\",\"label\":\"ProfB\"}",
+            caller, now + 1i64,
+        ) else { assert false; return }
+        let prof_b = std.json.Value.parse(cb)?.get("profile")?.get("id")?.as_str() ?? ""
+        assert !prof_a.is_empty() && !prof_b.is_empty()
+
+        let pa_home = std.path.join(domain_runtime_profiles_dir(tmp.path(), "claude", prof_a), "home")
+        std.sys.Fs.write_atomic(std.path.join(pa_home, "signed-in"), host_str_bytes("1").view_of())?
+
+        let cli_b = std.bytes.Bytes.with_capacity(1024)
+        cli_b.push_str("#!/bin/sh\n")
+        cli_b.push_str("CFG=\"$${CLAUDE_CONFIG_DIR:-/tmp}\"\n")
+        cli_b.push_str("if [ \"$$1\" = \"auth\" ] && [ \"$$2\" = \"status\" ]; then\n")
+        cli_b.push_str("  if [ -f \"$$CFG/signed-in\" ]; then\n")
+        cli_b.push_str("    echo '{\"loggedIn\":true,\"email\":\"a@isolated.test\"}'\n")
+        cli_b.push_str("    exit 0\n")
+        cli_b.push_str("  fi\n")
+        cli_b.push_str("  echo '{\"loggedIn\":false,\"detail\":\"not logged in\"}'\n")
+        cli_b.push_str("  exit 2\n")
+        cli_b.push_str("fi\n")
+        cli_b.push_str("if [ \"$$1\" = \"--print\" ]; then\n")
+        cli_b.push_str("  if [ -f \"$$CFG/hang\" ]; then\n")
+        cli_b.push_str("    sleep 5\n")
+        cli_b.push_str("    exit 1\n")
+        cli_b.push_str("  fi\n")
+        cli_b.push_str("  read -r _line\n")
+        cli_b.push_str("  printf '%s\\n' '{\"type\":\"control_response\",\"response\":{\"request_id\":\"1\",\"subtype\":\"success\",\"response\":{\"models\":[{\"value\":\"opus-a\",\"displayName\":\"Opus A\",\"supportedEffortLevels\":[\"low\",\"high\"]},{\"value\":\"sonnet-a\",\"displayName\":\"Sonnet A\",\"supportedEffortLevels\":[\"medium\"]}]}}}'\n")
+        cli_b.push_str("  exit 0\n")
+        cli_b.push_str("fi\n")
+        cli_b.push_str("exit 0\n")
+        let mock_claude = w3b2_write_exec(tmp.path(), "mock-claude-iso", cli_b.into_str_lossy())?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+
+            let .Some(.Ok { .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "configureRuntime",
+                "{\"runtime\":\"claude\",\"explicitCliPath\":${std.json.encode<str>(mock_claude)}}",
+                caller, now + 2i64,
+            ) else { assert false; return }
+
+            // 1. Probe `prof-a` (signed in -> 2 models cached).
+            let .Some(.Ok { result_json: ra1, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"runtime\":\"claude\",\"profileId\":\"$prof_a\"}",
+                caller, now + 3i64,
+            ) else { assert false; return }
+            let va1 = std.json.Value.parse(ra1)?.get("runtimes")?.at(0)?
+            assert va1.get("status")?.as_str() == .Some("available")
+            assert va1.get("models")?.len() == 2u64
+
+            // 2. Probe `prof-b` (signed out -> unauthenticated; MUST NOT overwrite `prof-a`!).
+            let .Some(.Ok { result_json: rb1, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"runtime\":\"claude\",\"profileId\":\"$prof_b\"}",
+                caller, now + 4i64,
+            ) else { assert false; return }
+            let vb1 = std.json.Value.parse(rb1)?.get("runtimes")?.at(0)?
+            assert vb1.get("status")?.as_str() == .Some("unauthenticated")
+            assert vb1.get("models")?.len() == 0u64
+
+            // 3. Re-read `prof-a` -> still has its 2 cached models!
+            let .Some(.Ok { result_json: ra2, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"runtime\":\"claude\",\"profileId\":\"$prof_a\"}",
+                caller, now + 5i64,
+            ) else { assert false; return }
+            let va2 = std.json.Value.parse(ra2)?.get("runtimes")?.at(0)?
+            assert va2.get("status")?.as_str() == .Some("available")
+            assert va2.get("models")?.len() == 2u64
+
+            // 4. Inject transient probe timeout on `fresh: true` for `prof-a` -> non-degrading rule
+            //    MUST preserve `prof-a`'s 2 previously cached models!
+            std.sys.Fs.write_atomic(std.path.join(pa_home, "hang"), host_str_bytes("1").view_of())?
+            std.sys.Env.Test.set("YUKI_MODEL_PROBE_TIMEOUT_MS", "120")
+            let .Some(.Ok { .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"runtime\":\"claude\",\"profileId\":\"$prof_a\",\"fresh\":true}",
+                caller, now + 6i64,
+            ) else { assert false; return }
+            let _ = model_poll_bounded(mut rt.subs, "claude", 500u64)
+
+            let .Some(.Ok { result_json: ra3, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"runtime\":\"claude\",\"profileId\":\"$prof_a\"}",
+                caller, now + 7i64,
+            ) else { assert false; return }
+            let va3 = std.json.Value.parse(ra3)?.get("runtimes")?.at(0)?
+            assert va3.get("status")?.as_str() == .Some("available")
+            assert va3.get("models")?.len() == 2u64
+            assert va3.get("models")?.at(0)?.get("id")?.as_str() == .Some("opus-a")
+        }
     }
 }

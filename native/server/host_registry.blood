@@ -53,11 +53,11 @@ priv fn reg_push_unique(mut out: Vec<str>, item: str) {
 }
 
 /// Returns the exact union of all 29 canonical domain `*_ops()` functions:
-/// 325 canonical static ops matching `OPERATION_ACTIONS` in `@yuki/client-contracts` 100%,
+/// 326 canonical static ops matching `OPERATION_ACTIONS` in `@yuki/client-contracts` 100%,
 /// with zero duplicates and zero legacy non-canonical ops.
 pub fn host_registry_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(325)
-    reg_append_ops(mut ops, domain_agents_ops())            // 9
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(326)
+    reg_append_ops(mut ops, domain_agents_ops())            // 10
     reg_append_ops(mut ops, domain_runtime_profiles_ops())  // 3
     reg_append_ops(mut ops, domain_projects_ops())          // 23
     reg_append_ops(mut ops, domain_places_ops())            // 10
@@ -751,9 +751,9 @@ pub fn host_registry_dynamic_prefixes_for_call(target: str, action: str) -> Vec<
 // Unit Tests (isolated temp dir, ZERO `~/.yuki` touches)
 // ============================================================================
 
-test "host_registry_ops exposes exact 325 unique canonical static ops with target.action names" {
+test "host_registry_ops exposes exact 326 unique canonical static ops with target.action names" {
     let ops = host_registry_ops()
-    assert ops.len() == 325u64
+    assert ops.len() == 326u64
     let seen: Map<str, bool> = Map.new()
     for i in 0..ops.len() {
         let op = ops[i]
@@ -772,6 +772,7 @@ test "host_registry_ops exposes exact 325 unique canonical static ops with targe
     assert !seen.contains("chat.send")
     // Verify canonical client boot + Wave 12/3D ops are present.
     assert seen.contains("agents.resolveRuntime")
+    assert seen.contains("agents.configureRuntime")
     assert seen.contains("conversations.ensureGlobalLeader")
     assert seen.contains("conversations.send")
     assert seen.contains("tasks.create")

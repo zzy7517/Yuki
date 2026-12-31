@@ -8,15 +8,38 @@ pub struct ModelCatalog {
     pub json: str
 }
 
+/// Composite host model catalog entry keyed by `"$machine_id|$runtime|$profile_key|$source_version"`.
+pub struct HostModelCatalog {
+    pub path: str
+    pub profile: Option<str>
+    pub source_version: str
+    pub status: str
+    pub expires: u64
+    pub json: str
+    pub agent_version: Option<str>
+    pub detail: Option<str>
+    pub error_code: Option<str>
+}
+
 pub struct ModelProbe {
+    pub machine_id: str
     pub runtime: str
     pub path: str
     pub profile: Option<str>
+    pub source_version: str
+    pub cache_key: str
     pub child: std.sys.IoChild
     pub output: std.bytes.Bytes
+    pub stderr_buf: std.bytes.Bytes
     pub deadline: u64
     pub request: u64
     pub models: std.json.Writer
+    pub stream_mode: bool
+    pub probe_mode: str
+    pub probe_dir: Option<str>
+    pub agent_version: Option<str>
+    pub env_pairs: Vec<str>
+    pub opencode_fallback_tried: bool
 }
 
 pub struct ModelProbeOutcome {
@@ -37,6 +60,16 @@ pub struct RemoteModelProbe {
     pub request: u64
     pub models: std.json.Writer
     pub stream_mode: bool
+    pub probe_mode: str
+    pub probe_dir: Option<str>
+    pub agent_version: Option<str>
+}
+
+priv struct AcpExtractedModel {
+    priv id: str
+    priv name: str
+    priv is_default: bool
+    priv efforts: Vec<str>
 }
 
 pub fn model_rows(mut w: std.json.Writer, rows: std.json.Cursor, claude: bool) {
@@ -77,6 +110,69 @@ pub fn model_rows(mut w: std.json.Writer, rows: std.json.Cursor, claude: bool) {
     }
 }
 
+/// Builds the composite `ModelCatalog` cache key `"$machine_id|$runtime|$profile_key|$source_version"`.
+pub fn model_cache_key(
+    machine_id: str,
+    runtime: str,
+    profile: Option<str>,
+    source_version: str,
+) -> str {
+    let pkey = match profile {
+        .Some(p) if !p.trim().is_empty() => p.trim(),
+        _ => "default",
+    }
+    "$machine_id|$runtime|$pkey|$source_version"
+}
+
+priv fn model_json_has_models(models_json: str) -> bool {
+    let trimmed = models_json.trim()
+    if trimmed.len() < 4u64 || trimmed.byte(0) != '[' {
+        return false
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return false }
+    if acp_json_kind_or_null(doc) != .Array { return false }
+    let arr = doc
+    acp_json_next_elem(mut arr).is_some()
+}
+
+priv fn model_probe_timeout_ms() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("YUKI_MODEL_PROBE_TIMEOUT_MS") is .Some(raw) {
+        let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+        if parsed is .Some(ms) && ms >= 50u64 && ms <= 120_000u64 {
+            return ms
+        }
+    }
+    30_000u64
+}
+
+priv fn model_make_probe_dir(data_dir: str, runtime: str) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let safe_base = if ab_is_safe_abs_dir(data_dir) { data_dir.clone() } else { "/tmp" }
+    let tmp_root = std.path.join(safe_base, "tmp")
+    if (try std.sys.Fs.make_dir_all(tmp_root)) is .Err(_) { return .None }
+    let nonce = host_random_id("p-", 6u64) ?? "p-${std.sys.Clock.now()}"
+    let clean_rt = runtime.replace(".", "-")
+    let dir = std.path.join(tmp_root, "acp-probe-$clean_rt-$nonce")
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return .None }
+    .Some(dir)
+}
+
+pub fn model_remote_probe_cleanup(move job: RemoteModelProbe) needs { std.sys.Fs, std.sys.Process } {
+    let RemoteModelProbe { child, probe_dir, .. } = move job
+    child.abort()
+    if probe_dir is .Some(dir) && !dir.is_empty() {
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+pub fn model_probe_cleanup(move job: ModelProbe) needs { std.sys.Fs, std.sys.Process } {
+    let ModelProbe { child, probe_dir, .. } = move job
+    child.abort()
+    if probe_dir is .Some(dir) && !dir.is_empty() {
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
 priv fn model_pending(subs: HostSubsystemsState, runtime: str) -> bool {
     for job in subs.model_probes {
         if runtime.is_empty() || job.runtime == runtime { return true }
@@ -84,127 +180,593 @@ priv fn model_pending(subs: HostSubsystemsState, runtime: str) -> bool {
     false
 }
 
-priv fn model_start(
-    mut subs: HostSubsystemsState, runtime: str, path: str, profile: Option<str>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let cmd = std.sys.command(path)
-    let claude = runtime == "claude"
-    let args: Vec<str> = if claude {
-        ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config"]
-    } else { ["app-server"] }
-    for arg in args { std.sys.arg(mut cmd, arg) }
-    let .Some(env) = domain_runtime_profiles_exec_env(subs.data_dir, runtime, profile, .Some(path.clone())) else { return }
-    cmd.env = .Some(env)
-    let child = try {
-        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
-        })?
-    } catch { std.sys.IoError { .. } => return }
-    let init = if claude {
-        r#"{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}"#
-    } else {
-        r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"yuki","version":"1"}}}"#
+priv fn model_pending_key(subs: HostSubsystemsState, cache_key: str) -> bool {
+    for job in subs.model_probes {
+        if job.cache_key == cache_key { return true }
     }
-    if !acp_try_write_line(mut child, init) {
-        child.abort()
+    false
+}
+
+/// Invalidates cached `HostModelCatalog` entries and cancels matching in-flight probes
+/// for `(machine_id, runtime, profile_opt)`.
+pub fn model_catalog_invalidate(
+    mut subs: HostSubsystemsState,
+    machine_id: str,
+    runtime: str,
+    profile_opt: Option<str>,
+) needs { std.sys.Fs, std.sys.Process } {
+    let prefix = match profile_opt {
+        .Some(p) if !p.trim().is_empty() => "$machine_id|$runtime|${p.trim()}|",
+        _ => "$machine_id|$runtime|",
+    }
+    let keys = subs.model_catalogs.keys()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(prefix) {
+            let _ = subs.model_catalogs.remove(keys[i])
+        }
+    }
+    let kept: Vec<ModelProbe> = []
+    for job in move std.mem.take(mut subs.model_probes) {
+        if job.cache_key.starts_with(prefix) {
+            model_probe_cleanup(move job)
+        } else {
+            kept.push(move job)
+        }
+    }
+    for j in move kept {
+        subs.model_probes.push(move j)
+    }
+}
+
+/// Records a completed probe outcome under Lody's **non-degrading cache rule**:
+/// transient timeouts/errors or empty refreshes NEVER overwrite previously valid
+/// cached models for the same `(machine_id|runtime|profile_key|source_version)`.
+pub fn model_catalog_record_outcome(
+    mut subs: HostSubsystemsState,
+    cache_key: str,
+    path: str,
+    profile: Option<str>,
+    source_version: str,
+    outcome: ModelProbeOutcome,
+    agent_version: Option<str>,
+) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let prev_valid: Option<HostModelCatalog> = match subs.model_catalogs.get_view(cache_key) {
+        .Some(prev) if prev.source_version == source_version
+            && prev.status == "available"
+            && model_json_has_models(prev.json) => .Some(prev.to_owned()),
+        _ => .None,
+    }
+
+    if outcome.status == "unauthenticated" {
+        subs.model_catalogs.insert(cache_key.clone(), HostModelCatalog {
+            path: path.clone(),
+            profile: profile.clone(),
+            source_version: source_version.clone(),
+            status: "unauthenticated",
+            expires: now + 30_000_000_000u64,
+            json: "[]",
+            agent_version: agent_version.clone(),
+            detail: outcome.message.clone(),
+            error_code: .None,
+        })
         return
     }
-    let models = std.json.Writer.with_capacity(2048)
-    models.begin_array()
-    subs.model_probes.push(ModelProbe {
-        runtime: runtime.clone(), path: path.clone(), profile: profile.clone(),
-        child: move child, output: std.bytes.Bytes.with_capacity(4096),
-        deadline: std.sys.Clock.now() + 30_000_000_000u64, request: 1, models: move models,
+
+    if outcome.status == "ok" {
+        if !model_json_has_models(outcome.models_json) {
+            if prev_valid is .Some(prev) {
+                subs.model_catalogs.insert(cache_key.clone(), HostModelCatalog {
+                    path: prev.path,
+                    profile: prev.profile,
+                    source_version: prev.source_version,
+                    status: "available",
+                    expires: now + 60_000_000_000u64,
+                    json: prev.json,
+                    agent_version: match agent_version { .Some(v) => .Some(v.clone()), .None => prev.agent_version },
+                    detail: .None,
+                    error_code: .None,
+                })
+                return
+            }
+        }
+        subs.model_catalogs.insert(cache_key.clone(), HostModelCatalog {
+            path: path.clone(),
+            profile: profile.clone(),
+            source_version: source_version.clone(),
+            status: "available",
+            expires: now + 60_000_000_000u64,
+            json: outcome.models_json.clone(),
+            agent_version: agent_version.clone(),
+            detail: .None,
+            error_code: .None,
+        })
+        return
+    }
+
+    // Transient timeout / probe error: preserve previous valid cached models for the same source_version!
+    if prev_valid is .Some(prev) {
+        subs.model_catalogs.insert(cache_key.clone(), HostModelCatalog {
+            path: prev.path,
+            profile: prev.profile,
+            source_version: prev.source_version,
+            status: "available",
+            expires: now + 60_000_000_000u64,
+            json: prev.json,
+            agent_version: match agent_version { .Some(v) => .Some(v.clone()), .None => prev.agent_version },
+            detail: .None,
+            error_code: .None,
+        })
+        return
+    }
+
+    let msg = outcome.message ?? "Model discovery failed"
+    let low = host_ascii_lower(msg)
+    let ec = if low.contains("timed out") { "probe_timeout" } else { "probe_failed" }
+    subs.model_catalogs.insert(cache_key.clone(), HostModelCatalog {
+        path: path.clone(),
+        profile: profile.clone(),
+        source_version: source_version.clone(),
+        status: "error",
+        expires: now + 15_000_000_000u64,
+        json: "[]",
+        agent_version: agent_version.clone(),
+        detail: .Some(msg.clone()),
+        error_code: .Some(ec),
     })
 }
 
-// Only the initialize control response is needed for Claude. Codex paginates
-// model/list after initialize. Neither protocol opens a session or sends input.
-pub fn model_step(mut job: ModelProbe) -> Option<bool> needs { std.sys.Clock } {
-    if std.sys.Clock.now() >= job.deadline { return .Some(false) }
-    for _ in 0..32 {
-        let line = match try decode_line_frame(job.output, 1_048_576) {
-            .Err(_) => return .Some(false),
-            .Ok(.Ready { line, consumed }) => {
-                job.output.consume(consumed)
-                line
-            },
-            .Ok(.Incomplete) => {
-                let got = try { job.child.read_stdout_within(mut job.output, 0)? } catch {
-                    std.sys.IoError { kind: .TimedOut, .. } => return .None,
-                    std.sys.IoError { .. } => 0u64,
+priv fn model_env_has_any_key(env_pairs: Vec<str>, keys: Vec<str>) -> bool {
+    for i in 0..env_pairs.len() {
+        let pair = env_pairs[i]
+        for ki in 0..keys.len() {
+            let prefix = "${keys[ki]}="
+            if pair.starts_with(prefix) && pair.len() > prefix.len() {
+                let val = host_str_slice(pair, prefix.len(), pair.len()).trim()
+                if !val.is_empty() {
+                    return true
                 }
-                if got == 0 { return .Some(false) }
-                continue
-            },
+            }
         }
-        let doc = std.json.Cursor.new(line)
-        if job.runtime == "claude" {
-            if ext_str(doc, "type") != "control_response" { continue }
-            let .Some(reply) = acp_json_opt_field(doc, "response") else { continue }
-            if ext_str(reply, "request_id") != "1" { continue }
-            if ext_str(reply, "subtype") != "success" { return .Some(false) }
-            let .Some(body) = acp_json_opt_field(reply, "response") else { return .Some(false) }
-            let .Some(rows) = acp_json_opt_field(body, "models") else { return .Some(false) }
-            model_rows(mut job.models, rows, true)
-            return .Some(true)
+    }
+    false
+}
+
+priv fn model_fast_auth_precheck(
+    runtime: str,
+    path: str,
+    env_pairs: Vec<str>,
+) -> Option<ModelProbeOutcome> needs { std.sys.Process } {
+    if runtime == "claude" {
+        if model_env_has_any_key(env_pairs, [
+            "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_OAUTH_TOKEN",
+        ]) {
+            return .None
         }
-        if acp_json_opt_u64(doc, "id") != .Some(job.request) { continue }
-        let .Some(result) = acp_json_opt_field(doc, "result") else { return .Some(false) }
-        let cursor: Option<str> = .None
-        if job.request == 1 {
-            if !acp_try_write_line(mut job.child, r#"{"method":"initialized"}"#) { return .Some(false) }
-        } else {
-            let .Some(rows) = acp_json_opt_field(result, "data") else { return .Some(false) }
-            model_rows(mut job.models, rows, false)
-            cursor = acp_json_opt_str(result, "nextCursor")
-            if cursor.is_none() { return .Some(true) }
-            if job.request >= 32 { return .Some(false) }
+        if mcli_run_cli_probe(path, ["auth", "status", "--json"], env_pairs) is .Ok((code, out, err)) {
+            let (kind, _, _, _, detail) = da_classify_auth_probe_failure(code, out, err)
+            if kind == "logged_out" {
+                return .Some(ModelProbeOutcome {
+                    status: "unauthenticated",
+                    models_json: "[]",
+                    message: .Some(detail ?? "Not signed in"),
+                })
+            }
         }
-        job.request += 1
-        let params = std.json.Writer.with_capacity(64)
-        params.begin_object()
-        if cursor is .Some(next) { params.field_str("cursor", next) }
-        params.end_object()
-        if !acp_try_write_line(mut job.child, acp_rpc(job.request, "model/list", params.finish())) { return .Some(false) }
+        return .None
+    }
+    if runtime == "codex" {
+        if model_env_has_any_key(env_pairs, ["OPENAI_API_KEY", "CODEX_API_KEY"]) {
+            return .None
+        }
+        if mcli_run_cli_probe(path, ["login", "status"], env_pairs) is .Ok((code, out, err)) {
+            let (kind, _, _, _, detail) = da_classify_auth_probe_failure(code, out, err)
+            if kind == "logged_out" {
+                return .Some(ModelProbeOutcome {
+                    status: "unauthenticated",
+                    models_json: "[]",
+                    message: .Some(detail ?? "Not signed in"),
+                })
+            }
+        }
     }
     .None
 }
 
-priv fn model_poll(mut subs: HostSubsystemsState) -> bool needs { std.sys.Clock, std.sys.Process } {
+priv fn model_spawn_probe_for_resolved(
+    data_dir: str,
+    res: AgentConnectResolution,
+    profile: Option<str>,
+    cache_key: str,
+    env_pairs: Vec<str>,
+    timeout_ms: u64,
+) -> Option<RemoteModelProbe> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(bin_path) = res.binary_path else { return .None }
+    if res.runtime_id == "claude" || res.runtime_id == "codex" {
+        return model_remote_probe_start(res.runtime_id, bin_path, profile, cache_key, env_pairs, timeout_ms)
+    }
+    if res.transport == .NativeAcpDirect || res.transport == .CustomAcp {
+        let .Some(probe_dir) = model_make_probe_dir(data_dir, res.runtime_id) else { return .None }
+        let started = model_acp_probe_start(
+            res.runtime_id, bin_path, res.launch_args, profile, cache_key, env_pairs, probe_dir, timeout_ms,
+        )
+        if started.is_none() {
+            std.sys.Fs.remove_tree(probe_dir) ?? ()
+        }
+        return started
+    }
+    .None
+}
+
+priv fn model_probe_from_remote(
+    machine_id: str,
+    source_version: str,
+    move rprobe: RemoteModelProbe,
+    env_pairs: Vec<str>,
+    opencode_fallback_tried: bool,
+) -> ModelProbe {
+    let RemoteModelProbe {
+        runtime, path, profile, cache_key, child, output, stderr_buf,
+        deadline, request, models, stream_mode, probe_mode, probe_dir, agent_version,
+    } = move rprobe
+    ModelProbe {
+        machine_id: machine_id.clone(), runtime, path, profile, source_version: source_version.clone(), cache_key,
+        child: move child, output: move output, stderr_buf: move stderr_buf,
+        deadline, request, models: move models, stream_mode, probe_mode,
+        probe_dir, agent_version, env_pairs: env_pairs.clone(), opencode_fallback_tried,
+    }
+}
+
+priv fn model_start_for_resolved(
+    mut subs: HostSubsystemsState,
+    res: AgentConnectResolution,
+    profile: Option<str>,
+    cache_key: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(bin_path) = res.binary_path else { return }
+    let .Some(env_pairs) = domain_runtime_profiles_exec_env(
+        subs.data_dir, res.runtime_id, profile, .Some(bin_path.clone()),
+    ) else { return }
+
+    if model_fast_auth_precheck(res.runtime_id, bin_path, env_pairs) is .Some(unauth) {
+        model_catalog_record_outcome(
+            mut subs, cache_key, bin_path, profile, res.source_version, unauth, .None,
+        )
+        return
+    }
+
+    let timeout_ms = model_probe_timeout_ms()
+    let .Some(rprobe) = model_spawn_probe_for_resolved(
+        subs.data_dir, res, profile, cache_key, env_pairs, timeout_ms,
+    ) else { return }
+    subs.model_probes.push(model_probe_from_remote(
+        res.machine_id, res.source_version, move rprobe, env_pairs, false,
+    ))
+}
+
+/// Runs a live, synchronous non-destructive model/auth probe (used by `agents.configureRuntime` `testOnly: true`).
+pub fn model_probe_run_sync(
+    data_dir: str,
+    res: AgentConnectResolution,
+    profile: Option<str>,
+) -> (ModelProbeOutcome, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(bin_path) = res.binary_path else {
+        return (ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("No executable resolved") }, .None)
+    }
+    let .Some(env_pairs) = domain_runtime_profiles_exec_env(
+        data_dir, res.runtime_id, profile, .Some(bin_path.clone()),
+    ) else {
+        return (ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Runtime environment unavailable") }, .None)
+    }
+    if model_fast_auth_precheck(res.runtime_id, bin_path, env_pairs) is .Some(unauth) {
+        return (unauth, .None)
+    }
+    let timeout_ms = model_probe_timeout_ms()
+    let cap_ms = if timeout_ms > 15_000u64 { 15_000u64 } else { timeout_ms }
+    let key = model_cache_key(res.machine_id, res.runtime_id, profile, res.source_version)
+    let .Some(rprobe) = model_spawn_probe_for_resolved(
+        data_dir, res, profile, key, env_pairs, cap_ms,
+    ) else {
+        return (ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Failed to start probe process") }, .None)
+    }
+    let res_opt = model_remote_probe_wait_bounded(mut rprobe, cap_ms + 100u64)
+    let ver = rprobe.agent_version.clone()
+    model_remote_probe_cleanup(move rprobe)
+    let outcome = res_opt ?? ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Model discovery timed out") }
+    if res.runtime_id == "opencode" && outcome.status != "unauthenticated"
+        && (outcome.status != "ok" || !model_json_has_models(outcome.models_json))
+    {
+        if model_remote_probe_start("opencode", bin_path, profile, key, env_pairs, cap_ms) is .Some(fb) {
+            let fb_opt = model_remote_probe_wait_bounded(mut fb, cap_ms + 100u64)
+            model_remote_probe_cleanup(move fb)
+            if fb_opt is .Some(fb_out) && (fb_out.status == "ok" || fb_out.status == "unauthenticated") {
+                return (fb_out, ver)
+            }
+        }
+    }
+    (outcome, ver)
+}
+
+priv fn model_poll(mut subs: HostSubsystemsState) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
     let completed = false
     for job in move std.mem.take(mut subs.model_probes) {
-        let .Some(ok) = model_step(mut job) else {
-            subs.model_probes.push(move job)
+        let ModelProbe {
+            machine_id, runtime, path, profile, source_version, cache_key,
+            child, output, stderr_buf, deadline, request, models,
+            stream_mode, probe_mode, probe_dir, agent_version, env_pairs, opencode_fallback_tried,
+        } = move job
+        let rprobe = RemoteModelProbe {
+            runtime: runtime.clone(), path: path.clone(), profile: profile.clone(),
+            cache_key: cache_key.clone(), child: move child, output: move output,
+            stderr_buf: move stderr_buf, deadline, request, models: move models,
+            stream_mode, probe_mode, probe_dir, agent_version,
+        }
+        let .Some(outcome) = model_remote_probe_step(mut rprobe) else {
+            subs.model_probes.push(model_probe_from_remote(
+                machine_id, source_version, move rprobe, env_pairs, opencode_fallback_tried,
+            ))
             continue
         }
-        let ModelProbe { runtime, path, profile, child, models, .. } = move job
-        child.abort()
-        models.end_array()
-        subs.model_catalogs.insert(runtime, ModelCatalog {
-            path, profile, expires: std.sys.Clock.now() + 60_000_000_000u64,
-            json: if ok { models.finish() } else { "[]" },
-        })
+        let agent_ver = rprobe.agent_version.clone()
+        model_remote_probe_cleanup(move rprobe)
+
+        // OpenCode fallback: if ACP `session/new` returned no models (and not unauthenticated),
+        // retry once with `opencode models`.
+        if runtime == "opencode" && !opencode_fallback_tried && outcome.status != "unauthenticated"
+            && (outcome.status != "ok" || !model_json_has_models(outcome.models_json))
+        {
+            if model_remote_probe_start("opencode", path, profile, cache_key, env_pairs, 15_000u64) is .Some(fb) {
+                subs.model_probes.push(model_probe_from_remote(
+                    machine_id, source_version, move fb, env_pairs, true,
+                ))
+                continue
+            }
+        }
+
+        model_catalog_record_outcome(
+            mut subs, cache_key, path, profile, source_version, outcome, agent_ver,
+        )
         completed = true
     }
     completed
 }
 
-// None reads the result of a deferred request without starting a second scan.
-priv fn model_catalog(
-    db: SqliteDb, mut subs: HostSubsystemsState, runtime: str, path: str, refresh: Option<bool>,
-) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let mid = host_db_primary_machine_id(db) ?? { return "[]" }
-    let .Ok(profile) = rp_resolve_target_profile(db, std.json.Cursor.new("{}"), mid, runtime) else { return "[]" }
-    if refresh != .Some(true) && (try subs.model_catalogs.get(runtime)) is .Ok(cached)
-        && cached.path == path && cached.profile == profile && cached.expires > std.sys.Clock.now() {
-        return cached.json.clone()
+/// Polls in-flight probes non-blockingly up to `budget_ms` until no probe for `runtime` remains.
+pub fn model_poll_bounded(
+    mut subs: HostSubsystemsState,
+    runtime: str,
+    budget_ms: u64,
+) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let stop_at = std.sys.Clock.now() + budget_ms * 1_000_000u64
+    let any_done = false
+    loop {
+        if model_poll(mut subs) {
+            any_done = true
+        }
+        if !model_pending(subs, runtime) {
+            return true
+        }
+        if std.sys.Clock.now() >= stop_at {
+            return any_done
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
     }
-    if refresh.is_some() && !model_pending(subs, runtime) {
-        let _ = subs.model_catalogs.remove(runtime)
-        model_start(mut subs, runtime, path, profile)
+}
+
+/// Reads the composite `HostModelCatalog` for `res`, or starts a non-blocking probe when `refresh.is_some()`.
+/// `refresh == .None` reads the result of a deferred request without starting a second scan.
+pub fn model_catalog_for_resolved(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    res: AgentConnectResolution,
+    profile_override: Option<str>,
+    refresh: Option<bool>,
+) -> Option<HostModelCatalog> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let profile: Option<str> = match profile_override {
+        .Some(p) if !p.trim().is_empty() => .Some(p.trim()),
+        _ => match rp_resolve_target_profile(db, std.json.Cursor.new("{}"), res.machine_id, res.runtime_id) {
+            .Ok(p) => p,
+            .Err(_) => .None,
+        },
     }
-    "[]"
+    let key = model_cache_key(res.machine_id, res.runtime_id, profile, res.source_version)
+    let now = std.sys.Clock.now()
+    if refresh != .Some(true) {
+        if subs.model_catalogs.get_view(key) is .Some(cached) && cached.expires > now {
+            return .Some(cached.to_owned())
+        }
+    }
+    if refresh.is_some() && !model_pending_key(subs, key) {
+        // Non-degrading: keep any existing cached entry intact while the fresh probe runs!
+        model_start_for_resolved(mut subs, res, profile, key)
+    }
+    match subs.model_catalogs.get_view(key) {
+        .Some(cached) => .Some(cached.to_owned()),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// Universal ACP `session/new` Model & Reasoning Effort Extraction (Lody Parity)
+// ============================================================================
+
+priv fn model_collect_acp_effort_options(opts_cur: std.json.Cursor, mut out: Vec<str>) {
+    if acp_json_kind_or_null(opts_cur) != .Array { return }
+    let iter = opts_cur
+    loop {
+        let .Some(el) = acp_json_next_elem(mut iter) else { break }
+        if acp_json_kind_or_null(el) == .Str {
+            if acp_json_as_str_opt(el) is .Some(v) && !v.trim().is_empty() && !host_vec_contains_str(out, v.trim()) {
+                out.push(v.trim())
+            }
+            continue
+        }
+        if acp_json_kind_or_null(el) != .Object { continue }
+        if acp_json_opt_field(el, "options") is .Some(nested) && acp_json_kind_or_null(nested) == .Array {
+            model_collect_acp_effort_options(nested, mut out)
+            continue
+        }
+        let val = acp_json_opt_str(el, "value") ?? (acp_json_opt_str(el, "reasoningEffort") ?? (acp_json_opt_str(el, "id") ?? ""))
+        let tv = val.trim()
+        if !tv.is_empty() && !host_vec_contains_str(out, tv) {
+            out.push(tv)
+        }
+    }
+}
+
+priv fn model_collect_acp_model_options(
+    opts_cur: std.json.Cursor,
+    current_val: Option<str>,
+    mut out: Vec<AcpExtractedModel>,
+) {
+    if acp_json_kind_or_null(opts_cur) != .Array { return }
+    let iter = opts_cur
+    loop {
+        let .Some(el) = acp_json_next_elem(mut iter) else { break }
+        if acp_json_kind_or_null(el) != .Object { continue }
+        if acp_json_opt_field(el, "options") is .Some(nested) && acp_json_kind_or_null(nested) == .Array {
+            model_collect_acp_model_options(nested, current_val, mut out)
+            continue
+        }
+        let id = (acp_json_opt_str(el, "value") ?? (acp_json_opt_str(el, "modelId") ?? (acp_json_opt_str(el, "id") ?? ""))).trim()
+        if id.is_empty() { continue }
+        let name = (acp_json_opt_str(el, "name") ?? (acp_json_opt_str(el, "displayName") ?? id.clone())).trim()
+        let is_def = match current_val {
+            .Some(cv) => cv == id,
+            .None => acp_json_bool_or(el, "default", false) || acp_json_bool_or(el, "isDefault", false),
+        }
+        let dup = for i in 0..out.len() {
+            if out[i].id == id { break true }
+        } else { false }
+        if !dup {
+            out.push(AcpExtractedModel {
+                id: id.clone(),
+                name: if name.is_empty() { id } else { name },
+                is_default: is_def,
+                efforts: [],
+            })
+        }
+    }
+}
+
+/// Normalizes ACP `session/new` `result` into Yuki's `AgentRuntimeModel[]` JSON.
+/// Extracts models & reasoning efforts from both `configOptions` (`model` + `thought_level`/`reasoning_effort`)
+/// and `models.availableModels`.
+pub fn model_extract_acp_session_models(result: std.json.Cursor) -> ModelProbeOutcome {
+    if acp_json_bool_or(result, "authRequired", false) {
+        return ModelProbeOutcome {
+            status: "unauthenticated",
+            models_json: "[]",
+            message: .Some("Authentication required"),
+        }
+    }
+    let extracted: Vec<AcpExtractedModel> = []
+    let shared_efforts: Vec<str> = []
+
+    // 1. Scan `configOptions` (`category == "model"` & `category == "thought_level" | "reasoning_effort"`).
+    if acp_json_opt_field(result, "configOptions") is .Some(cfg_arr) && acp_json_kind_or_null(cfg_arr) == .Array {
+        let iter = cfg_arr
+        loop {
+            let .Some(opt) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_kind_or_null(opt) != .Object { continue }
+            let cat = host_ascii_lower(acp_json_opt_str(opt, "category") ?? "")
+            let oid = host_ascii_lower(acp_json_opt_str(opt, "id") ?? "")
+            let cur_val = acp_json_opt_str(opt, "currentValue")
+            if cat == "thought_level" || cat == "reasoning_effort"
+                || oid == "thought_level" || oid == "reasoning_effort" || oid == "reasoningeffort" || oid == "effort"
+            {
+                if acp_json_opt_field(opt, "options") is .Some(eopts) {
+                    model_collect_acp_effort_options(eopts, mut shared_efforts)
+                }
+            } else if cat == "model" || oid == "model" {
+                if acp_json_opt_field(opt, "options") is .Some(mopts) {
+                    model_collect_acp_model_options(mopts, cur_val, mut extracted)
+                }
+            }
+        }
+    }
+
+    // 2. Scan `models.availableModels` (or direct `models` array).
+    if acp_json_opt_field(result, "models") is .Some(models_field) {
+        let cur_model_id: Option<str> = if acp_json_kind_or_null(models_field) == .Object {
+            match acp_json_opt_str(models_field, "currentModelId") {
+                .Some(v) => .Some(v),
+                .None => acp_json_opt_str(models_field, "currentModel"),
+            }
+        } else {
+            .None
+        }
+        let arr_opt: Option<std.json.Cursor> = if acp_json_kind_or_null(models_field) == .Array {
+            .Some(models_field)
+        } else if acp_json_kind_or_null(models_field) == .Object {
+            match acp_json_opt_field(models_field, "availableModels") {
+                .Some(v) => .Some(v),
+                .None => acp_json_opt_field(models_field, "models"),
+            }
+        } else {
+            .None
+        }
+        if arr_opt is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+            let iter = arr
+            loop {
+                let .Some(row) = acp_json_next_elem(mut iter) else { break }
+                if acp_json_kind_or_null(row) != .Object { continue }
+                let id = (acp_json_opt_str(row, "modelId") ?? (acp_json_opt_str(row, "id") ?? (acp_json_opt_str(row, "value") ?? ""))).trim()
+                if id.is_empty() { continue }
+                let name = (acp_json_opt_str(row, "name") ?? (acp_json_opt_str(row, "displayName") ?? id.clone())).trim()
+                let is_def = match cur_model_id {
+                    .Some(cm) => cm == id,
+                    .None => acp_json_bool_or(row, "isDefault", false) || acp_json_bool_or(row, "default", false),
+                }
+                let row_effs: Vec<str> = []
+                if acp_json_opt_field(row, "supportedReasoningEfforts") is .Some(ef) {
+                    model_collect_acp_effort_options(ef, mut row_effs)
+                }
+                if row_effs.is_empty() && acp_json_opt_field(row, "supportedEffortLevels") is .Some(ef) {
+                    model_collect_acp_effort_options(ef, mut row_effs)
+                }
+                if row_effs.is_empty() && acp_json_opt_field(row, "efforts") is .Some(ef) {
+                    model_collect_acp_effort_options(ef, mut row_effs)
+                }
+                let dup = for i in 0..extracted.len() {
+                    if extracted[i].id == id {
+                        if extracted[i].efforts.is_empty() && !row_effs.is_empty() {
+                            extracted[i].efforts = row_effs.clone()
+                        }
+                        if is_def { extracted[i].is_default = true }
+                        break true
+                    }
+                } else { false }
+                if !dup {
+                    extracted.push(AcpExtractedModel {
+                        id: id.clone(),
+                        name: if name.is_empty() { id } else { name },
+                        is_default: is_def,
+                        efforts: row_effs,
+                    })
+                }
+            }
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_array()
+    for i in 0..extracted.len() {
+        let m = extracted[i]
+        w.begin_object()
+        w.field_str("id", m.id)
+        w.field_str("name", m.name)
+        w.field_bool("default", m.is_default)
+        if !m.efforts.is_empty() {
+            host_json_write_str_array(mut w, "efforts", m.efforts)
+        } else {
+            host_json_write_str_array(mut w, "efforts", shared_efforts)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    ModelProbeOutcome { status: "ok", models_json: w.finish(), message: .None }
 }
 
 // ============================================================================
@@ -212,15 +774,15 @@ priv fn model_catalog(
 // ============================================================================
 
 priv struct CursorListedRow {
-    id: str
-    name: str
-    is_default: bool
+    priv id: str
+    priv name: str
+    priv is_default: bool
 }
 
 priv struct CursorFamilyGroup {
-    id: str
-    variants: Vec<CursorListedRow>
-    efforts: Vec<str>
+    priv id: str
+    priv variants: Vec<CursorListedRow>
+    priv efforts: Vec<str>
 }
 
 priv fn model_strip_ansi_and_zwsp(raw: str) -> str {
@@ -256,6 +818,7 @@ priv fn model_is_unauth_text(text: str) -> bool {
         || low.contains("please log in")
         || low.contains("sign in")
         || low.contains("unauthenticated")
+        || low.contains("authentication required")
 }
 
 /// Exact port of `splitCursorId()` in `packages/runtimes/src/cursor-models.ts`.
@@ -514,8 +1077,7 @@ pub fn model_parse_cli_stdout(runtime: str, stdout_raw: str, stderr_raw: str, ex
     }
     let clean = model_strip_ansi_and_zwsp(stdout_raw).trim()
     if !clean.is_empty() && (clean.byte(0) == '{' || clean.byte(0) == '[') {
-        let jb = host_str_bytes(clean)
-        let jc = std.json.Cursor.new(jb.view_of())
+        let jc = std.json.Cursor.new(clean)
         if (try jc.next_doc()) is .Ok(.Some(doc)) {
             let arr_opt: Option<std.json.Cursor> = if acp_json_kind_or_null(doc) == .Array {
                 .Some(doc)
@@ -584,6 +1146,60 @@ pub fn model_parse_cli_stdout(runtime: str, stdout_raw: str, stderr_raw: str, ex
     ModelProbeOutcome { status: "ok", models_json: w.finish(), message: .None }
 }
 
+/// Spawns a non-blocking universal ACP stdio capability/model probe (`initialize` -> `session/new`)
+/// in an isolated `probe_dir` for all `NativeAcpDirect` and `CustomAcp` (`acp.<slug>`) runtimes.
+pub fn model_acp_probe_start(
+    runtime: str,
+    executable: str,
+    args: Vec<str>,
+    profile: Option<str>,
+    cache_key: str,
+    env_pairs: Vec<str>,
+    probe_dir: str,
+    timeout_ms: u64,
+) -> Option<RemoteModelProbe> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if (try std.sys.Fs.make_dir_all(probe_dir)) is .Err(_) {
+        return .None
+    }
+    let cmd = std.sys.command(executable)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.in_dir(mut cmd, probe_dir)
+    cmd.env = .Some(env_pairs.clone())
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+    } catch { std.sys.IoError { .. } => return .None }
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"yuki","version":"1"}}}"#
+    if !acp_try_write_line(mut child, init) {
+        child.abort()
+        return .None
+    }
+    let models = std.json.Writer.with_capacity(512)
+    models.begin_array()
+    .Some(RemoteModelProbe {
+        runtime: runtime.clone(),
+        path: executable.clone(),
+        profile: profile.clone(),
+        cache_key: cache_key.clone(),
+        child: move child,
+        output: std.bytes.Bytes.with_capacity(4096),
+        stderr_buf: std.bytes.Bytes.with_capacity(1024),
+        deadline: std.sys.Clock.now() + timeout_ms * 1_000_000u64,
+        request: 1u64,
+        models: move models,
+        stream_mode: true,
+        probe_mode: "acp",
+        probe_dir: .Some(probe_dir.clone()),
+        agent_version: .None,
+    })
+}
+
 /// Spawns a non-blocking CLI model probe with explicit environment pairs for remote daemon.
 pub fn model_remote_probe_start(
     runtime: str,
@@ -595,6 +1211,13 @@ pub fn model_remote_probe_start(
 ) -> Option<RemoteModelProbe> needs { std.sys.Process, std.sys.Clock } {
     let cmd = std.sys.command(path)
     let stream_mode = runtime == "claude" || runtime == "codex"
+    let probe_mode = if runtime == "claude" {
+        "claude"
+    } else if runtime == "codex" {
+        "codex"
+    } else {
+        "cli_models"
+    }
     let args: Vec<str> = if runtime == "claude" {
         ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config"]
     } else if runtime == "codex" {
@@ -636,9 +1259,12 @@ pub fn model_remote_probe_start(
         output: std.bytes.Bytes.with_capacity(4096),
         stderr_buf: std.bytes.Bytes.with_capacity(1024),
         deadline: std.sys.Clock.now() + timeout_ms * 1_000_000u64,
-        request: 1,
+        request: 1u64,
         models: move models,
         stream_mode,
+        probe_mode,
+        probe_dir: .None,
+        agent_version: .None,
     })
 }
 
@@ -647,7 +1273,25 @@ priv fn model_remote_drain_stderr(mut child: std.sys.IoChild, mut buf: std.bytes
     let _ = try { child.read_stderr_within(mut buf, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
 }
 
-/// Non-blocking single step for a `RemoteModelProbe`. Returns `.Some(outcome)` when finished.
+priv fn model_acp_error_outcome(err_obj: std.json.Cursor, fallback: str) -> ModelProbeOutcome {
+    let code = acp_json_opt_i64(err_obj, "code") ?? 0i64
+    let msg = acp_json_opt_str(err_obj, "message") ?? ""
+    if code == -32000i64 || model_is_unauth_text(msg) {
+        return ModelProbeOutcome {
+            status: "unauthenticated",
+            models_json: "[]",
+            message: .Some(if msg.is_empty() { "Authentication required" } else { msg }),
+        }
+    }
+    ModelProbeOutcome {
+        status: "unavailable",
+        models_json: "[]",
+        message: .Some(if msg.is_empty() { fallback } else { msg }),
+    }
+}
+
+/// Non-blocking single step for a `RemoteModelProbe` (`claude`, `codex`, universal `acp`, or `cli_models`).
+/// Returns `.Some(outcome)` when finished.
 pub fn model_remote_probe_step(mut job: RemoteModelProbe) -> Option<ModelProbeOutcome> needs { std.sys.Clock } {
     model_remote_drain_stderr(mut job.child, mut job.stderr_buf)
     if std.sys.Clock.now() >= job.deadline {
@@ -677,12 +1321,16 @@ pub fn model_remote_probe_step(mut job: RemoteModelProbe) -> Option<ModelProbeOu
                 },
             }
             let doc = std.json.Cursor.new(line)
-            if job.runtime == "claude" {
+            if job.probe_mode == "claude" {
                 if ext_str(doc, "type") != "control_response" { continue }
                 let .Some(reply) = acp_json_opt_field(doc, "response") else { continue }
                 if ext_str(reply, "request_id") != "1" { continue }
                 if ext_str(reply, "subtype") != "success" {
-                    return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Claude initialize probe failed") })
+                    let err_msg = acp_json_opt_str(reply, "error") ?? "Claude initialize probe failed"
+                    if model_is_unauth_text(err_msg) {
+                        return .Some(ModelProbeOutcome { status: "unauthenticated", models_json: "[]", message: .Some(err_msg) })
+                    }
+                    return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some(err_msg) })
                 }
                 let .Some(body) = acp_json_opt_field(reply, "response") else {
                     return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Missing models payload") })
@@ -695,7 +1343,39 @@ pub fn model_remote_probe_step(mut job: RemoteModelProbe) -> Option<ModelProbeOu
                 finished.end_array()
                 return .Some(ModelProbeOutcome { status: "ok", models_json: finished.finish(), message: .None })
             }
+            if job.probe_mode == "acp" {
+                if acp_json_opt_u64(doc, "id") != .Some(job.request) { continue }
+                if acp_json_opt_field(doc, "error") is .Some(err_obj) {
+                    return .Some(model_acp_error_outcome(err_obj, "ACP probe returned error"))
+                }
+                let .Some(result) = acp_json_opt_field(doc, "result") else {
+                    return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("ACP probe missing result") })
+                }
+                if job.request == 1u64 {
+                    if acp_json_opt_field(result, "agentInfo") is .Some(ainfo) && acp_json_kind_or_null(ainfo) == .Object {
+                        if acp_json_opt_str(ainfo, "version") is .Some(ver) && !ver.trim().is_empty() {
+                            job.agent_version = .Some(ver.trim())
+                        }
+                    }
+                    job.request = 2u64
+                    let cwd = job.probe_dir ?? "/tmp"
+                    let params = std.json.Writer.with_capacity(128)
+                    params.begin_object()
+                    params.field_str("cwd", cwd)
+                    params.key("mcpServers"); params.begin_array(); params.end_array()
+                    params.end_object()
+                    if !acp_try_write_line(mut job.child, acp_rpc(2u64, "session/new", params.finish())) {
+                        return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Failed writing ACP session/new") })
+                    }
+                    continue
+                }
+                return .Some(model_extract_acp_session_models(result))
+            }
+            // Codex `app-server` initialize -> paginated `model/list`.
             if acp_json_opt_u64(doc, "id") != .Some(job.request) { continue }
+            if acp_json_opt_field(doc, "error") is .Some(err_obj) {
+                return .Some(model_acp_error_outcome(err_obj, "Codex model probe returned error"))
+            }
             let .Some(result) = acp_json_opt_field(doc, "result") else {
                 return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Codex model probe returned error") })
             }
