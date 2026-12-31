@@ -46,7 +46,9 @@ priv struct DevrtMockSshConfig {
     pub hello_file: str
     pub inv_claude_file: str
     pub inv_qoder_file: str
+    pub inv_batch_file: str
     pub models_claude_file: str
+    pub cfg_reply_file: str
 }
 
 /// Builds a strict mock `ssh` executable that:
@@ -70,7 +72,9 @@ priv fn devrt_make_strict_mock_ssh(cfg: DevrtMockSshConfig) -> str needs { std.s
     b.push_str("HELLO = json.loads(open(${std.json.encode<str>(cfg.hello_file)}, encoding='utf-8').read())\n")
     b.push_str("INV_CLAUDE = json.loads(open(${std.json.encode<str>(cfg.inv_claude_file)}, encoding='utf-8').read())\n")
     b.push_str("INV_QODER = json.loads(open(${std.json.encode<str>(cfg.inv_qoder_file)}, encoding='utf-8').read())\n")
+    b.push_str("INV_BATCH = json.loads(open(${std.json.encode<str>(cfg.inv_batch_file)}, encoding='utf-8').read())\n")
     b.push_str("MODELS_CLAUDE = json.loads(open(${std.json.encode<str>(cfg.models_claude_file)}, encoding='utf-8').read())\n")
+    b.push_str("CFG_REPLY = json.loads(open(${std.json.encode<str>(cfg.cfg_reply_file)}, encoding='utf-8').read())\n")
     b.push_str("argv = sys.argv[1:]\n")
     b.push_str("if '-G' in argv:\n")
     b.push_str("    sys.stdout.write('hostname dev.example.internal\\nport 22\\nuser dev\\nstricthostkeychecking ask\\nuserknownhostsfile ~/.ssh/known_hosts\\n')\n")
@@ -137,9 +141,18 @@ priv fn devrt_make_strict_mock_ssh(cfg: DevrtMockSshConfig) -> str needs { std.s
     b.push_str("    if method == 'hello':\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':HELLO})\n")
     b.push_str("    elif method == 'runtime.inventory':\n")
+    b.push_str("        if params.get('batch') or 'runtimeId' not in params:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':INV_BATCH})\n")
+    b.push_str("            continue\n")
     b.push_str("        rid = params.get('runtimeId', '')\n")
     b.push_str("        if rid == 'claude':\n")
     b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':INV_CLAUDE})\n")
+    b.push_str("        elif rid == 'acp.remote-agent':\n")
+    b.push_str("            found = [x for x in INV_BATCH.get('runtimes', []) if x.get('id') == 'acp.remote-agent']\n")
+    b.push_str("            if found:\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','id':mid,'result':found[0]})\n")
+    b.push_str("            else:\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32004,'message':'no runtime ' + rid + ' on this machine'}})\n")
     b.push_str("        elif rid == 'qoder':\n")
     b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':INV_QODER})\n")
     b.push_str("        elif rid in ('codex','opencode','antigravity','grok','qwen','cursor','vibe','bottega','codebuddy','devin','dsh','factory','kimi','muse'):\n")
@@ -149,6 +162,11 @@ priv fn devrt_make_strict_mock_ssh(cfg: DevrtMockSshConfig) -> str needs { std.s
     b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':m})\n")
     b.push_str("        else:\n")
     b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32004,'message':'no runtime ' + rid + ' on this machine'}})\n")
+    b.push_str("    elif method == 'runtime.configure':\n")
+    b.push_str("        if params.get('remove'):\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'runtime':{'id':params.get('runtimeId',''),'brand':{'name':'Remote Agent','icon':None},'installation':{'kind':'missing'},'has':{'listModels':True},'models':[],'modelsInline':True},'removed':True}})\n")
+    b.push_str("        else:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':CFG_REPLY})\n")
     b.push_str("    elif method == 'runtime.models':\n")
     b.push_str("        rid = params.get('runtimeId', '')\n")
     b.push_str("        if rid == 'claude':\n")
@@ -202,16 +220,33 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
         )?
         assert r_hello.len() == 1
         let hello_res = devrt_extract_rpc_result(r_hello[0])
-        assert hello_res.contains("\"blood-echo\"") && hello_res.contains("\"runtime.inventory\"") && hello_res.contains("\"runtime.models\"")
+        assert hello_res.contains("\"blood-echo\"") && hello_res.contains("\"runtime.inventory\"")
+            && hello_res.contains("\"runtime.inventory.batch\"") && hello_res.contains("\"runtime.configure\"")
+            && hello_res.contains("\"runtime.models\"")
+
+        // Configure a custom ACP runtime on the real remote daemon so batch inventory includes it + inline ACP models.
+        let fake_remote_acp = devrt_write_exec(
+            fake_remote_bin,
+            "remote-acp",
+            "#!/bin/sh\nread l1\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'\nread l2\nprintf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"ra-1\",\"availableModels\":[{\"modelId\":\"ra-1\",\"name\":\"RA One\"}]}}}\\n'\n",
+        )?
+        let acp_enc = std.json.encode<str>(fake_remote_acp)
+        let r_cfg = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"acp.remote-agent\",\"label\":\"Remote Agent\",\"customAcpCommand\":$acp_enc,\"customAcpArgs\":[\"--acp\"]}}",
+        )?
+        let cfg_reply_res = devrt_extract_rpc_result(r_cfg[0])
+        assert cfg_reply_res.contains("\"ra-1\"") && cfg_reply_res.contains("\"custom-acp\"")
 
         let r_inv_claude = w3b1b_dispatch_collect(
             mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.inventory\",\"params\":{\"runtimeId\":\"claude\"}}",
         )?
         let inv_claude_res = devrt_extract_rpc_result(r_inv_claude[0])
-        // Prove real `remote_daemon_runtime` returns `Inventory` (`brand` + `installation`), NOT `AgentRuntimeInfo`!
+        // Enriched `Inventory` carries `brand`, `installation`, `transport`, `source`, `config`, and inline `models`!
         assert inv_claude_res.contains("\"brand\"") && inv_claude_res.contains("\"installation\"")
-        assert !inv_claude_res.contains("\"status\":") && !inv_claude_res.contains("\"models\":")
+        assert inv_claude_res.contains("\"modelsInline\":true") && inv_claude_res.contains("\"claude-sonnet-4-6\"")
+        assert !inv_claude_res.contains("\"status\":")
 
         let r_inv_qoder = w3b1b_dispatch_collect(
             mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
@@ -219,6 +254,14 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
         )?
         let inv_qoder_res = devrt_extract_rpc_result(r_inv_qoder[0])
         assert inv_qoder_res.contains("\"kind\":\"missing\"")
+
+        let r_inv_batch = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"runtime.inventory\",\"params\":{\"batch\":true}}",
+        )?
+        let inv_batch_res = devrt_extract_rpc_result(r_inv_batch[0])
+        assert inv_batch_res.contains("\"id\":\"acp.remote-agent\"") && inv_batch_res.contains("\"ra-1\"")
+        assert inv_batch_res.contains("\"claude-sonnet-4-6\"")
 
         let claude_enc = std.json.encode<str>(fake_claude)
         let r_models_claude = w3b1b_dispatch_collect(
@@ -232,11 +275,15 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
         let hello_file = std.path.join(tmp.path(), "hello.json")
         let inv_claude_file = std.path.join(tmp.path(), "inv_claude.json")
         let inv_qoder_file = std.path.join(tmp.path(), "inv_qoder.json")
+        let inv_batch_file = std.path.join(tmp.path(), "inv_batch.json")
         let models_claude_file = std.path.join(tmp.path(), "models_claude.json")
+        let cfg_reply_file = std.path.join(tmp.path(), "cfg_reply.json")
         std.sys.Fs.write(hello_file, std.bytes.of_str(hello_res))?
         std.sys.Fs.write(inv_claude_file, std.bytes.of_str(inv_claude_res))?
         std.sys.Fs.write(inv_qoder_file, std.bytes.of_str(inv_qoder_res))?
+        std.sys.Fs.write(inv_batch_file, std.bytes.of_str(inv_batch_res))?
         std.sys.Fs.write(models_claude_file, std.bytes.of_str(models_claude_res))?
+        std.sys.Fs.write(cfg_reply_file, std.bytes.of_str(cfg_reply_res))?
 
         // Step 2: Set up isolated Host SQLite DB + connected SSH machine `dev` with
         // standing ControlMaster socket and Yuki's private `<dataDir>/ssh/known_hosts`.
@@ -273,7 +320,9 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
             hello_file,
             inv_claude_file,
             inv_qoder_file,
+            inv_batch_file,
             models_claude_file,
+            cfg_reply_file,
         })?
 
         let meta_w = std.json.Writer.with_capacity(512)
@@ -305,8 +354,9 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
             assert !ids_json.contains("\"acp\"") && !ids_json.contains("\"blood-echo\"") && !ids_json.contains("\"blood-script\"")
             assert (std.sys.Fs.read_text(start_log)?).contains("started")
 
-            // 2. Unfiltered `agents.runtimes` (Settings -> Runtimes for `dev`) translates
-            //    real `Inventory` + `runtime.models` into exact client `AgentRuntimeInfo`!
+            // 2. Unfiltered `agents.runtimes` (Settings -> Runtimes for `dev`) uses ONE single batch
+            //    `runtime.inventory` RPC with ZERO extra `runtime.models` round-trips, returning
+            //    normalized built-ins + configured `acp.remote-agent` + inline models + metadata!
             let .Some(.Ok { result_json: all_json, .. }) = domain_agents_dispatch(
                 db, mut rt, "agents", "runtimes",
                 "{\"machineId\":\"mach-dev\"}",
@@ -316,11 +366,15 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
             assert !all_json.contains("\"installation\":")
             assert !all_json.contains("\"blood-echo\"")
 
+            let log_after_batch = std.sys.Fs.read_text(rpc_log)?
+            assert !log_after_batch.contains("\"runtime.models\"")
+
             let all_cur = std.json.Cursor.new(all_json)
             let .Ok(.Some(all_doc)) = (try all_cur.next_doc()) else { assert false; return }
             let .Some(rts_arr) = acp_json_opt_field(all_doc, "runtimes") else { assert false; return }
             let saw_claude = false
             let saw_qoder = false
+            let saw_custom = false
             let idx: u64 = 0u64
             let r_iter = rts_arr
             loop {
@@ -339,11 +393,22 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
                     assert estatus == "available"
                     assert acp_json_opt_bool(entry, "canLead") == .Some(true)
                     assert acp_json_opt_str(entry, "detail") == .Some(fake_claude.clone())
+                    assert acp_json_opt_str(entry, "transport") == .Some("bundled-lody-adapter")
+                    assert acp_json_opt_str(entry, "source") == .Some("local_existing")
                     let m_iter = emodels
                     let .Some(m0) = acp_json_next_elem(mut m_iter) else { assert false; return }
                     let .Some(m1) = acp_json_next_elem(mut m_iter) else { assert false; return }
                     assert acp_json_opt_str(m0, "id") == .Some("claude-opus-4-6")
                     assert acp_json_opt_str(m1, "id") == .Some("claude-sonnet-4-6")
+                } else if eid == "acp.remote-agent" {
+                    saw_custom = true
+                    assert elabel == "Remote Agent"
+                    assert estatus == "available"
+                    assert acp_json_opt_str(entry, "transport") == .Some("custom-acp")
+                    assert acp_json_opt_str(entry, "source") == .Some("custom_acp")
+                    let m_iter = emodels
+                    let .Some(m0) = acp_json_next_elem(mut m_iter) else { assert false; return }
+                    assert acp_json_opt_str(m0, "id") == .Some("ra-1")
                 } else if eid == "qoder" {
                     saw_qoder = true
                     assert elabel == "Qoder"
@@ -354,10 +419,11 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
                 }
                 idx += 1u64
             }
-            assert saw_claude && saw_qoder && idx == 16u64
+            assert saw_claude && saw_qoder && saw_custom && idx == 18u64
 
-            // 3. Single-runtime filtered `agents.runtimes` with `fresh: true` passes `refresh: true`
-            //    to `runtime.models` and returns normalized `AgentRuntimeInfo`.
+            // 3. Single-runtime filtered `agents.runtimes` with `fresh: true` passes `fresh: true`
+            //    and returns normalized `AgentRuntimeInfo` (preserving PM 240 `runtime.models` fallback
+            //    when `modelsFresh` is absent).
             let .Some(.Ok { result_json: one_json, .. }) = domain_agents_dispatch(
                 db, mut rt, "agents", "runtimes",
                 "{\"machineId\":\"mach-dev\",\"runtime\":\"claude\",\"fresh\":true}",
@@ -368,10 +434,37 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
             assert one_json.contains("\"claude-sonnet-4-6\"")
 
             let log_text = std.sys.Fs.read_text(rpc_log)?
-            assert log_text.contains("\"method\": \"runtime.models\"") || log_text.contains("\"method\":\"runtime.models\"")
-            assert log_text.contains("\"refresh\": true") || log_text.contains("\"refresh\":true")
             // Missing runtimes MUST NOT trigger `runtime.models`.
             assert !log_text.contains("\"method\": \"runtime.models\", \"params\": {\"runtimeId\": \"qoder\"")
+
+            // 4. `da_forward_remote_configure_runtime` forwards `agents.configureRuntime` over SSH,
+            //    normalizes `AgentRuntimeInfo`, and enforces `runtime_in_use` on `remove: true`.
+            let cfg_args_1 = "{\"runtime\":\"acp.remote-agent\",\"label\":\"Remote Agent\",\"customAcpCommand\":$acp_enc,\"customAcpArgs\":[\"--acp\"]}"
+            let .Ok { result_json: cfg_ok_json, events: cfg_evs } = da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new(cfg_args_1),
+                now_ms + 10i64,
+            ) else { assert false; return }
+            assert cfg_ok_json.contains("\"id\":\"acp.remote-agent\"") && cfg_ok_json.contains("\"ra-1\"") && cfg_ok_json.contains("\"transport\":\"custom-acp\"")
+            assert cfg_evs.len() == 1
+            // `testOnly: true` emits ZERO dirty events.
+            let cfg_args_2 = "{\"runtime\":\"acp.remote-agent\",\"customAcpCommand\":$acp_enc,\"testOnly\":true}"
+            let .Ok { events: test_evs, .. } = da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new(cfg_args_2),
+                now_ms + 11i64,
+            ) else { assert false; return }
+            assert test_evs.is_empty()
+            // `remove: true` succeeds when not in use.
+            let cfg_args_3 = "{\"runtime\":\"acp.remote-agent\",\"remove\":true}"
+            let .Ok { result_json: rm_ok_json, .. } = da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new(cfg_args_3),
+                now_ms + 12i64,
+            ) else { assert false; return }
+            assert rm_ok_json.contains("\"removed\":true")
+            // `da_check_remote_runtime_available` recognizes configured `acp.remote-agent` via `runtime.inventory`.
+            assert da_check_remote_runtime_available(db, rt, "mach-dev", "acp.remote-agent").is_ok()
 
             // 4. Unknown remote runtime returns `unknown_runtime` (NOT `machine_offline`).
             let .Some(unk_res) = domain_agents_dispatch(

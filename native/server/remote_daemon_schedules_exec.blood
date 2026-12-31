@@ -551,18 +551,42 @@ priv fn remote_sched_abort_all_on_shutdown(
 // ----------------------------------------------------------------------------
 
 priv fn remote_sched_spawn_cli_child(
+    root_dir: str,
     spec: RemoteSchedSpec,
     effective_cwd: str,
     env_pairs: Vec<str>,
     stderr_path: str,
 ) -> Result<(i32, i32, Option<u64>, bool), str> needs { PtyFfi, std.sys.Fs } {
-    let .Some(item) = remote_rt_lookup_runtime(spec.runtime_id) else {
+    let configs = match remote_rt_load_configs(root_dir) {
+        .Ok(c) => c,
+        .Err(msg) => return .Err("Failed loading remote runtime-configs.json: $msg"),
+    }
+    let cfg_opt = configs.lookup(spec.runtime_id)
+    let item_opt = remote_rt_lookup_runtime(spec.runtime_id)
+    let is_custom = spec.runtime_id.starts_with("acp.")
+    if !is_custom && item_opt.is_none() {
         return .Err("Runtime '${spec.runtime_id}' is not installed on this remote machine")
     }
+    if item_opt is .Some(it) && it.transport == .Unsupported {
+        return .Err("Runtime '${spec.runtime_id}' is unsupported on this remote machine")
+    }
+    if is_custom && cfg_opt.is_none() {
+        return .Err("Custom ACP runtime '${spec.runtime_id}' is not configured in runtime-configs.json")
+    }
     let env_map = remote_rt_pairs_to_map(env_pairs)
-    let .Some(cli_path) = remote_rt_find_cli(item, env_map) else {
+    let home = env_map.lookup("HOME") ?? ""
+    let (cli_opt, _, _, err_code) = remote_rt_resolve_cli_with_config(
+        spec.runtime_id, item_opt, cfg_opt, env_map, home,
+    )
+    let .Some(cli_path) = cli_opt else {
+        if err_code == .Some("invalid_cli_path") {
+            return .Err("Configured executable for runtime '${spec.runtime_id}' was not found on this remote machine")
+        }
         return .Err("Runtime '${spec.runtime_id}' CLI binary was not found on this remote machine")
     }
+    let aug_env_map = env_map.clone()
+    aug_env_map.insert("PATH", remote_rt_augment_path(aug_env_map.lookup("PATH") ?? "", home))
+    let child_env_pairs = remote_rt_map_to_pairs(aug_env_map)
     let bare_model = remote_sched_strip_model_prefix(spec.model)
     let cli_args: Vec<str> = []
     let acp_mode = false
@@ -599,11 +623,20 @@ priv fn remote_sched_spawn_cli_child(
             cli_args.push("-c")
             cli_args.push("model_reasoning_effort=\"$t\"")
         }
-    } else {
-        // Other catalog runtimes execute via non-interactive single-turn ACP stdio handshake.
+    } else if is_custom {
         acp_mode = true
-        for i in 0..item.default_args.len() {
-            cli_args.push(item.default_args[i].clone())
+        if cfg_opt is .Some(cfg) {
+            for i in 0..cfg.custom_acp_args.len() {
+                cli_args.push(cfg.custom_acp_args[i].clone())
+            }
+        }
+    } else {
+        // Other NativeAcpDirect catalog runtimes execute via non-interactive single-turn ACP stdio handshake.
+        acp_mode = true
+        if item_opt is .Some(item) {
+            for i in 0..item.default_args.len() {
+                cli_args.push(item.default_args[i].clone())
+            }
         }
     }
 
@@ -621,8 +654,8 @@ priv fn remote_sched_spawn_cli_child(
     }
     let cbytes = host_str_bytes(effective_cwd)
     let ebytes = std.bytes.Bytes.with_capacity(1024)
-    for i in 0..env_pairs.len() {
-        ebytes.push_str(env_pairs[i])
+    for i in 0..child_env_pairs.len() {
+        ebytes.push_str(child_env_pairs[i])
         ebytes.push_byte(0u8)
     }
     let fd_out: Vec<i32> = [-1i32]
@@ -810,7 +843,7 @@ priv fn remote_sched_start_job(
 
     // Non-blocking subprocess launch (`setsid()` process group, `(pid, starttime_ticks)` tracked).
     let stderr_path = std.path.join(st.sched_dir, "run-$run_id.stderr")
-    let (master_fd, child_pid, child_starttime, acp_mode) = match remote_sched_spawn_cli_child(spec, effective_cwd, env_pairs, stderr_path) {
+    let (master_fd, child_pid, child_starttime, acp_mode) = match remote_sched_spawn_cli_child(st.root, spec, effective_cwd, env_pairs, stderr_path) {
         .Ok(tup) => tup,
         .Err(emsg) => {
             if wt_guard is .Some(wt) { remote_sched_cleanup_worktree(wt) }
