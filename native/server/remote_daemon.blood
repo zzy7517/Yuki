@@ -813,35 +813,35 @@ priv fn remote_flush_all_clients(
 }
 
 priv fn remote_paths_for(root_opt: Option<str>, socket_opt: Option<str>) -> BrokerPaths {
-    match (root_opt, socket_opt) {
-        (.Some(root), .Some(sock)) => {
-            let p = BrokerPaths.for_root(root)
-            BrokerPaths {
-                root: p.root,
-                run_dir: p.run_dir,
-                journal_dir: p.journal_dir,
-                logs_dir: p.logs_dir,
-                socket_path: sock.clone(),
-                pid_file: p.pid_file,
-                startup_lock_file: p.startup_lock_file,
-            }
-        },
-        (.Some(root), .None) => BrokerPaths.for_root(root),
-        (.None, .Some(sock)) => {
-            let state_root = "$sock.state"
-            let p = BrokerPaths.for_root(state_root)
-            BrokerPaths {
-                root: p.root,
-                run_dir: p.run_dir,
-                journal_dir: p.journal_dir,
-                logs_dir: p.logs_dir,
-                socket_path: sock.clone(),
-                pid_file: p.pid_file,
-                startup_lock_file: p.startup_lock_file,
-            }
-        },
-        (.None, .None) => BrokerPaths.for_root(""),
+    let root = match (root_opt, socket_opt) {
+        (.Some(dir), _) => dir.clone(),
+        (.None, .Some(sock)) => "$sock.state",
+        (.None, .None) => "",
     }
+    let paths = BrokerPaths.for_root(root)
+    if socket_opt is .Some(sock) { paths.socket_path = sock.clone() }
+    paths
+}
+
+/// Pin a relocated state directory once. The bridge still uses the original
+/// socket address, which may be shorter than the resolved path on macOS.
+priv fn remote_server_paths(
+    root_opt: Option<str>,
+    socket_opt: Option<str>,
+) -> BrokerPaths needs { std.sys.Fs, std.sys.Process } fails { ServerError } {
+    let paths = remote_paths_for(root_opt, socket_opt)
+    match try std.sys.Fs.lstat(paths.root) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return paths,
+        .Err(err) => fail io_err("remote_daemon.root", err),
+        .Ok(st) => if st.kind != .Symlink { return paths },
+    }
+    let root = try {
+        std.sys.Fs.resolve(paths.root)?
+    } catch {
+        err => fail io_err("remote_daemon.resolve_root", err),
+    }
+    host_devbox_check_dir(root)?
+    remote_paths_for(.Some(root), .Some(paths.socket_path))
 }
 
 priv fn remote_ensure_socket_parent(socket_path: str) needs { std.sys.Fs } fails { ServerError } {
@@ -1727,7 +1727,14 @@ pub fn remote_daemon_run_cli(
         root_opt = .Some(std.path.join(home, ".yuki-remote"))
     }
 
-    let paths = remote_paths_for(root_opt, socket_opt)
+    let paths = try {
+        remote_server_paths(root_opt, socket_opt)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server remote-daemon: ${err.format()}")
+            return 1u8
+        },
+    }
     let exec_path = std.sys.Env.arg(0) ?? "yuki-server"
     let fingerprint = match fingerprint_opt {
         .Some(fp) => fp,

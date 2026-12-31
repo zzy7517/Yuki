@@ -293,3 +293,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 242  | 2026-12-31 | [并发恢复 SSH 守护进程可能移除活动套接字](242-ssh-socket-startup-race.md)                                                              | PR #463           |
 | 243  | 2026-12-31 | [远端运行方式保存后无法读取或丢失条目](243-remote-runtime-config-loss.md)                                                              | PR #463           |
 | 244  | 2026-12-31 | [慢探测可能覆盖其他机器的结果或丢失登录终态](244-runtime-probe-reply-scope.md)                                                         | PR #463           |
+| 246  | 2026-12-31 | [远端数据目录链接到数据盘时聊天启动失败](246-remote-session-linked-root.md)                                                            | 本地排查          |
