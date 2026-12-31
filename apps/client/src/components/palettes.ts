@@ -1,7 +1,7 @@
 import type { light } from "../ui";
 import type { ThemeColors } from "@yuki/client-contracts/themes";
 
-import { mix, readingColors } from "../ui/colors";
+import { contrastingInk, mix, readingColors } from "../ui/colors";
 import { localTheme } from "./local-themes";
 
 /** One built-in light/dark pair, followed by themes imported on this device. */
@@ -55,6 +55,8 @@ function colors(
     warningFill: fill(f.yellow),
     warningLine: `${f.peach}66`,
     red: f.red,
+    destructiveFill: f.red,
+    destructiveInk: contrastingInk(f.red),
     redFill: fill(f.red),
     ring: f.overlay2,
     selectedSoft: `${selected}80`,

@@ -1,5 +1,6 @@
 import {
   type MotionSpec,
+  type TextStyle,
   cleanup,
   createMotion,
   Easing,
@@ -10,22 +11,12 @@ import {
   type JSX,
 } from "nsh";
 import type { IconName } from "./icons";
-import type { light } from "./theme";
+import { colors, densityDefaults, type light } from "./theme";
+import { Spinner as ElySpinner } from "ely/shadcn";
+import { icon } from "./tokens";
 
 import { motion } from "./motion";
 import { Icon } from "./text";
-
-// The app's one spinner (#380): the icon set's `spinner`, turning on the engine for as long as
-// it is drawn (docs/DESIGN.md §12: nothing perpetual runs per frame in the app). When the user
-// asks for less motion it stands still; what it says (busy) is still said to a screen reader by
-// its owner.
-
-/** One turn, at an even speed. */
-const turn: MotionSpec = {
-  keyframes: { rotate: [0, 360] },
-  duration: motion.spin,
-  easing: "linear",
-};
 
 const { rampDeg, rampMs, sustainFirstMs, sustainNextMs, finishLinearMs } =
   motion.spinAction;
@@ -70,22 +61,28 @@ export function Spinner(props: {
   size?: number;
   tone?: keyof typeof light;
 }): JSX.Element {
-  const spin = createMotion();
-  // Asked for while it is drawn, too: it stops where it is and stands still.
-  effect(() => {
-    if (reduceMotion()) {
-      spin.stop();
-      spin.reset();
-      return;
-    }
-    void spin.play({ ...turn, iterations: "infinite" });
+  const c = colors();
+  const density = densityDefaults();
+  const side = (): number => props.size ?? density().icon;
+  const arcStyle = (): TextStyle => ({
+    alignSelf: "center",
+    flexShrink: 0,
+    transform: [{ scale: side() / icon.md }],
+    color: c()[props.tone ?? "ink"],
   });
-  cleanup(() => {
-    spin.stop();
-  });
+  // ELY draws a 16 pt arc. Scale within the reserved slot for compact rows.
   return (
-    <View style={spin.style} accessibilityElementsHidden>
-      <Icon name="spinner" size={props.size} tone={props.tone} />
+    <View
+      accessibilityElementsHidden
+      style={{
+        width: side(),
+        height: side(),
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+      }}
+    >
+      <ElySpinner label="" size="small" style={arcStyle()} />
     </View>
   );
 }

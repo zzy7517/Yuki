@@ -21,6 +21,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -218,6 +219,15 @@ function writeMockSsh(
   controlDir: string,
   remoteHome: string,
 ): void {
+  // Real SSH owns a separate process group. macOS has no setsid executable,
+  // so let the fixture start its daemon outside the mock ssh process group.
+  if (process.platform === "darwin") {
+    writeFileSync(
+      join(binDir, "setsid"),
+      "#!/usr/bin/python3\nimport os, sys\nos.setsid()\nos.execvp(sys.argv[1], sys.argv[1:])\n",
+      { mode: 0o700 },
+    );
+  }
   const script = `#!/bin/sh
 set -eu
 MODE="ok"
@@ -289,7 +299,7 @@ describe.skipIf(!hasBloodBin)(
     const remotePids = new Set<number>();
 
     function makeTempDir(prefix: string): string {
-      const dir = mkdtempSync(join(tempBaseDir, prefix));
+      const dir = realpathSync(mkdtempSync(join(tempBaseDir, prefix)));
       tempDirs.push(dir);
       return dir;
     }
@@ -321,7 +331,18 @@ describe.skipIf(!hasBloodBin)(
       }
     });
 
-    it("runs remote Devbox/SSH chat (stream, Turn 2, stop, approval, PM 208 restart reconnect), remote task, remote schedule, and fails closed offline with zero local fallback", async () => {
+    it(
+      "runs remote Devbox/SSH chat (stream, Turn 2, stop, approval, PM 208 restart reconnect), remote task, remote schedule, and fails closed offline with zero local fallback",
+      async () => runScenario("codex"),
+      60_000,
+    );
+    it(
+      "starts a chat with a custom ACP configured only on the remote daemon",
+      async () => runScenario("acp.devbox"),
+      60_000,
+    );
+
+    async function runScenario(runtime: "codex" | "acp.devbox"): Promise<void> {
       const homeDir = makeTempDir("yuki-p0-home-");
       const dataDir = makeTempDir("yuki-p0-data-");
       const sshCfgDir = makeTempDir("yuki-p0-sshcfg-");
@@ -370,6 +391,13 @@ process.stdout.write("echo:" + prompt + "\\n");
         ...(sqliteLib !== undefined ? { YUKI_SQLITE_LIB: sqliteLib } : {}),
       };
 
+      const acpArgs = [
+        wrapperPath,
+        "--unique-session",
+        "--load-session",
+        "--context-file",
+        ctxFile,
+      ];
       const launchHost = async (): Promise<StandaloneBloodHostHandle> => {
         const h = await launchStandaloneBloodHost({
           dataDir,
@@ -377,14 +405,7 @@ process.stdout.write("echo:" + prompt + "\\n");
           bloodServerBin,
           sqliteLib,
           env: baseEnv,
-          acpCmd: process.execPath,
-          acpArgs: [
-            wrapperPath,
-            "--unique-session",
-            "--load-session",
-            "--context-file",
-            ctxFile,
-          ],
+          ...(runtime === "codex" ? { acpCmd: process.execPath, acpArgs } : {}),
         });
         hosts.push(h);
         return h;
@@ -462,12 +483,34 @@ process.stdout.write("echo:" + prompt + "\\n");
         expect(remoteProjectId).not.toBe("");
         expect(remoteDirId).not.toBe("");
 
+        if (runtime === "acp.devbox") {
+          const configured = await wireCall(
+            client1,
+            "agents",
+            "configureRuntime",
+            {
+              machineId: remoteMachineId,
+              runtime,
+              customAcpCommand: process.execPath,
+              customAcpArgs: acpArgs,
+            },
+          );
+          expect(strOf(configured.runtime, "id")).toBe(runtime);
+          expect(
+            db
+              .prepare(
+                "SELECT 1 FROM managed_cli_config WHERE machine_id=? AND runtime=?",
+              )
+              .get(remoteMachineId, runtime),
+          ).toBeUndefined();
+        }
+
         remoteAgentId = "agent-devbox-p0";
         const nowMs = Date.now();
         db.prepare(
           `INSERT INTO agent (id, name, instructions, persona, runtime, model, machine_id, created_at, updated_at)
-           VALUES (?, 'DevboxAgent', '', '', 'codex', 'gpt-5', ?, ?, ?)`,
-        ).run(remoteAgentId, remoteMachineId, nowMs, nowMs);
+           VALUES (?, 'DevboxAgent', '', '', ?, 'gpt-5', ?, ?, ?)`,
+        ).run(remoteAgentId, runtime, remoteMachineId, nowMs, nowMs);
 
         const chatRes = await wireCall(
           client1,
@@ -528,7 +571,15 @@ process.stdout.write("echo:" + prompt + "\\n");
         expect(spawns.length).toBeGreaterThanOrEqual(1);
         for (const s of spawns) {
           expect(s.remoteExec).toBe(true);
-          expect(s.cwd).toBe(remoteRepo);
+          if (runtime === "codex") {
+            expect(s.cwd).toBe(remoteRepo);
+          }
+        }
+
+        if (runtime === "acp.devbox") {
+          expect(spawns.some((spawn) => spawn.cwd === remoteRepo)).toBe(true);
+          unsubConv();
+          return;
         }
 
         // Verify dispatch ledger persisted `committed` in `execution_dispatch` with ZERO argv/env!
@@ -797,6 +848,6 @@ process.stdout.write("echo:" + prompt + "\\n");
       } finally {
         db.close();
       }
-    }, 60_000);
+    }
   },
 );

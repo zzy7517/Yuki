@@ -685,7 +685,6 @@ function RuntimeBreakdownSection(props: {
             options={choices()}
             value={filter()}
             onChange={filter.set}
-            labelVariant="caption"
             height={touchScreen ? control.touch : control.md}
             paddingHorizontal={touchScreen ? space[12] : space[8]}
           />

@@ -240,7 +240,7 @@ pub struct LibMcpOAuthListener {
     pub redirect_uri: str
     pub expected_state: str
     pub expires_at: i64
-    raw_fd: i32
+    pub raw_fd: i32
 }
 
 @derive(Copy, Eq)

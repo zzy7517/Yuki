@@ -32,11 +32,7 @@ import {
   pluginActionsOf,
 } from "./triggers";
 
-import { iconPaths, type IconName } from "../ui/icons";
-
-function isIcon(name: string): name is IconName {
-  return Object.hasOwn(iconPaths, name);
-}
+import { isIcon, type IconName } from "../ui/icons";
 
 export function pluginActionIcon(name: string | undefined): IconName {
   return name !== undefined && isIcon(name) ? name : "plugins";

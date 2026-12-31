@@ -170,7 +170,7 @@ priv fn devbox_process_client_ws(
     host_header: str,
     config: HostDevboxConfig,
     now_ms: i64,
-) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> bool needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     loop {
         if conn.closing {
             return true
@@ -571,7 +571,7 @@ priv fn devbox_try_handle_http(
     host_header: str,
     config: HostDevboxConfig,
     now_ms: i64,
-) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> bool needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if conn.mode != .Http {
         return devbox_process_client_ws(
             db,

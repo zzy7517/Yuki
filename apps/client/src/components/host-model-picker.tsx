@@ -1,36 +1,11 @@
-import {
-  Icon,
-  Label,
-  screenInsets,
-  colors,
-  focusRing,
-  fontFamily,
-  Fonts,
-  groupHeaderStyle,
-  row,
-  Screen,
-  textFaces,
-  textStyle,
-  control,
-  icon,
-  opacity,
-  radius,
-  shadow,
-  space,
-} from "../ui";
-import { type ViewStyle, safeArea, View, type JSX } from "nsh";
-import { type SelectItem, Select } from "nsh/base";
-
+import type { JSX, ViewStyle } from "nsh";
+import type { SelectItem } from "nsh/base";
 import { uiText } from "../i18n";
 import { useModels } from "../services/models";
+import { control, LayoutSelect, space } from "../ui";
 
-import { canHover, touchRow, touchScreen } from "../ui/pointer";
-
-const sheetRowHeight = 52;
-const sheetMaxHeight = "80%";
-const popupWidth = 336;
-const popupHeight = 312;
-const searchHeight = 36;
+// Leave at least 336 points per model row after the menu's border and row insets.
+const popupWidth = 352;
 
 export function ModelSelect(props: {
   value: string;
@@ -44,16 +19,8 @@ export function ModelSelect(props: {
   /** It does not open, while a choice is being kept. */
   disabled?: boolean;
 }): JSX.Element {
-  const c = colors();
-  const type = textFaces();
-  const fonts = Fonts();
-  const layout = Screen();
-  const phone = (): boolean => layout() === "phone";
-  const surfaceInsets = screenInsets();
-  const bottomInset = (): number =>
-    Math.max(safeArea().bottom, surfaceInsets().bottom);
   const models = useModels();
-  const items = () => {
+  const items = (): SelectItem[] => {
     const given = props.items;
     const all: SelectItem[] = given
       ? [...given]
@@ -73,7 +40,7 @@ export function ModelSelect(props: {
     return all;
   };
   return (
-    <Select
+    <LayoutSelect
       accessibilityLabel={uiText("model")}
       disabled={props.disabled}
       items={items()}
@@ -81,131 +48,11 @@ export function ModelSelect(props: {
       placeholder={props.placeholder ?? uiText("selectModel")}
       searchable
       searchPlaceholder={uiText("searchModels")}
-      searchAccessibilityLabel={uiText("searchModels")}
-      cover={false}
-      offset={2}
-      backdropStyle={phone() ? { backgroundColor: c().sheetScrim } : undefined}
-      popupStyle={
-        phone()
-          ? {
-              width: "100%",
-              borderWidth: 0,
-              borderTopWidth: 1,
-              borderColor: c().strong,
-              backgroundColor: c().canvas,
-              maxHeight: sheetMaxHeight,
-              paddingBottom: space[8] + bottomInset(),
-            }
-          : {
-              minWidth: popupWidth,
-              borderWidth: 1,
-              borderColor: c().strong,
-              borderRadius: radius.lg,
-              overflow: "hidden",
-              backgroundColor: c().canvas,
-              boxShadow: shadow().popover,
-              maxHeight: popupHeight,
-            }
-      }
-      searchStyle={{
-        color: c().ink,
-        placeholderColor: c().muted,
-        fontFamily: fontFamily(fonts().interface),
-        ...textStyle(type("small")),
-        paddingHorizontal: phone() ? space[16] : space[12],
-        height: phone() ? control.touch : searchHeight,
-        backgroundColor: "transparent",
-        borderBottomWidth: 1,
-        borderColor: c().border,
-      }}
-      groupStyle={{
-        ...groupHeaderStyle(type("caption"), fonts(), c()),
-        paddingHorizontal: phone() ? space[16] : space[12],
-        paddingTop: space[8],
-        paddingBottom: space[4],
-      }}
-      itemStyle={{
-        minHeight: phone()
-          ? sheetRowHeight
-          : touchScreen
-            ? touchRow
-            : control.md,
-        paddingHorizontal: 0,
-        color: c().ink,
-        fontFamily: fontFamily(fonts().interface),
-        fontSize: type("small").size,
-      }}
-      empty={
-        <View
-          style={{
-            alignItems: "center",
-            paddingVertical: space[24],
-            paddingHorizontal: space[12],
-          }}
-        >
-          <Label variant="small" tone="muted">
-            {uiText("noModelsMatch")}
-          </Label>
-        </View>
-      }
-      renderItem={(item) => (
-        <View
-          style={{
-            ...row,
-            flex: 1,
-            height: phone()
-              ? sheetRowHeight
-              : touchScreen
-                ? touchRow
-                : control.md,
-            gap: phone() ? space[12] : space[8],
-            paddingHorizontal: phone() ? space[16] : space[12],
-            ...(phone() ? { borderTopWidth: 1, borderColor: c().border } : {}),
-            backgroundColor:
-              item.value === props.value ? c().selected : "transparent",
-          }}
-        >
-          <Label
-            variant="small"
-            lines={1}
-            tone={item.disabled ? "faint" : "ink"}
-            style={{ flex: 1 }}
-          >
-            {item.title}
-          </Label>
-          <View style={{ width: space[12], height: space[12], flexShrink: 0 }}>
-            <If when={item.value === props.value}>
-              <Icon name="check" size={icon.sm} />
-            </If>
-          </View>
-        </View>
-      )}
-      trigger={
-        <View
-          hoverStyle={canHover ? { borderColor: c().strong } : undefined}
-          focusVisibleStyle={focusRing(c())}
-          style={{
-            ...row,
-            height: control.md,
-            gap: space[8],
-            paddingHorizontal: space[8],
-            borderWidth: 1,
-            borderColor: c().border,
-            borderRadius: radius.md,
-            backgroundColor: c().input,
-            cursor: props.disabled === true ? "default" : "pointer",
-            opacity: props.disabled === true ? opacity.disabled : undefined,
-            ...props.triggerStyle,
-          }}
-        >
-          <Label variant="small" lines={1} style={{ flex: 1 }}>
-            {items().find((item) => item.value === props.value)?.title ??
-              props.placeholder ??
-              uiText("selectModel")}
-          </Label>
-          <Icon name="down" size={icon.sm} tone="muted" />
-        </View>
-      }
+      emptyText={uiText("noModelsMatch")}
+      menuWidth={popupWidth}
+      offset={space[2]}
+      triggerStyle={props.triggerStyle}
+      itemStyle={{ minHeight: control.md }}
       onChange={({ value }) => {
         props.onChange(value ?? "");
       }}

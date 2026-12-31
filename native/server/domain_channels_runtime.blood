@@ -944,7 +944,7 @@ pub fn domain_channels_poll(
     let kept: Vec<ChannelLoopEntry> = []
     let kept_ids: Set<str> = Set.new()
     for entry in move existing {
-        let keep = match enabled_ids.lookup(entry.channel_id) {
+        let keep = match enabled_ids.get_view(entry.channel_id) {
             .Some(row) => entry.token == row.token && entry.app_key == row.app_key && entry.platform == row.platform,
             .None => false,
         }
@@ -985,7 +985,7 @@ pub fn domain_channels_poll(
     let inbound_queue: Vec<(str, Vec<ChannelInbound>, str)> = []
     for entry in move kept {
         let cid = entry.channel_id.clone()
-        let .Some(ch) = enabled_ids.lookup(cid) else {
+        let .Some(ch) = enabled_ids.get_view(cid) else {
             ch_close_loop_entry(move entry)
             continue
         }
@@ -1179,7 +1179,7 @@ pub fn domain_channels_poll(
         if st == "working" {
             let _ = domain_channels_working(db, mut state, rid)
         } else if st == "done" {
-            let retry_at = state.delivery_retry_after.lookup(rid) ?? 0i64
+            let retry_at = state.delivery_retry_after.get_view(rid) ?? 0i64
             if now_ms >= retry_at {
                 let _ = domain_channels_deliver(db, mut state, data_dir, rid, now_ms, mut out_dirty)
             }

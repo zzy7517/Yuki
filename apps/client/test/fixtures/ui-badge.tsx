@@ -6,7 +6,7 @@ function App() {
   const c = colors();
   return (
     <View>
-      <Badge label="Running" tone="blue" />
+      <Badge label="Running" tone="blue" testID="running-badge" />
       <Badge label="Needs setup" tone="warning" size="caption" />
       <Badge label="Locked" tone="neutral" icon="lock" />
       <StatusDot color={c().green} size={dotSize} />

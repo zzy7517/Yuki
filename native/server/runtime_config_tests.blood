@@ -1,0 +1,138 @@
+namespace yuki_server
+
+test "Remote runtime config: reject partial or malformed maps before rewriting" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t2-bad")?
+        defer tmp.close_quiet()
+        std.sys.Fs.write(remote_rt_configs_path(tmp.path()), std.bytes.of_str("{\"acp.a\":42,\"acp.b\":{\"customAcpCommand\":\"ok\"}}"))?
+        assert remote_rt_load_configs(tmp.path()).is_err()
+        for bad in ["", "{}{}", "{\"codex\":{\"reuseLocalCli\":\"no\"}}", "{\"acp.x\":{\"customAcpCommand\":\"ok\",\"customAcpArgs\":[1]}}"] {
+            std.sys.Fs.write(remote_rt_configs_path(tmp.path()), std.bytes.of_str(bad))?
+            assert remote_rt_load_configs(tmp.path()).is_err()
+        }
+    }
+}
+
+test "Remote runtime config: an oversized update preserves the last readable file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t2-size")?
+        defer tmp.close_quiet()
+        let configs: Map<str, RemoteRuntimeConfig> = Map.new()
+        let path = remote_rt_configs_path(tmp.path())
+        std.sys.Fs.write(path, std.bytes.of_str("{}"))?
+        let big = std.bytes.Bytes.with_capacity(65536)
+        for _ in 0..4096 { big.push_str("0123456789abcdef") }
+        let arg = big.into_str_lossy()
+        for i in 0..16 {
+            let id = "acp.test$i"
+            let cfg = remote_rt_default_config(id)
+            cfg.custom_acp_command = .Some("/bin/echo")
+            cfg.custom_acp_args = [arg.clone()]
+            configs.insert(id, move cfg)
+        }
+        assert remote_rt_save_configs(tmp.path(), configs).is_err()
+        assert std.sys.Fs.read_text(path)? == "{}"
+    }
+}
+
+test "Remote runtime config: local model waits preserve profiles and never replace SSH replies" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ws-model")?
+        defer tmp.close_quiet()
+        let db = w3b2_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+        assert host_local_model_query(db, "{\"machineId\":\"mach-dev\",\"runtime\":\"claude\"}").is_none()
+        assert host_local_model_query(db, "{\"ids\":true}").is_none()
+        let .Some((filter, profile)) = host_local_model_query(db, "{\"runtime\":\"claude\",\"profileId\":\"work\"}") else { assert false; return }
+        assert filter == "claude" && profile == .Some("work")
+    }
+}
+
+test "Remote runtime config: opting out survives a reload and blocks PATH execution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-remote-opt")?
+        defer tmp.close_quiet()
+        let cmd = devrt_write_exec(tmp.path(), "codex", "#!/bin/sh\nexit 1\n")?
+        let configs: Map<str, RemoteRuntimeConfig> = Map.new()
+        let cfg = remote_rt_default_config("codex")
+        let .Ok(false) = remote_rt_patch_config(mut cfg, std.json.Cursor.new("{\"reuseLocalCli\":false}")) else { assert false; return }
+        configs.insert("codex", move cfg)
+        assert remote_rt_save_configs(tmp.path(), configs).is_ok()
+        let .Ok(loaded) = remote_rt_load_configs(tmp.path()) else { assert false; return }
+        let env: Map<str, str> = Map.new()
+        env.insert("PATH", tmp.path().clone())
+        let (bin, detected, _, err) = remote_rt_resolve_cli_with_config(
+            "codex", remote_rt_lookup_runtime("codex"), loaded.lookup("codex"), env, tmp.path(),
+        )
+        assert bin.is_none() && detected == .Some(cmd) && err == .Some("local_cli_unapproved")
+    }
+}
+
+// Exercise both synchronous replies and the same deferred paths as a connected client.
+// Tests of the first frame itself continue to use w3b1b_dispatch_collect.
+priv fn w3b1b_wait_reply(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    mut remote: RemoteDaemonExt,
+    mut rt_ext: RemoteRtState,
+    mut sched_ext: RemoteSchedState,
+    mut brw_ext: RemoteBrwState,
+    mut cli: BrokerClient,
+    req_json: str,
+) -> Vec<str> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { ServerError } {
+    let replies = w3b1b_dispatch_collect(
+        mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli, req_json,
+    )?
+    if replies.is_empty() && remote_rt_client_has_pending(rt_ext, cli.id) {
+        let fd = cli.fd
+        let id = cli.id
+        state.clients.insert(fd, BrokerClient.new(id, fd, host_now_ms()))
+        devrt_finish_probes(mut state, mut rt_ext)
+        let .Some(waiter) = state.clients.remove(fd) else { fail ServerError.Process { detail: "Missing test client" } }
+        replies = w3b1b_drain_frames(mut waiter)?
+    }
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    while !replies.is_empty() && replies[0].contains("\"kind\":\"pending\"") && !replies[0].contains("\"prompt\":") {
+        if std.sys.Clock.now() >= deadline { fail ServerError.Process { detail: "Runtime ticket timed out" } }
+        let .Some(result) = acp_json_opt_field(std.json.Cursor.new(replies[0]), "result") else { break }
+        let .Some(ticket) = acp_json_opt_str(result, "ticket") else { break }
+        let .Some(params) = acp_json_opt_field(std.json.Cursor.new(req_json), "params") else { break }
+        let .Some(rid) = acp_json_opt_str(params, "runtimeId") else { break }
+        let ticket_json = std.json.encode<str>(ticket)
+        replies = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"$rid\",\"request\":{\"action\":\"poll\",\"ticket\":$ticket_json}}}",
+        )?
+    }
+    if replies.is_empty() { fail ServerError.Process { detail: "Runtime RPC did not deliver a reply" } }
+    replies
+}
+
+test "Remote runtime config: session.start honors remote paths and rejects a revoked CLI" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-remote-start")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "remote-path")
+        let state = BrokerState.new(move cfg, move paths, std.os.current_pid(), host_now_ms(), std.sys.Clock.now())
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        let binary = devrt_write_exec(root, "custom-native", "#!/bin/sh\nexit 0\n")?
+        let configs: Map<str, RemoteRuntimeConfig> = Map.new()
+        let native = remote_rt_default_config("opencode")
+        native.explicit_cli_path = .Some(binary.clone())
+        configs.insert("opencode", move native)
+        let revoked = remote_rt_default_config("claude")
+        revoked.reuse_local_cli = false
+        configs.insert("claude", move revoked)
+        assert remote_rt_save_configs(root, configs).is_ok()
+        let native_req = host_str_bytes("{\"params\":{\"runtimeId\":\"opencode\",\"options\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"opencode\"}}}")
+        let .Ok(.Some(wire)) = remote_rt_prepare_session_start(state, remote, native_req.view_of()) else { assert false; return }
+        let reply = std.json.Value.parse(wire.into_str_lossy())?
+        assert reply.get("params")?.get("blood")?.get("acpCommand")?.as_str() == .Some(binary)
+        let revoked_req = host_str_bytes("{\"params\":{\"runtimeId\":\"claude\",\"options\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"acp-extension-claude\"}}}")
+        assert remote_rt_prepare_session_start(state, remote, revoked_req.view_of()).is_err()
+    }
+}

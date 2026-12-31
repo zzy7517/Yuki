@@ -36,7 +36,7 @@ import {
   Label,
   row,
   SmoothScroll,
-  ToggleSwitch,
+  SettingSwitch,
   control,
   icon,
   space,
@@ -160,23 +160,6 @@ function FontRow(props: {
         onBlur={commit}
         onSubmit={commit}
         style={settingFieldStyle(fontFieldWidth, invalid())}
-      />
-    </SettingRow>
-  );
-}
-
-function ToggleRow(props: {
-  title: string;
-  hint?: string;
-  checked: boolean;
-  set: (checked: boolean) => void;
-}): JSX.Element {
-  return (
-    <SettingRow name={props.title} hint={props.hint}>
-      <ToggleSwitch
-        label={props.title}
-        checked={props.checked}
-        onChange={props.set}
       />
     </SettingRow>
   );
@@ -311,10 +294,10 @@ export function Appearance(
           <If
             when={hasLocalThemes()}
             else={
-              <ToggleRow
-                title={text("system")}
+              <SettingSwitch
+                name={text("system")}
                 checked={props.theme === "system"}
-                set={(follow) => {
+                onChange={(follow) => {
                   props.onTheme(follow ? "system" : colorScheme());
                 }}
               />
@@ -331,7 +314,6 @@ export function Appearance(
               >
                 <Segmented
                   subtle
-                  boldActive
                   height={phone ? control.lg : control.md}
                   value={props.theme}
                   onChange={props.onTheme}
@@ -440,21 +422,23 @@ export function Appearance(
             }
             set={pictures.set}
           />
-          <ToggleRow
-            title={text("conversationRail")}
+          <SettingSwitch
+            name={text("conversationRail")}
             hint={text("conversationRailHint")}
             checked={props.chatRail}
-            set={props.onChatRail}
+            onChange={props.onChatRail}
           />
         </SettingGroup>
         <If when={picker}>
           {(setting) => (
             <SettingGroup>
-              <ToggleRow
-                title={text("elementPicker")}
+              <SettingSwitch
+                name={text("elementPicker")}
                 hint={text("elementPickerHint")}
                 checked={setting().enabled()}
-                set={setting().set}
+                onChange={(enabled) => {
+                  setting().set(enabled);
+                }}
               />
             </SettingGroup>
           )}

@@ -13,6 +13,7 @@ import {
   space,
   Field,
 } from "../../ui";
+import { floatingGlass } from "../../ui/glass";
 import {
   type InputRef,
   type KeyEvent,
@@ -119,8 +120,8 @@ export function TimelineSearchBar(props: {
         borderWidth: border.hair,
         borderColor: c().border,
         borderRadius: radius.lg,
-        backgroundColor: c().canvas,
         boxShadow: shadow().float,
+        ...floatingGlass(c(), c().canvas, "bar"),
       }}
     >
       <Icon name="search" size={icon.sm} tone="muted" />

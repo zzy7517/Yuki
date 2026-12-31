@@ -1064,101 +1064,23 @@ priv fn rp_runtime_arg(doc: std.json.Cursor, op_name: str) -> Result<str, HostAp
 
 priv fn rp_handle_configure_runtime(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process } {
     let (machine_id, _) = match rp_resolve_machine_arg(db, rt, doc) { .Ok(v) => v, .Err(e) => return e }
     let runtime = match rp_runtime_arg(doc, "runtimeProfiles.configureRuntime") { .Ok(v) => v, .Err(e) => return e }
     let cfg = match try mcli_load_config(db, machine_id, runtime) {
         .Ok(c) => c,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    match host_json_opt_nullable_str(doc, "explicitCliPath") {
-        .Ok(.Some(.Some(p))) => { cfg.explicit_cli_path = .Some(p) },
-        .Ok(.Some(.None)) => { cfg.explicit_cli_path = .None },
-        .Ok(.None) => (),
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    if ac_apply_mcli_config_doc(mut cfg, doc, runtime) is .Err(e) {
+        return e
     }
-    match host_json_opt_bool_checked(doc, "reuseLocalCli") {
-        .Ok(.Some(b)) => { cfg.reuse_local_cli = b },
-        .Ok(.None) => (),
-        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
-    }
-    match host_json_opt_bool_checked(doc, "autoInstall") {
-        .Ok(.Some(b)) => { cfg.auto_install = b },
-        .Ok(.None) => (),
-        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
-    }
-    match host_json_opt_nullable_str(doc, "pinnedVersion") {
-        .Ok(.Some(.Some(v))) => { cfg.pinned_version = .Some(v) },
-        .Ok(.Some(.None)) => { cfg.pinned_version = .None },
-        .Ok(.None) => (),
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    match host_json_opt_nullable_str(doc, "customAcpCommand") {
-        .Ok(.Some(.Some(c))) => { cfg.custom_acp_command = .Some(c) },
-        .Ok(.Some(.None)) => { cfg.custom_acp_command = .None },
-        .Ok(.None) => (),
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    if acp_json_opt_field(doc, "customAcpArgs") is .Some(arr_field) {
-        let kind = acp_json_kind_or_null(arr_field)
-        if kind == .Null {
-            cfg.custom_acp_args = []
-        } else if kind == .Array {
-            let args: Vec<str> = []
-            let iter = arr_field
-            loop {
-                let .Some(el) = acp_json_next_elem(mut iter) else { break }
-                match acp_json_as_str_opt(el) {
-                    .Some(s) => args.push(s),
-                    .None => return .Err { message: "customAcpArgs entries must be strings", problem_code: .Some("invalid_args") },
-                }
-                continue
-            }
-            cfg.custom_acp_args = args
-        } else {
-            return .Err { message: "customAcpArgs must be an array of strings or null", problem_code: .Some("invalid_args") }
-        }
-    }
-    match host_json_opt_nullable_str(doc, "registryBaseUrl") {
-        .Ok(.Some(.Some(u))) => { cfg.registry_base_url = .Some(u) },
-        .Ok(.Some(.None)) => { cfg.registry_base_url = .None },
-        .Ok(.None) => (),
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    if acp_json_opt_field(doc, "sourceOverride") is .Some(ov_field) {
-        let kind = acp_json_kind_or_null(ov_field)
-        if kind == .Null {
-            cfg.source_override = .None
-        } else if kind == .Object {
-            let .Some(url) = acp_json_opt_str(ov_field, "url") else {
-                return .Err { message: "sourceOverride requires url", problem_code: .Some("invalid_args") }
-            }
-            let .Some(sha) = acp_json_opt_str(ov_field, "sha256") else {
-                return .Err { message: "sourceOverride requires sha256", problem_code: .Some("invalid_args") }
-            }
-            let .Some(ver) = acp_json_opt_str(ov_field, "version") else {
-                return .Err { message: "sourceOverride requires version", problem_code: .Some("invalid_args") }
-            }
-            cfg.source_override = .Some(McliArtifactSpec {
-                runtime: acp_json_opt_str(ov_field, "runtime") ?? runtime.clone(),
-                platform: acp_json_opt_str(ov_field, "platform") ?? server_platform(),
-                arch: acp_json_opt_str(ov_field, "arch") ?? broker_arch_str(),
-                version: ver,
-                binary_name: acp_json_opt_str(ov_field, "binaryName") ?? mcli_default_binary_name(runtime),
-                url,
-                sha256: sha,
-            })
-        } else {
-            return .Err { message: "sourceOverride must be an object or null", problem_code: .Some("invalid_args") }
-        }
-    }
-
     if (try mcli_save_config(db, cfg, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
+    model_catalog_invalidate(mut rt.subs, machine_id, runtime, .None)
     let w = std.json.Writer.with_capacity(128)
     w.begin_object()
     w.field_bool("ok", true)
@@ -1717,7 +1639,7 @@ pub fn domain_runtime_profiles_dispatch(
     if action == "resolveRuntimeCli" { return .Some(rp_handle_resolve_runtime_cli(db, rt, doc, now_ms)) }
     if action == "testConnection" { return .Some(rp_handle_test_connection(db, rt, doc, now_ms)) }
     if action == "queryQuota" { return .Some(rp_handle_query_quota(db, rt, doc, now_ms)) }
-    if action == "configureRuntime" { return .Some(rp_handle_configure_runtime(db, rt, doc, now_ms)) }
+    if action == "configureRuntime" { return .Some(rp_handle_configure_runtime(db, mut rt, doc, now_ms)) }
     if action == "cliInstallStart" || action == "cliInstallRetry" { return .Some(rp_handle_cli_install_start(db, rt, doc, now_ms)) }
     if action == "cliInstallPoll" { return .Some(rp_handle_cli_install_poll(db, rt, doc, now_ms)) }
     if action == "cliInstallCancel" { return .Some(rp_handle_cli_install_cancel(db, doc, now_ms)) }

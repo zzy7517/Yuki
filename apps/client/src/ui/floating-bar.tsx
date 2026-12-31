@@ -1,5 +1,6 @@
 import { type JSX, type ViewStyle, View } from "nsh";
 
+import { floatingGlass } from "./glass";
 import { touchScreen } from "./pointer";
 import { colors, row } from "./theme";
 import { border, control, icon, radius, shadow, space, weight } from "./tokens";
@@ -10,8 +11,7 @@ import { Label } from "./text";
 const floatingBarHeight = 40;
 
 /**
- * Floating or inline batch action bar aligned with Tone UI v1.3 (`ToneFloatingBar`):
- * opaque elevated surface, rolling selection count, Escape dismissal, and action slot.
+ * Batch actions float above content or sit in an opaque inline strip.
  */
 export function FloatingBar(props: {
   /** Number of selected items; when provided alongside `label`, renders a rolling count or label. */
@@ -86,8 +86,8 @@ export function FloatingBar(props: {
           borderRadius: radius.lg,
           borderWidth: border.hair,
           borderColor: c().border,
-          backgroundColor: c().canvas,
           boxShadow: shadow().popover,
+          ...floatingGlass(c(), c().canvas, "bar"),
           pointerEvents: "auto",
           ...props.style,
         }}

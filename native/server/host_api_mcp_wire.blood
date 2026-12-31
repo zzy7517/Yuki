@@ -1426,7 +1426,7 @@ pub fn host_api_reconcile_delivered_dispatches(
         let query_res: DispatchQueryResult = if !supports_query {
             .Unknown { reason: "broker lacks session.queryDispatchV1" }
         } else {
-            match query_responses.lookup(rec.dispatch_key) {
+            match query_responses.get_view(rec.dispatch_key) {
                 .Some(raw) => {
                     let buf = host_str_bytes(raw)
                     let cur = std.json.Cursor.new(buf.view_of())

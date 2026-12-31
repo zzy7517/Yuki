@@ -39,7 +39,7 @@ priv fn dp_handle_create_git(
             .Ok(s) => s,
             .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
         }
-        if seen_keys.lookup(san.canonical_key).is_some() {
+        if seen_keys.contains(san.canonical_key) {
             return .Err {
                 message: "Repository ${san.canonical_key} is already listed in this project.",
                 problem_code: .Some("duplicate_repo"),
@@ -582,7 +582,7 @@ priv fn dp_handle_list_remote_branches(
             let c = checkouts[i]
             if c.repo_id != repo_id { continue }
             if dp_is_primary(db, c.machine_id) || dp_machine_online(db, c.machine_id) {
-                online_bound.push((c.machine_id.clone(), last_used.lookup(c.machine_id) ?? 0i64, c.updated_at))
+                online_bound.push((c.machine_id.clone(), last_used.get_view(c.machine_id) ?? 0i64, c.updated_at))
             } else {
                 let dname = dp_machine_display_name(db, c.machine_id)
                 if !host_vec_contains_str(offline_bound_names, dname) {
@@ -877,7 +877,7 @@ priv fn dp_handle_discover_checkouts(
         while s.step()? is .Row {
             let did = s.column_text(0)?
             let p = s.column_text(1)?
-            if seen_paths.lookup(p).is_none() {
+            if !seen_paths.contains(p) {
                 seen_paths.insert(p.clone(), true)
                 cand_paths.push((p, .Some(did)))
             }
@@ -923,14 +923,14 @@ priv fn dp_handle_discover_checkouts(
         if is_primary {
             if (try std.sys.Fs.stat(root)) is .Err(_) { continue }
             let (itself, found_repos, _) = dp_scan_nested_local(root)
-            if itself && seen_paths.lookup(root).is_none() {
+            if itself && !seen_paths.contains(root) {
                 seen_paths.insert(root.clone(), true)
                 cand_paths.push((root.clone(), .None))
             }
             let take_n = if found_repos.len() < 40u64 { found_repos.len() } else { 40u64 }
             for k in 0..take_n {
                 let np = found_repos[k].0
-                if seen_paths.lookup(np).is_none() {
+                if !seen_paths.contains(np) {
                     seen_paths.insert(np.clone(), true)
                     cand_paths.push((np.clone(), .None))
                 }
@@ -939,7 +939,7 @@ priv fn dp_handle_discover_checkouts(
             let sb = host_str_bytes(scan_json)
             let sc = std.json.Cursor.new(sb.view_of())
             if host_json_parse_object(mut sc) is .Ok(sdoc) {
-                if acp_json_bool_or(sdoc, "itself", false) && seen_paths.lookup(root).is_none() {
+                if acp_json_bool_or(sdoc, "itself", false) && !seen_paths.contains(root) {
                     seen_paths.insert(root.clone(), true)
                     cand_paths.push((root.clone(), .None))
                 }
@@ -950,7 +950,7 @@ priv fn dp_handle_discover_checkouts(
                         if added >= 40u64 { break }
                         let .Some(item) = acp_json_next_elem(mut cur_r) else { break }
                         if acp_json_opt_str(item, "path") is .Some(np) && !np.is_empty() {
-                            if seen_paths.lookup(np).is_none() {
+                            if !seen_paths.contains(np) {
                                 seen_paths.insert(np.clone(), true)
                                 cand_paths.push((np, .None))
                                 added += 1u64
@@ -979,9 +979,9 @@ priv fn dp_handle_discover_checkouts(
         for r_idx in 0..inspected.remotes.len() {
             let rem = inspected.remotes[r_idx]
             let .Some(san) = rem.sanitized else { continue }
-            let .Some(matched_repo_id) = repo_by_key.lookup(san.canonical_key) else { continue }
+            let .Some(matched_repo_id) = repo_by_key.get_view(san.canonical_key) else { continue }
             let dedup = "$matched_repo_id|${inspected.path}"
-            if emitted.lookup(dedup).is_some() { continue }
+            if emitted.contains(dedup) { continue }
             emitted.insert(dedup, true)
             w.begin_object()
             w.field_str("repoId", matched_repo_id)
@@ -1546,7 +1546,7 @@ priv fn dp_handle_convert_to_git(
                 problem_code: .Some("no_git_remote"),
             }
         }
-        if seen_keys.lookup(rsan.canonical_key).is_some() {
+        if seen_keys.contains(rsan.canonical_key) {
             return .Err {
                 message: "Multiple directories point to the same repository (${rsan.canonical_key}).",
                 problem_code: .Some("duplicate_repo"),

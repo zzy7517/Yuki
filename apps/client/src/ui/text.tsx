@@ -1,5 +1,6 @@
+import { Icon as ElyIcon } from "ely/shadcn";
 import { type JSX, type TextStyle, Image, Text, View } from "nsh";
-import { type IconName, iconPaths } from "./icons";
+import { elyGlyph, type IconName, iconPath } from "./icons";
 import {
   type light,
   type TextVariant,
@@ -33,12 +34,12 @@ export function Label(props: {
   const type = textFaces();
   const density = densityDefaults();
   const face = (): TextFace => type(props.variant ?? density().text);
-  const defaultTone = (): "strongInk" | "foreground" =>
+  const heading = (): boolean =>
     props.variant === "title" ||
     props.variant === "subtitle" ||
-    props.variant === "display"
-      ? "strongInk"
-      : "foreground";
+    props.variant === "display";
+  const defaultTone = (): "strongInk" | "foreground" =>
+    heading() ? "strongInk" : "foreground";
   return (
     <Text
       style={{
@@ -48,7 +49,8 @@ export function Label(props: {
             : fontFamily(fonts().interface),
         fontSize: face().size,
         lineHeight: face().line,
-        fontWeight: props.weight ?? weight.regular,
+        fontWeight:
+          props.weight ?? (heading() ? weight.strong : weight.regular),
         fontSmoothing: textSmoothing(),
         color: color()[props.tone ?? defaultTone()],
         numberOfLines: props.lines,
@@ -74,28 +76,61 @@ export function Icon(props: {
   const color = colors();
   const density = densityDefaults();
   const size = (): number => props.size ?? density().icon;
+  const glyphStyle = (): TextStyle => ({
+    color: color()[props.tone ?? "ink"],
+    transform: [{ scale: size() / icon.md }],
+  });
   const src = (): string =>
     `data:image/svg+xml,${encodeURIComponent(
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path fill="${
         color()[props.tone ?? "ink"]
-      }" d="${iconPaths[props.name]}"/></svg>`,
+      }" d="${iconPath(props.name)}"/></svg>`,
     )}`;
   return (
-    <Image
-      testID={props.testID}
-      src={src()}
-      fadeDuration={0}
-      accessibilityLabel={props.accessibilityLabel}
-      accessibilityElementsHidden={
-        props.accessibilityLabel === undefined ||
-        props.accessibilityLabel === ""
+    <If
+      when={elyGlyph(props.name)}
+      else={
+        <Image
+          testID={props.testID}
+          src={src()}
+          fadeDuration={0}
+          accessibilityLabel={props.accessibilityLabel}
+          accessibilityElementsHidden={
+            props.accessibilityLabel === undefined ||
+            props.accessibilityLabel === ""
+          }
+          style={{
+            width: size(),
+            height: size(),
+            flexShrink: 0,
+          }}
+        />
       }
-      style={{
-        width: size(),
-        height: size(),
-        flexShrink: 0,
-      }}
-    />
+    >
+      {(glyph) => (
+        <View
+          style={{
+            width: size(),
+            height: size(),
+            alignItems: "center",
+            justifyContent: "center",
+            flexShrink: 0,
+          }}
+        >
+          <ElyIcon
+            testID={props.testID}
+            glyph={glyph()}
+            label={
+              props.accessibilityLabel === ""
+                ? null
+                : (props.accessibilityLabel ?? null)
+            }
+            size="small"
+            style={glyphStyle()}
+          />
+        </View>
+      )}
+    </If>
   );
 }
 
@@ -116,7 +151,7 @@ export function Caption(props: {
   );
 }
 
-/** The 14px foreground caret at 45% in a 16px slot that ends phone list rows. */
+/** The subdued caret in a 16px slot that ends phone list rows. */
 export function RowChevron(): JSX.Element {
   return (
     <View

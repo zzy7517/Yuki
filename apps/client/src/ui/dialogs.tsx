@@ -1,13 +1,14 @@
-import { type JSX, View } from "nsh";
+import { type JSX, type ViewStyle, computed, View } from "nsh";
 
 import { colors, row, textFaces, textStyle } from "./theme";
-import { control, space, weight } from "./tokens";
+import { floatingGlass, glassConfirmation } from "./glass";
+import { control, radius, space, weight } from "./tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
-import { Modal } from "./dialog";
+import { dialogWidth, Modal } from "./dialog";
 import { Field } from "./input";
 import { Selectable } from "./selectable";
-import { Label } from "./text";
+import { Icon, Label } from "./text";
 
 /**
  * Unified confirmation dialog: compact right-aligned footer on desktop/tablet, bottom sheet with
@@ -29,6 +30,12 @@ export function ConfirmDialog(props: {
   onConfirm: () => void;
   onClose: () => void;
 }): JSX.Element {
+  const c = colors();
+  const content = computed(() => props.children);
+  const glass = (): boolean =>
+    !props.phone && glassConfirmation() && content() === undefined;
+  const action = (): ViewStyle | undefined =>
+    glass() ? { flex: 1, borderRadius: radius.pill } : undefined;
   const body = (): JSX.Element => (
     <>
       <If when={props.description}>
@@ -36,7 +43,7 @@ export function ConfirmDialog(props: {
           {props.description}
         </Label>
       </If>
-      {props.children}
+      {content()}
       <If when={props.error}>
         <Selectable>
           <Label variant="small" tone="red">
@@ -53,9 +60,20 @@ export function ConfirmDialog(props: {
       sheet={props.phone}
       plainSheetHeader={props.phone}
       overPhoneNavigation
-      hideHeader={props.phone}
+      hideHeader={props.phone || glass()}
+      width={glass() ? dialogWidth.sm : undefined}
+      panelStyle={
+        glass()
+          ? {
+              ...floatingGlass(c(), c().canvas, "typing"),
+              borderLeftWidth: 0,
+              borderRadius: radius.confirmation,
+              padding: space[24],
+            }
+          : undefined
+      }
       compact={!props.phone}
-      titleWeight={weight.regular}
+      titleWeight={weight.strong}
       modalFocus={props.modalFocus}
       dismissible={props.busy !== true}
       onClose={props.onClose}
@@ -63,7 +81,15 @@ export function ConfirmDialog(props: {
       <If
         when={props.phone}
         else={
-          <View style={{ paddingTop: space[8], gap: space[8] }}>
+          <View style={{ paddingTop: glass() ? 0 : space[8], gap: space[8] }}>
+            <If when={glass()}>
+              <Icon
+                name={props.tone === "danger" ? "warning" : "info"}
+                tone={props.tone === "danger" ? "red" : "ink"}
+                size={space[32]}
+              />
+              <Label variant="subtitle">{props.title}</Label>
+            </If>
             {body()}
             <View
               style={{
@@ -75,8 +101,9 @@ export function ConfirmDialog(props: {
             >
               <Button
                 label={props.cancelLabel ?? uiText("cancel")}
-                tone="ghost"
-                size={control.md}
+                tone={glass() ? "secondary" : "ghost"}
+                size={glass() ? control.lg : control.md}
+                style={action()}
                 exit
                 disabled={props.busy}
                 onPress={props.onClose}
@@ -84,7 +111,8 @@ export function ConfirmDialog(props: {
               <Button
                 label={props.confirmLabel}
                 tone={props.tone ?? "primary"}
-                size={control.md}
+                size={glass() ? control.lg : control.md}
+                style={action()}
                 disabled={props.disabled}
                 busy={props.busy}
                 onPress={props.onConfirm}
@@ -201,7 +229,7 @@ export function FieldDialog(props: {
       sheet={props.phone}
       plainSheetHeader={props.phone}
       compact={!props.phone}
-      titleWeight={weight.regular}
+      titleWeight={weight.strong}
       overPhoneNavigation
       dismissible={!props.busy}
       onClose={props.onClose}

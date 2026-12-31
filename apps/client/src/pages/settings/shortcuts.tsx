@@ -9,6 +9,7 @@ import {
   focusRing,
   grow,
   Label,
+  Kbd,
   monospaceFont,
   opacity,
   row,
@@ -117,32 +118,6 @@ function shortcutNote(action: WorkspaceAction): string | undefined {
     : undefined;
 }
 
-/** Compact read-only keycap aligned with the Tone UI surface and mono stack. */
-function Keycap(props: { text: string; testID?: string }): JSX.Element {
-  const c = colors();
-  return (
-    <View
-      testID={props.testID}
-      style={{
-        minWidth: control.md,
-        height: control.sm,
-        paddingHorizontal: space[8],
-        borderRadius: radius.sm,
-        borderWidth: border.hair,
-        borderColor: c().border,
-        backgroundColor: c().surface,
-        justifyContent: "center",
-        alignItems: "center",
-        flexShrink: 0,
-      }}
-    >
-      <Label variant="small" mono tone="ink" weight={weight.medium} lines={1}>
-        {props.text}
-      </Label>
-    </View>
-  );
-}
-
 function KeycapList(props: {
   id: string;
   tokens: readonly KeyToken[];
@@ -165,7 +140,7 @@ function KeycapList(props: {
                 /
               </Label>
             </If>
-            <Keycap text={formatToken(token())} />
+            <Kbd keys={[formatToken(token())]} size="large" />
           </>
         )}
       </Each>

@@ -1,42 +1,16 @@
-import {
-  colors,
-  focusRing,
-  fontFamily,
-  Fonts,
-  row,
-  Screen,
-  textFaces,
-  textStyle,
-  Button,
-  Icon,
-  Label,
-  avatar,
-  control,
-  icon,
-  opacity,
-  radius,
-  shadow,
-  space,
-} from "../ui";
 import type { AgentView, MachineView } from "@yuki/client-contracts";
 import { mentionLabel } from "@yuki/client-contracts/composer-target";
-import { type ViewStyle, View, type JSX } from "nsh";
-import { type SelectItem, Select } from "nsh/base";
-
-import { AgentFace } from "./agent-face";
+import { computed, type JSX, type ViewStyle } from "nsh";
+import type { SelectItem } from "nsh/base";
 
 import { uiText } from "../i18n";
 import { useHost } from "../services/host";
 import { canLead, leaderCandidates } from "../services/leader";
+import { LayoutSelect, avatar, control, space } from "../ui";
+import { AgentFace } from "./agent-face";
 
 /** The picker's popup, wide enough for a disambiguated name. */
 const popupWidth = 288;
-const popupHeight = 312;
-const searchHeight = 36;
-/** A choice's row in a phone sheet. */
-const sheetRowHeight = 52;
-/** How much of the screen a phone's sheet may take. */
-const sheetMaxHeight = "80%";
 
 /**
  * Who a project's Leader is, chosen among the agents that run on the project's machine: a
@@ -64,12 +38,7 @@ export function LeaderSelect(props: {
   /** The agents to list, where the caller already has them; else those on the machine. */
   candidates?: () => AgentView[];
 }): JSX.Element {
-  const c = colors();
-  const type = textFaces();
-  const fonts = Fonts();
-  const layout = Screen();
   const host = useHost();
-  const phone = (): boolean => layout() === "phone";
   const candidates =
     props.candidates ??
     ((): AgentView[] =>
@@ -79,30 +48,28 @@ export function LeaderSelect(props: {
         host.list<MachineView>("machines").find((one) => one.kind === "primary")
           ?.id,
       ));
-  const chosen = (): AgentView | undefined =>
-    candidates().find((agent) => agent.id === props.value);
   /** The rows in the order drawn: those that can be a Leader by name, then the rest. */
-  const rows = (): AgentView[] => {
+  const rows = computed((): AgentView[] => {
     const all = candidates();
     return [
       ...all.filter((agent) => canLead(agent)),
       ...all.filter((agent) => !canLead(agent)),
     ];
-  };
+  });
   /** The machine has agents, and not one of them can be a Leader. */
-  const noneCanLead = (): boolean =>
-    rows().length > 0 && !rows().some((agent) => canLead(agent));
+  const noneCanLead = (): boolean => rows().length > 0 && !canLead(rows()[0]);
   // Two agents of one name are told apart as `@` tells them: by the start of their id.
-  const items = () =>
+  const items = computed((): SelectItem[] =>
     noneCanLead()
       ? []
       : rows().map(
           (agent): SelectItem => ({
             value: agent.id,
-            title: mentionLabel(agent, candidates()),
+            title: mentionLabel(agent, rows()),
             disabled: !canLead(agent),
           }),
-        );
+        ),
+  );
   /**
    * What the empty list says: the machine's name, as a person knows it, for "no agent on it yet";
    * a project with no folder yet is on no machine, and says to link one.
@@ -117,160 +84,34 @@ export function LeaderSelect(props: {
           .find((one) => one.id === props.machineId)?.name ?? props.machineId)
       : uiText("sshHostThisComputer");
   };
-  const item = (id: string, title: string): JSX.Element => {
-    // Dimmed and saying so: the agent is on the machine, and is no Leader.
-    const noLeader = !canLead(candidates().find((agent) => agent.id === id));
-    return (
-      <View
-        style={{
-          ...row,
-          flex: 1,
-          height: phone() ? sheetRowHeight : control.md,
-          gap: phone() ? space[12] : space[8],
-          paddingHorizontal: phone() ? space[16] : space[12],
-          ...(phone() ? { borderTopWidth: 1, borderColor: c().border } : {}),
-          backgroundColor: id === chosen()?.id ? c().selected : "transparent",
-          opacity: noLeader ? opacity.disabled : undefined,
-        }}
-      >
-        <AgentFace id={id} size={avatar.sm} />
-        <Label
-          variant="small"
-          lines={1}
-          tone={noLeader ? "muted" : "ink"}
-          style={{ flex: 1 }}
-        >
-          {title}
-        </Label>
-        <If when={noLeader}>
-          <Label
-            variant="caption"
-            lines={1}
-            tone="muted"
-            style={{ flexShrink: 0 }}
-          >
-            {uiText("leaderCantLead")}
-          </Label>
-        </If>
-        <View style={{ width: space[12], height: space[12], flexShrink: 0 }}>
-          <If when={id === chosen()?.id}>
-            <Icon name="check" size={icon.sm} />
-          </If>
-        </View>
-      </View>
-    );
+  const emptyText = (): string => {
+    if (props.machineId === "") {
+      return machine();
+    }
+    return noneCanLead()
+      ? uiText("leaderNoneCapable", { machine: machine() })
+      : uiText("leaderNoneOnMachine", { machine: machine() });
   };
   return (
-    <Select
+    <LayoutSelect
       accessibilityLabel={props.accessibilityLabel ?? uiText("leaderPick")}
       disabled={props.disabled}
       items={items()}
-      value={chosen()?.id ?? null}
+      value={props.value ?? null}
+      placeholder={uiText("leaderUnset")}
       searchable
       searchPlaceholder={uiText("leaderPickSearch")}
-      searchAccessibilityLabel={uiText("leaderPickSearch")}
-      cover={false}
-      offset={2}
-      backdropStyle={phone() ? { backgroundColor: c().sheetScrim } : undefined}
-      popupStyle={
-        phone()
-          ? {
-              width: "100%",
-              borderWidth: 0,
-              borderTopWidth: 1,
-              borderColor: c().strong,
-              backgroundColor: c().canvas,
-              maxHeight: sheetMaxHeight,
-            }
-          : {
-              minWidth: popupWidth,
-              borderWidth: 1,
-              borderColor: c().strong,
-              borderRadius: radius.lg,
-              overflow: "hidden",
-              backgroundColor: c().canvas,
-              boxShadow: shadow().popover,
-              maxHeight: popupHeight,
-            }
-      }
-      searchStyle={{
-        color: c().ink,
-        placeholderColor: c().muted,
-        fontFamily: fontFamily(fonts().interface),
-        ...textStyle(type("small")),
-        paddingHorizontal: phone() ? space[16] : space[12],
-        height: phone() ? control.touch : searchHeight,
-        backgroundColor: "transparent",
-        borderBottomWidth: 1,
-        borderColor: c().border,
-      }}
-      itemStyle={{
-        minHeight: phone() ? sheetRowHeight : control.md,
-        paddingHorizontal: 0,
-        color: c().ink,
-        fontFamily: fontFamily(fonts().interface),
-        fontSize: type("small").size,
-      }}
-      empty={
-        <View
-          style={{
-            alignItems: "center",
-            gap: space[8],
-            paddingVertical: space[16],
-            paddingHorizontal: space[12],
-          }}
-        >
-          <Label variant="small" tone="muted">
-            {props.machineId === ""
-              ? machine()
-              : noneCanLead()
-                ? uiText("leaderNoneCapable", { machine: machine() })
-                : uiText("leaderNoneOnMachine", { machine: machine() })}
-          </Label>
-          <If when={props.onCreateAgent}>
-            <Button
-              label={uiText("leaderNewAgent")}
-              icon="plus"
-              tone="primary"
-              size={phone() ? control.touch : control.md}
-              onPress={() => props.onCreateAgent?.()}
-            />
-          </If>
-        </View>
-      }
-      renderItem={(entry) => item(entry.value, entry.title)}
-      trigger={
-        <View
-          hoverStyle={{ borderColor: c().strong }}
-          focusVisibleStyle={focusRing(c())}
-          style={{
-            ...row,
-            height: control.md,
-            gap: space[8],
-            paddingHorizontal: space[8],
-            borderWidth: 1,
-            borderColor: c().border,
-            borderRadius: radius.md,
-            backgroundColor: c().input,
-            cursor: props.disabled === true ? "default" : "pointer",
-            opacity: props.disabled === true ? opacity.disabled : undefined,
-            ...props.triggerStyle,
-          }}
-        >
-          <If when={chosen()}>
-            {(agent) => <AgentFace id={agent().id} size={avatar.sm} />}
-          </If>
-          <Label
-            variant="small"
-            lines={1}
-            tone={chosen() ? "ink" : "muted"}
-            style={{ flex: 1 }}
-          >
-            {(chosen() && mentionLabel(chosen()!, candidates())) ??
-              uiText("leaderUnset")}
-          </Label>
-          <Icon name="down" size={icon.sm} tone="muted" />
-        </View>
+      menuWidth={popupWidth}
+      offset={space[2]}
+      itemStyle={{ minHeight: control.md }}
+      triggerStyle={props.triggerStyle}
+      renderLeading={(id) => <AgentFace id={id} size={avatar.sm} />}
+      disabledText={uiText("leaderCantLead")}
+      emptyText={items().length === 0 ? emptyText() : undefined}
+      emptyAction={
+        props.onCreateAgent
+          ? { label: uiText("leaderNewAgent"), onPress: props.onCreateAgent }
+          : undefined
       }
       onChange={({ value }) => {
         if (value !== null && value !== "") {

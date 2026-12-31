@@ -1,0 +1,205 @@
+namespace yuki_server
+
+// ============================================================================
+// Connected SSH Remote Spec Resolution, Env-Hardened Bridge & Daemon Auto-Start
+// Companion to `host_ssh_client.blood` (keeps `host_ssh_client.blood <= 1,800L`).
+//
+// Ensures every post-connect remote daemon RPC (`ssh_remote_open_for_machine` /
+// `ssh_remote_machine_rpc`) reuses the EXACT SSH route established by
+// `domain_ssh_connect.blood` & `ssh_places.blood`:
+// 1. Private `<dataDir>/ssh/known_hosts` FIRST via `dssh_resolve_host_keys`
+//    (plus user `UserKnownHostsFile` from cached `ssh -G`).
+// 2. Active standing ControlMaster (`controlSocket`) via `dssh_slave_base_args`
+//    (falling back to `dssh_direct_base_args`), so password/passphrase-authed
+//    and multiplexed hosts never fail with `Permission denied` or host-key errors.
+// 3. Sanitized SSH env (`dssh_build_ssh_env(.None)` + `remote_meta_json.envAuthSock`
+//    fallback) and `remote_meta_json.sshBin` fallback.
+// 4. Hardened bridge binary fallback handling both file- and dir-symlink
+//    `versions/current`, plus portable stale-socket daemon restart on `no-daemon`.
+// ============================================================================
+
+priv fn ssh_connected_env(meta_auth_sock: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let env = dssh_build_ssh_env(.None)
+    if meta_auth_sock is .Some(auth_sock) && !auth_sock.is_empty() {
+        if dssh_extract_env_var(env, "SSH_AUTH_SOCK").is_empty() {
+            env.push("SSH_AUTH_SOCK=$auth_sock")
+        }
+    }
+    env
+}
+
+priv struct SshRouteDirs {
+    data_dir: str
+    config_dir: str
+}
+
+priv fn ssh_route_dirs(rt: HostRuntimeState) -> SshRouteDirs needs { std.sys.Env } {
+    SshRouteDirs { data_dir: rt.subs.data_dir.clone(), config_dir: dssh_config_dir(rt) }
+}
+
+priv fn ssh_resolve_connected_spec(
+    db: SqliteDb,
+    dirs: SshRouteDirs,
+    machine_id: str,
+    owner_host_id: str,
+    ssh_conn_gen: u64,
+) -> Result<(HostRemoteSshSpec, Option<str>, Vec<str>), (str, str)>
+    needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let rec = match try dssh_find_host_by_machine(db, machine_id) {
+        .Ok(.Some(h)) => h,
+        .Ok(.None) => return .Err(("machine_offline", "remote machine '$machine_id' has no registered SSH host")),
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let conn = match try dssh_get_connection(db, rec.id, rec.created_at) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if conn.status != "connected" {
+        return .Err(("machine_offline", "SSH host '${rec.host}' is not connected (status: ${conn.status})"))
+    }
+    let cur_gen = match try domain_ssh_read_conn_gen(db, rec.id) {
+        .Ok(g) => g,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if cur_gen == 0u64 || (ssh_conn_gen > 0u64 && cur_gen != ssh_conn_gen) {
+        return .Err(("machine_offline", "SSH connection generation changed for '${rec.host}'"))
+    }
+
+    let default_root = match std.sys.Env.var("YUKI_SSH_REMOTE_ROOT") {
+        .Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => "${rec.machine_home ?? "."}/.yuki-remote",
+    }
+    let remote_root = default_root.clone()
+    let socket_path = std.path.join(std.path.join(default_root, "blood"), "agent.sock")
+    let binary_path = std.path.join(std.path.join(std.path.join(default_root, "versions"), "current"), "yuki-server")
+    let expected_sha: Option<str> = .None
+    let meta_ssh_bin: Option<str> = .None
+    let meta_auth_sock: Option<str> = .None
+    let meta_config_dir: Option<str> = .None
+    if api_ssh_read_remote_meta(db, rec.id) is .Some(meta_raw) {
+        let mcur = std.json.Cursor.new(meta_raw)
+        if (try mcur.next_doc()) is .Ok(.Some(mdoc)) {
+            if acp_json_opt_str(mdoc, "remoteRoot") is .Some(v) && !v.is_empty() { remote_root = v }
+            if acp_json_opt_str(mdoc, "socketPath") is .Some(v) && !v.is_empty() { socket_path = v }
+            if acp_json_opt_str(mdoc, "binaryPath") is .Some(v) && !v.is_empty() { binary_path = v }
+            if acp_json_opt_str(mdoc, "expectedSha256") is .Some(v) && !v.is_empty() { expected_sha = .Some(v) }
+            if acp_json_opt_str(mdoc, "sshBin") is .Some(v) && !v.is_empty() { meta_ssh_bin = .Some(v) }
+            if acp_json_opt_str(mdoc, "envAuthSock") is .Some(v) && !v.is_empty() { meta_auth_sock = .Some(v) }
+            if acp_json_opt_str(mdoc, "configDir") is .Some(v) && !v.is_empty() { meta_config_dir = .Some(v) }
+        }
+    }
+
+    let ssh_bin = match places_find_in_path("ssh") {
+        .Some(b) => b,
+        .None => match meta_ssh_bin {
+            .Some(b) => {
+                if places_is_exec_file(b) {
+                    b
+                } else {
+                    return .Err(("machine_offline", "The ssh binary is not available on this host"))
+                }
+            },
+            .None => return .Err(("machine_offline", "The ssh binary is not available on this host")),
+        },
+    }
+
+    let isolated = match std.sys.Env.var("YUKI_SSH_CONFIG_DIR") {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
+    }
+    let config_dir = if isolated {
+        dirs.config_dir.clone()
+    } else {
+        match meta_config_dir {
+            .Some(cd) if !cd.is_empty() && cd.byte(0) == '/' => cd,
+            _ => dirs.config_dir.clone(),
+        }
+    }
+    let cfg_file = std.path.join(config_dir, "config")
+    let cfg_opt: Option<str> = if dssh_is_confined_regular_or_internal_symlink(config_dir, cfg_file) {
+        .Some(cfg_file)
+    } else {
+        .None
+    }
+    let pinned_fp: Option<str> = match try dssh_get_machine_fingerprint(db, rec.machine_id) {
+        .Ok(fp) => fp,
+        .Err(_) => .None,
+    }
+    let keys = dssh_resolve_host_keys(
+        db,
+        .Some(ssh_bin.clone()),
+        rec,
+        config_dir,
+        cfg_opt,
+        dirs.data_dir,
+        pinned_fp,
+        host_now_ms(),
+    )
+    let base_args = match dssh_read_active_master_socket(db, rec.id) {
+        .Some(sock) => dssh_slave_base_args(rec, cfg_opt, keys, sock, isolated),
+        .None => dssh_direct_base_args(rec, cfg_opt, keys, isolated),
+    }
+    let ssh_env = ssh_connected_env(meta_auth_sock)
+    let spec = HostRemoteSshSpec {
+        machine_id: machine_id.clone(),
+        ssh_host_id: rec.id.clone(),
+        owner_host_id: owner_host_id.clone(),
+        ssh_conn_gen: cur_gen,
+        ssh_bin,
+        base_args,
+        remote_root,
+        socket_path,
+        binary_path,
+        remote_home: rec.machine_home.clone(),
+    }
+    .Ok((spec, expected_sha, ssh_env))
+}
+
+priv fn ssh_bridge_remote_script(binary_path: str, socket_path: str) -> str {
+    let q_bin = ssh_shell_quote(binary_path)
+    let q_sock = ssh_shell_quote(socket_path)
+    "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then CUR=$$(dirname \"$$SOCK\")/../versions/current; if [ -f \"$$CUR\" ] && [ -x \"$$CUR\" ]; then BIN=\"$$CUR\"; else BIN=\"$$CUR/yuki-server\"; fi; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
+}
+
+priv fn ssh_remote_ensure_daemon_started_env(
+    spec: HostRemoteSshSpec,
+    ssh_env: Vec<str>,
+) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
+    let script = dssh_start_script(DsshStartDaemonSpec {
+        remote_root: spec.remote_root.clone(), socket_path: spec.socket_path.clone(),
+        binary_path: spec.binary_path.clone(), fingerprint_sha: "", force_restart: true,
+    })
+    let cmd = std.sys.command(spec.ssh_bin)
+    for arg in spec.base_args { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
+    cmd.env = .Some(ssh_env.clone())
+    match dssh_run_captured(cmd, 10_000u64) {
+        .Ok((_, _, _, true)) => .Err("starting remote daemon timed out after 10000ms"),
+        .Ok((0, stdout, _, _)) if stdout.contains("YUKI_START_OK\t") => .Ok(()),
+        .Ok((code, _, _, _)) => .Err("remote daemon start failed (code=$code)"),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+priv fn ssh_open_connected_bridge(
+    spec: HostRemoteSshSpec, expected_sha: Option<str>, ssh_env: Vec<str>, auto_start: bool,
+) -> Result<SshRemoteClient, (str, str)> needs { std.sys.Process, std.sys.Clock } {
+    let machine_id = spec.machine_id
+    let opened = match try ssh_client_open_bridge(spec, .Some(ssh_env.clone()), expected_sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+        .Ok(.Some(c)) => move c,
+        .Ok(.None) => {
+            if !auto_start { return .Err(("machine_offline", "remote daemon is not running on '$machine_id'")) }
+            if ssh_remote_ensure_daemon_started_env(spec, ssh_env) is .Err(msg) {
+                return .Err(("machine_offline", "remote daemon unavailable on '$machine_id': $msg"))
+            }
+            match try ssh_client_open_bridge(spec, .Some(ssh_env.clone()), expected_sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+                .Ok(.Some(c2)) => move c2,
+                .Ok(.None) => return .Err(("machine_offline", "remote daemon still unavailable after start on '$machine_id'")),
+                .Err(err) => return .Err(("machine_offline", "remote daemon unreachable on '$machine_id': ${err.format()}")),
+            }
+        },
+        .Err(err) => return .Err(("machine_offline", "remote daemon unreachable on '$machine_id': ${err.format()}")),
+    }
+    .Ok(move opened)
+}

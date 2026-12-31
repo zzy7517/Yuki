@@ -1263,7 +1263,7 @@ priv fn domain_conv_handle_read_memory_events(
                             let .Some(el) = acp_json_next_elem(mut earr) else { break }
                             let eid_val = acp_json_opt_i64(el, "eventId") ?? 0i64
                             let eid_key = "$eid_val"
-                            if seen.lookup(eid_key).is_none() {
+                            if !seen.contains(eid_key) {
                                 seen.insert(eid_key, true)
                                 if (try acp_cursor_raw_str(el)) is .Ok(raw_el) {
                                     if emitted > 0u64 { merged.push_byte(',') }
@@ -1335,7 +1335,7 @@ priv fn domain_conv_handle_search_memory(
                         let .Some(el) = acp_json_next_elem(mut harr) else { break }
                         let eid_val = acp_json_opt_i64(el, "eventId") ?? 0i64
                         let eid_key = "$eid_val"
-                        if seen.lookup(eid_key).is_none() {
+                        if !seen.contains(eid_key) {
                             seen.insert(eid_key, true)
                             if (try acp_cursor_raw_str(el)) is .Ok(raw_el) {
                                 if emitted > 0i64 { merged.push_byte(',') }

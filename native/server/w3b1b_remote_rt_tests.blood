@@ -241,7 +241,7 @@ test "M-033: hello advertises all 28 new RPCs and runtime.{inventory,commands,sk
             "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"runtime.tools\",\"params\":{\"runtimeId\":\"claude\",\"installation\":$inst}}",
         )?
         assert r_tools[0].contains("\"Bash\"")
-        let r_models = w3b1b_dispatch_collect(
+        let r_models = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"codex\",\"installation\":$inst_codex}}",
         )?
@@ -957,13 +957,13 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
 
         // 1. Claude real probe + 60s TTL cache hit (second call does NOT re-exec script).
         let cl_enc = std.json.encode<str>(fake_claude)
-        let r_cl1 = w3b1b_dispatch_collect(
+        let r_cl1 = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"claude\",\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$cl_enc}}}",
         )?
         assert r_cl1[0].contains("\"claude-opus-4-6\"")
         assert r_cl1[0].contains("\"status\":\"ok\"")
-        let r_cl2 = w3b1b_dispatch_collect(
+        let r_cl2 = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"claude\",\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$cl_enc}}}",
         )?
@@ -973,7 +973,7 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
 
         // 2. Codex multi-page app-server discovery.
         let cx_enc = std.json.encode<str>(fake_codex)
-        let r_cx = w3b1b_dispatch_collect(
+        let r_cx = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"codex\",\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$cx_enc}}}",
         )?
@@ -983,7 +983,7 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
 
         // 3. Cursor groups effort variants into reasoningEfforts and flags unauthenticated login prompts.
         let cur_enc = std.json.encode<str>(fake_cursor)
-        let r_cur = w3b1b_dispatch_collect(
+        let r_cur = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"cursor\",\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$cur_enc}}}",
         )?
@@ -993,7 +993,7 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
         assert r_cur[0].contains("\"grok-4.7-fast\"")
 
         remote.login_env.overlay.insert("FAKE_UNAUTH", "1")
-        let r_cur_unauth = w3b1b_dispatch_collect(
+        let r_cur_unauth = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"cursor\",\"refresh\":true,\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$cur_enc}}}",
         )?
@@ -1001,13 +1001,14 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
 
         // 4. OpenCode JSON models discovery.
         let oc_enc = std.json.encode<str>(fake_opencode)
-        let r_oc = w3b1b_dispatch_collect(
+        let r_oc = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"opencode\",\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$oc_enc}}}",
         )?
         assert r_oc[0].contains("\"anthropic/claude-sonnet\"")
 
-        // 5. Uninstalled CLI -> unavailable, empty models; unsupported runtime (`kimi`) -> unsupported.
+        // 5. Uninstalled CLI -> unavailable, empty models; unsupported runtime (`qoder`) -> unsupported.
+        remote.login_env.overlay.insert("HOME", tmp.path())
         remote.login_env.overlay.insert("PATH", std.path.join(tmp.path(), "empty-path"))
         let r_missing = w3b1b_dispatch_collect(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
@@ -1018,7 +1019,7 @@ test "Gap 2: runtime.models discovers real claude/codex/cursor/opencode models, 
 
         let r_unsup = w3b1b_dispatch_collect(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
-            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"kimi\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"qoder\"}}",
         )?
         assert r_unsup[0].contains("\"status\":\"unsupported\"")
 
@@ -1169,7 +1170,7 @@ test "Gap 2: runtime.admin real PTY login/answer/cancel + logout + opencode prov
         let cli = BrokerClient.new(1u64, 73i32, now_ms)
 
         // 1. Real PTY login -> URL + code + prompt -> answer -> logged_in + child received answer!
-        let r_login = w3b1b_dispatch_collect(
+        let r_login = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"claude\",\"request\":{\"action\":\"login\"}}}",
         )?
@@ -1182,7 +1183,7 @@ test "Gap 2: runtime.admin real PTY login/answer/cancel + logout + opencode prov
         let .Some(pr) = acp_json_opt_field(lres, "prompt") else { assert false; return }
         let .Some(pid) = acp_json_opt_str(pr, "id") else { assert false; return }
 
-        let r_ans = w3b1b_dispatch_collect(
+        let r_ans = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"claude\",\"request\":{\"action\":\"answer\",\"ticket\":${std.json.encode<str>(tid)},\"promptId\":${std.json.encode<str>(pid)},\"answer\":\"ABCD-1234\"}}}",
         )?
@@ -1431,7 +1432,7 @@ test "Verifier #1148 regressions: async admin install/upgrade poll status, Local
             rt_ext.admin_tickets.insert(tid.clone(), DaAdminTicket {
                 ticket: tid.clone(), lock_key: da_admin_lock_key("claude", .None), machine_id: "remote", runtime: "claude",
                 profile_id: .None, action: act.clone(), owner_pid: std.os.current_pid().to_i64(),
-                master_fd: fd_out[0], child_pid: pid_out[0], child_start: cstart, job_id: .None,
+                master_fd: fd_out[0], child_pid: pid_out[0], exit_code: .None, child_start: cstart, job_id: .None,
                 url: .None, code: .None, instructions: .None, prompt_id: .None, prompt_kind: .None,
                 prompt_message: .None, prompt_seq: 0i64, output_tail: "", created_at: now_ms,
                 expires_at: now_ms + 60_000i64,
@@ -1557,7 +1558,7 @@ test "Audit #1163: runtime.admin non-shell upgrade/unsupported install, non-bloc
         // Explicit non-shell `upgrade` runs `<claude> update` directly (never `/bin/sh -c`!).
         let fake_claude = std.path.join(fake_bin, "claude")
         w3b1b_write_exec_script(fake_claude, "#!/bin/sh\nif [ \"$$1\" = \"update\" ]; then printf 'ARGS:%s\\n' \"$$*\" > '$upg_log'; exit 0; fi\nif [ \"$$1\" = \"auth\" ] && [ \"$$2\" = \"logout\" ]; then exit 0; fi\nexit 0\n")?
-        let r_upg = w3b1b_dispatch_collect(
+        let r_upg = w3b1b_wait_reply(
             mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"claude\",\"request\":{\"action\":\"upgrade\"}}}",
         )?
@@ -1630,5 +1631,136 @@ test "Audit #1163: runtime.admin non-shell upgrade/unsupported install, non-bloc
         )?
         assert !r_s2.is_empty() && r_s2[r_s2.len() - 1].contains("\"error\"")
         assert state.mcp_bridges.bridge_ids_for_host("h-dup-2").is_empty()
+    }
+}
+
+test "Track 3: runtime.configure 0600+symlink guard, testOnly ACP probe, batch inventory, session.start, headless login & offline custom ACP schedule" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-remote-cfg")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let fake_home = std.path.join(tmp.path(), "home")
+        let local_bin = std.path.join(std.path.join(fake_home, ".local"), "bin")
+        let work_cwd = std.path.join(tmp.path(), "ws")
+        std.sys.Fs.make_dir_all(local_bin)?
+        std.sys.Fs.make_dir_all(work_cwd)?
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let now_ms = host_now_ms()
+        let cfg = BrokerConfig.default_for(root, "fp-t3-remote-cfg")
+        cfg.home = fake_home.clone()
+        let state = BrokerState.new(move cfg, move paths, std.os.current_pid(), now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        remote.login_env.overlay.insert("HOME", fake_home.clone())
+        remote.login_env.overlay.insert("PATH", "/usr/bin:/bin")
+        defer { remote_shutdown_all_ptys(move remote) }
+        let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
+        let sched_ext = remote_sched_state_new(root)
+        let brw_ext = remote_brw_state_new(root, 60_000u64, 60_000u64)
+        let cli = BrokerClient.new(101u64, 920i32, now_ms)
+
+        // 1. Hello advertises `runtime.configure` and `runtime.inventory.batch`.
+        let r_hello = w3b1b_dispatch_collect(mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")?
+        assert r_hello[0].contains("\"runtime.configure\"") && r_hello[0].contains("\"runtime.inventory.batch\"")
+
+        // 2. Create mock ACP binary speaking `initialize`, `session/new` (`configOptions`), and `session/prompt`.
+        let mock_acp = std.path.join(tmp.path(), "mock-remote-acp")
+        let sched_marker = std.path.join(tmp.path(), "sched-ran.txt")
+        w3b1b_write_exec_script(mock_acp, "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    msg = json.loads(line)\n    mid, meth = msg.get('id'), msg.get('method')\n    if meth == 'initialize':\n        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentInfo':{'name':'RemoteAgent'}}}), flush=True)\n    elif meth == 'session/new':\n        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s-acp-1','configOptions':[{'category':'model','currentValue':'ra-pro','options':[{'value':'ra-pro','name':'RA Pro'},{'value':'ra-fast','name':'RA Fast'}]},{'category':'thought_level','options':[{'value':'low','name':'Low'},{'value':'high','name':'High'}]}]}}), flush=True)\n    elif meth == 'session/prompt':\n        open('$sched_marker','w').write('args:' + ' '.join(sys.argv[1:]))\n        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s-acp-1','update':{'content':{'text':'custom-acp-sched-ok'}}}}), flush=True)\n        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}), flush=True)\n        break\n")?
+
+        // 3. `runtime.configure` with `testOnly: true` runs live ACP probe WITHOUT writing `runtime-configs.json`.
+        let acp_j = std.json.encode<str>(mock_acp)
+        let r_test = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"acp.remote-agent\",\"label\":\"Remote Agent\",\"customAcpCommand\":$acp_j,\"customAcpArgs\":[\"--acp\",\"--mode=ci\"],\"testOnly\":true}}",
+        )?
+        assert r_test[0].contains("\"ra-pro\"") && r_test[0].contains("\"high\"") && r_test[0].contains("\"removed\":false")
+        assert (try std.sys.Fs.lstat(remote_rt_configs_path(root))).is_err()
+        assert rt_ext.model_catalogs.keys().is_empty()
+
+        // 4. Symlink at `<remoteRoot>/runtime-configs.json` is rejected fail-closed!
+        let cfg_path = remote_rt_configs_path(root)
+        let decoy = std.path.join(tmp.path(), "decoy.json")
+        std.sys.Fs.write(decoy, std.bytes.of_str("{}"))?
+        std.sys.Fs.symlink(decoy, cfg_path)?
+        let r_sym = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"acp.remote-agent\",\"customAcpCommand\":$acp_j}}",
+        )?
+        assert r_sym[0].contains("\"error\"") && r_sym[0].contains("symbolic link")
+        std.sys.Fs.remove(cfg_path)?
+
+        // 5. Persistent `runtime.configure` writes `0600` `runtime-configs.json` + invalidates cache; bad `explicitCliPath` reports `invalid_cli_path`.
+        let r_save = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"acp.remote-agent\",\"label\":\"Remote Agent\",\"customAcpCommand\":$acp_j,\"customAcpArgs\":[\"--acp\",\"--mode=ci\"]}}",
+        )?
+        assert r_save[0].contains("\"custom-acp\"")
+        assert r_save[0].contains("\"ra-pro\"") || r_save[0].contains("\"modelsPending\":true")
+        devrt_finish_probes(mut state, mut rt_ext)
+        let st = std.sys.Fs.lstat(cfg_path)?
+        assert st.kind == .File && (st.mode & 511u16) == 384u16
+        let r_bad_exp = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"claude\",\"explicitCliPath\":\"/nonexistent/claude-bin\",\"reuseLocalCli\":true}}",
+        )?
+        assert r_bad_exp[0].contains("\"errorCode\":\"invalid_cli_path\"") && r_bad_exp[0].contains("\"source\":\"explicit_path\"")
+
+        // 6. Augmented PATH discovers CLI under `$HOME/.local/bin` + single batch `runtime.inventory` returns `acp.remote-agent` + inline models + `errorCode`/`source`/`config`.
+        let codex_args_log = std.path.join(tmp.path(), "codex-login.log")
+        let fake_codex = std.path.join(local_bin, "codex")
+        remote.login_env.overlay.insert("CODEX_PATH", fake_codex.clone())
+        w3b1b_write_exec_script(fake_codex, "#!/bin/sh\nif [ \"$$1\" = \"login\" ]; then printf '%s' \"$$*\" > '$codex_args_log'; exit 0; fi\nexit 0\n")?
+        let r_batch = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"runtime.inventory\",\"params\":{\"batch\":true}}",
+        )?
+        assert r_batch[0].contains("\"id\":\"acp.remote-agent\"") && r_batch[0].contains("\"ra-pro\"") && r_batch[0].contains("\"source\":\"custom_acp\"")
+        assert r_batch[0].contains("\"errorCode\":\"invalid_cli_path\"") && r_batch[0].contains("\"reuseLocalCli\":true")
+        assert r_batch[0].contains(fake_codex)
+
+        // 7. Remote `runtime.admin` login uses headless `--device-auth` for `codex` (and discovers it via `$HOME/.local/bin`!).
+        let r_login = w3b1b_wait_reply(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"codex\",\"request\":{\"action\":\"login\"}}}",
+        )?
+        assert r_login[0].contains("\"logged_in\"")
+        assert std.sys.Fs.read_text(codex_args_log)?.contains("--device-auth")
+
+        // 8. Remote `session.start` injects `acp.remote-agent` command & args from `runtime-configs.json`.
+        let cwd_j = std.json.encode<str>(work_cwd)
+        let s_req = host_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-acp\",\"runtimeId\":\"acp.remote-agent\",\"options\":{\"cwd\":$cwd_j}}}")
+        let .Ok(.Some(s_rw)) = remote_rt_prepare_session_start(state, remote, s_req.view_of()) else { assert false; return }
+        let s_rw_str = s_rw.into_str_lossy()
+        assert s_rw_str.contains("\"acpCommand\":$acp_j") && s_rw_str.contains("\"--mode=ci\"")
+
+        // 9. Offline `schedules.runNow` executes `acp.remote-agent` via `<remoteRoot>/runtime-configs.json`!
+        let _ = w3b1b_dispatch_collect(mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"schedules.bind\",\"params\":{\"scope\":\"sc-t3\",\"localIds\":[]}}")?
+        let r_up = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"schedules.upsert\",\"params\":{\"schedule\":{\"id\":\"sch-acp-1\",\"name\":\"Custom ACP\",\"prompt\":\"run check\",\"runtimeId\":\"acp.remote-agent\",\"cwd\":$cwd_j,\"cron\":\"0 9 * * *\",\"timezone\":\"UTC\",\"isolation\":\"local\",\"status\":\"active\",\"runCount\":0,\"updatedAt\":$now_ms}}}",
+        )?
+        assert r_up[0].contains("\"synced\":true")
+        let _ = w3b1b_dispatch_collect(mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"schedules.runNow\",\"params\":{\"id\":\"sch-acp-1\"}}")?
+        state.clients.insert(920i32, move cli)
+        let dl_s = std.sys.Clock.now() + 5_000_000_000u64
+        let spoll = std.sys.Poll.open()?
+        let sevs: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+        while remote_sched_has_in_flight(sched_ext) && std.sys.Clock.now() < dl_s {
+            remote_sched_poll_jobs(mut state, mut sched_ext, host_now_ms())
+            if remote_sched_has_in_flight(sched_ext) {
+                let _ = try { std.sys.Poll.wait(mut spoll, mut sevs, .Some(10_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+            }
+        }
+        std.sys.Poll.close(mut spoll) ?? ()
+        assert !remote_sched_has_in_flight(sched_ext)
+        let .Some(cli3) = state.clients.remove(920i32) else { assert false; return }
+        let sframes = w3b1b_drain_frames(mut cli3)?
+        let joined = std.text.join(sframes, "\n")
+        assert joined.contains("custom-acp-sched-ok") && joined.contains("\"status\":\"succeeded\"")
+        assert std.sys.Fs.read_text(sched_marker)?.contains("--acp --mode=ci")
     }
 }

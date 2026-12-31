@@ -1,0 +1,565 @@
+namespace yuki_server
+
+// ============================================================================
+// Revert-Fails E2E Tests: Remote SSH `dev` Runtimes Probe (`agents.runtimes`)
+//
+// Exercises the FULL chain without fake `AgentRuntimeInfo` stubs:
+//   `domain_agents_dispatch("agents", "runtimes")`
+//     -> `da_forward_remote_runtimes_impl`
+//     -> `ssh_remote_open_for_machine` (`ssh_resolve_connected_spec` + ControlMaster
+//        + private `<dataDir>/ssh/known_hosts` + `no-daemon` auto-start)
+//     -> REAL `remote_daemon_runtime.blood` (`hello`, `runtime.inventory`,
+//        `runtime.models`)
+//     -> Client `AgentRuntimeInfo` contract (`id`, `label`, `status`, `detail`,
+//        `canLead`, `models`).
+//
+// Uses isolated `std.r#test.TempDir` ONLY — NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn devrt_extract_rpc_result(frame_json: str) -> str {
+    let cur = std.json.Cursor.new(frame_json)
+    if (try cur.next_doc()) is .Ok(.Some(doc)) {
+        if acp_json_opt_field(doc, "result") is .Some(res) {
+            if (try acp_cursor_raw_str(res)) is .Ok(raw) {
+                return raw
+            }
+        }
+    }
+    "{}"
+}
+
+priv fn devrt_write_exec(dir: str, name: str, body: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    let p = std.path.join(dir, name)
+    if mcli_write_file_mode(p, std.bytes.of_str(body), 493u32) is .Err((_, em)) {
+        fail ServerError.Io { context: "devrt_write_exec", detail: em }
+    }
+    p
+}
+
+priv struct DevrtMockSshConfig {
+    pub bin_dir: str
+    pub own_kh: str
+    pub ctrl_sock: str
+    pub fail_once_file: str
+    pub start_log: str
+    pub rpc_log: str
+    pub hello_file: str
+    pub inv_claude_file: str
+    pub inv_qoder_file: str
+    pub inv_batch_file: str
+    pub models_claude_file: str
+    pub cfg_reply_file: str
+}
+
+/// Builds a strict mock `ssh` executable that:
+/// 1. Handles `-G` cleanly for `dssh_resolve_host_keys`.
+/// 2. REJECTS any bridge/start call missing `<dataDir>/ssh/known_hosts` in
+///    `UserKnownHostsFile` (`Host key verification failed`).
+/// 3. REJECTS any bridge/start call missing the standing `ControlPath=<ctrl_sock>`
+///    (`Permission denied (publickey,password)`).
+/// 4. Returns `YUKI-REMOTE v1 REFUSED no-daemon ECONNREFUSED` once when
+///    `fail_once_file` exists, proving `auto_start` recovery works.
+/// 5. Serves the EXACT real JSON produced by `remote_daemon_runtime.blood`.
+priv fn devrt_make_strict_mock_ssh(cfg: DevrtMockSshConfig) -> str needs { std.sys.Fs } fails { ServerError } {
+    let b = std.bytes.Bytes.with_capacity(6144)
+    b.push_str("#!/usr/bin/env python3\n")
+    b.push_str("import json, os, struct, sys\n")
+    b.push_str("OWN_KH = ${std.json.encode<str>(cfg.own_kh)}\n")
+    b.push_str("CTRL_SOCK = ${std.json.encode<str>(cfg.ctrl_sock)}\n")
+    b.push_str("FAIL_ONCE = ${std.json.encode<str>(cfg.fail_once_file)}\n")
+    b.push_str("START_LOG = ${std.json.encode<str>(cfg.start_log)}\n")
+    b.push_str("RPC_LOG = ${std.json.encode<str>(cfg.rpc_log)}\n")
+    b.push_str("HELLO = json.loads(open(${std.json.encode<str>(cfg.hello_file)}, encoding='utf-8').read())\n")
+    b.push_str("INV_CLAUDE = json.loads(open(${std.json.encode<str>(cfg.inv_claude_file)}, encoding='utf-8').read())\n")
+    b.push_str("INV_QODER = json.loads(open(${std.json.encode<str>(cfg.inv_qoder_file)}, encoding='utf-8').read())\n")
+    b.push_str("INV_BATCH = json.loads(open(${std.json.encode<str>(cfg.inv_batch_file)}, encoding='utf-8').read())\n")
+    b.push_str("MODELS_CLAUDE = json.loads(open(${std.json.encode<str>(cfg.models_claude_file)}, encoding='utf-8').read())\n")
+    b.push_str("CFG_REPLY = json.loads(open(${std.json.encode<str>(cfg.cfg_reply_file)}, encoding='utf-8').read())\n")
+    b.push_str("argv = sys.argv[1:]\n")
+    b.push_str("if '-G' in argv:\n")
+    b.push_str("    sys.stdout.write('hostname dev.example.internal\\nport 22\\nuser dev\\nstricthostkeychecking ask\\nuserknownhostsfile ~/.ssh/known_hosts\\n')\n")
+    b.push_str("    sys.exit(0)\n")
+    b.push_str("joined = ' '.join(argv)\n")
+    b.push_str("has_own_kh = any(a.startswith('UserKnownHostsFile=') and OWN_KH in a for a in argv)\n")
+    b.push_str("if not has_own_kh:\n")
+    b.push_str("    sys.stderr.write('Host key verification failed. (missing own known_hosts)\\n')\n")
+    b.push_str("    sys.exit(255)\n")
+    b.push_str("has_ctrl = any(a == 'ControlPath=' + CTRL_SOCK for a in argv)\n")
+    b.push_str("if not has_ctrl:\n")
+    b.push_str("    sys.stderr.write('Permission denied (publickey,password). (missing standing ControlPath)\\n')\n")
+    b.push_str("    sys.exit(255)\n")
+    b.push_str("if 'YUKI_START_OK' in joined:\n")
+    b.push_str("    if 'rm -f' in joined or '[ -f \"$$CUR\" ]' not in joined:\n")
+    b.push_str("        sys.stderr.write('starter removed socket or missed file-symlink check\\n')\n")
+    b.push_str("        sys.exit(1)\n")
+    b.push_str("    with open(START_LOG, 'a', encoding='utf-8') as sf:\n")
+    b.push_str("        sf.write('started\\n')\n")
+    b.push_str("    sys.stdout.write('YUKI_START_OK\\t/home/dev/.yuki-remote/versions/current/yuki-server\\n')\n")
+    b.push_str("    sys.exit(0)\n")
+    b.push_str("if '--stdio-bridge' not in joined or '[ -f \"$$CUR\" ]' not in joined:\n")
+    b.push_str("    sys.stderr.write('unexpected bridge command: ' + joined + '\\n')\n")
+    b.push_str("    sys.exit(2)\n")
+    b.push_str("if os.path.exists(FAIL_ONCE):\n")
+    b.push_str("    os.remove(FAIL_ONCE)\n")
+    b.push_str("    sys.stdout.buffer.write(b'YUKI-REMOTE v1 REFUSED no-daemon ECONNREFUSED\\n')\n")
+    b.push_str("    sys.stdout.buffer.flush()\n")
+    b.push_str("    sys.exit(0)\n")
+    b.push_str("sys.stdout.buffer.write(b'YUKI-REMOTE v1 READY\\n')\n")
+    b.push_str("sys.stdout.buffer.flush()\n")
+    b.push_str("fid = 1\n")
+    b.push_str("def send_frame(kind, payload_bytes, ack=0):\n")
+    b.push_str("    global fid\n")
+    b.push_str("    hdr = struct.pack('>BIII', kind, fid, ack, len(payload_bytes))\n")
+    b.push_str("    fid += 1\n")
+    b.push_str("    sys.stdout.buffer.write(hdr + payload_bytes)\n")
+    b.push_str("    sys.stdout.buffer.flush()\n")
+    b.push_str("def send_json(obj):\n")
+    b.push_str("    send_frame(1, json.dumps(obj, separators=(',', ':')).encode('utf-8'))\n")
+    b.push_str("def read_exact(n):\n")
+    b.push_str("    buf = bytearray()\n")
+    b.push_str("    while len(buf) < n:\n")
+    b.push_str("        chunk = sys.stdin.buffer.read(n - len(buf))\n")
+    b.push_str("        if not chunk: return None\n")
+    b.push_str("        buf.extend(chunk)\n")
+    b.push_str("    return bytes(buf)\n")
+    b.push_str("while True:\n")
+    b.push_str("    hdr = read_exact(13)\n")
+    b.push_str("    if hdr is None: break\n")
+    b.push_str("    kind, in_id, in_ack, length = struct.unpack('>BIII', hdr)\n")
+    b.push_str("    body = read_exact(length) if length > 0 else b''\n")
+    b.push_str("    if body is None: break\n")
+    b.push_str("    if kind == 9:\n")
+    b.push_str("        send_frame(9, b'', in_ack)\n")
+    b.push_str("        continue\n")
+    b.push_str("    msg = json.loads(body.decode('utf-8'))\n")
+    b.push_str("    mid = msg.get('id')\n")
+    b.push_str("    method = msg.get('method', '')\n")
+    b.push_str("    params = msg.get('params', {})\n")
+    b.push_str("    with open(RPC_LOG, 'a', encoding='utf-8') as lf:\n")
+    b.push_str("        lf.write(json.dumps({'method': method, 'params': params}) + '\\n')\n")
+    b.push_str("    if mid is None: continue\n")
+    b.push_str("    if method == 'hello':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':HELLO})\n")
+    b.push_str("    elif method == 'runtime.inventory':\n")
+    b.push_str("        if params.get('batch') or 'runtimeId' not in params:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':INV_BATCH})\n")
+    b.push_str("            continue\n")
+    b.push_str("        rid = params.get('runtimeId', '')\n")
+    b.push_str("        if rid == 'claude':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':INV_CLAUDE})\n")
+    b.push_str("        elif rid == 'acp.remote-agent':\n")
+    b.push_str("            found = [x for x in INV_BATCH.get('runtimes', []) if x.get('id') == 'acp.remote-agent']\n")
+    b.push_str("            if found:\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','id':mid,'result':found[0]})\n")
+    b.push_str("            else:\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32004,'message':'no runtime ' + rid + ' on this machine'}})\n")
+    b.push_str("        elif rid == 'qoder':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':INV_QODER})\n")
+    b.push_str("        elif rid in ('codex','opencode','antigravity','grok','qwen','cursor','vibe','bottega','codebuddy','devin','dsh','factory','kimi','muse'):\n")
+    b.push_str("            m = dict(INV_QODER)\n")
+    b.push_str("            m['id'] = rid\n")
+    b.push_str("            m['brand'] = {'name': rid, 'icon': None}\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':m})\n")
+    b.push_str("        else:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32004,'message':'no runtime ' + rid + ' on this machine'}})\n")
+    b.push_str("    elif method == 'runtime.configure':\n")
+    b.push_str("        if params.get('remove'):\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'runtime':{'id':params.get('runtimeId',''),'brand':{'name':'Remote Agent','icon':None},'installation':{'kind':'missing'},'has':{'listModels':True},'models':[],'modelsInline':True},'removed':True}})\n")
+    b.push_str("        else:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':CFG_REPLY})\n")
+    b.push_str("    elif method == 'runtime.models':\n")
+    b.push_str("        rid = params.get('runtimeId', '')\n")
+    b.push_str("        if rid == 'claude':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':MODELS_CLAUDE})\n")
+    b.push_str("        else:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'models':[],'status':'unsupported'}})\n")
+    b.push_str("    else:\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32601,'message':'unknown method'}})\n")
+    devrt_write_exec(cfg.bin_dir, "ssh", b.into_str_lossy())?
+}
+
+test "Real remote-daemon Inventory + Models + ControlMaster + private known_hosts -> agents.runtimes client contract" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dev-rt-probe")?
+        defer tmp.close_quiet()
+
+        // Step 1: Run REAL `remote_daemon_runtime.blood` handlers in-process to capture
+        // byte-for-byte wire JSON emitted by `hello`, `runtime.inventory`, and `runtime.models`.
+        let daemon_root = std.path.join(tmp.path(), "remote-daemon")
+        let fake_remote_home = std.path.join(tmp.path(), "remote-home")
+        let fake_remote_bin = std.path.join(tmp.path(), "remote-bin")
+        std.sys.Fs.make_dir_all(fake_remote_home)?
+        std.sys.Fs.make_dir_all(fake_remote_bin)?
+        let fake_claude = devrt_write_exec(
+            fake_remote_bin,
+            "claude",
+            "#!/bin/sh\nif [ \"$$1\" = \"--print\" ]; then\n  read line\n  printf '{\"type\":\"control_response\",\"response\":{\"request_id\":\"1\",\"subtype\":\"success\",\"response\":{\"models\":[{\"value\":\"claude-opus-4-6\",\"displayName\":\"Claude Opus 4.6\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]},{\"value\":\"claude-sonnet-4-6\",\"displayName\":\"Claude Sonnet 4.6\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\",\"max\"]}]}}}\\n'\n  exit 0\nfi\nexit 0\n",
+        )?
+
+        let paths = BrokerPaths.for_root(daemon_root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(daemon_root, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        cfg.home = fake_remote_home.clone()
+        let now_ms = host_now_ms()
+        let dstate = BrokerState.new(move cfg, move paths, 5123u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut dstate.driver_registry) }
+        let remote = remote_new_ext()
+        remote.login_env.overlay.insert("HOME", fake_remote_home.clone())
+        remote.login_env.overlay.insert("PATH", fake_remote_bin.clone())
+        defer { remote_shutdown_all_ptys(move remote) }
+        let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
+        let sched_ext = remote_sched_state_new(daemon_root)
+        let brw_ext = remote_brw_state_new(daemon_root, 600_000u64, 600_000u64)
+        let cli = BrokerClient.new(1u64, 31i32, now_ms)
+
+        let r_hello = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}",
+        )?
+        assert r_hello.len() == 1
+        let hello_res = devrt_extract_rpc_result(r_hello[0])
+        assert hello_res.contains("\"blood-echo\"") && hello_res.contains("\"runtime.inventory\"")
+            && hello_res.contains("\"runtime.inventory.batch\"") && hello_res.contains("\"runtime.configure\"")
+            && hello_res.contains("\"runtime.models\"")
+
+        // Configure a custom ACP runtime on the real remote daemon so batch inventory includes it + inline ACP models.
+        let fake_remote_acp = devrt_write_exec(
+            fake_remote_bin,
+            "remote-acp",
+            "#!/bin/sh\nread l1\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'\nread l2\nprintf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"ra-1\",\"availableModels\":[{\"modelId\":\"ra-1\",\"name\":\"RA One\"}]}}}\\n'\n",
+        )?
+        let acp_enc = std.json.encode<str>(fake_remote_acp)
+        let r_cfg = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"acp.remote-agent\",\"label\":\"Remote Agent\",\"customAcpCommand\":$acp_enc,\"customAcpArgs\":[\"--acp\"]}}",
+        )?
+        let cfg_reply_res = devrt_extract_rpc_result(r_cfg[0])
+        assert cfg_reply_res.contains("\"custom-acp\"")
+        devrt_finish_probes(mut dstate, mut rt_ext)
+
+        let _ = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.inventory\",\"params\":{\"runtimeId\":\"claude\"}}",
+        )?
+        devrt_finish_probes(mut dstate, mut rt_ext)
+        let r_inv_claude = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.inventory\",\"params\":{\"runtimeId\":\"claude\"}}",
+        )?
+        let inv_claude_res = devrt_extract_rpc_result(r_inv_claude[0])
+        // Enriched `Inventory` carries `brand`, `installation`, `transport`, `source`, `config`, and inline `models`!
+        assert inv_claude_res.contains("\"brand\"") && inv_claude_res.contains("\"installation\"")
+        assert inv_claude_res.contains("\"modelsInline\":true") && inv_claude_res.contains("\"claude-sonnet-4-6\"")
+        assert !inv_claude_res.contains("\"status\":")
+
+        let r_inv_qoder = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"runtime.inventory\",\"params\":{\"runtimeId\":\"qoder\"}}",
+        )?
+        let inv_qoder_res = devrt_extract_rpc_result(r_inv_qoder[0])
+        assert inv_qoder_res.contains("\"kind\":\"missing\"")
+
+        // 0. Real `hello` includes configured `acp.remote-agent` in `runtimes` (`remote_write_offered_runtimes`).
+        let r_hello_after_cfg = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"hello\",\"params\":{}}",
+        )?
+        assert r_hello_after_cfg[0].contains("\"acp.remote-agent\"")
+
+        // 0b. Daemon `runtime.configure` rejects `remove: true` on built-ins and credential flags in `customAcpArgs`.
+        let r_rm_builtin = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"claude\",\"remove\":true}}",
+        )?
+        assert r_rm_builtin[0].contains("-32008") && r_rm_builtin[0].contains("cannot be removed")
+        let r_cred_arg = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"acp.remote-agent\",\"customAcpCommand\":$acp_enc,\"customAcpArgs\":[\"--token=sk-leak\"]}}",
+        )?
+        assert r_cred_arg[0].contains("-32008") && r_cred_arg[0].contains("credentials are forbidden")
+
+        let r_inv_batch = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"runtime.inventory\",\"params\":{\"batch\":true}}",
+        )?
+        let inv_batch_res = devrt_extract_rpc_result(r_inv_batch[0])
+        assert inv_batch_res.contains("\"id\":\"acp.remote-agent\"") && inv_batch_res.contains("\"ra-1\"")
+        assert inv_batch_res.contains("\"claude-sonnet-4-6\"")
+
+        let claude_enc = std.json.encode<str>(fake_claude)
+        let r_models_claude = w3b1b_dispatch_collect(
+            mut dstate, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"claude\",\"installation\":{\"kind\":\"available\",\"via\":\"executable\",\"command\":$claude_enc}}}",
+        )?
+        let models_claude_res = devrt_extract_rpc_result(r_models_claude[0])
+        assert models_claude_res.contains("\"claude-sonnet-4-6\"")
+
+        // Persist captured real daemon replies to temp files for strict mock `ssh`.
+        let hello_file = std.path.join(tmp.path(), "hello.json")
+        let inv_claude_file = std.path.join(tmp.path(), "inv_claude.json")
+        let inv_qoder_file = std.path.join(tmp.path(), "inv_qoder.json")
+        let inv_batch_file = std.path.join(tmp.path(), "inv_batch.json")
+        let models_claude_file = std.path.join(tmp.path(), "models_claude.json")
+        let cfg_reply_file = std.path.join(tmp.path(), "cfg_reply.json")
+        std.sys.Fs.write(hello_file, std.bytes.of_str(hello_res))?
+        std.sys.Fs.write(inv_claude_file, std.bytes.of_str(inv_claude_res))?
+        std.sys.Fs.write(inv_qoder_file, std.bytes.of_str(inv_qoder_res))?
+        std.sys.Fs.write(inv_batch_file, std.bytes.of_str(inv_batch_res))?
+        std.sys.Fs.write(models_claude_file, std.bytes.of_str(models_claude_res))?
+        std.sys.Fs.write(cfg_reply_file, std.bytes.of_str(cfg_reply_res))?
+
+        // Step 2: Set up isolated Host SQLite DB + connected SSH machine `dev` with
+        // standing ControlMaster socket and Yuki's private `<dataDir>/ssh/known_hosts`.
+        let host_data = std.path.join(tmp.path(), "host-data")
+        std.sys.Fs.make_dir_all(host_data)?
+        let db = w3b2_open_migrated_db(host_data)?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], host_data, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, now_ms)
+
+        let ssh_priv_dir = std.path.join(host_data, "ssh")
+        std.sys.Fs.make_dir_all(ssh_priv_dir)?
+        let own_kh = std.path.join(ssh_priv_dir, "known_hosts")
+        std.sys.Fs.write(own_kh, std.bytes.of_str("dev.example.internal ssh-ed25519 AAAATEST\n"))?
+        let ctrl_sock = std.path.join(ssh_priv_dir, "m-dev.sock")
+        std.sys.Fs.write(ctrl_sock, std.bytes.of_str(""))?
+        let fail_once_file = std.path.join(tmp.path(), "fail-once")
+        std.sys.Fs.write(fail_once_file, std.bytes.of_str("1"))?
+        let start_log = std.path.join(tmp.path(), "start.log")
+        let rpc_log = std.path.join(tmp.path(), "rpc.log")
+        let ssh_bin_dir = std.path.join(tmp.path(), "ssh-bin")
+        std.sys.Fs.make_dir_all(ssh_bin_dir)?
+        let ssh_cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        std.sys.Fs.make_dir_all(ssh_cfg_dir)?
+
+        let mock_ssh_path = devrt_make_strict_mock_ssh(DevrtMockSshConfig {
+            bin_dir: ssh_bin_dir.clone(),
+            own_kh: own_kh.clone(),
+            ctrl_sock: ctrl_sock.clone(),
+            fail_once_file: fail_once_file.clone(),
+            start_log: start_log.clone(),
+            rpc_log: rpc_log.clone(),
+            hello_file,
+            inv_claude_file,
+            inv_qoder_file,
+            inv_batch_file,
+            models_claude_file,
+            cfg_reply_file,
+        })?
+
+        let meta_w = std.json.Writer.with_capacity(512)
+        meta_w.begin_object()
+        meta_w.field_str("socketPath", "$fake_remote_home/.yuki-remote/blood/agent.sock")
+        meta_w.field_str("remoteRoot", "$fake_remote_home/.yuki-remote")
+        meta_w.field_str("binaryPath", "$fake_remote_home/.yuki-remote/versions/current/yuki-server")
+        meta_w.field_str("sshBin", mock_ssh_path)
+        meta_w.field_str("controlSocket", ctrl_sock)
+        meta_w.field_str("configDir", ssh_cfg_dir)
+        meta_w.field_u64("daemonPid", 5123u64)
+        meta_w.field_u64("sshConnGen", 4u64)
+        // Seed stale connect-time `runtimes` (without `acp.remote-agent`) to prove `ids: true`
+        // queries the live daemon and discovers configured `acp.<slug>` custom runtimes.
+        host_json_write_str_array(mut meta_w, "runtimes", ["claude", "qoder"])
+        meta_w.end_object()
+
+        w3b2_seed_connected_ssh_machine(db, "mach-dev", "host-dev", fake_remote_home, meta_w.finish(), now_ms)?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$ssh_bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_CONFIG_DIR", ssh_cfg_dir)
+
+            // 1. `agents.runtimes` with `ids: true` auto-starts on initial `no-daemon` refusal,
+            //    discovers configured `acp.remote-agent` beyond stale `meta.runtimes`, and
+            //    filters out non-AgentRuntime internal IDs (`acp`, `blood-echo`, `blood-script`).
+            let .Some(.Ok { result_json: ids_json, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"machineId\":\"mach-dev\",\"ids\":true}",
+                caller, now_ms + 1i64,
+            ) else { assert false; return }
+            assert ids_json.contains("\"claude\"") && ids_json.contains("\"qoder\"") && ids_json.contains("\"acp.remote-agent\"")
+            assert !ids_json.contains("\"acp\"") && !ids_json.contains("\"blood-echo\"") && !ids_json.contains("\"blood-script\"")
+            assert (std.sys.Fs.read_text(start_log)?).contains("started")
+
+            // 2. Unfiltered `agents.runtimes` (Settings -> Runtimes for `dev`) uses ONE single batch
+            //    `runtime.inventory` RPC with ZERO extra `runtime.models` round-trips, returning
+            //    normalized built-ins + configured `acp.remote-agent` + inline models + metadata!
+            let .Some(.Ok { result_json: all_json, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"machineId\":\"mach-dev\"}",
+                caller, now_ms + 2i64,
+            ) else { assert false; return }
+            assert !all_json.contains("\"brand\":")
+            assert !all_json.contains("\"installation\":")
+            assert !all_json.contains("\"blood-echo\"")
+
+            let log_after_batch = std.sys.Fs.read_text(rpc_log)?
+            assert !log_after_batch.contains("\"runtime.models\"")
+
+            let all_cur = std.json.Cursor.new(all_json)
+            let .Ok(.Some(all_doc)) = (try all_cur.next_doc()) else { assert false; return }
+            let .Some(rts_arr) = acp_json_opt_field(all_doc, "runtimes") else { assert false; return }
+            let saw_claude = false
+            let saw_qoder = false
+            let saw_custom = false
+            let idx: u64 = 0u64
+            let r_iter = rts_arr
+            loop {
+                let .Some(entry) = acp_json_next_elem(mut r_iter) else { break }
+                let eid = acp_json_opt_str(entry, "id") ?? ""
+                let elabel = acp_json_opt_str(entry, "label") ?? ""
+                let estatus = acp_json_opt_str(entry, "status") ?? ""
+                assert !elabel.is_empty()
+                assert estatus == "available" || estatus == "missing" || estatus == "unauthenticated" || estatus == "error"
+                // Every `AgentRuntimeInfo` MUST have a `models` array (client reads `runtime.models.length`).
+                let .Some(emodels) = acp_json_opt_field(entry, "models") else { assert false; return }
+                assert acp_json_kind_or_null(emodels) == .Array
+                if eid == "claude" {
+                    saw_claude = true
+                    assert elabel == "Claude Code"
+                    assert estatus == "available"
+                    assert acp_json_opt_bool(entry, "canLead") == .Some(true)
+                    assert acp_json_opt_str(entry, "detail") == .Some(fake_claude.clone())
+                    assert acp_json_opt_str(entry, "transport") == .Some("bundled-lody-adapter")
+                    assert acp_json_opt_str(entry, "source") == .Some("local_existing")
+                    let m_iter = emodels
+                    let .Some(m0) = acp_json_next_elem(mut m_iter) else { assert false; return }
+                    let .Some(m1) = acp_json_next_elem(mut m_iter) else { assert false; return }
+                    assert acp_json_opt_str(m0, "id") == .Some("claude-opus-4-6")
+                    assert acp_json_opt_str(m1, "id") == .Some("claude-sonnet-4-6")
+                } else if eid == "acp.remote-agent" {
+                    saw_custom = true
+                    assert elabel == "Remote Agent"
+                    assert estatus == "available"
+                    assert acp_json_opt_str(entry, "transport") == .Some("custom-acp")
+                    assert acp_json_opt_str(entry, "source") == .Some("custom_acp")
+                    let m_iter = emodels
+                    let .Some(m0) = acp_json_next_elem(mut m_iter) else { assert false; return }
+                    assert acp_json_opt_str(m0, "id") == .Some("ra-1")
+                } else if eid == "qoder" {
+                    saw_qoder = true
+                    assert elabel == "Qoder"
+                    assert estatus == "missing"
+                    assert acp_json_opt_field(entry, "canLead").is_none()
+                    let m_iter = emodels
+                    assert acp_json_next_elem(mut m_iter).is_none()
+                }
+                idx += 1u64
+            }
+            assert saw_claude && saw_qoder && saw_custom && idx == 18u64
+
+            // 3. Single-runtime filtered `agents.runtimes` with `fresh: true` passes `fresh: true`
+            //    and returns normalized `AgentRuntimeInfo` (preserving PM 240 `runtime.models` fallback
+            //    when `modelsFresh` is absent).
+            let .Some(.Ok { result_json: one_json, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"machineId\":\"mach-dev\",\"runtime\":\"claude\",\"fresh\":true}",
+                caller, now_ms + 3i64,
+            ) else { assert false; return }
+            assert one_json.contains("\"label\":\"Claude Code\"")
+            assert one_json.contains("\"status\":\"available\"")
+            assert one_json.contains("\"claude-sonnet-4-6\"")
+
+            let log_text = std.sys.Fs.read_text(rpc_log)?
+            // Missing runtimes MUST NOT trigger `runtime.models`.
+            assert !log_text.contains("\"method\": \"runtime.models\", \"params\": {\"runtimeId\": \"qoder\"")
+
+            // 4. `da_forward_remote_configure_runtime` forwards `agents.configureRuntime` over SSH,
+            //    normalizes `AgentRuntimeInfo`, and enforces `runtime_in_use` on `remove: true`.
+            let cfg_args_1 = "{\"runtime\":\"acp.remote-agent\",\"label\":\"Remote Agent\",\"customAcpCommand\":$acp_enc,\"customAcpArgs\":[\"--acp\"]}"
+            let .Ok { result_json: cfg_ok_json, events: cfg_evs } = da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new(cfg_args_1),
+                now_ms + 10i64,
+            ) else { assert false; return }
+            assert cfg_ok_json.contains("\"id\":\"acp.remote-agent\"") && cfg_ok_json.contains("\"transport\":\"custom-acp\"")
+            assert cfg_ok_json.contains("\"ra-1\"") || cfg_ok_json.contains("\"modelsPending\":true")
+            assert cfg_evs.len() == 1
+            assert cfg_evs[0].name == "agent:runtime_configured"
+            // Built-in `remove: true` and credential flags in `customAcpArgs` are rejected on host.
+            assert da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new("{\"runtime\":\"claude\",\"remove\":true}"),
+                now_ms + 10i64,
+            ) is .Err { problem_code: .Some("invalid_args"), .. }
+            assert da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new("{\"runtime\":\"acp.remote-agent\",\"customAcpCommand\":$acp_enc,\"customAcpArgs\":[\"--api-key=sk-secret\"]}"),
+                now_ms + 10i64,
+            ) is .Err { problem_code: .Some("invalid_args"), .. }
+            // `customAcpCommand: null` and `""` enforce `runtime_in_use` when an active agent uses it.
+            db.exec("INSERT INTO agent (id, name, instructions, persona, runtime, model, machine_id, created_at, updated_at) VALUES ('ag-rem-use', 'RemAg', '', '', 'acp.remote-agent', 'ra-1', 'mach-dev', 1, 1);")?
+            assert da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new("{\"runtime\":\"acp.remote-agent\",\"customAcpCommand\":null}"),
+                now_ms + 10i64,
+            ) is .Err { problem_code: .Some("runtime_in_use"), .. }
+            assert da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new("{\"runtime\":\"acp.remote-agent\",\"customAcpCommand\":\"   \"}"),
+                now_ms + 10i64,
+            ) is .Err { problem_code: .Some("runtime_in_use"), .. }
+            db.exec("DELETE FROM agent WHERE id = 'ag-rem-use';")?
+            // Active `schedule` on `mach-dev` also blocks removal with `runtime_in_use`.
+            db.exec("INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, runtime_id, model, cron, timezone, isolation, archive_on_finish, status, next_run_at, created_by_kind, created_at, updated_at) VALUES ('sch-rem-use', 'RemSched', 'hi', 'proj-rem', 'dir-rem', 'mach-dev', 'acp.remote-agent', 'ra-1', '0 9 * * *', 'UTC', 'local', 0, 'active', 9999999999999, 'user', 1, 1);")?
+            assert da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new("{\"runtime\":\"acp.remote-agent\",\"remove\":true}"),
+                now_ms + 10i64,
+            ) is .Err { problem_code: .Some("runtime_in_use"), .. }
+            db.exec("DELETE FROM schedule WHERE id = 'sch-rem-use';")?
+            // `testOnly: true` emits ZERO dirty events.
+            let cfg_args_2 = "{\"runtime\":\"acp.remote-agent\",\"customAcpCommand\":$acp_enc,\"testOnly\":true}"
+            let .Ok { events: test_evs, .. } = da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new(cfg_args_2),
+                now_ms + 11i64,
+            ) else { assert false; return }
+            assert test_evs.is_empty()
+            // `remove: true` succeeds when not in use.
+            let cfg_args_3 = "{\"runtime\":\"acp.remote-agent\",\"remove\":true}"
+            let .Ok { result_json: rm_ok_json, .. } = da_forward_remote_configure_runtime(
+                db, rt, "mach-dev",
+                std.json.Cursor.new(cfg_args_3),
+                now_ms + 12i64,
+            ) else { assert false; return }
+            assert rm_ok_json.contains("\"removed\":true")
+            // `da_check_remote_runtime_available` recognizes configured `acp.remote-agent` via `runtime.inventory`.
+            assert da_check_remote_runtime_available(db, rt, "mach-dev", "acp.remote-agent").is_ok()
+
+            // 4. Unknown remote runtime returns `unknown_runtime` (NOT `machine_offline`).
+            let .Some(unk_res) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"machineId\":\"mach-dev\",\"runtime\":\"no-such-rt\"}",
+                caller, now_ms + 4i64,
+            ) else { assert false; return }
+            assert unk_res is .Err { problem_code: .Some("unknown_runtime"), .. }
+
+            // 5. `runtimeProfiles.runtimeStatus` also parses real `Inventory.installation.kind`!
+            let .Some(.Ok { result_json: st_claude, .. }) = domain_runtime_profiles_dispatch(
+                db, mut rt, "runtimeProfiles", "runtimeStatus",
+                "{\"machineId\":\"mach-dev\",\"runtime\":\"claude\"}",
+                caller, now_ms + 5i64,
+            ) else { assert false; return }
+            assert st_claude.contains("\"ok\":true") && st_claude.contains("\"state\":\"ready\"")
+
+            let .Some(.Ok { result_json: st_qoder, .. }) = domain_runtime_profiles_dispatch(
+                db, mut rt, "runtimeProfiles", "runtimeStatus",
+                "{\"machineId\":\"mach-dev\",\"runtime\":\"qoder\"}",
+                caller, now_ms + 6i64,
+            ) else { assert false; return }
+            assert st_qoder.contains("\"ok\":false") && st_qoder.contains("\"state\":\"missing\"")
+        }
+    }
+}
+
+
+priv fn devrt_finish_probes(mut state: BrokerState, mut rt_ext: RemoteRtState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    while !rt_ext.model_probes.is_empty() && std.sys.Clock.now() < deadline {
+        remote_rt_poll_models(mut state, mut rt_ext)
+        if !rt_ext.model_probes.is_empty() { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}

@@ -1,6 +1,6 @@
 namespace yuki_server
 
-priv fn host_api_initial_state_json(db: SqliteDb, rt: HostRuntimeState) -> str needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn host_api_initial_state_json(db: SqliteDb, rt: HostRuntimeState) -> str needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let caller = CallerContext.local(0u64, 1000i64)
     host_registry_eager_state_json(db, rt, [], caller, 1000i64)
 }
@@ -526,7 +526,7 @@ test "host_wire auth gate, WebSocket upgrade check, RFC 6455 frames, fragmentati
 }
 
 test "host_registry canonical 325-op dispatch, eager 19-target projection, and restart persistence" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         let ver_num = sqlite_version_number()?
         if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
             return
@@ -538,7 +538,7 @@ test "host_registry canonical 325-op dispatch, eager 19-target projection, and r
         assert b64_dec2.into_str_lossy() == "Hello!"
 
         let ops = host_registry_ops()
-        assert ops.len() == 325u64
+        assert ops.len() == 326u64
         for i in 0..ops.len() {
             assert ops[i].name == "${ops[i].target}.${ops[i].action}"
         }

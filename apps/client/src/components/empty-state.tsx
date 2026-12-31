@@ -250,6 +250,7 @@ function Shown(props: ShownProps): JSX.Element {
       else={
         <View accessibilityLiveRegion={live()} style={props.style}>
           <Card
+            surface="outline"
             testID={props.testID}
             padding={space[12]}
             style={{ ...row, alignItems: "center", gap: space[12] }}

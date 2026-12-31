@@ -546,7 +546,7 @@ const DEFAULT_BUILT_IN_PLUGIN_OPS: ReadonlySet<string> = new Set([
 
 function assertCanonicalHelloOps(client: LiveWireClient): void {
   const ops = [...client.state().ops];
-  expect(ops.length).toBe(331);
+  expect(ops.length).toBe(332);
   const nonCanonical = ops.filter(
     (op) => !CANONICAL_OP_SET.has(op) && !DEFAULT_BUILT_IN_PLUGIN_OPS.has(op),
   );

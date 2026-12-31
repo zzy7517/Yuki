@@ -1,10 +1,11 @@
+import { popupSurface } from "./popup-surface";
 import { trackPopup } from "./behaviors/dismissable";
 import { type JSX, type ViewStyle, reduceMotion } from "nsh";
 
 import { Popover as BasePopover } from "nsh/base";
 import { menuMotion } from "./motion";
 import { colors } from "./theme";
-import { radius, shadow, space } from "./tokens";
+import { space } from "./tokens";
 
 /**
  * Anchored popover wrapping `nsh/base` `Popover` with the client's tokens and `menuMotion`
@@ -38,12 +39,7 @@ export function Popover(props: {
         props.onOpenChange(event.open);
       }}
       popupStyle={{
-        borderWidth: 1,
-        borderColor: c().border,
-        borderRadius: radius.md,
-        backgroundColor: c().canvas,
-        boxShadow:
-          props.elevation === "popover" ? shadow().popover : shadow().float,
+        ...popupSurface(c(), props.elevation ?? "float"),
         ...props.popupStyle,
         ...rise().style,
       }}

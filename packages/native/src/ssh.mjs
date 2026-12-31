@@ -184,9 +184,12 @@ export function createSsh({ shared, allocate, withText, liveView, scratch }) {
   const sleepOut = scratch(Float64Array, 1);
 
   function ensureLexerScratch() {
-    if (lexerScratch === null) {
+    const memory = shared.memory;
+    if (lexerScratch === null || lexerScratch.memory !== memory) {
       const ptr = allocate(shared, SCRATCH_PREFIX + SCRATCH_UNITS * 2);
+      const liveMemory = shared.memory;
       lexerScratch = {
+        memory: liveMemory,
         ptr,
         lens: liveView(
           () => new Uint32Array(shared.memory.buffer, ptr, SCRATCH_TOKENS),
@@ -204,11 +207,14 @@ export function createSsh({ shared, allocate, withText, liveView, scratch }) {
   }
 
   function ensureGScratch() {
-    if (gScratch === null) {
+    const memory = shared.memory;
+    if (gScratch === null || gScratch.memory !== memory) {
       const ptr = allocate(shared, G_PREFIX_BYTES + G_SCRATCH_UNITS * 2);
+      const liveMemory = shared.memory;
       const portPtr = ptr + G_HEADER_WORDS * 4;
       const listPtr = portPtr + 8;
       gScratch = {
+        memory: liveMemory,
         ptr,
         portPtr,
         listPtr,

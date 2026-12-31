@@ -7,7 +7,7 @@ import {
   type JSX,
 } from "nsh";
 import { row } from "./theme";
-import { control, space } from "./tokens";
+import { control, space, weight } from "./tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
 import { Label } from "./text";
@@ -84,7 +84,12 @@ export function DataTableToolbar(props: {
         flexWrap: "wrap",
       }}
     >
-      <Label variant="caption" tone="muted" style={{ flex: 1 }}>
+      <Label
+        variant="small"
+        weight={weight.medium}
+        tone="muted"
+        style={{ flex: 1 }}
+      >
         {uiText("tableMatches", { shown: props.count, total: props.total })}
       </Label>
       <If when={props.clear && props.query?.trim()}>

@@ -18,7 +18,7 @@ import { screenInsets } from "./safe-area";
 import { colors, fill, row } from "./theme";
 import { control, icon, layer, radius, shadow, space, weight } from "./tokens";
 import { createDismissable } from "./behaviors";
-import { CloseButton } from "./button";
+import { CloseButton } from "./navigation-button";
 import { noWindowChrome, WindowChrome } from "./desktop-frame";
 import { Header } from "./header";
 import { Label } from "./text";
@@ -188,7 +188,7 @@ export function Modal(props: {
     borderWidth: props.phonePage === true || sideDrawer() ? 0 : 1,
     borderLeftWidth: props.phonePage === true ? 0 : 1,
     borderColor: centred() ? color().border : color().strong,
-    borderRadius: centred() ? radius.xl : undefined,
+    borderRadius: centred() ? radius.lg : undefined,
     overflow: "hidden",
     boxShadow: centred() ? shadow().modal : undefined,
     ...(props.compact === true ? { padding: space[16] } : {}),
@@ -239,6 +239,7 @@ export function Modal(props: {
                   width: grabberWidth,
                   height: space[4],
                   backgroundColor: color().strong,
+                  borderRadius: radius.pill,
                 }}
               />
             </View>

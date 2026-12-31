@@ -948,7 +948,7 @@ priv fn upg_collect_busy(db: SqliteDb, rt: HostRuntimeState) -> Vec<UpgBusyItem>
         if is_remote || sess.active_turn_id.is_some() { continue }
         let has_bg = !sess.engine.children.manual_active.is_empty() || (for ci in 0..sess.engine.children.order.len() {
             let key = sess.engine.children.order[ci]
-            if sess.engine.children.entries.lookup(key) is .Some(ch) && ch.status == .Running {
+            if sess.engine.children.entries.get_view(key) is .Some(ch) && ch.status == .Running {
                 break true
             }
         } else { false })

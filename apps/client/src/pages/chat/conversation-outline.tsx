@@ -4,11 +4,10 @@ import {
   Label,
   SmoothScroll,
   hoverFade,
-  border,
   radius,
-  shadow,
   space,
   weight,
+  popupSurface,
 } from "../../ui";
 import type { MessageView } from "@yuki/client-contracts";
 import {
@@ -231,11 +230,7 @@ export function ConversationOutline(props: {
               maxWidth: previewLimit,
               padding: space[12],
               gap: space[8],
-              backgroundColor: c().surface,
-              borderRadius: radius.md,
-              borderColor: c().border,
-              borderWidth: border.hair,
-              boxShadow: shadow().popover,
+              ...popupSurface(c()),
             }}
           >
             <Label

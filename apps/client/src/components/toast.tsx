@@ -10,9 +10,11 @@ import {
   textFaces,
   radius,
   shadow,
+  border,
   space,
   weight,
 } from "../ui";
+import { floatingGlass } from "../ui/glass";
 import {
   type Accessor,
   type MotionSpec,
@@ -198,11 +200,11 @@ function ToastRow(props: {
         gap: space[8],
         paddingVertical: space[12],
         paddingHorizontal: space[16],
-        borderWidth: 1,
-        borderColor: c().border,
         borderRadius: radius.lg,
-        backgroundColor: c().canvas,
+        borderWidth: border.hair,
+        borderColor: c().border,
         boxShadow: shadow().float,
+        ...floatingGlass(c()),
         cursor: "pointer",
         pointerEvents: "auto",
         ...moving.style(),

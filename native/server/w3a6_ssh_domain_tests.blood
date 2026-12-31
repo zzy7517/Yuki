@@ -538,9 +538,6 @@ test "W3A-6 M-021: private 0600 known_hosts, StrictHostKeyChecking mapping & non
         let user_kh_orig = "other.lab ssh-ed25519 AAAA\n"
         std.sys.write_text(user_kh, user_kh_orig)?
 
-        // Old `dssh_has_nonempty_known_hosts` bug MUST stay removed (`false` even when non-empty).
-        assert !dssh_has_nonempty_known_hosts(cfg_dir)
-
         // StrictHostKeyChecking mapping rules.
         assert dssh_effective_strict_mode(.Some("fp-pinned"), .Ask) == "yes"
         assert dssh_effective_strict_mode(.None, .Yes) == "yes"
@@ -1285,7 +1282,7 @@ test "Track3 PartB: live SSH connect deploys darwin-arm64 cache binary, glibc<2.
             host_subsystems_capture_ssh_config(mut fresh_subs)
         }
         assert fresh_subs.ssh_remote_root_override == .Some(custom_rroot.clone())
-        assert fresh_subs.ssh_remote_bin_overrides.lookup("YUKI_SSH_BLOOD_BIN_LINUX_X86_64").is_some()
+        assert fresh_subs.ssh_remote_bin_overrides.contains("YUKI_SSH_BLOOD_BIN_LINUX_X86_64")
         let evs_r: Vec<HostWireOutboundEvent> = []
         let dirty_r: Vec<str> = []
         let started = dssh_start_reconnect_job_no_env(

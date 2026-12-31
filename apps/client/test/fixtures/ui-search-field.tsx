@@ -9,7 +9,17 @@ function App() {
         label="Search items"
         value={query()}
         compact
-        onChange={query.set}
+        onChange={(value) => {
+          query.set(value);
+        }}
+      />
+      <SearchField
+        label="Search files"
+        value={query()}
+        clearLabel="Clear files"
+        onChange={(value) => {
+          query.set(value);
+        }}
       />
       <Text>{`q:${query()}`}</Text>
     </View>

@@ -427,7 +427,7 @@ priv fn remote_brw_map_comp_error(code: str) -> i64 {
 priv fn remote_brw_build_comp_env(attach_port_opt: Option<i64>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let env_map = login_env_current_map()
     if remote_brw_detect_chromium() is .Some(exe) {
-        if env_map.lookup("YUKI_BROWSER_EXECUTABLE").is_none() {
+        if !env_map.contains("YUKI_BROWSER_EXECUTABLE") {
             env_map.insert("YUKI_BROWSER_EXECUTABLE", exe)
         }
     }

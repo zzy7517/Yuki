@@ -309,7 +309,7 @@ priv fn rwt_layer_status_for(
     let bin = rwt_layer_installed_bin(worktrees_root, pkg_id)
     if bin.is_none() {
         let key = "${server_platform()}-${broker_arch_str()}"
-        return if packages.lookup(key).is_some() { "installable" } else { "noPackage" }
+        return if packages.contains(key) { "installable" } else { "noPackage" }
     }
     match enabled_opt {
         .Some(true) => "enabled",

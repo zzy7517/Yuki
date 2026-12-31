@@ -18,10 +18,34 @@ namespace yuki_server
 // ============================================================================
 
 priv const REMOTE_RT_MAX_DICTATION_BYTES: u64 = 2_950_000
+priv const REMOTE_RT_DICTATION_TIMEOUT_MS: u64 = 30_000u64
+priv const REMOTE_RT_DICTATION_STDOUT_CAP: u64 = 65_536u64
 priv const REMOTE_RT_PNPM_VERIFY_DEPS_ENV: str = "pnpm_config_verify_deps_before_run"
 
+pub struct RemoteRtAcpProbe {
+    pub runtime: str
+    pub path: str
+    pub profile: Option<str>
+    pub cache_key: str
+    pub probe_dir: str
+    pub child: std.sys.IoChild
+    pub output: std.bytes.Bytes
+    pub stderr_buf: std.bytes.Bytes
+    pub deadline: u64
+    pub stage: u8
+}
+
+pub enum RemoteRtProbeHandle {
+    Cli { probe: RemoteModelProbe }
+    Acp { probe: RemoteRtAcpProbe }
+}
+
 pub struct RemoteRtPendingModelProbe {
-    pub probe: RemoteModelProbe
+    pub runtime: str
+    pub path: str
+    pub profile: Option<str>
+    pub cache_key: str
+    pub handle: RemoteRtProbeHandle
     pub label: str
     pub waiters: Vec<(i32, u64, i64)>
 }
@@ -29,6 +53,7 @@ pub struct RemoteRtPendingModelProbe {
 pub struct RemoteRtState {
     pub library_seq: u64
     pub model_catalogs: Map<str, ModelCatalog>
+    pub model_statuses: Map<str, (str, Option<str>, u64)>
     pub model_probes: Vec<RemoteRtPendingModelProbe>
     pub admin_tickets: Map<str, DaAdminTicket>
     pub admin_data_dir: Option<str>
@@ -38,6 +63,7 @@ pub fn remote_rt_state_new() -> RemoteRtState {
     RemoteRtState {
         library_seq: 0,
         model_catalogs: Map.new(),
+        model_statuses: Map.new(),
         model_probes: [],
         admin_tickets: Map.new(),
         admin_data_dir: .None,
@@ -70,7 +96,23 @@ pub fn remote_rt_on_disconnect(mut rt: RemoteRtState, client_id: u64) {
     }
 }
 
-pub fn remote_rt_invalidate_models(mut rt: RemoteRtState, runtime_id: str) {
+pub fn remote_rt_abort_probe_handle(move h: RemoteRtProbeHandle) needs { std.sys.Fs, std.sys.Process } {
+    match move h {
+        .Cli { probe } => {
+            let RemoteModelProbe { child, .. } = move probe
+            child.abort()
+        },
+        .Acp { probe } => {
+            let RemoteRtAcpProbe { child, probe_dir, .. } = move probe
+            child.abort()
+            if !probe_dir.is_empty() {
+                std.sys.Fs.remove_tree(probe_dir) ?? ()
+            }
+        },
+    }
+}
+
+pub fn remote_rt_invalidate_models(mut rt: RemoteRtState, runtime_id: str) needs { std.sys.Fs, std.sys.Process } {
     let prefix = "$runtime_id|"
     let ks = rt.model_catalogs.keys()
     for i in 0..ks.len() {
@@ -78,14 +120,29 @@ pub fn remote_rt_invalidate_models(mut rt: RemoteRtState, runtime_id: str) {
             let _ = rt.model_catalogs.remove(ks[i])
         }
     }
+    let sks = rt.model_statuses.keys()
+    for i in 0..sks.len() {
+        if host_starts_with(sks[i], prefix) {
+            let _ = rt.model_statuses.remove(sks[i])
+        }
+    }
+    let kept: Vec<RemoteRtPendingModelProbe> = []
+    for p in move std.mem.take(mut rt.model_probes) {
+        if p.runtime == runtime_id {
+            let RemoteRtPendingModelProbe { handle, .. } = move p
+            remote_rt_abort_probe_handle(move handle)
+        } else {
+            kept.push(move p)
+        }
+    }
+    for p in move kept { rt.model_probes.push(move p) }
 }
 
 pub fn remote_rt_shutdown(move rt: RemoteRtState) needs { PtyFfi, std.sys.Fs, std.sys.Process } {
     let RemoteRtState { admin_tickets, admin_data_dir, model_probes, .. } = move rt
     for p in move model_probes {
-        let RemoteRtPendingModelProbe { probe, .. } = move p
-        let RemoteModelProbe { child, .. } = move probe
-        child.abort()
+        let RemoteRtPendingModelProbe { handle, .. } = move p
+        remote_rt_abort_probe_handle(move handle)
     }
     let tkeys = admin_tickets.keys()
     for i in 0..tkeys.len() {
@@ -103,6 +160,8 @@ pub fn remote_rt_shutdown(move rt: RemoteRtState) needs { PtyFfi, std.sys.Fs, st
 pub fn remote_rt_augment_hello_json(base_hello_json: str) -> str {
     let extra: Vec<str> = [
         "runtime.inventory",
+        "runtime.inventory.batch",
+        "runtime.configure",
         "runtime.commands",
         "runtime.skills",
         "runtime.mcpServers",
@@ -265,16 +324,38 @@ pub fn remote_rt_parse_profile_ref(params: std.json.Cursor) -> Result<Option<(st
     .Ok(.Some((id, shared)))
 }
 
+pub fn remote_rt_send_unknown_runtime(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    req_id: i64,
+    runtime_id: str,
+) {
+    remote_send_error(
+        mut state,
+        mut client,
+        req_id,
+        BROKER_ERR_UNKNOWN_RUNTIME,
+        "no runtime $runtime_id on this machine",
+        .Some(remote_rt_unknown_runtime_data()),
+    )
+}
+
 pub fn remote_rt_find_cli(
     item: AdapterRuntimeCatalogEntry,
     env: Map<str, str>,
 ) -> Option<str> needs { std.sys.Fs } {
-    ab_resolve_vendor_cli(item.id, item.primary_cmd, item.alt_cmd, .None, remote_rt_map_to_pairs(env))
+    let home = env.lookup("HOME") ?? ""
+    let (p, _, _, _) = remote_rt_resolve_cli_with_config(item.id, .Some(item.clone()), .None, env, home)
+    p
 }
 
 pub fn remote_rt_has_list_models(runtime_id: str) -> bool {
-    runtime_id == "claude" || runtime_id == "codex" || runtime_id == "opencode"
-        || runtime_id == "cursor" || runtime_id == "antigravity" || runtime_id == "vibe"
+    if runtime_id.starts_with("acp.") { return true }
+    if runtime_id == "cursor" { return true }
+    match remote_rt_lookup_runtime(runtime_id) {
+        .Some(item) => item.transport != .Unsupported,
+        .None => false,
+    }
 }
 
 pub fn remote_rt_has_auth_status(runtime_id: str) -> bool {
@@ -458,69 +539,212 @@ pub fn remote_rt_valid_wav_recording(data_b64: str) -> bool {
 }
 
 // ----------------------------------------------------------------------------
-// 14 `runtime.*` RPC Handlers
+// `runtime.dictation`, `runtime.configure` & Core `runtime.*` Handlers
 // ----------------------------------------------------------------------------
 
-priv fn remote_rt_handle_inventory(
+pub fn remote_rt_handle_dictation(
     mut state: BrokerState,
     remote: RemoteDaemonExt,
     mut client: BrokerClient,
     req_id: i64,
     params: std.json.Cursor,
-) needs { std.sys.Env, std.sys.Fs } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let runtime_id = acp_json_opt_str(params, "runtimeId") ?? ""
     if runtime_id.is_empty() {
         remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "runtimeId must be a word", .None)
         return
     }
     let .Some(item) = remote_rt_lookup_runtime(runtime_id) else {
-        remote_send_error(
-            mut state,
-            mut client,
-            req_id,
-            BROKER_ERR_UNKNOWN_RUNTIME,
-            "no runtime $runtime_id on this machine",
-            .Some(remote_rt_unknown_runtime_data()),
-        )
+        remote_rt_send_unknown_runtime(mut state, mut client, req_id, runtime_id)
         return
     }
+    let cwd = acp_json_opt_str(params, "cwd") ?? ""
+    if cwd.is_empty() {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "cwd must be a word", .None)
+        return
+    }
+    let .Some(input) = acp_json_opt_field(params, "input") else {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "input must be an object", .None)
+        return
+    }
+    if acp_json_kind_or_null(input) != .Object {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "input must be an object", .None)
+        return
+    }
+    let kind = acp_json_opt_str(input, "kind") ?? ""
+    if kind != "sources" && kind != "transcribe" {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "input.kind must be sources or transcribe", .None)
+        return
+    }
+    let wav_bytes_opt: Option<std.bytes.Bytes> = .None
+    let source_id_opt: Option<str> = .None
+    let lang_opt: Option<str> = acp_json_opt_str(input, "language")
+    if kind == "transcribe" {
+        let loc = acp_json_opt_str(input, "location") ?? ""
+        if loc != "cloud" && loc != "host-local" && loc != "unknown" {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "input.location must be cloud, host-local or unknown", .None)
+            return
+        }
+        let id = acp_json_opt_str(input, "id") ?? ""
+        let data = acp_json_opt_str(input, "data") ?? ""
+        if id.is_empty() || data.is_empty() {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "id and data must be words", .None)
+            return
+        }
+        if !remote_rt_valid_wav_recording(data) {
+            remote_send_result(mut state, mut client, req_id, "{\"kind\":\"unavailable\",\"code\":\"invalid_audio\",\"message\":\"Invalid WAV audio payload\"}")
+            return
+        }
+        source_id_opt = .Some(id)
+        if (try host_base64_decode(data)) is .Ok(dec) { wav_bytes_opt = .Some(move dec) }
+    }
     let env = remote_rt_daemon_env_map(remote, state.config.home)
-    let cli_opt = remote_rt_find_cli(item, env)
-    let available = item.bundled_runtime || cli_opt.is_some()
-    let w = std.json.Writer.with_capacity(512)
-    w.begin_object()
-    w.field_str("id", item.id)
-    w.key("brand"); w.begin_object(); w.field_str("name", item.label); w.field_null("icon"); w.end_object()
-    w.field_str("execution", if item.bundled_runtime { "sdk" } else { "acp" })
-    w.field_str("placement", "isolated")
-    w.key("installation"); w.begin_object()
-    if item.bundled_runtime {
-        w.field_str("kind", "available"); w.field_str("via", "bundled")
-    } else if cli_opt is .Some(cmd_path) {
-        w.field_str("kind", "available"); w.field_str("via", "executable"); w.field_str("command", cmd_path)
+    let dict_bin_opt: Option<str> = match env.lookup("YUKI_DICTATION_BIN") {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
+        _ => .None,
+    }
+    if !item.bundled_runtime && remote_rt_find_cli(item, env).is_none() && dict_bin_opt.is_none() {
+        remote_send_result(mut state, mut client, req_id, "{\"kind\":\"unsupported\",\"reason\":\"Runtime unavailable\"}")
+        return
+    }
+    let .Some(dict_bin) = dict_bin_opt else {
+        remote_send_result(mut state, mut client, req_id, "{\"kind\":\"unsupported\",\"reason\":\"Dictation unavailable\"}")
+        return
+    }
+    let args: Vec<str> = if kind == "sources" {
+        ["sources", "--json"]
     } else {
-        w.field_str("kind", "missing")
+        let a: Vec<str> = ["transcribe", "--format", "wav"]
+        if lang_opt is .Some(l) && !l.trim().is_empty() { a.push("--language"); a.push(l.trim()) }
+        if source_id_opt is .Some(sid) && !sid.trim().is_empty() { a.push("--source-id"); a.push(sid.trim()) }
+        a
     }
-    w.end_object()
-    w.key("refusedSessionOptions"); w.begin_object(); w.end_object()
-    w.key("resumedSessionOptions"); w.begin_object(); w.end_object()
-    w.field_str("mcpToolsListChanged", "none")
-    if available {
-        w.key("capabilities"); w.begin_object()
-        w.field_bool("steer", true)
-        w.field_bool("images", item.id == "claude" || item.id == "codex" || item.id == "antigravity")
-        host_json_write_str_array(mut w, "mcpTransports", ["stdio"])
-        w.field_bool("stopTask", true)
-        w.field_bool("fileChanges", true)
-        w.field_bool("nativeSessionFile", item.id == "claude" || item.id == "codex")
-        w.end_object()
+    match remote_rt_run_bounded_io(
+        dict_bin, args, remote_rt_map_to_pairs(env), wav_bytes_opt,
+        REMOTE_RT_DICTATION_TIMEOUT_MS, REMOTE_RT_DICTATION_STDOUT_CAP,
+    ) {
+        .Ok((0u8, out_s, _)) => {
+            let trimmed = out_s.trim()
+            if !trimmed.is_empty() && trimmed.byte(0) == '{' {
+                let c = std.json.Cursor.new(trimmed)
+                if (try c.next_doc()) is .Ok(.Some(doc)) {
+                    let rk = acp_json_opt_str(doc, "kind") ?? ""
+                    if rk == "ok" || rk == "unavailable" || rk == "unsupported" {
+                        remote_send_result(mut state, mut client, req_id, trimmed)
+                        return
+                    }
+                    if kind == "transcribe" {
+                        if acp_json_opt_str(doc, "text") is .Some(txt) {
+                            let w = std.json.Writer.with_capacity(txt.len() + 64)
+                            w.begin_object(); w.field_str("kind", "ok"); w.field_str("text", txt); w.end_object()
+                            remote_send_result(mut state, mut client, req_id, w.finish())
+                            return
+                        }
+                    } else if acp_json_opt_field(doc, "sources") is .Some(sf) {
+                        if (try acp_cursor_raw_str(sf)) is .Ok(sr) {
+                            remote_send_result(mut state, mut client, req_id, "{\"kind\":\"ok\",\"sources\":$sr}")
+                            return
+                        }
+                    }
+                }
+            }
+            if kind == "transcribe" && !trimmed.is_empty() {
+                let w = std.json.Writer.with_capacity(trimmed.len() + 64)
+                w.begin_object(); w.field_str("kind", "ok"); w.field_str("text", trimmed); w.end_object()
+                remote_send_result(mut state, mut client, req_id, w.finish())
+                return
+            }
+            remote_send_result(mut state, mut client, req_id, "{\"kind\":\"unavailable\",\"code\":\"invalid_response\",\"message\":\"Invalid dictation response\"}")
+        },
+        .Ok((_, _, err_s)) => {
+            let msg = if err_s.trim().is_empty() { "Dictation command failed" } else { err_s.trim() }
+            let w = std.json.Writer.with_capacity(msg.len() + 96)
+            w.begin_object(); w.field_str("kind", "unavailable"); w.field_str("code", "dictation_failed"); w.field_str("message", msg); w.end_object()
+            remote_send_result(mut state, mut client, req_id, w.finish())
+        },
+        .Err((code, msg)) => {
+            let w = std.json.Writer.with_capacity(msg.len() + 96)
+            w.begin_object(); w.field_str("kind", "unavailable"); w.field_str("code", code); w.field_str("message", msg); w.end_object()
+            remote_send_result(mut state, mut client, req_id, w.finish())
+        },
     }
-    w.key("has"); w.begin_object()
-    w.field_bool("listModels", remote_rt_has_list_models(item.id))
-    w.field_bool("authStatus", remote_rt_has_auth_status(item.id))
-    w.field_bool("install", !item.bundled_runtime)
-    w.field_bool("login", remote_rt_has_auth_status(item.id))
-    w.end_object()
+}
+
+priv fn remote_rt_handle_configure(
+    mut state: BrokerState,
+    remote: RemoteDaemonExt,
+    mut rt_ext: RemoteRtState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+    now_ms: i64,
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    remote_rt_tick(mut rt_ext, now_ms)
+    let runtime_id = (acp_json_opt_str(params, "runtimeId") ?? (acp_json_opt_str(params, "runtime") ?? "")).trim()
+    if runtime_id.is_empty() || !domain_agents_is_valid_runtime(runtime_id) {
+        remote_rt_send_unknown_runtime(mut state, mut client, req_id, runtime_id)
+        return
+    }
+    let test_only = match host_json_opt_bool_checked(params, "testOnly") {
+        .Ok(b) => b ?? false,
+        .Err(msg) => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+            return
+        },
+    }
+    let remove_flag = match host_json_opt_bool_checked(params, "remove") {
+        .Ok(b) => b ?? false,
+        .Err(msg) => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+            return
+        },
+    }
+    let is_custom = runtime_id.starts_with("acp.")
+    if remove_flag && !is_custom {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Built-in runtime '$runtime_id' cannot be removed", .None)
+        return
+    }
+    let configs = match remote_rt_load_configs(state.config.root) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, msg, .None)
+            return
+        },
+    }
+    let cand = configs.lookup(runtime_id) ?? remote_rt_default_config(runtime_id)
+    let removed = if remove_flag {
+        true
+    } else {
+        match remote_rt_patch_config(mut cand, params) {
+            .Ok(clear) => clear,
+            .Err(msg) => {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+                return
+            },
+        }
+    }
+
+    if !test_only {
+        if removed || remote_rt_config_is_empty(cand) {
+            let _ = configs.remove(runtime_id)
+        } else {
+            configs.insert(runtime_id.clone(), cand.clone())
+        }
+        if remote_rt_save_configs(state.config.root, configs) is .Err(msg) {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, msg, .None)
+            return
+        }
+        remote_rt_invalidate_models(mut rt_ext, runtime_id)
+    }
+
+    let eff_cfg: Option<RemoteRuntimeConfig> = if removed { .None } else { .Some(cand) }
+    let rt_json = remote_rt_build_configured_info_json(
+        state, remote, mut rt_ext, runtime_id, eff_cfg, test_only,
+    )
+    let w = std.json.Writer.with_capacity(rt_json.len() + 64)
+    w.begin_object()
+    w.field_raw("runtime", rt_json) ?? ()
+    w.field_bool("removed", removed && !test_only)
     w.end_object()
     remote_send_result(mut state, mut client, req_id, w.finish())
 }
@@ -562,10 +786,7 @@ priv fn remote_rt_handle_commands(
         return
     }
     if remote_rt_lookup_runtime(runtime_id).is_none() {
-        remote_send_error(
-            mut state, mut client, req_id, BROKER_ERR_UNKNOWN_RUNTIME,
-            "no runtime $runtime_id on this machine", .Some(remote_rt_unknown_runtime_data()),
-        )
+        remote_rt_send_unknown_runtime(mut state, mut client, req_id, runtime_id)
         return
     }
     if remote_rt_validate_installation(params, "commands") is .Err(msg) {
@@ -649,10 +870,7 @@ priv fn remote_rt_handle_skills(
         return
     }
     if remote_rt_lookup_runtime(runtime_id).is_none() {
-        remote_send_error(
-            mut state, mut client, req_id, BROKER_ERR_UNKNOWN_RUNTIME,
-            "no runtime $runtime_id on this machine", .Some(remote_rt_unknown_runtime_data()),
-        )
+        remote_rt_send_unknown_runtime(mut state, mut client, req_id, runtime_id)
         return
     }
     if remote_rt_validate_installation(params, "skills") is .Err(msg) {
@@ -720,10 +938,7 @@ priv fn remote_rt_handle_mcp_servers(
         return
     }
     if remote_rt_lookup_runtime(runtime_id).is_none() {
-        remote_send_error(
-            mut state, mut client, req_id, BROKER_ERR_UNKNOWN_RUNTIME,
-            "no runtime $runtime_id on this machine", .Some(remote_rt_unknown_runtime_data()),
-        )
+        remote_rt_send_unknown_runtime(mut state, mut client, req_id, runtime_id)
         return
     }
     if remote_rt_validate_installation(params, "mcpServers") is .Err(msg) {
@@ -765,10 +980,7 @@ priv fn remote_rt_handle_tools(
         return
     }
     if remote_rt_lookup_runtime(runtime_id).is_none() {
-        remote_send_error(
-            mut state, mut client, req_id, BROKER_ERR_UNKNOWN_RUNTIME,
-            "no runtime $runtime_id on this machine", .Some(remote_rt_unknown_runtime_data()),
-        )
+        remote_rt_send_unknown_runtime(mut state, mut client, req_id, runtime_id)
         return
     }
     if remote_rt_validate_installation(params, "tools") is .Err(msg) {
@@ -866,7 +1078,7 @@ priv fn remote_rt_handle_profile_remove(
     mut client: BrokerClient,
     req_id: i64,
     params: std.json.Cursor,
-) needs { PtyFfi, std.sys.Fs } {
+) needs { PtyFfi, std.sys.Fs, std.sys.Process } {
     let runtime_id = acp_json_opt_str(params, "runtimeId") ?? ""
     let profile_id = acp_json_opt_str(params, "profileId") ?? ""
     if !rp_is_isolated_runtime(runtime_id) {
@@ -905,7 +1117,7 @@ priv fn remote_rt_handle_profile_remove(
     remote_send_result(mut state, mut client, req_id, w.finish())
 }
 
-/// Core dispatcher for the 13 non-SQLite `runtime.*` RPCs (usable without `SqliteFfi`).
+/// Core dispatcher for the non-SQLite `runtime.*` RPCs (usable without `SqliteFfi`).
 pub fn remote_rt_handle_rpc_core(
     mut state: BrokerState,
     mut remote: RemoteDaemonExt,
@@ -916,7 +1128,8 @@ pub fn remote_rt_handle_rpc_core(
     params: std.json.Cursor,
     now_ms: i64,
 ) -> bool needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    if method == "runtime.inventory" { remote_rt_handle_inventory(mut state, remote, mut client, req_id, params); return true }
+    if method == "runtime.inventory" { remote_rt_handle_inventory(mut state, remote, mut rt_ext, mut client, req_id, params, now_ms); return true }
+    if method == "runtime.configure" { remote_rt_handle_configure(mut state, remote, mut rt_ext, mut client, req_id, params, now_ms); return true }
     if method == "runtime.commands" { remote_rt_handle_commands(mut state, remote, mut client, req_id, params, now_ms); return true }
     if method == "runtime.skills" { remote_rt_handle_skills(mut state, remote, mut client, req_id, params, now_ms); return true }
     if method == "runtime.mcpServers" { remote_rt_handle_mcp_servers(mut state, remote, mut client, req_id, params, now_ms); return true }
@@ -1000,6 +1213,8 @@ priv fn remote_rt_rewrite_session_start(
     set_has_profile_env: bool,
     set_leader_verified: bool,
     login_overlay_pairs: Vec<str>,
+    inject_acp_cmd: Option<str>,
+    inject_acp_args: Option<Vec<str>>,
 ) -> std.bytes.Bytes {
     let w = std.json.Writer.with_capacity(payload.len + 512)
     w.begin_object()
@@ -1026,8 +1241,18 @@ priv fn remote_rt_rewrite_session_start(
                         if bk == "envPairs" && new_env_pairs.is_some() { continue }
                         if bk == "hasProfileEnv" && set_has_profile_env { continue }
                         if bk == "leaderEnforcement" && set_leader_verified { continue }
+                        if bk == "acpCommand" && inject_acp_cmd.is_some() { continue }
+                        if bk == "driverProtocol" && inject_acp_cmd.is_some() { continue }
+                        if bk == "acpArgs" && inject_acp_args.is_some() { continue }
                         if bk == "remoteDaemon" || bk == "loginOverlayPairs" { continue }
                         w.field_raw(bk, ext_raw(be.value)) ?? ()
+                    }
+                    if inject_acp_cmd is .Some(acmd) {
+                        w.field_str("driverProtocol", "acp")
+                        w.field_str("acpCommand", acmd)
+                    }
+                    if inject_acp_args is .Some(aargs) {
+                        host_json_write_str_array(mut w, "acpArgs", aargs)
                     }
                     if new_env_pairs is .Some(eps) {
                         host_json_write_str_array(mut w, "envPairs", eps)
@@ -1050,6 +1275,13 @@ priv fn remote_rt_rewrite_session_start(
             if !saw_blood {
                 w.key("blood")
                 w.begin_object()
+                if inject_acp_cmd is .Some(acmd) {
+                    w.field_str("driverProtocol", "acp")
+                    w.field_str("acpCommand", acmd)
+                }
+                if inject_acp_args is .Some(aargs) {
+                    host_json_write_str_array(mut w, "acpArgs", aargs)
+                }
                 if new_env_pairs is .Some(eps) {
                     host_json_write_str_array(mut w, "envPairs", eps)
                 }
@@ -1146,6 +1378,46 @@ pub fn remote_rt_prepare_session_start(
     }
 
     let login_overlay_pairs = remote_rt_map_to_pairs(remote.login_env.overlay)
+    let inject_acp_cmd: Option<str> = .None
+    let inject_acp_args: Option<Vec<str>> = .None
+    let config_locator_env: Map<str, str> = Map.new()
+    let cfg_opt: Option<RemoteRuntimeConfig> = match remote_rt_load_configs(state.config.root) {
+        .Ok(cfgs) => cfgs.lookup(runtime_id),
+        .Err(msg) => return .Err((BROKER_ERR_RUNTIME_ERROR, msg)),
+    }
+    if cfg_opt is .Some(rcfg) {
+        let env_for_cfg = remote_rt_daemon_env_map(remote, state.config.home)
+        let home_for_cfg = remote_rt_daemon_home(remote, state.config.home)
+        let item_opt = remote_rt_lookup_runtime(runtime_id)
+        if mcli_is_managed_vendor_runtime(runtime_id) && rcfg.explicit_cli_path.is_none() && !rcfg.reuse_local_cli {
+            return .Err((BROKER_ERR_BAD_REQUEST, "local_cli_unapproved: $runtime_id"))
+        }
+        if runtime_id.starts_with("acp.") {
+            let (cmd_opt, _, _, _) = remote_rt_resolve_cli_with_config(runtime_id, .None, .Some(rcfg.clone()), env_for_cfg, home_for_cfg)
+            let .Some(resolved_cmd) = cmd_opt else {
+                return .Err((BROKER_ERR_BAD_REQUEST, "Configured custom ACP command for '$runtime_id' was not found"))
+            }
+            inject_acp_cmd = .Some(resolved_cmd)
+            inject_acp_args = .Some(rcfg.custom_acp_args.clone())
+            has_acp_cmd = true
+        } else if rcfg.explicit_cli_path is .Some(ep) && !ep.trim().is_empty() {
+            let (cmd_opt, _, _, _) = remote_rt_resolve_cli_with_config(runtime_id, item_opt, .Some(rcfg.clone()), env_for_cfg, home_for_cfg)
+            let .Some(resolved_cmd) = cmd_opt else {
+                return .Err((BROKER_ERR_BAD_REQUEST, "Configured explicitCliPath for '$runtime_id' is not executable: $ep"))
+            }
+            if item_opt is .Some(it) && it.transport == .NativeAcpDirect {
+                inject_acp_cmd = .Some(resolved_cmd.clone())
+                inject_acp_args = .Some(it.default_args.clone())
+                has_acp_cmd = true
+            }
+            if runtime_id == "claude" { config_locator_env.insert("CLAUDE_CODE_EXECUTABLE", resolved_cmd) }
+            else if runtime_id == "codex" { config_locator_env.insert("CODEX_PATH", resolved_cmd) }
+            else if runtime_id == "grok" { config_locator_env.insert("GROK_PATH", resolved_cmd) }
+        }
+    }
+    if !has_acp_cmd && runtime_id.starts_with("acp.") {
+        return .Err((BROKER_ERR_BAD_REQUEST, "Custom ACP runtime '$runtime_id' is not configured"))
+    }
     let is_acp = match driver_proto {
         .Some(p) => p == "acp",
         .None => runtime_id == "acp" || runtime_id.starts_with("acp.") || has_acp_cmd,
@@ -1153,7 +1425,7 @@ pub fn remote_rt_prepare_session_start(
     if !is_acp {
         if acp_json_bool_or(params, "runtimeLibrary", false) {
             return .Ok(.Some(remote_rt_rewrite_session_start(
-                payload, .None, false, false, login_overlay_pairs,
+                payload, .None, false, false, login_overlay_pairs, .None, .None,
             )))
         }
         return .Ok(.None)
@@ -1243,12 +1515,14 @@ pub fn remote_rt_prepare_session_start(
         || layer_guard.is_some()
         || !options_env.is_empty()
         || !leader_extra_env.is_empty()
+        || !config_locator_env.is_empty()
         || !remote.login_env.overlay.is_empty()
+        || inject_acp_cmd.is_some()
         || acp_json_bool_or(params, "runtimeLibrary", false)
 
     if !needs_env_rewrite && !set_leader_verified {
         return .Ok(.Some(remote_rt_rewrite_session_start(
-            payload, .None, false, false, login_overlay_pairs,
+            payload, .None, false, false, login_overlay_pairs, inject_acp_cmd, inject_acp_args,
         )))
     }
 
@@ -1258,6 +1532,7 @@ pub fn remote_rt_prepare_session_start(
         if layer_guard is .Some((lk, lv)) && m.lookup(lk).is_none() {
             m.insert(lk, lv)
         }
+        config_locator_env.for_each { k, v => m.insert(k.clone(), v.clone()) }
         leader_extra_env.for_each { k, v => m.insert(k.clone(), v.clone()) }
         .Some(remote_rt_map_to_pairs(m))
     } else if has_profile_env_flag {
@@ -1275,11 +1550,12 @@ pub fn remote_rt_prepare_session_start(
             if layer_guard is .Some((lk, lv)) && m.lookup(lk).is_none() {
                 m.insert(lk, lv)
             }
+            config_locator_env.for_each { k, v => m.insert(k.clone(), v.clone()) }
             leader_extra_env.for_each { k, v => m.insert(k.clone(), v.clone()) }
             .Some(remote_rt_map_to_pairs(m))
         }
-    } else if layer_guard.is_some() || !options_env.is_empty() || !leader_extra_env.is_empty() || !remote.login_env.overlay.is_empty() {
-        // Standard precedence: current_env < layerfs < login.overlay < options.env < explicit envPairs < leader marker.
+    } else if layer_guard.is_some() || !options_env.is_empty() || !leader_extra_env.is_empty() || !config_locator_env.is_empty() || !remote.login_env.overlay.is_empty() {
+        // Standard precedence: current_env < layerfs < login.overlay < options.env < explicit envPairs < config locator < leader marker.
         let base_pairs = login_env_build_child_env_pairs(login_env_current_map(), remote.login_env, [], true)
         let m = remote_rt_pairs_to_map(base_pairs)
         if layer_guard is .Some((lk, lv)) {
@@ -1289,6 +1565,7 @@ pub fn remote_rt_prepare_session_start(
         }
         options_env.for_each { k, v => m.insert(k.clone(), v.clone()) }
         existing_map.for_each { k, v => m.insert(k.clone(), v.clone()) }
+        config_locator_env.for_each { k, v => m.insert(k.clone(), v.clone()) }
         leader_extra_env.for_each { k, v => m.insert(k.clone(), v.clone()) }
         .Some(remote_rt_map_to_pairs(m))
     } else {
@@ -1311,5 +1588,7 @@ pub fn remote_rt_prepare_session_start(
         set_has_profile_env,
         set_leader_verified,
         effective_login_overlay,
+        inject_acp_cmd,
+        inject_acp_args,
     )))
 }

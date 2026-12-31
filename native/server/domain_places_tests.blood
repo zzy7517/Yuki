@@ -11,13 +11,13 @@ test "D07 domain_places_ops exports exact 10 canonical ops (6 P0 + 4 P1)" {
     for i in 0..ops.len() {
         assert ops[i].target == "places"
         assert ops[i].name == "places.${ops[i].action}"
-        assert seen.lookup(ops[i].name).is_none()
+        assert !seen.contains(ops[i].name)
         seen.insert(ops[i].name.clone(), true)
     }
-    assert seen.lookup("places.mkdir").is_some()
-    assert seen.lookup("places.search").is_some()
-    assert seen.lookup("places.repos").is_some()
-    assert seen.lookup("places.importRecent").is_some()
+    assert seen.contains("places.mkdir")
+    assert seen.contains("places.search")
+    assert seen.contains("places.repos")
+    assert seen.contains("places.importRecent")
 }
 
 priv layer DplListFailure(code: i32): std.sys.Fs needs { std.sys.Fs } {

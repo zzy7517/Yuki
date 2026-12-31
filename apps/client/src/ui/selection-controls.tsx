@@ -1,12 +1,33 @@
-import { type JSX, type ViewStyle, reduceMotion, View } from "nsh";
+import { Checkbox } from "ely/shadcn";
+import {
+  type JSX,
+  type ViewRef,
+  type ViewStyle,
+  colorScheme,
+  context,
+  computed,
+  signal,
+  reduceMotion,
+  View,
+} from "nsh";
 
 import { Checkbox as BaseCheckbox, Switch as BaseSwitch } from "nsh/base";
+import { bindListKeys, createRovingFocus } from "./behaviors";
+import { canHover } from "./pointer";
 import { curve, motion } from "./motion";
 import { colors, focusRing, row } from "./theme";
-import { icon, opacity, radius, space } from "./tokens";
+import {
+  border,
+  control,
+  icon,
+  opacity,
+  radius,
+  shadow,
+  space,
+} from "./tokens";
 import { Icon } from "./text";
 
-const trackWidth = { compact: 28, regular: 36 } as const;
+const trackWidth = { compact: space[24], regular: space[32] } as const;
 
 // A tick landing in its box and a switch's knob crossing its track take `motion.check` (#46): the
 // box filling or emptying, the tick over it, the knob moving and changing colour. They are style
@@ -25,14 +46,37 @@ function checkFade(properties: string): ViewStyle {
   };
 }
 
-/** How far a switch's knob crosses: the track's inside (its box less its line and its inset on
- * each side), less the knob itself. */
+/** Distance between the two thumb positions, measured inside the track border. */
 function knobTravel(compact: boolean, knob: number): number {
   const track = compact ? trackWidth.compact : trackWidth.regular;
-  return track - 2 * space[1] - 2 * space[2] - knob;
+  return track - 2 * border.hair - knob;
+}
+
+/** A labelled ELY checkbox for a local form value, with no custom content slot. */
+export function FormCheckbox(props: {
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  style?: ViewStyle;
+  onChange: (checked: boolean) => void;
+}): JSX.Element {
+  return (
+    <Checkbox
+      label={props.label}
+      checked={props.checked}
+      disabled={props.disabled}
+      style={props.style}
+      onChange={({ value }) => {
+        props.onChange(value);
+      }}
+    />
+  );
 }
 
 export function CheckControl(props: {
+  testID?: string | undefined;
+  controlRef?: ((node: ViewRef) => void) | undefined;
+  focusable?: boolean | undefined;
   label: string;
   checked: boolean;
   role?: "radio";
@@ -51,10 +95,13 @@ export function CheckControl(props: {
     if (props.outlineOnly === true) {
       return "transparent";
     }
-    return props.checked ? c().ink : c().canvas;
+    return props.checked && props.role !== "radio" ? c().ink : c().input;
   };
   return (
     <BaseCheckbox
+      testID={props.testID}
+      ref={props.controlRef}
+      focusable={props.focusable}
       accessibilityLabel={props.label}
       checked={props.checked}
       role={props.role ?? "checkbox"}
@@ -63,6 +110,7 @@ export function CheckControl(props: {
         props.onChange(checked);
       }}
       style={props.style}
+      disabledStyle={{ opacity: opacity.disabled }}
       hoverStyle={props.hoverStyle}
       focusVisibleStyle={focusRing(c(), "inset")}
       // A ticked box is the palette's ink, not its brand: the brand shows in three places
@@ -71,9 +119,10 @@ export function CheckControl(props: {
         width: props.size,
         height: props.size,
         flexShrink: 0,
-        borderWidth: 1,
-        borderColor: c().strong,
-        borderRadius: props.role === "radio" ? radius.pill : radius.sm,
+        borderWidth: border.hair,
+        borderColor: props.checked ? c().ink : c().strong,
+        borderRadius: props.role === "radio" ? radius.pill : radius.check,
+        boxShadow: props.outlineOnly === true ? undefined : shadow().control,
         backgroundColor: resolveBackgroundColor(),
         alignItems: "center",
         justifyContent: "center",
@@ -90,16 +139,122 @@ export function CheckControl(props: {
             opacity: props.checked ? 1 : 0,
           }}
         >
-          <Icon
-            name="check"
-            size={props.markSize ?? icon.sm}
-            tone={props.outlineOnly === true ? "ink" : "buttonInk"}
-          />
+          <If
+            when={props.role === "radio"}
+            else={
+              <Icon
+                name="check"
+                size={props.markSize ?? icon.sm}
+                tone={props.outlineOnly === true ? "ink" : "buttonInk"}
+              />
+            }
+          >
+            <View
+              style={{
+                width: props.size / 2,
+                height: props.size / 2,
+                borderRadius: radius.pill,
+                backgroundColor: c().ink,
+              }}
+            />
+          </If>
         </View>
       }
     >
       {props.children}
     </BaseCheckbox>
+  );
+}
+
+const radioGroup = context<{
+  focus: ReturnType<typeof createRovingFocus>;
+  disabled: () => ReadonlySet<string>;
+} | null>(null);
+
+/** Commit only on activation. Arrowing through a runtime picker must not close it. */
+export function RadioGroup(props: {
+  label: string;
+  items: readonly { id: string; disabled?: boolean }[];
+  style?: ViewStyle;
+  children: JSX.Element;
+}): JSX.Element {
+  const active = signal(false);
+  const items = computed(() => props.items);
+  const disabled = computed(
+    () =>
+      new Set(
+        items()
+          .filter((item) => item.disabled === true)
+          .map((item) => item.id),
+      ),
+  );
+  const focus = createRovingFocus({ orientation: "vertical", items });
+  bindListKeys(focus, { active });
+  return (
+    <View
+      role="radiogroup"
+      accessibilityLabel={props.label}
+      onFocusIn={() => {
+        active.set(true);
+      }}
+      onFocusOut={() => {
+        active.set(false);
+      }}
+      style={props.style}
+    >
+      <radioGroup.Provider value={{ focus, disabled }}>
+        {props.children}
+      </radioGroup.Provider>
+    </View>
+  );
+}
+
+/** ELY list or card with a slot for the avatar, label and hint. */
+export function RadioOption(props: {
+  id: string;
+  label: string;
+  checked: boolean;
+  card?: boolean;
+  onSelect: () => void;
+  children: JSX.Element;
+}): JSX.Element {
+  const c = colors();
+  const group = radioGroup();
+  const disabled = (): boolean => group?.disabled().has(props.id) === true;
+  return (
+    <CheckControl
+      role="radio"
+      label={props.label}
+      checked={props.checked}
+      disabled={disabled()}
+      controlRef={(node) => {
+        group?.focus.register(props.id, node);
+      }}
+      focusable={group?.focus.isTabStop(props.id)}
+      size={icon.md}
+      onChange={() => {
+        props.onSelect();
+      }}
+      hoverStyle={canHover ? { backgroundColor: c().selectedSoft } : undefined}
+      style={{
+        ...row,
+        minHeight: control.touch,
+        gap: space[8],
+        cursor: disabled() ? "default" : "pointer",
+        ...(props.card === true
+          ? {
+              padding: space[12],
+              borderWidth: border.hair,
+              borderColor: props.checked ? c().ink : c().border,
+              borderRadius: radius.lg,
+              backgroundColor: props.checked ? c().selectedSoft : c().canvas,
+              boxShadow: shadow().control,
+            }
+          : { paddingHorizontal: space[8], borderRadius: radius.md }),
+      }}
+    >
+      {props.children}
+    </CheckControl>
   );
 }
 
@@ -112,12 +267,12 @@ export function ToggleSwitch(props: {
   onChange: (checked: boolean) => void;
 }): JSX.Element {
   const c = colors();
-  const thumbSize = (): 10 | 14 => (props.compact === true ? 10 : 14);
-  const getBackgroundColor = (): string => {
+  const thumbSize = (): number => (props.compact === true ? icon.sm : icon.md);
+  const thumbColor = (): string => {
     if (props.checked) {
       return c().buttonInk;
     }
-    return props.compact === true ? c().muted : c().strong;
+    return colorScheme() === "dark" ? c().foreground : c().input;
   };
   return (
     <BaseSwitch
@@ -137,22 +292,23 @@ export function ToggleSwitch(props: {
       trackStyle={{
         ...row,
         width: props.compact === true ? trackWidth.compact : trackWidth.regular,
-        height: props.compact === true ? space[16] : space[20],
-        paddingHorizontal: space[2],
+        height: thumbSize() + 2 * border.hair,
         // The knob is laid out at the track's start and crosses by `knobTravel`, so it can be
         // drawn on its way across rather than landing at the far end.
         justifyContent: "flex-start",
-        borderWidth: 1,
-        borderColor: props.checked ? c().ink : c().strong,
+        borderWidth: border.hair,
+        borderColor: "transparent",
         borderRadius: radius.pill,
-        backgroundColor: props.checked ? c().ink : c().canvas,
+        boxShadow: shadow().control,
+        backgroundColor: props.checked ? c().ink : c().border,
         ...checkFade("background-color, border-color"),
       }}
       thumbStyle={{
         width: thumbSize(),
         height: thumbSize(),
         borderRadius: radius.pill,
-        backgroundColor: getBackgroundColor(),
+        backgroundColor: thumbColor(),
+        boxShadow: shadow().control,
         transform: [
           {
             translateX: props.checked

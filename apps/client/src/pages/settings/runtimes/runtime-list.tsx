@@ -1,48 +1,40 @@
-import type {
-  AgentRuntimeAccount,
-  AgentRuntimeInfo,
-  MachineView,
-  ProviderUsage,
-} from "@yuki/client-contracts";
-import { type JSX, computed, signal, View } from "nsh";
-import { type RuntimeListing, reachable } from "./listing";
-
-import { EmptyState } from "../../../components/empty-state";
-import { ListSkeleton } from "../../../components/loading-skeleton";
-
-import { uiText } from "../../../i18n";
-import { AccountParts, Part } from "./account-parts";
-import { RuntimeAdminPanel } from "./admin";
-import { RuntimeProfilesSection } from "./profiles";
-import { follow, useHost } from "../../../services/host";
-import { useLoadState } from "../../../services/load-status";
-import { problemText } from "../../../services/problem-text";
+import type { AgentRuntimeInfo, MachineView } from "@yuki/client-contracts";
+import { effect, signal, View, type JSX } from "nsh";
 import {
+  Button,
+  Disclosure,
+  Label,
   SettingCell,
   SettingGroup,
-  Button,
-  colors,
-  Label,
-  row,
-  Selectable,
   StatusDot,
+  colors,
   control,
+  focusRing,
+  hoverFade,
   icon,
+  row,
   space,
   weight,
 } from "../../../ui";
-import { SettingsPageContainer } from "../layout";
-import { emptyStyle, EntityRow, leadingBoxWidth, LetterBox } from "../section";
-import { useMachineUsage } from "../machine-usage";
-import { addLocalDays, localDayKey } from "../../../usage";
-import { tokens } from "../agents/row-model";
-
+import { uiText } from "../../../i18n";
+import { useHost } from "../../../services/host";
 import { runtimeLogo } from "../../../components/runtime-logos";
-import { RuntimeWords } from "./runtime-hints";
-import { reasonText, reasonTone, runtimeReason } from "./status";
-
-/** A runtime's status column: room for "Needs sign-in" and its dot. */
-const runtimeLaneWidth = 152;
+import { SettingsPageContainer } from "../layout";
+import { LetterBox, leadingBoxWidth } from "../section";
+import {
+  accountIdentitySummary,
+  compactQuotaSummary,
+  createLocalCliApproval,
+  formatCommandArgs,
+  isCustomAcpRuntime,
+  isFailedReason,
+  reasonText,
+  reasonTone,
+  RuntimeConnectionDialog,
+  runtimeReason,
+  type RuntimeConnectionMode,
+} from "./connection-dialog";
+import { reachable, type RuntimeListing } from "./listing";
 
 /** The CLI's own `--version` line may carry its name (`codex-cli 0.167.2`): the number alone. */
 function versionOf(runtime: AgentRuntimeInfo): string | undefined {
@@ -50,202 +42,278 @@ function versionOf(runtime: AgentRuntimeInfo): string | undefined {
   return number === undefined ? runtime.version : `v${number}`;
 }
 
-const custom = (runtime: AgentRuntimeInfo): boolean =>
-  runtime.id.startsWith("acp.");
-
-/** What opens under a runtime's row: its account where it has one, its models, its own words. */
-function RuntimeDetail(props: {
-  listing: RuntimeListing;
-  machine: MachineView;
-  runtime: AgentRuntimeInfo;
-  weekUsage: string | undefined;
-  phone: boolean;
-}): JSX.Element {
-  const c = colors();
-  // A missing installation can still offer an installation plan.
-  const asksAccount = (): boolean => !custom(props.runtime);
-  const account = () => props.listing.account(props.machine, props.runtime.id);
-  return (
-    <View
-      style={{
-        gap: space[8],
-        // Under the title: the row's inset, the icon's box and the gap after it.
-        paddingLeft:
-          space[16] + (props.phone ? control.md : space[24]) + space[8],
-        paddingRight: space[16],
-        paddingTop: space[8],
-        paddingBottom: space[12],
-        backgroundColor: c().surface,
-        borderTopWidth: 1,
-        borderColor: c().border,
-      }}
-    >
-      {/* Unasked (no host offers the action), there is no section at all, not a stuck loading. */}
-      <If when={asksAccount() && account()}>
-        <If
-          when={account()?.state === "ready" ? account() : undefined}
-          else={
-            <Selectable>
-              <Label variant="small" tone="muted">
-                {account()?.state === "error"
-                  ? (account() as { message: string }).message
-                  : uiText("modelReadLoading")}
-              </Label>
-            </Selectable>
-          }
-        >
-          {(ready) => (
-            <AccountParts
-              runtime={props.runtime}
-              machine={props.machine}
-              account={(ready() as { account: AgentRuntimeAccount }).account}
-            />
-          )}
-        </If>
-      </If>
-      <If when={account()?.state === "ready" ? account() : undefined}>
-        {(ready) => (
-          <RuntimeAdminPanel
-            listing={props.listing}
-            machine={props.machine}
-            runtime={props.runtime.id}
-            account={(ready() as { account: AgentRuntimeAccount }).account}
-          />
-        )}
-      </If>
-      <If when={!custom(props.runtime)}>
-        <RuntimeProfilesSection
-          listing={props.listing}
-          machine={props.machine}
-          runtime={props.runtime}
-          phone={props.phone}
-        />
-      </If>
-      <If when={props.weekUsage}>
-        {(summary) => (
-          <Part title={uiText("runtimeModelUsage")}>
-            <Label variant="small" tone="muted">
-              {summary()}
-            </Label>
-          </Part>
-        )}
-      </If>
-      <Part title={uiText("runtimeModels")}>
-        <If
-          when={props.runtime.models.length}
-          else={
-            <Label variant="small" tone="muted">
-              {uiText("runtimeNoModels")}
-            </Label>
-          }
-        >
-          <Selectable style={{ gap: space[2] }}>
-            <Each of={props.runtime.models} key={(model) => model.id}>
-              {(model) => (
-                <Label variant="small" tone="muted">
-                  {[
-                    model().name,
-                    model().name === model().id ? undefined : model().id,
-                    model().default ? uiText("runtimeDefaultModel") : undefined,
-                    model().efforts.length
-                      ? uiText("runtimeEfforts", {
-                          levels: model().efforts.join(" / "),
-                        })
-                      : undefined,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </Label>
-              )}
-            </Each>
-          </Selectable>
-        </If>
-      </Part>
-      <If when={props.runtime.detail}>
-        {(detail) => (
-          <Part title={uiText("runtimeDiagnostics")}>
-            <RuntimeWords>{detail()}</RuntimeWords>
-          </Part>
-        )}
-      </If>
-    </View>
-  );
+function modelCountText(count: number): string | undefined {
+  if (count <= 0) {
+    return undefined;
+  }
+  return count === 1
+    ? uiText("runtimeOneModel")
+    : uiText("runtimeModelCount", { count });
 }
 
-function RuntimeRow(props: {
+function ProviderRow(props: {
   listing: RuntimeListing;
   machine: MachineView;
   runtime: AgentRuntimeInfo;
-  weekUsage: string | undefined;
   phone: boolean;
+  onOpen: (mode: RuntimeConnectionMode) => void;
 }): JSX.Element {
   const c = colors();
-  const open = signal(false);
-  const reason = ():
-    | ("failed" | "unauthenticated" | "missing" | "timeout")
-    | undefined => runtimeReason(props.runtime);
-  const meta = (): string =>
-    [
-      custom(props.runtime)
-        ? uiText("runtimeCustom")
-        : uiText("runtimeBuiltIn"),
-      versionOf(props.runtime),
+  const host = useHost();
+  const { approving, approvalError, approveLocal } = createLocalCliApproval(
+    props,
+    () => props.runtime.id,
+  );
+
+  const custom = (): boolean => isCustomAcpRuntime(props.runtime);
+  const probing = (): boolean =>
+    props.listing.probing(props.machine, props.runtime.id);
+  const reason = (): ReturnType<typeof runtimeReason> =>
+    runtimeReason(props.runtime);
+  const installing = (): boolean => reason() === "installing";
+  const inFlight = (): boolean => probing() || installing();
+
+  const statusLabel = (): string => {
+    if (probing()) {
+      return uiText("runtimeChecking");
+    }
+    const current = reason();
+    return current === undefined
+      ? uiText("runtimeAvailable")
+      : uiText(reasonText[current]);
+  };
+
+  const statusColor = (): string => {
+    if (probing()) {
+      return c().blue;
+    }
+    return c()[reasonTone(reason())];
+  };
+
+  const statusFailed = (): boolean => !probing() && isFailedReason(reason());
+
+  const readyAccount = ():
+    | Extract<
+        NonNullable<ReturnType<RuntimeListing["account"]>>,
+        { state: "ready" }
+      >["account"]
+    | undefined => {
+    const state = props.listing.account(props.machine, props.runtime.id);
+    return state?.state === "ready" ? state.account : undefined;
+  };
+
+  const metaLine = (): string => {
+    const current = props.runtime;
+    if (current.errorCode === "local_cli_unapproved") {
+      const detected = current.config?.detectedLocalPath;
+      return detected !== undefined && detected !== null && detected !== ""
+        ? uiText("runtimeLocalCliDetectedAt", { path: detected })
+        : uiText("runtimeLocalCliApprovalHint");
+    }
+    if (custom()) {
+      const cmd = [
+        current.config?.customAcpCommand,
+        formatCommandArgs(current.config?.customAcpArgs),
+      ]
+        .filter((part): part is string => part !== undefined && part !== "")
+        .join(" ");
+      return [
+        uiText("runtimeCustomAcp"),
+        cmd === "" ? undefined : cmd,
+        modelCountText(current.models.length),
+      ]
+        .filter((part): part is string => part !== undefined && part !== "")
+        .join(" · ");
+    }
+    const profileCount = props.listing.profiles(
+      props.machine,
+      current.id,
+    ).length;
+    const account = readyAccount();
+    const identity =
+      current.status === "available"
+        ? accountIdentitySummary(account)
+        : undefined;
+    return [
+      identity,
+      profileCount > 0
+        ? uiText("runtimeAccountCount", { count: profileCount + 1 })
+        : undefined,
+      modelCountText(current.models.length),
+      compactQuotaSummary(account),
     ]
-      .filter(Boolean)
+      .filter((part): part is string => part !== undefined && part !== "")
       .join(" · ");
+  };
+
+  const openRow = (autoStartSignIn = false): void => {
+    if (custom()) {
+      props.onOpen({ kind: "custom", existing: props.runtime });
+      return;
+    }
+    props.onOpen({
+      kind: "builtin",
+      runtime: props.runtime,
+      ...(autoStartSignIn ? { autoStartSignIn: true } : {}),
+    });
+  };
+
+  const version = (): string | undefined => versionOf(props.runtime);
+
   return (
     <SettingCell>
-      <EntityRow
-        grouped
-        title={props.runtime.label}
-        accessibilityLabel={`${props.runtime.label}, ${uiText(
-          reason() ? reasonText[reason()!] : "runtimeAvailable",
-        )}`}
-        leading={
+      <View
+        hoverStyle={{ backgroundColor: c().selectedSoft }}
+        style={{
+          ...row,
+          alignItems: "center",
+          gap: space[8],
+          paddingHorizontal: space[16],
+          paddingVertical: space[12],
+          ...hoverFade(),
+        }}
+      >
+        <View
+          role="button"
+          accessibilityLabel={`${props.runtime.label}, ${statusLabel()}`}
+          onPress={() => {
+            openRow(false);
+          }}
+          focusVisibleStyle={focusRing(c(), "inset")}
+          style={{
+            ...row,
+            flex: 1,
+            minWidth: 0,
+            gap: space[12],
+            cursor: "pointer",
+          }}
+        >
           <LetterBox
             name={props.runtime.label}
+            size={props.phone ? leadingBoxWidth : space[24]}
             logo={runtimeLogo(props.runtime.id, props.runtime.label)}
           />
-        }
-        leadingSize={props.phone ? leadingBoxWidth : undefined}
-        meta={meta()}
-        stacked={props.phone}
-        caret={props.phone}
-        laneWidth={runtimeLaneWidth}
-        status={{
-          label: uiText(reason() ? reasonText[reason()!] : "runtimeAvailable"),
-          color: c()[reasonTone(reason())],
-        }}
-        onPress={() => {
-          const next = !open();
-          open.set(next);
-          if (next && !custom(props.runtime)) {
-            props.listing.loadAccount(props.machine, props.runtime.id);
-          }
-        }}
-      />
-      <If when={open()}>
-        <RuntimeDetail
-          listing={props.listing}
-          machine={props.machine}
-          runtime={props.runtime}
-          weekUsage={props.weekUsage}
-          phone={props.phone}
-        />
-      </If>
+          <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+            <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
+              <Label weight={weight.medium} lines={1}>
+                {props.runtime.label}
+              </Label>
+              <If when={version() !== undefined && version() !== ""}>
+                <Label variant="caption" tone="muted" mono lines={1}>
+                  {version()}
+                </Label>
+              </If>
+            </View>
+            <View style={{ ...row, gap: space[4], minWidth: 0 }}>
+              <StatusDot
+                color={statusColor()}
+                running={inFlight()}
+                failed={statusFailed()}
+              />
+              <Label variant="small" tone="mutedInk" lines={1}>
+                {statusLabel()}
+              </Label>
+              <If when={metaLine() !== ""}>
+                <Label
+                  variant="small"
+                  tone="muted"
+                  lines={1}
+                  style={{ flex: 1, minWidth: 0 }}
+                >
+                  {metaLine()}
+                </Label>
+              </If>
+            </View>
+            <If when={approvalError() !== ""}>
+              <Label variant="small" tone="red">
+                {approvalError()}
+              </Label>
+            </If>
+          </View>
+        </View>
+
+        <View style={{ ...row, flexShrink: 0 }}>
+          <If
+            when={
+              reason() === "local_cli_unapproved" &&
+              host.can("agents.configureRuntime")
+            }
+          >
+            <Button
+              label={uiText("runtimeUseLocalCli")}
+              tone="plain"
+              size={control.sm}
+              busy={approving()}
+              onPress={() => void approveLocal()}
+            />
+          </If>
+
+          <If
+            when={
+              reason() === "unauthenticated" &&
+              host.can("agents.runtimeAdmin") &&
+              !custom()
+            }
+          >
+            <Button
+              label={uiText("signIn")}
+              tone="plain"
+              size={control.sm}
+              onPress={() => {
+                openRow(true);
+              }}
+            />
+          </If>
+
+          <If when={isFailedReason(reason()) && host.can("agents.runtimes")}>
+            <Button
+              label={uiText("runtimeRetry")}
+              tone="ghost"
+              size={control.sm}
+              busy={probing()}
+              onPress={() => {
+                void props.listing.refreshRuntime(
+                  props.machine,
+                  props.runtime.id,
+                );
+              }}
+            />
+          </If>
+
+          <If
+            when={
+              !props.phone &&
+              !inFlight() &&
+              (reason() === undefined ||
+                (custom() && reason() === "unauthenticated"))
+            }
+          >
+            <Button
+              label={uiText("runtimeConfigure")}
+              tone="ghost"
+              size={control.sm}
+              onPress={() => {
+                openRow(false);
+              }}
+            />
+          </If>
+        </View>
+      </View>
     </SettingCell>
   );
 }
 
-/** Sits in the page header for a selected host and in each group for All hosts. */
+/** Sits in the page header for the active machine in Settings -> Runtimes. */
 export function RuntimeRefresh(props: {
   listing: RuntimeListing;
   machine: MachineView;
+  online?: boolean;
   phone: boolean;
 }): JSX.Element {
   const host = useHost();
+  const isOnline = (): boolean => props.online ?? reachable(props.machine);
   return (
-    <If when={host.can("agents.runtimes") && reachable(props.machine)}>
+    <If when={host.can("agents.runtimes") && isOnline()}>
       <Button
         label={uiText("runtimesCheckAgain")}
         tone="ghost"
@@ -262,33 +330,43 @@ export function RuntimeRefresh(props: {
   );
 }
 
-/** One machine's runtimes, or why they cannot be shown. */
-function MachineRuntimes(props: {
-  listing: RuntimeListing;
+/**
+ * Single-machine Settings -> Runtimes page (Lody-style): ruled card of
+ * installed/configured ProviderRow items, collapsed Disclosure for missing
+ * built-ins, and unified RuntimeConnectionDialog for sign-in, accounts,
+ * executable path overrides, and custom ACP commands.
+ */
+export function RuntimeList(props: {
   machine: MachineView;
-  usage: ReadonlyMap<string, string>;
-  grouped: boolean;
+  online: boolean;
+  listing: RuntimeListing;
   phone: boolean;
+  header?: JSX.Element;
+  addCustomOpen?: { (): boolean; set: (next: boolean) => void };
 }): JSX.Element {
   const c = colors();
   const host = useHost();
-  const runtimes = (): AgentRuntimeInfo[] | null | undefined =>
+  const dialog = signal<RuntimeConnectionMode | undefined>();
+
+  effect(() => {
+    if (props.online) {
+      props.listing.ensureLoaded(props.machine);
+    }
+  });
+
+  effect(() => {
+    if (props.addCustomOpen?.() === true) {
+      dialog.set({ kind: "custom" });
+      props.addCustomOpen.set(false);
+    }
+  });
+
+  const installed = (): AgentRuntimeInfo[] | null | undefined =>
     props.listing.installed(props.machine);
-  const online = (): boolean => reachable(props.machine);
-  const count = (): string => {
-    const list = runtimes();
-    return [
-      props.machine.kind === "primary" ? uiText("runtimePrimary") : "",
-      list
-        ? uiText(list.length === 1 ? "runtimeOne" : "runtimeCount", {
-            count: list.length,
-          })
-        : "",
-    ]
-      .filter(Boolean)
-      .join(" · ");
-  };
-  const notice = (text: string): JSX.Element => (
+  const missingList = (): AgentRuntimeInfo[] =>
+    props.listing.missing(props.machine);
+
+  const notice = (text: string, failed = false): JSX.Element => (
     <SettingCell
       style={{
         ...row,
@@ -297,67 +375,34 @@ function MachineRuntimes(props: {
         paddingVertical: space[12],
       }}
     >
-      <StatusDot color={c().strong} />
+      <StatusDot color={failed ? c().red : c().faint} failed={failed} />
       <Label variant="small" tone="muted" style={{ flex: 1, minWidth: 0 }}>
         {text}
       </Label>
     </SettingCell>
   );
+
   return (
-    <>
-      <If when={props.grouped}>
-        <View
-          style={{
-            ...row,
-            paddingHorizontal: space[16],
-            paddingTop: space[12],
-            paddingBottom: space[8],
-            gap: space[8],
-          }}
-        >
-          <View
-            style={{
-              ...row,
-              alignItems: "baseline",
-              flex: 1,
-              minWidth: 0,
-              gap: space[8],
-            }}
-          >
-            <Label
-              variant="small"
-              weight={weight.medium}
-              tone={online() ? "mutedInk" : "muted"}
-              lines={1}
-            >
-              {props.machine.name}
-            </Label>
-            <If when={count() !== ""}>
-              <Label variant="caption" tone="muted" lines={1}>
-                {count()}
-              </Label>
-            </If>
-          </View>
-          <RuntimeRefresh
-            listing={props.listing}
-            machine={props.machine}
-            phone={props.phone}
-          />
-        </View>
-      </If>
+    <SettingsPageContainer phone={props.phone}>
+      {props.header}
       <SettingGroup>
-        <If when={props.listing.error(props.machine)}>
-          {(error) => notice(problemText(error()))}
+        <If
+          when={
+            props.listing.error(props.machine) !== undefined &&
+            props.listing.error(props.machine) !== ""
+          }
+        >
+          {notice(props.listing.error(props.machine) ?? "", true)}
         </If>
         <If
-          when={online()}
+          when={props.online}
           else={notice(uiText("runtimesOffline", { name: props.machine.name }))}
         >
           <If
-            when={runtimes()}
+            when={installed()}
             else={
               <If
-                when={runtimes() === null || !host.can("agents.runtimes")}
+                when={installed() === null || !host.can("agents.runtimes")}
                 else={notice(uiText("modelReadLoading"))}
               >
                 {notice(
@@ -366,25 +411,28 @@ function MachineRuntimes(props: {
                         name: props.machine.name,
                       })
                     : uiText("runtimesHostUnsupported"),
+                  host.can("agents.runtimes"),
                 )}
               </If>
             }
           >
             {(list) => (
               <>
-                <If when={!list().length}>
+                <If when={list().length === 0}>
                   {notice(
                     uiText("runtimesNoneFound", { name: props.machine.name }),
                   )}
                 </If>
                 <Each of={list()} key={(item) => item.id}>
                   {(item) => (
-                    <RuntimeRow
+                    <ProviderRow
                       listing={props.listing}
                       machine={props.machine}
                       runtime={item()}
-                      weekUsage={props.usage.get(item().id)}
                       phone={props.phone}
+                      onOpen={(mode) => {
+                        dialog.set(mode);
+                      }}
                     />
                   )}
                 </Each>
@@ -393,105 +441,86 @@ function MachineRuntimes(props: {
           </If>
         </If>
       </SettingGroup>
-    </>
-  );
-}
 
-/**
- * Settings › Runtimes: what each machine has to run an agent on, grouped by machine, the primary
- * first. An offline machine keeps its group. Management runs on the selected machine.
- */
-export function RuntimeList(props: {
-  machineId?: string;
-  listing: RuntimeListing;
-  phone: boolean;
-  header?: JSX.Element;
-}): JSX.Element {
-  const host = useHost();
-  follow(() => "usage");
-  const hourly = useMachineUsage(() => props.machineId);
-  const usage = computed(() => {
-    const labels = new Map<string, string>();
-    if (props.machineId === undefined || props.machineId === "") {
-      for (const entry of host.section<ProviderUsage[]>("usage", "providers") ??
-        []) {
-        const total = entry.windows["7d"].total;
-        if (total) {
-          labels.set(
-            entry.provider,
-            uiText("runtimeWeekUsage", { usage: tokens(total) }),
-          );
-        }
-      }
-      return labels;
-    }
-    // Match the seven local calendar days shown in Usage for this host.
-    const today = localDayKey(Date.now());
-    const start = addLocalDays(today, -6);
-    const totals = new Map<string, number>();
-    for (const bucket of hourly() ?? []) {
-      const day = localDayKey(bucket.hour);
-      if (day >= start && day <= today) {
-        totals.set(
-          bucket.provider,
-          (totals.get(bucket.provider) ?? 0) + bucket.total,
-        );
-      }
-    }
-    for (const [provider, total] of totals) {
-      labels.set(
-        provider,
-        uiText("runtimeHostWeekUsage", { usage: tokens(total) }),
-      );
-    }
-    return labels;
-  });
-  const machines = (): MachineView[] => {
-    const all = props.listing
-      .machines()
-      .filter((item) => item.status !== "pending");
-    if (props.machineId !== undefined && props.machineId !== "") {
-      return all.filter((machine) => machine.id === props.machineId);
-    }
-    return [
-      ...all.filter(reachable),
-      ...all.filter((machine) => !reachable(machine)),
-    ];
-  };
-  const load = useLoadState({ targets: () => ["machines"] });
-  return (
-    <SettingsPageContainer phone={props.phone}>
-      {props.header}
-      <If when={!machines().length}>
-        <EmptyState
-          size="page"
-          width="narrow"
-          style={emptyStyle}
-          status={load.shown()}
-          loading={<ListSkeleton label={uiText("loadingMachines")} />}
-          error={{
-            title: uiText("machinesDidNotLoad"),
-            description: load.why(),
-            retry: load.retry,
-            retrying: load.retrying(),
-          }}
-          empty={{
-            title: uiText("noMachinesYet"),
-            description: uiText("noMachinesYetHint"),
-          }}
-        />
+      <If when={props.online && missingList().length > 0}>
+        <View style={{ paddingHorizontal: space[16], paddingTop: space[12] }}>
+          <Disclosure.Root defaultOpen={false}>
+            <Disclosure.Trigger
+              label={uiText("runtimeNotInstalledGroup", {
+                count: missingList().length,
+              })}
+            />
+            <Disclosure.Content style={{ paddingTop: space[8] }}>
+              <SettingGroup>
+                <Each of={missingList()} key={(item) => item.id}>
+                  {(item) => (
+                    <SettingCell>
+                      <View
+                        style={{
+                          ...row,
+                          gap: space[12],
+                          paddingHorizontal: space[16],
+                          paddingVertical: space[8],
+                        }}
+                      >
+                        <LetterBox
+                          name={item().label}
+                          size={space[24]}
+                          logo={runtimeLogo(item().id, item().label)}
+                        />
+                        <Label
+                          variant="small"
+                          tone="mutedInk"
+                          lines={1}
+                          style={{ flex: 1, minWidth: 0 }}
+                        >
+                          {item().label}
+                        </Label>
+                        <If
+                          when={
+                            host.can("agents.configureRuntime") ||
+                            host.can("agents.runtimeAdmin")
+                          }
+                        >
+                          <Button
+                            label={
+                              host.can("agents.configureRuntime")
+                                ? uiText("runtimeConfigurePath")
+                                : uiText("runtimeConfigure")
+                            }
+                            tone="ghost"
+                            size={control.sm}
+                            onPress={() => {
+                              dialog.set({
+                                kind: "builtin",
+                                runtime: item(),
+                              });
+                            }}
+                          />
+                        </If>
+                      </View>
+                    </SettingCell>
+                  )}
+                </Each>
+              </SettingGroup>
+            </Disclosure.Content>
+          </Disclosure.Root>
+        </View>
       </If>
-      <Each of={machines()} key={(machine) => machine.id}>
-        {(machine) => (
-          <MachineRuntimes
-            grouped={props.machineId === undefined || props.machineId === ""}
+
+      <If when={dialog()}>
+        {(mode) => (
+          <RuntimeConnectionDialog
+            mode={mode()}
+            machine={props.machine}
             listing={props.listing}
-            machine={machine()}
-            usage={usage()}
             phone={props.phone}
+            onClose={() => {
+              dialog.set(undefined);
+            }}
           />
         )}
-      </Each>
+      </If>
     </SettingsPageContainer>
   );
 }

@@ -38,7 +38,8 @@ async function clone(urlScheme?: string) {
 }
 /** The dialog on its clone step, from the start (with a Back). */
 async function cloneFromStart() {
-  const app = await page();
+  // Keep the clone in progress until Back cancels it, even on slow CI machines.
+  const app = await page("yuki://fixture/steps-clone-slow");
   await app.press("label:Add a project");
   await app.waitFor("text:Add a project");
   await app.press("label:Clone from URL…");

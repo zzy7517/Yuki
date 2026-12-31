@@ -177,9 +177,7 @@ export function ArtifactAnnotationBox(props: {
                     value={s.delivery()}
                     onChange={s.delivery.set}
                     height={segmentedHeight()}
-                    labelVariant="caption"
                     subtle
-                    boldActive
                   />
                 </View>
               </If>

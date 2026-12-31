@@ -10,6 +10,7 @@
  */
 import { describe, expect, it } from "vitest";
 import type {
+  AgentRuntimeInfo,
   AgentView,
   BoardTaskDetail,
   ConversationInfo,
@@ -264,6 +265,177 @@ describe("validateOperationArgs & validateOperationResult", () => {
         schedule: sampleScheduleView(),
       }),
     ).toEqual([]);
+  });
+
+  it("validates agents.configureRuntime args/results and enriched AgentRuntimeInfo metadata", () => {
+    // Built-in runtime explicit path override + autoInstall
+    expect(
+      validateOperationArgs("agents", "configureRuntime", {
+        machineId: "primary",
+        runtime: "claude",
+        explicitCliPath: "/opt/bin/claude",
+        autoInstall: false,
+      }),
+    ).toEqual([]);
+
+    // Built-in runtime approving detected local CLI (`reuseLocalCli`) and clearing explicit path
+    expect(
+      validateOperationArgs("agents", "configureRuntime", {
+        machineId: null,
+        runtime: "codex",
+        explicitCliPath: null,
+        reuseLocalCli: true,
+      }),
+    ).toEqual([]);
+
+    // Custom `acp.<slug>` create, live `testOnly` probe, and `remove`
+    expect(
+      validateOperationArgs("agents", "configureRuntime", {
+        runtime: "acp.deepseek",
+        label: "DeepSeek ACP",
+        customAcpCommand: "/usr/local/bin/deepseek-acp",
+        customAcpArgs: ["--acp", "--stdio"],
+      }),
+    ).toEqual([]);
+    expect(
+      validateOperationArgs("agents", "configureRuntime", {
+        machineId: "ssh-dev",
+        runtime: "acp.deepseek",
+        customAcpCommand: "/usr/local/bin/deepseek-acp",
+        customAcpArgs: ["--acp"],
+        testOnly: true,
+      }),
+    ).toEqual([]);
+    expect(
+      validateOperationArgs("agents", "configureRuntime", {
+        runtime: "acp.deepseek",
+        customAcpCommand: null,
+        customAcpArgs: null,
+        remove: true,
+      }),
+    ).toEqual([]);
+
+    // Enriched `AgentRuntimeInfo` (unapproved local CLI + custom ACP)
+    const unapprovedLocal: AgentRuntimeInfo = {
+      id: "claude",
+      label: "Claude Code",
+      status: "error",
+      version: "2.1.337",
+      detail: "Local CLI requires approval before use",
+      errorCode: "local_cli_unapproved",
+      canLead: true,
+      transport: "bundled-lody-adapter",
+      source: "detected_local",
+      config: {
+        explicitCliPath: null,
+        detectedLocalPath: "/usr/local/bin/claude",
+        reuseLocalCli: false,
+        autoInstall: false,
+      },
+      models: [],
+    };
+    const customAcpInfo: AgentRuntimeInfo = {
+      id: "acp.deepseek",
+      label: "DeepSeek ACP",
+      status: "available",
+      version: "0.4.0",
+      transport: "custom-acp",
+      source: "custom_acp",
+      config: {
+        customAcpCommand: "/usr/local/bin/deepseek-acp",
+        customAcpArgs: ["--acp", "--stdio"],
+      },
+      models: [
+        {
+          id: "deepseek-reasoner",
+          name: "DeepSeek Reasoner",
+          default: true,
+          efforts: ["low", "medium", "high"],
+        },
+      ],
+    };
+
+    expect(validateExportedType("AgentRuntimeInfo", unapprovedLocal)).toEqual(
+      [],
+    );
+    expect(validateExportedType("AgentRuntimeInfo", customAcpInfo)).toEqual([]);
+    expect(
+      validateOperationResult("agents", "configureRuntime", {
+        runtime: { ...customAcpInfo, models: [], modelsPending: true },
+      }),
+    ).toEqual([]);
+    expect(
+      validateExportedType("AgentRuntimeTransport", "native-acp-direct"),
+    ).toEqual([]);
+    expect(
+      validateExportedType("AgentRuntimeSource", "local_existing"),
+    ).toEqual([]);
+    expect(
+      validateExportedType("AgentRuntimeConfigView", customAcpInfo.config),
+    ).toEqual([]);
+    expect(
+      validateOperationResult("agents", "runtimes", {
+        runtimes: [unapprovedLocal, customAcpInfo],
+      }),
+    ).toEqual([]);
+    expect(
+      validateOperationResult("agents", "configureRuntime", {
+        runtime: customAcpInfo,
+      }),
+    ).toEqual([]);
+    expect(
+      validateOperationResult("agents", "configureRuntime", {
+        runtime: { ...customAcpInfo, status: "missing", models: [] },
+        removed: true,
+      }),
+    ).toEqual([]);
+
+    // Rejects invalid runtime, invalid args types, invalid transport/source/status, and malformed config
+    const badRuntime = validateOperationArgs("agents", "configureRuntime", {
+      runtime: "bogus_runtime",
+    });
+    expect(badRuntime[0]?.path).toBe("agents.configureRuntime.runtime");
+
+    const badArgsElem = validateOperationArgs("agents", "configureRuntime", {
+      runtime: "acp.deepseek",
+      customAcpArgs: ["--acp", 42],
+    });
+    expect(badArgsElem[0]?.path).toBe(
+      "agents.configureRuntime.customAcpArgs[1]",
+    );
+    expect(badArgsElem[0]?.message).toBe(
+      "agents.configureRuntime.customAcpArgs[1]: expected string, got 42",
+    );
+
+    const badTransport = validateExportedType("AgentRuntimeInfo", {
+      ...customAcpInfo,
+      transport: "websocket-acp",
+    });
+    expect(badTransport[0]?.path).toBe("AgentRuntimeInfo.transport");
+    expect(badTransport[0]?.message).toContain('"custom-acp"');
+
+    const badSource = validateExportedType("AgentRuntimeInfo", {
+      ...unapprovedLocal,
+      source: "mystery_source",
+    });
+    expect(badSource[0]?.path).toBe("AgentRuntimeInfo.source");
+    expect(badSource[0]?.message).toContain('"detected_local"');
+
+    const badStatus = validateExportedType("AgentRuntimeInfo", {
+      ...unapprovedLocal,
+      status: "needs_approval",
+    });
+    expect(badStatus[0]?.path).toBe("AgentRuntimeInfo.status");
+    expect(badStatus[0]?.message).toContain('"unauthenticated"');
+
+    const badConfigArgs = validateExportedType("AgentRuntimeInfo", {
+      ...customAcpInfo,
+      config: { customAcpArgs: null },
+    });
+    expect(badConfigArgs[0]?.path).toBe(
+      "AgentRuntimeInfo.config.customAcpArgs",
+    );
+    expect(badConfigArgs[0]?.message).toContain("got null");
   });
 
   it("catches missing required fields, wrong literal unions, tuple errors, and unknown ops with crisp paths", () => {

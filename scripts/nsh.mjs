@@ -4,8 +4,8 @@
  *
  * nsh's Linux binary needs glibc 2.35. Where the system's is older (this project began on a
  * Rocky Linux 9 machine, with 2.34), the pinned binary runs in a container instead: the same
- * paths, the same user, only the C library newer. Where a native nsh runs (macOS, Windows, a
- * newer Linux), that one is used: the one `NSH=` names, the pinned one in the shared cache
+ * paths, the same user, a newer C library and Rust for the ELY components. Where a native nsh runs
+ * (macOS, Windows, newer Linux), try `NSH=`, then the pinned one in the shared cache
  * (`YUKI_NSH_CACHE_DIR` or the user cache directory), a legacy `.tools/` copy, or one on the PATH.
  * The pinned one is fetched from nsh's release into the shared cache when it is not there, on a
  * platform whose archive has a checksum here; elsewhere nsh is installed by hand. Keeping the
@@ -40,7 +40,7 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 
 /** The nsh the client is built and tested with. */
-export const VERSION = "0.11.0";
+export const VERSION = "0.11.1";
 /**
  * The release archives of that version, where the checksum of one is known (it is the digest
  * the release publishes for the archive): it is what a new checkout is fetched, and what it is
@@ -51,15 +51,15 @@ export const VERSION = "0.11.0";
 export const RELEASES = {
   "darwin-arm64": {
     archive: "nsh-macos-arm64.tar.gz",
-    sha256: "0a226c02f5fed9f2259394f8aabd0ffb5bbdbdf226711ea4be429639ca91761c",
+    sha256: "d9256eac09a4ace10a65efadf1b0251a7bd8da655676c7fa828d42bcad7ecbbd",
   },
   "darwin-x64": {
     archive: "nsh-macos-x86_64.tar.gz",
-    sha256: "dea350654299c81bfbaf2bfbad4a9bbc870e565da49b327f8e489cd38c0370b2",
+    sha256: "e55aea7dc651340f83a15d0a3e35955ccd40bd8e31e25bb5a3bed71bae8aa607",
   },
   "linux-x64": {
     archive: "nsh-linux-x86_64.tar.gz",
-    sha256: "518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287",
+    sha256: "2458511b198e31e2c561a5ca4ac34bc84d0f4bcf3359eff6980d3c23385087b5",
   },
 };
 /**
@@ -72,8 +72,44 @@ const GLOBAL_FLAGS = new Set(["-v", "--verbose"]);
 const GIB = 1024 ** 3;
 const DEFAULT_LOCK_POLL_MS = 150;
 const DEFAULT_CORRUPT_GRACE_MS = 5000;
-/** A base image whose glibc loads that binary; nothing else of it is used. */
-const IMAGE = process.env.YUKI_NSH_IMAGE ?? "debian:trixie-slim";
+/** The Linux fallback needs both a newer glibc and the ELY build toolchain. */
+const IMAGE = "rust:1.97.0-trixie";
+
+/** The stock Rust image lacks the wasm target and clang. Use a separate
+ * build context containing only the Dockerfile. */
+function dockerImage(argv) {
+  if (process.env.YUKI_NSH_IMAGE) {
+    return process.env.YUKI_NSH_IMAGE;
+  }
+  const web = argv.some(
+    (arg, i) =>
+      arg === "--target=web" || (arg === "--target" && argv[i + 1] === "web"),
+  );
+  if (!web) {
+    return IMAGE;
+  }
+  const build = spawnSync(
+    "docker",
+    [
+      "build",
+      "--quiet",
+      "--build-arg",
+      `RUST_IMAGE=${IMAGE}`,
+      join(import.meta.dirname, "nsh-web"),
+    ],
+    {
+      stdio: ["ignore", "pipe", "inherit"],
+      encoding: "utf8",
+    },
+  );
+  if (build.status !== 0 || !build.stdout?.trim()) {
+    throw new Error(
+      "Cannot prepare the NSH Web build image. Set YUKI_NSH_IMAGE to an image with Rust, wasm32-unknown-unknown, clang and LLVM.",
+    );
+  }
+  return build.stdout.trim();
+}
+
 /**
  * The commands that open the app; the rest (`--help`, `keygen`, `upgrade`, which replaces nsh
  * itself since 0.9 — `update` only moves the app's nshm now) need nothing written.
@@ -1107,6 +1143,7 @@ export function dockerArgsFor({
     "--init",
     `--user=${uid}:${gid}`,
     "--env=HOME=/home/nsh",
+    "--env=CARGO_HOME=/home/nsh/.cargo",
     `--volume=${repoRoot}:${repoRoot}`,
     ...mountTools,
     `--volume=${homeDir}:/home/nsh`,
@@ -1305,6 +1342,7 @@ async function main() {
   const home = join(sharedTools, "nsh-home");
   mkdirSync(home, { recursive: true });
   const docker = dockerArgsFor({
+    image: dockerImage(argv),
     repoRoot: root,
     appDir: app,
     toolsDir: activeToolsDir,

@@ -16,14 +16,15 @@ import {
   StatusDot,
   avatar,
   border,
+  shadow,
   control,
   icon,
   opacity,
   radius,
-  shadow,
   space,
   weight,
 } from "../../ui";
+import { floatingGlass, floatingHover } from "../../ui/glass";
 import {
   type GlobalLeaderView,
   type MemberView,
@@ -1313,7 +1314,7 @@ export function ConversationTimeline(
                 }}
               />
             </If>
-            {/* Restrained Tone UI floating capsule above the composer when scrolled up past a
+            {/* Floating capsule above the composer when scrolled up past a
             screen, detached in history, or receiving unseen streaming/new output while detached. */}
             <If when={showBackToBottom()}>
               <View
@@ -1330,10 +1331,7 @@ export function ConversationTimeline(
                   testID="back-to-bottom-pill"
                   role="button"
                   accessibilityLabel={uiText("backToLatest")}
-                  hoverStyle={{
-                    borderColor: c().strong,
-                    backgroundColor: c().surface,
-                  }}
+                  hoverStyle={floatingHover(c())}
                   focusVisibleStyle={focusRing(c())}
                   onPress={() => {
                     if (detached()) {
@@ -1357,8 +1355,8 @@ export function ConversationTimeline(
                     borderRadius: radius.pill,
                     borderWidth: border.hair,
                     borderColor: c().border,
-                    backgroundColor: c().canvas,
                     boxShadow: shadow().float,
+                    ...floatingGlass(c(), c().canvas, "pill"),
                     cursor: "pointer",
                     ...hoverFade(),
                     ...pillMotion.style(),

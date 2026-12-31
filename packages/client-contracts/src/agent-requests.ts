@@ -92,6 +92,28 @@ export interface AgentArgs {
   /** A built-in runtime's sign-in and plan usage on the primary or `machineId` (online). */
   runtimeAccount: { runtime: string; machineId?: string; profileId?: string };
   runtimeAdmin: RuntimeAdminArgs;
+  /**
+   * Configures a built-in runtime override (`explicitCliPath`, `reuseLocalCli`, `autoInstall`) or
+   * manages a custom `acp.<slug>` runtime on the primary or `machineId` (online).
+   */
+  configureRuntime: {
+    machineId?: string | null;
+    runtime: AgentRuntime;
+    /** Optional display label for `acp.<slug>`. */
+    label?: string | null;
+    /** Explicit executable path on `machineId`; `null` clears override. */
+    explicitCliPath?: string | null;
+    /** Approve executing the detected local PATH binary for managed vendor CLIs (`claude`/`codex`). */
+    reuseLocalCli?: boolean;
+    autoInstall?: boolean;
+    /** Required when creating `acp.<slug>`; `null` or `remove: true` deletes a custom ACP entry. */
+    customAcpCommand?: string | null;
+    customAcpArgs?: string[] | null;
+    /** Delete a custom `acp.<slug>` runtime configuration (refused with `runtime_in_use` if referenced by active agents/schedules). */
+    remove?: boolean;
+    /** Validate path/command and run a live non-destructive model/auth probe without saving. */
+    testOnly?: boolean;
+  };
 }
 export interface AgentResults {
   library: LibraryReply;
@@ -114,4 +136,8 @@ export interface AgentResults {
   runtimes: { runtimes: AgentRuntimeInfo[]; ids?: string[] };
   runtimeAccount: { account: AgentRuntimeAccount };
   runtimeAdmin: RuntimeAdminResult;
+  configureRuntime: {
+    runtime: AgentRuntimeInfo;
+    removed?: boolean;
+  };
 }

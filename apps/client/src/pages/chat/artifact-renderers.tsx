@@ -207,7 +207,6 @@ export function ArtifactSourceView(props: {
               })),
             ]}
             onChange={selected.set}
-            labelVariant="caption"
           />
         </Scroll>
       </If>
@@ -560,7 +559,6 @@ export function ArtifactPreviewView(props: {
                 <Segmented<SvgBackgroundMode>
                   value={s.svgBg()}
                   height={controlSize()}
-                  labelVariant="caption"
                   options={[
                     { value: "light", label: uiText("artifactSvgBgLight") },
                     { value: "dark", label: uiText("artifactSvgBgDark") },

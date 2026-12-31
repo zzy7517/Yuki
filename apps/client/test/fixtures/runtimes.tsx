@@ -1,25 +1,20 @@
-import type {
-  AgentRuntimeAccount,
-  AgentRuntimeInfo,
-  AgentView,
-  MachineView,
-  ProviderUsage,
+import {
+  isAgentRuntime,
+  type AgentRuntimeAccount,
+  type AgentRuntimeInfo,
+  type AgentView,
+  type MachineView,
+  type ProviderUsage,
 } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { Settings } from "../../src/pages/settings/settings";
 import { createHost, Host } from "../../src/services/host";
+import { isCustomAcpId } from "../../src/pages/settings/runtimes/status";
+import { scriptedCall } from "./scripted-call";
 
-// Settings › Runtimes and the agent editor's Runtime field, over a scripted host. Nothing here is
-// a real runtime or account: every probe answer is written below.
-// - The primary "studio" has Claude Code (signed in), Codex (not signed in), OpenCode (its probe
-//   timed out), Pi (not installed), Antigravity (not signed in), and an external agent whose
-//   probe failed.
-// - The daemon "gpu-box" is online with Claude Code and Codex; "attic" is offline.
-// - `agents.runtimes { fresh: true }` answers OpenCode as available, as a retry after a slow probe.
-// - `agents.runtimeAccount`: Claude Code is signed in with two plan windows, Codex is signed out.
-// The address picks what is shown: `.../editor` an agent's editor, `.../new` the new-agent dialog,
-// else Settings › Runtimes. Every call is listed at the top as `target.action args`, newest last.
+// Settings -> Runtimes and the agent editor's Runtime field over a scripted host.
+// No real runtime, CLI, or account is touched.
 
 const now = Date.now();
 
@@ -60,38 +55,109 @@ const sonnet = {
   efforts: ["low", "medium", "high"],
 };
 
-function primary(fresh: boolean): AgentRuntimeInfo[] {
+const gpt5 = {
+  id: "gpt-5",
+  name: "GPT-5",
+  default: true,
+  efforts: ["low", "medium", "high"],
+};
+
+const grokModel = {
+  id: "grok-code",
+  name: "Grok Code",
+  default: true,
+  efforts: [],
+};
+
+const deepseekModel = {
+  id: "deepseek-r1",
+  name: "DeepSeek R1",
+  default: true,
+  efforts: ["high"],
+};
+
+function primary(
+  fresh: boolean,
+  codexSignedIn: boolean,
+  grokApproved: boolean,
+  customs: AgentRuntimeInfo[],
+): AgentRuntimeInfo[] {
   return [
     {
       id: "claude",
       label: "Claude Code",
       status: "available",
       version: "2.1.311 (Claude Code)",
+      transport: "bundled-lody-adapter",
+      source: "managed",
       models: [
         sonnet,
         { id: "opus", name: "Opus", default: false, efforts: [] },
       ],
     },
-    {
-      id: "codex",
-      label: "Codex",
-      status: "unauthenticated",
-      version: "codex-cli 0.167.2",
-      detail: "codex: not logged in (run `codex login`)",
-      models: [],
-    },
+    codexSignedIn
+      ? {
+          id: "codex",
+          label: "Codex",
+          status: "available",
+          version: "codex-cli 0.167.2",
+          transport: "bundled-lody-adapter",
+          source: "local_existing",
+          models: [gpt5],
+        }
+      : {
+          id: "codex",
+          label: "Codex",
+          status: "unauthenticated",
+          version: "codex-cli 0.167.2",
+          transport: "bundled-lody-adapter",
+          source: "local_existing",
+          detail: "codex: not logged in (run `codex login`)",
+          models: [],
+        },
+    grokApproved
+      ? {
+          id: "grok",
+          label: "Grok Build",
+          status: "available",
+          version: "1.4.0",
+          transport: "native-acp-direct",
+          source: "local_existing",
+          config: {
+            detectedLocalPath: "/usr/local/bin/grok",
+            reuseLocalCli: true,
+          },
+          models: [grokModel],
+        }
+      : {
+          id: "grok",
+          label: "Grok Build",
+          status: "error",
+          errorCode: "local_cli_unapproved",
+          version: "1.4.0",
+          transport: "native-acp-direct",
+          source: "detected_local",
+          config: {
+            detectedLocalPath: "/usr/local/bin/grok",
+            reuseLocalCli: false,
+          },
+          models: [],
+        },
     fresh
       ? {
           id: "opencode",
           label: "OpenCode",
           status: "available",
           version: "1.19.5",
+          transport: "native-acp-direct",
+          source: "local_existing",
           models: [],
         }
       : {
           id: "opencode",
           label: "OpenCode",
           status: "error",
+          errorCode: "probe_timeout",
           detail:
             "oar: `opencode models --verbose` timed out after 30000ms\n    at listModels (oar/opencode.js:88)",
           models: [],
@@ -108,16 +174,44 @@ function primary(fresh: boolean): AgentRuntimeInfo[] {
       label: "Antigravity",
       status: "unauthenticated",
       version: "1.5.16",
+      transport: "native-acp-direct",
       detail: "Please sign in to view available models",
       models: [],
     },
-    {
-      id: "acp.gemini",
-      label: "Gemini CLI",
-      status: "error",
-      detail: "spawn gemini --experimental-acp: exited with code 1",
-      models: [],
-    },
+    fresh
+      ? {
+          id: "acp.gemini",
+          label: "Gemini CLI",
+          status: "available",
+          transport: "custom-acp",
+          source: "custom_acp",
+          config: {
+            customAcpCommand: "gemini",
+            customAcpArgs: ["--experimental-acp"],
+          },
+          models: [
+            {
+              id: "gemini-2.5-pro",
+              name: "Gemini 2.5 Pro",
+              default: true,
+              efforts: [],
+            },
+          ],
+        }
+      : {
+          id: "acp.gemini",
+          label: "Gemini CLI",
+          status: "error",
+          transport: "custom-acp",
+          source: "custom_acp",
+          config: {
+            customAcpCommand: "gemini",
+            customAcpArgs: ["--experimental-acp"],
+          },
+          detail: "spawn gemini --experimental-acp: exited with code 1",
+          models: [],
+        },
+    ...customs,
   ];
 }
 
@@ -289,7 +383,6 @@ const bo = {
   systemRole: null,
 } as unknown as AgentView;
 
-// An agent left on a runtime this machine does not have, so the field has to say so.
 const pi = {
   ...bo,
   id: "a-pi",
@@ -309,13 +402,32 @@ function Fixture() {
   const calls = signal<string[]>([]);
   const log: string[] = [];
   const page = UrlScheme.url()?.split("/").at(-1);
+  const noConfig = page === "no-config";
+  const noAdmin = page === "no-admin";
+  let codexSignedIn = false;
+  let grokApproved = false;
+  let customRuntimes: AgentRuntimeInfo[] =
+    page === "new"
+      ? [
+          {
+            id: "acp.private",
+            label: "Private ACP",
+            status: "unauthenticated",
+            transport: "custom-acp",
+            models: [],
+          },
+        ]
+      : [];
+
   host.state.update((prev) => ({
     ...prev,
     status: "open",
     ops: [
       "agents.runtimes",
       "agents.runtimeAccount",
-      "agents.runtimeAdmin",
+      ...(noAdmin ? [] : ["agents.runtimeAdmin"]),
+      ...(noConfig ? [] : ["agents.configureRuntime"]),
+      "agents.create",
       "agents.update",
     ],
     targets: {
@@ -328,8 +440,11 @@ function Fixture() {
       usage: { version: 1, revisions: {}, sections: { providers: usage } },
     },
   }));
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
-    // Kept outside the signal: a call made inside an effect must not make it read the log.
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     log.push(`${target}.${action} ${JSON.stringify(args ?? {})}`);
     calls.set([...log]);
     const given = (args ?? {}) as {
@@ -337,6 +452,14 @@ function Fixture() {
       fresh?: boolean;
       machineId?: string;
       runtime?: string;
+      label?: string | null;
+      reuseLocalCli?: boolean;
+      explicitCliPath?: string | null;
+      customAcpCommand?: string | null;
+      customAcpArgs?: string[] | null;
+      remove?: boolean;
+      testOnly?: boolean;
+      request?: { action: string; confirmed?: boolean };
     };
     if (action === "runtimes") {
       const rows =
@@ -346,58 +469,155 @@ function Fixture() {
             ? codexSignedOutOnly
             : given.machineId === "m-gpu"
               ? gpu
-              : primary(given.fresh === true);
+              : primary(
+                  given.fresh === true,
+                  codexSignedIn,
+                  grokApproved,
+                  customRuntimes,
+                );
       if (given.ids === true) {
-        return { runtimes: [], ids: rows.map((row) => row.id) } as T;
+        return { runtimes: [], ids: rows.map((row) => row.id) };
       }
       return {
         runtimes:
           given.runtime !== undefined && given.runtime !== ""
             ? rows.filter((row) => row.id === given.runtime)
             : rows,
-      } as T;
+      };
+    }
+    if (action === "configureRuntime") {
+      if (given.remove === true && given.runtime !== undefined) {
+        customRuntimes = customRuntimes.filter(
+          (item) => item.id !== given.runtime,
+        );
+        return {
+          runtime: {
+            id: given.runtime,
+            label: given.runtime,
+            status: "missing",
+            models: [],
+          },
+          removed: true,
+        };
+      }
+      if (given.runtime === "grok" && given.reuseLocalCli === true) {
+        const next: AgentRuntimeInfo = {
+          id: "grok",
+          label: "Grok Build",
+          status: "available",
+          version: "1.4.0",
+          transport: "native-acp-direct",
+          source: "local_existing",
+          config: {
+            detectedLocalPath: "/usr/local/bin/grok",
+            reuseLocalCli: true,
+          },
+          models: [grokModel],
+        };
+        if (given.testOnly !== true) {
+          grokApproved = true;
+          if (page === "pending") {
+            return { runtime: { ...next, models: [], modelsPending: true } };
+          }
+        }
+        return { runtime: next };
+      }
+      if (given.runtime !== undefined && isCustomAcpId(given.runtime)) {
+        const next: AgentRuntimeInfo = {
+          id: given.runtime,
+          label: given.label ?? given.runtime,
+          status: "available",
+          transport: "custom-acp",
+          source: "custom_acp",
+          config: {
+            customAcpCommand: given.customAcpCommand ?? null,
+            customAcpArgs: given.customAcpArgs ?? [],
+          },
+          models: [deepseekModel],
+        };
+        if (given.testOnly !== true) {
+          customRuntimes = [
+            ...customRuntimes.filter((item) => item.id !== next.id),
+            next,
+          ];
+        }
+        return { runtime: next };
+      }
+      const runtimeId =
+        given.runtime !== undefined && isAgentRuntime(given.runtime)
+          ? given.runtime
+          : "claude";
+      return {
+        runtime: {
+          id: runtimeId,
+          label: given.runtime ?? "Claude Code",
+          status: "available",
+          config: {
+            explicitCliPath: given.explicitCliPath ?? null,
+            reuseLocalCli: given.reuseLocalCli === true,
+          },
+          models: [sonnet],
+        },
+      };
     }
     if (action === "runtimeAdmin") {
-      const request = (
-        args as { request: { action: string; confirmed?: boolean } }
-      ).request;
+      const request = given.request ?? { action: "" };
       if (request.action === "check") {
         return {
           kind: "update",
           installed: "0.167.2",
           latest: "0.170.0",
           available: true,
-        } as T;
+        };
       }
       if (request.action === "plan") {
         return {
           kind: "plan",
           steps: ["Install on this machine"],
           source: "fixture",
-        } as T;
+        };
       }
       if (request.action === "login") {
         return {
           kind: "pending",
           ticket: "id",
-          url: "https://example.invalid",
+          url: "https://example.invalid/login",
+          code: "ABCD-1234",
           prompt: {
             kind: "manual_code",
             message: "Enter the login code",
             id: "q",
           },
-        } as T;
+        };
+      }
+      if (request.action === "answer") {
+        codexSignedIn = true;
+        return { kind: "done", status: "logged_in" };
       }
       if (request.action === "cancel") {
-        return { kind: "done", status: "cancelled" } as T;
+        return { kind: "done", status: "cancelled" };
       }
-      return { kind: "done", status: "installed" } as T;
+      return { kind: "done", status: "installed" };
     }
     if (action === "runtimeAccount") {
-      return { account: accounts[given.runtime ?? ""] ?? {} } as T;
+      if (given.runtime === "codex" && codexSignedIn) {
+        return {
+          account: {
+            actions: ["login", "logout"],
+            auth: {
+              kind: "logged_in",
+              email: "codex@example.com",
+              plan: "plus",
+              method: "chatgpt",
+            },
+          },
+        };
+      }
+      return { account: accounts[given.runtime ?? ""] ?? {} };
     }
-    return {} as T;
-  };
+    return {};
+  }
+  host.call = scriptedCall(replyToHost);
   return (
     <Host.Provider value={host}>
       <Page page={page} calls={calls} />
@@ -416,6 +636,7 @@ function Page(props: {
     props.page === "editor" ||
     props.page === "new" ||
     props.page === "new-signed-out" ||
+    props.page === "no-admin" ||
     props.page === "pi" ||
     props.page === "antigravity";
   return (

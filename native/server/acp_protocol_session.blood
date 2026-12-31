@@ -286,34 +286,39 @@ pub fn AcpSessionMachine.handle_update_params(
                 .None => "",
             }
             let bounded_in = acp_merge_tool_payload(raw_in, subagent_meta)
-            match m.tool_inputs.lookup(call_id) {
-                .None => {
-                    let tname = match acp_json_opt_str(update, "name") {
-                        .Some(n) => n,
-                        .None => match acp_json_opt_str(update, "title") {
-                            .Some(t) => t,
-                            .None => match acp_json_opt_str(update, "kind") {
-                                .Some(k) => k,
-                                .None => if subagent_meta.is_some() { "subagent" } else { "tool" },
-                            },
-                        },
-                    }
-                    m.tool_inputs.insert(call_id.clone(), bounded_in.clone())
-                    events.push(m.emit(.ToolCallStarted {
-                        call_id: call_id.clone(),
-                        name: tname,
-                        raw_input: bounded_in.clone(),
-                    }, now_ms))
-                },
+            let should_start = false
+            let should_update = false
+            match m.tool_inputs.get_view(call_id) {
+                .None => { should_start = true },
                 .Some(prev) => {
                     if !m.tool_ended.contains(call_id) && !bounded_in.is_empty() && prev != bounded_in {
-                        m.tool_inputs.insert(call_id.clone(), bounded_in.clone())
-                        events.push(m.emit(.ToolCallInput {
-                            call_id: call_id.clone(),
-                            delta: bounded_in.clone(),
-                        }, now_ms))
+                        should_update = true
                     }
                 },
+            }
+            if should_start {
+                let tname = match acp_json_opt_str(update, "name") {
+                    .Some(n) => n,
+                    .None => match acp_json_opt_str(update, "title") {
+                        .Some(t) => t,
+                        .None => match acp_json_opt_str(update, "kind") {
+                            .Some(k) => k,
+                            .None => if subagent_meta.is_some() { "subagent" } else { "tool" },
+                        },
+                    },
+                }
+                m.tool_inputs.insert(call_id.clone(), bounded_in.clone())
+                events.push(m.emit(.ToolCallStarted {
+                    call_id: call_id.clone(),
+                    name: tname,
+                    raw_input: bounded_in.clone(),
+                }, now_ms))
+            } else if should_update {
+                m.tool_inputs.insert(call_id.clone(), bounded_in.clone())
+                events.push(m.emit(.ToolCallInput {
+                    call_id: call_id.clone(),
+                    delta: bounded_in.clone(),
+                }, now_ms))
             }
             let status_opt = acp_json_opt_str(update, "status")
             let is_terminal = match status_opt {
@@ -359,7 +364,7 @@ pub fn AcpSessionMachine.handle_update_params(
                 }
                 if !progress_raw.is_empty() {
                     let bounded_prog = acp_bound_redacted_payload(progress_raw, ACP_TOOL_PAYLOAD_CAP_BYTES)
-                    let changed = match m.tool_progress.lookup(call_id) {
+                    let changed = match m.tool_progress.get_view(call_id) {
                         .Some(prev_p) => prev_p != bounded_prog,
                         .None => true,
                     }
@@ -420,7 +425,7 @@ pub fn AcpSessionMachine.handle_update_params(
                 },
             }
             let terminal = status_str == "completed" || status_str == "failed" || status_str == "cancelled"
-            if m.tool_inputs.lookup(call_id).is_none() {
+            if !m.tool_inputs.contains(call_id) {
                 let sname = match acp_json_opt_str(update, "title") {
                     .Some(t) => t,
                     .None => match acp_json_opt_str(update, "role") {
@@ -435,7 +440,7 @@ pub fn AcpSessionMachine.handle_update_params(
                     raw_input: started_input,
                 }, now_ms))
             } else if !terminal && !m.tool_ended.contains(call_id) && !bounded_summary.is_empty() {
-                let changed = match m.tool_progress.lookup(call_id) {
+                let changed = match m.tool_progress.get_view(call_id) {
                     .Some(prev_p) => prev_p != bounded_summary,
                     .None => true,
                 }

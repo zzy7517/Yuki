@@ -16,6 +16,7 @@ import {
 } from "../../ui";
 import { computed, View, type JSX } from "nsh";
 
+import { glassControl, nativeGlass } from "../../ui/glass";
 import { useHost } from "../../services/host";
 import { uiText, useText } from "../../i18n";
 import {
@@ -113,6 +114,8 @@ export function SettingsNavigation(props: {
               <Each of={group().entries} key={(item) => item.name}>
                 {(item) => {
                   const selected = (): boolean => props.current === item().name;
+                  const glass = (): boolean =>
+                    nativeGlass && !props.phone && selected();
                   const itemSummary = (): {
                     text: string;
                     tone?: "warning" | "red";
@@ -128,11 +131,15 @@ export function SettingsNavigation(props: {
                         props.onSelect(item().name);
                       }}
                       focusVisibleStyle={focusRing(c(), "inset")}
-                      hoverStyle={{
-                        backgroundColor: selected()
-                          ? c().navCurrent
-                          : c().navHover,
-                      }}
+                      hoverStyle={
+                        glass()
+                          ? undefined
+                          : {
+                              backgroundColor: selected()
+                                ? c().navCurrent
+                                : c().navHover,
+                            }
+                      }
                       style={{
                         ...row,
                         ...hoverFade(),
@@ -146,6 +153,7 @@ export function SettingsNavigation(props: {
                         backgroundColor: selected()
                           ? c().navCurrent
                           : undefined,
+                        ...(glass() ? glassControl(false) : {}),
                         cursor: "pointer",
                       }}
                     >

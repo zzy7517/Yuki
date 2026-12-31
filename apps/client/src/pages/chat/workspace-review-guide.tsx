@@ -315,9 +315,7 @@ export function ReviewGuide(props: {
                 ]}
                 value={state().guided ? "guide" : "files"}
                 height={control.md}
-                labelVariant="caption"
                 subtle
-                boldActive
                 onChange={(value) => {
                   props.review.set({ ...state(), guided: value === "guide" });
                 }}

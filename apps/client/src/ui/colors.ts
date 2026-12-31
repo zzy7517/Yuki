@@ -42,3 +42,16 @@ export function readingColors(
     activityGreen: local ? green : quietStatus(green),
   };
 }
+
+const luminance = (hex: string): number => {
+  const linear = (at: number): number => {
+    const v = channel(hex, at) / 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * linear(1) + 0.7152 * linear(3) + 0.0722 * linear(5);
+};
+
+/** The text colour with the better contrast on a fill. */
+// design-value: black or white on a solid fill, whichever reads; the same in both themes
+export const contrastingInk = (fill: string): string =>
+  luminance(fill) > 0.179 ? "#000000" : "#FFFFFF";

@@ -770,3 +770,613 @@ int32_t yuki_tls_close(uint64_t conn_raw) {
     free(conn);
     return YUKI_TLS_OK;
 }
+
+/* ============================================================================
+ * Audited OpenSSL 3 libcrypto dlopen E2EE Primitives (Zero External Headers)
+ *
+ * Provides X25519, Ed25519, SHA-256, RFC 5869 HKDF-SHA256, and AES-256-GCM
+ * via OpenSSL 3's libcrypto.so.3 / libcrypto.3.dylib so production Relay E2EE
+ * never relies on Blood's unaudited std.crypto while preserving BLOOD_OFFLINE=1
+ * and strict [libc.so.6] / [libSystem.B.dylib] link dependencies.
+ * ============================================================================ */
+
+typedef struct evp_pkey_st EVP_PKEY;
+typedef struct evp_pkey_ctx_st EVP_PKEY_CTX;
+typedef struct evp_md_st EVP_MD;
+typedef struct evp_md_ctx_st EVP_MD_CTX;
+typedef struct evp_cipher_st EVP_CIPHER;
+typedef struct evp_cipher_ctx_st EVP_CIPHER_CTX;
+typedef struct engine_st ENGINE;
+
+/* Stable OpenSSL 3 public ABI constants (verified against OpenSSL 3 headers). */
+#define YUKI_EVP_PKEY_X25519 1034
+#define YUKI_EVP_PKEY_ED25519 1087
+#define YUKI_EVP_CTRL_AEAD_SET_IVLEN 0x9
+#define YUKI_EVP_CTRL_AEAD_GET_TAG 0x10
+#define YUKI_EVP_CTRL_AEAD_SET_TAG 0x11
+
+#define YUKI_TLS_ERR_CRYPTO_FAIL (-9)
+#define YUKI_TLS_ERR_CRYPTO_LOW_ORDER (-10)
+#define YUKI_TLS_ERR_CRYPTO_AUTH (-11)
+
+typedef EVP_PKEY *(*fn_evp_pkey_new_raw_private_key)(int, ENGINE *, const unsigned char *, size_t);
+typedef EVP_PKEY *(*fn_evp_pkey_new_raw_public_key)(int, ENGINE *, const unsigned char *, size_t);
+typedef int (*fn_evp_pkey_get_raw_public_key)(const EVP_PKEY *, unsigned char *, size_t *);
+typedef void (*fn_evp_pkey_free)(EVP_PKEY *);
+typedef EVP_PKEY_CTX *(*fn_evp_pkey_ctx_new)(EVP_PKEY *, ENGINE *);
+typedef void (*fn_evp_pkey_ctx_free)(EVP_PKEY_CTX *);
+typedef int (*fn_evp_pkey_derive_init)(EVP_PKEY_CTX *);
+typedef int (*fn_evp_pkey_derive_set_peer)(EVP_PKEY_CTX *, EVP_PKEY *);
+typedef int (*fn_evp_pkey_derive)(EVP_PKEY_CTX *, unsigned char *, size_t *);
+typedef EVP_MD_CTX *(*fn_evp_md_ctx_new)(void);
+typedef void (*fn_evp_md_ctx_free)(EVP_MD_CTX *);
+typedef int (*fn_evp_digest_sign_init)(EVP_MD_CTX *, EVP_PKEY_CTX **, const EVP_MD *, ENGINE *, EVP_PKEY *);
+typedef int (*fn_evp_digest_sign)(EVP_MD_CTX *, unsigned char *, size_t *, const unsigned char *, size_t);
+typedef int (*fn_evp_digest_verify_init)(EVP_MD_CTX *, EVP_PKEY_CTX **, const EVP_MD *, ENGINE *, EVP_PKEY *);
+typedef int (*fn_evp_digest_verify)(EVP_MD_CTX *, const unsigned char *, size_t, const unsigned char *, size_t);
+typedef int (*fn_evp_digest)(const void *, size_t, unsigned char *, unsigned int *, const EVP_MD *, ENGINE *);
+typedef const EVP_MD *(*fn_evp_sha256)(void);
+typedef unsigned char *(*fn_hmac)(const EVP_MD *, const void *, int, const unsigned char *, size_t, unsigned char *, unsigned int *);
+typedef EVP_CIPHER_CTX *(*fn_evp_cipher_ctx_new)(void);
+typedef void (*fn_evp_cipher_ctx_free)(EVP_CIPHER_CTX *);
+typedef const EVP_CIPHER *(*fn_evp_aes_256_gcm)(void);
+typedef int (*fn_evp_encrypt_init_ex)(EVP_CIPHER_CTX *, const EVP_CIPHER *, ENGINE *, const unsigned char *, const unsigned char *);
+typedef int (*fn_evp_encrypt_update)(EVP_CIPHER_CTX *, unsigned char *, int *, const unsigned char *, int);
+typedef int (*fn_evp_encrypt_final_ex)(EVP_CIPHER_CTX *, unsigned char *, int *);
+typedef int (*fn_evp_decrypt_init_ex)(EVP_CIPHER_CTX *, const EVP_CIPHER *, ENGINE *, const unsigned char *, const unsigned char *);
+typedef int (*fn_evp_decrypt_update)(EVP_CIPHER_CTX *, unsigned char *, int *, const unsigned char *, int);
+typedef int (*fn_evp_decrypt_final_ex)(EVP_CIPHER_CTX *, unsigned char *, int *);
+typedef int (*fn_evp_cipher_ctx_ctrl)(EVP_CIPHER_CTX *, int, int, void *);
+typedef void (*fn_openssl_cleanse)(void *, size_t);
+
+typedef struct {
+    void *crypto_handle;
+    int ready;
+    fn_evp_pkey_new_raw_private_key evp_pkey_new_raw_private_key;
+    fn_evp_pkey_new_raw_public_key evp_pkey_new_raw_public_key;
+    fn_evp_pkey_get_raw_public_key evp_pkey_get_raw_public_key;
+    fn_evp_pkey_free evp_pkey_free;
+    fn_evp_pkey_ctx_new evp_pkey_ctx_new;
+    fn_evp_pkey_ctx_free evp_pkey_ctx_free;
+    fn_evp_pkey_derive_init evp_pkey_derive_init;
+    fn_evp_pkey_derive_set_peer evp_pkey_derive_set_peer;
+    fn_evp_pkey_derive evp_pkey_derive;
+    fn_evp_md_ctx_new evp_md_ctx_new;
+    fn_evp_md_ctx_free evp_md_ctx_free;
+    fn_evp_digest_sign_init evp_digest_sign_init;
+    fn_evp_digest_sign evp_digest_sign;
+    fn_evp_digest_verify_init evp_digest_verify_init;
+    fn_evp_digest_verify evp_digest_verify;
+    fn_evp_digest evp_digest;
+    fn_evp_sha256 evp_sha256;
+    fn_hmac hmac;
+    fn_evp_cipher_ctx_new evp_cipher_ctx_new;
+    fn_evp_cipher_ctx_free evp_cipher_ctx_free;
+    fn_evp_aes_256_gcm evp_aes_256_gcm;
+    fn_evp_encrypt_init_ex evp_encrypt_init_ex;
+    fn_evp_encrypt_update evp_encrypt_update;
+    fn_evp_encrypt_final_ex evp_encrypt_final_ex;
+    fn_evp_decrypt_init_ex evp_decrypt_init_ex;
+    fn_evp_decrypt_update evp_decrypt_update;
+    fn_evp_decrypt_final_ex evp_decrypt_final_ex;
+    fn_evp_cipher_ctx_ctrl evp_cipher_ctx_ctrl;
+    fn_openssl_cleanse openssl_cleanse;
+} crypto_api_t;
+
+static pthread_once_t g_crypto_init_once = PTHREAD_ONCE_INIT;
+static crypto_api_t g_crypto;
+
+static void crypto_cleanse(void *ptr, size_t len) {
+    if (ptr == NULL || len == 0) {
+        return;
+    }
+    if (g_crypto.openssl_cleanse != NULL) {
+        g_crypto.openssl_cleanse(ptr, len);
+        return;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (size_t i = 0; i < len; ++i) {
+        p[i] = 0;
+    }
+}
+
+static int crypto_try_load_candidate(const char *path) {
+    void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+    if (h == NULL) {
+        return 0;
+    }
+
+    crypto_api_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.crypto_handle = h;
+    tmp.evp_pkey_new_raw_private_key =
+        (fn_evp_pkey_new_raw_private_key)tls_load_sym(h, "EVP_PKEY_new_raw_private_key");
+    tmp.evp_pkey_new_raw_public_key =
+        (fn_evp_pkey_new_raw_public_key)tls_load_sym(h, "EVP_PKEY_new_raw_public_key");
+    tmp.evp_pkey_get_raw_public_key =
+        (fn_evp_pkey_get_raw_public_key)tls_load_sym(h, "EVP_PKEY_get_raw_public_key");
+    tmp.evp_pkey_free = (fn_evp_pkey_free)tls_load_sym(h, "EVP_PKEY_free");
+    tmp.evp_pkey_ctx_new = (fn_evp_pkey_ctx_new)tls_load_sym(h, "EVP_PKEY_CTX_new");
+    tmp.evp_pkey_ctx_free = (fn_evp_pkey_ctx_free)tls_load_sym(h, "EVP_PKEY_CTX_free");
+    tmp.evp_pkey_derive_init = (fn_evp_pkey_derive_init)tls_load_sym(h, "EVP_PKEY_derive_init");
+    tmp.evp_pkey_derive_set_peer =
+        (fn_evp_pkey_derive_set_peer)tls_load_sym(h, "EVP_PKEY_derive_set_peer");
+    tmp.evp_pkey_derive = (fn_evp_pkey_derive)tls_load_sym(h, "EVP_PKEY_derive");
+    tmp.evp_md_ctx_new = (fn_evp_md_ctx_new)tls_load_sym(h, "EVP_MD_CTX_new");
+    tmp.evp_md_ctx_free = (fn_evp_md_ctx_free)tls_load_sym(h, "EVP_MD_CTX_free");
+    tmp.evp_digest_sign_init = (fn_evp_digest_sign_init)tls_load_sym(h, "EVP_DigestSignInit");
+    tmp.evp_digest_sign = (fn_evp_digest_sign)tls_load_sym(h, "EVP_DigestSign");
+    tmp.evp_digest_verify_init =
+        (fn_evp_digest_verify_init)tls_load_sym(h, "EVP_DigestVerifyInit");
+    tmp.evp_digest_verify = (fn_evp_digest_verify)tls_load_sym(h, "EVP_DigestVerify");
+    tmp.evp_digest = (fn_evp_digest)tls_load_sym(h, "EVP_Digest");
+    tmp.evp_sha256 = (fn_evp_sha256)tls_load_sym(h, "EVP_sha256");
+    tmp.hmac = (fn_hmac)tls_load_sym(h, "HMAC");
+    tmp.evp_cipher_ctx_new = (fn_evp_cipher_ctx_new)tls_load_sym(h, "EVP_CIPHER_CTX_new");
+    tmp.evp_cipher_ctx_free = (fn_evp_cipher_ctx_free)tls_load_sym(h, "EVP_CIPHER_CTX_free");
+    tmp.evp_aes_256_gcm = (fn_evp_aes_256_gcm)tls_load_sym(h, "EVP_aes_256_gcm");
+    tmp.evp_encrypt_init_ex = (fn_evp_encrypt_init_ex)tls_load_sym(h, "EVP_EncryptInit_ex");
+    tmp.evp_encrypt_update = (fn_evp_encrypt_update)tls_load_sym(h, "EVP_EncryptUpdate");
+    tmp.evp_encrypt_final_ex = (fn_evp_encrypt_final_ex)tls_load_sym(h, "EVP_EncryptFinal_ex");
+    tmp.evp_decrypt_init_ex = (fn_evp_decrypt_init_ex)tls_load_sym(h, "EVP_DecryptInit_ex");
+    tmp.evp_decrypt_update = (fn_evp_decrypt_update)tls_load_sym(h, "EVP_DecryptUpdate");
+    tmp.evp_decrypt_final_ex = (fn_evp_decrypt_final_ex)tls_load_sym(h, "EVP_DecryptFinal_ex");
+    tmp.evp_cipher_ctx_ctrl = (fn_evp_cipher_ctx_ctrl)tls_load_sym(h, "EVP_CIPHER_CTX_ctrl");
+    tmp.openssl_cleanse = (fn_openssl_cleanse)tls_load_sym(h, "OPENSSL_cleanse");
+
+    if (tmp.evp_pkey_new_raw_private_key && tmp.evp_pkey_new_raw_public_key &&
+        tmp.evp_pkey_get_raw_public_key && tmp.evp_pkey_free &&
+        tmp.evp_pkey_ctx_new && tmp.evp_pkey_ctx_free &&
+        tmp.evp_pkey_derive_init && tmp.evp_pkey_derive_set_peer && tmp.evp_pkey_derive &&
+        tmp.evp_md_ctx_new && tmp.evp_md_ctx_free &&
+        tmp.evp_digest_sign_init && tmp.evp_digest_sign &&
+        tmp.evp_digest_verify_init && tmp.evp_digest_verify &&
+        tmp.evp_digest && tmp.evp_sha256 && tmp.hmac &&
+        tmp.evp_cipher_ctx_new && tmp.evp_cipher_ctx_free && tmp.evp_aes_256_gcm &&
+        tmp.evp_encrypt_init_ex && tmp.evp_encrypt_update && tmp.evp_encrypt_final_ex &&
+        tmp.evp_decrypt_init_ex && tmp.evp_decrypt_update && tmp.evp_decrypt_final_ex &&
+        tmp.evp_cipher_ctx_ctrl) {
+        tmp.ready = 1;
+        g_crypto = tmp;
+        return 1;
+    }
+
+    (void)dlclose(h);
+    return 0;
+}
+
+static void init_crypto_api_impl(void) {
+    memset(&g_crypto, 0, sizeof(g_crypto));
+
+    const char *env_lib = getenv("YUKI_CRYPTO_LIB");
+    if (env_lib != NULL && env_lib[0] != '\0') {
+        (void)crypto_try_load_candidate(env_lib);
+        return;
+    }
+
+    char sibling[PATH_MAX];
+#if defined(__APPLE__)
+    if (tls_build_sibling_lib_path(sibling, sizeof(sibling), "libcrypto.3.dylib") &&
+        crypto_try_load_candidate(sibling)) {
+        return;
+    }
+    static const char *const candidates[] = {
+        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+        "libcrypto.3.dylib",
+        NULL
+    };
+#else
+    if (tls_build_sibling_lib_path(sibling, sizeof(sibling), "libcrypto.so.3") &&
+        crypto_try_load_candidate(sibling)) {
+        return;
+    }
+    static const char *const candidates[] = {
+        "libcrypto.so.3",
+        NULL
+    };
+#endif
+    for (size_t i = 0; candidates[i] != NULL; ++i) {
+        if (crypto_try_load_candidate(candidates[i])) {
+            return;
+        }
+    }
+}
+
+static int crypto_ensure_api(void) {
+    pthread_once(&g_crypto_init_once, init_crypto_api_impl);
+    return g_crypto.ready;
+}
+
+int32_t yuki_tls_crypto_init(void) {
+    return crypto_ensure_api() ? YUKI_TLS_OK : YUKI_TLS_ERR_UNAVAILABLE;
+}
+
+int32_t yuki_tls_crypto_sha256(
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t *out,
+    size_t out_len
+) {
+    if (!crypto_ensure_api()) {
+        return YUKI_TLS_ERR_UNAVAILABLE;
+    }
+    if (out == NULL || out_len != 32 || (data_len > 0 && data == NULL)) {
+        return YUKI_TLS_ERR_BAD_ARG;
+    }
+    static const uint8_t empty = 0;
+    unsigned int md_len = 0;
+    int rc = g_crypto.evp_digest(
+        data_len > 0 ? data : &empty,
+        data_len,
+        out,
+        &md_len,
+        g_crypto.evp_sha256(),
+        NULL
+    );
+    return (rc == 1 && md_len == 32) ? YUKI_TLS_OK : YUKI_TLS_ERR_CRYPTO_FAIL;
+}
+
+static int32_t crypto_raw_public_key(
+    int pkey_type,
+    const uint8_t *priv,
+    size_t priv_len,
+    uint8_t *pub_out,
+    size_t pub_len
+) {
+    if (!crypto_ensure_api()) {
+        return YUKI_TLS_ERR_UNAVAILABLE;
+    }
+    if (priv == NULL || priv_len != 32 || pub_out == NULL || pub_len != 32) {
+        return YUKI_TLS_ERR_BAD_ARG;
+    }
+    EVP_PKEY *pkey = g_crypto.evp_pkey_new_raw_private_key(pkey_type, NULL, priv, 32);
+    if (pkey == NULL) {
+        return YUKI_TLS_ERR_CRYPTO_FAIL;
+    }
+    size_t out_sz = 32;
+    int rc = g_crypto.evp_pkey_get_raw_public_key(pkey, pub_out, &out_sz);
+    g_crypto.evp_pkey_free(pkey);
+    return (rc == 1 && out_sz == 32) ? YUKI_TLS_OK : YUKI_TLS_ERR_CRYPTO_FAIL;
+}
+
+int32_t yuki_tls_crypto_x25519_public(
+    const uint8_t *priv,
+    size_t priv_len,
+    uint8_t *pub_out,
+    size_t pub_len
+) {
+    return crypto_raw_public_key(YUKI_EVP_PKEY_X25519, priv, priv_len, pub_out, pub_len);
+}
+
+int32_t yuki_tls_crypto_x25519_shared(
+    const uint8_t *priv,
+    size_t priv_len,
+    const uint8_t *peer_pub,
+    size_t peer_pub_len,
+    uint8_t *out,
+    size_t out_len
+) {
+    if (!crypto_ensure_api()) {
+        return YUKI_TLS_ERR_UNAVAILABLE;
+    }
+    if (priv == NULL || priv_len != 32 || peer_pub == NULL || peer_pub_len != 32 ||
+        out == NULL || out_len != 32) {
+        return YUKI_TLS_ERR_BAD_ARG;
+    }
+    EVP_PKEY *sk = g_crypto.evp_pkey_new_raw_private_key(YUKI_EVP_PKEY_X25519, NULL, priv, 32);
+    if (sk == NULL) {
+        return YUKI_TLS_ERR_CRYPTO_FAIL;
+    }
+    EVP_PKEY *pk = g_crypto.evp_pkey_new_raw_public_key(YUKI_EVP_PKEY_X25519, NULL, peer_pub, 32);
+    if (pk == NULL) {
+        g_crypto.evp_pkey_free(sk);
+        return YUKI_TLS_ERR_CRYPTO_FAIL;
+    }
+    EVP_PKEY_CTX *ctx = g_crypto.evp_pkey_ctx_new(sk, NULL);
+    if (ctx == NULL) {
+        g_crypto.evp_pkey_free(pk);
+        g_crypto.evp_pkey_free(sk);
+        return YUKI_TLS_ERR_OOM;
+    }
+    size_t derived_len = 32;
+    int ok = g_crypto.evp_pkey_derive_init(ctx) == 1 &&
+        g_crypto.evp_pkey_derive_set_peer(ctx, pk) == 1 &&
+        g_crypto.evp_pkey_derive(ctx, out, &derived_len) == 1 &&
+        derived_len == 32;
+    g_crypto.evp_pkey_ctx_free(ctx);
+    g_crypto.evp_pkey_free(pk);
+    g_crypto.evp_pkey_free(sk);
+    if (!ok) {
+        crypto_cleanse(out, 32);
+        return YUKI_TLS_ERR_CRYPTO_LOW_ORDER;
+    }
+    /* RFC 7748 s6.1: constant-time rejection of all-zero shared secret (low-order points). */
+    uint8_t acc = 0;
+    for (size_t i = 0; i < 32; ++i) {
+        acc |= out[i];
+    }
+    if (acc == 0) {
+        crypto_cleanse(out, 32);
+        return YUKI_TLS_ERR_CRYPTO_LOW_ORDER;
+    }
+    return YUKI_TLS_OK;
+}
+
+int32_t yuki_tls_crypto_ed25519_public(
+    const uint8_t *priv,
+    size_t priv_len,
+    uint8_t *pub_out,
+    size_t pub_len
+) {
+    return crypto_raw_public_key(YUKI_EVP_PKEY_ED25519, priv, priv_len, pub_out, pub_len);
+}
+
+int32_t yuki_tls_crypto_ed25519_sign(
+    const uint8_t *priv,
+    size_t priv_len,
+    const uint8_t *msg,
+    size_t msg_len,
+    uint8_t *sig_out,
+    size_t sig_len
+) {
+    if (!crypto_ensure_api()) {
+        return YUKI_TLS_ERR_UNAVAILABLE;
+    }
+    if (priv == NULL || priv_len != 32 || sig_out == NULL || sig_len != 64 ||
+        (msg_len > 0 && msg == NULL)) {
+        return YUKI_TLS_ERR_BAD_ARG;
+    }
+    EVP_PKEY *pkey = g_crypto.evp_pkey_new_raw_private_key(YUKI_EVP_PKEY_ED25519, NULL, priv, 32);
+    if (pkey == NULL) {
+        return YUKI_TLS_ERR_CRYPTO_FAIL;
+    }
+    EVP_MD_CTX *mctx = g_crypto.evp_md_ctx_new();
+    if (mctx == NULL) {
+        g_crypto.evp_pkey_free(pkey);
+        return YUKI_TLS_ERR_OOM;
+    }
+    static const uint8_t empty = 0;
+    size_t out_sz = 64;
+    int ok = g_crypto.evp_digest_sign_init(mctx, NULL, NULL, NULL, pkey) == 1 &&
+        g_crypto.evp_digest_sign(mctx, sig_out, &out_sz, msg_len > 0 ? msg : &empty, msg_len) == 1 &&
+        out_sz == 64;
+    g_crypto.evp_md_ctx_free(mctx);
+    g_crypto.evp_pkey_free(pkey);
+    if (!ok) {
+        crypto_cleanse(sig_out, 64);
+        return YUKI_TLS_ERR_CRYPTO_FAIL;
+    }
+    return YUKI_TLS_OK;
+}
+
+int32_t yuki_tls_crypto_ed25519_verify(
+    const uint8_t *pub,
+    size_t pub_len,
+    const uint8_t *msg,
+    size_t msg_len,
+    const uint8_t *sig,
+    size_t sig_len
+) {
+    if (!crypto_ensure_api()) {
+        return YUKI_TLS_ERR_UNAVAILABLE;
+    }
+    if (pub == NULL || pub_len != 32 || sig == NULL || sig_len != 64 ||
+        (msg_len > 0 && msg == NULL)) {
+        return YUKI_TLS_ERR_BAD_ARG;
+    }
+    EVP_PKEY *pkey = g_crypto.evp_pkey_new_raw_public_key(YUKI_EVP_PKEY_ED25519, NULL, pub, 32);
+    if (pkey == NULL) {
+        return 0;
+    }
+    EVP_MD_CTX *mctx = g_crypto.evp_md_ctx_new();
+    if (mctx == NULL) {
+        g_crypto.evp_pkey_free(pkey);
+        return YUKI_TLS_ERR_OOM;
+    }
+    static const uint8_t empty = 0;
+    int rc = 0;
+    if (g_crypto.evp_digest_verify_init(mctx, NULL, NULL, NULL, pkey) == 1) {
+        rc = g_crypto.evp_digest_verify(mctx, sig, 64, msg_len > 0 ? msg : &empty, msg_len) == 1 ? 1 : 0;
+    }
+    g_crypto.evp_md_ctx_free(mctx);
+    g_crypto.evp_pkey_free(pkey);
+    return rc;
+}
+
+int32_t yuki_tls_crypto_hkdf_sha256(
+    const uint8_t *salt,
+    size_t salt_len,
+    const uint8_t *ikm,
+    size_t ikm_len,
+    const uint8_t *info,
+    size_t info_len,
+    uint8_t *okm,
+    size_t okm_len
+) {
+    if (!crypto_ensure_api()) {
+        return YUKI_TLS_ERR_UNAVAILABLE;
+    }
+    if (okm == NULL || okm_len == 0 || okm_len > 255U * 32U ||
+        salt_len > (size_t)INT_MAX ||
+        (salt_len > 0 && salt == NULL) ||
+        (ikm_len > 0 && ikm == NULL) ||
+        (info_len > 0 && info == NULL)) {
+        return YUKI_TLS_ERR_BAD_ARG;
+    }
+    const EVP_MD *sha256 = g_crypto.evp_sha256();
+    static const uint8_t zero_salt[32] = {0};
+    static const uint8_t empty = 0;
+
+    uint8_t prk[32];
+    unsigned int prk_len = 0;
+    if (g_crypto.hmac(
+            sha256,
+            salt_len > 0 ? salt : zero_salt,
+            salt_len > 0 ? (int)salt_len : 32,
+            ikm_len > 0 ? ikm : &empty,
+            ikm_len,
+            prk,
+            &prk_len
+        ) == NULL || prk_len != 32) {
+        crypto_cleanse(prk, sizeof(prk));
+        return YUKI_TLS_ERR_CRYPTO_FAIL;
+    }
+
+    size_t expand_cap = 32U + info_len + 1U;
+    uint8_t *expand_in = (uint8_t *)malloc(expand_cap);
+    if (expand_in == NULL) {
+        crypto_cleanse(prk, sizeof(prk));
+        return YUKI_TLS_ERR_OOM;
+    }
+
+    uint8_t t_block[32];
+    size_t t_len = 0;
+    size_t written = 0;
+    uint8_t counter = 1;
+    int32_t status = YUKI_TLS_OK;
+
+    while (written < okm_len) {
+        size_t pos = 0;
+        if (t_len > 0) {
+            memcpy(expand_in, t_block, t_len);
+            pos += t_len;
+        }
+        if (info_len > 0) {
+            memcpy(expand_in + pos, info, info_len);
+            pos += info_len;
+        }
+        expand_in[pos++] = counter;
+
+        unsigned int out_sz = 0;
+        if (g_crypto.hmac(sha256, prk, 32, expand_in, pos, t_block, &out_sz) == NULL ||
+            out_sz != 32) {
+            status = YUKI_TLS_ERR_CRYPTO_FAIL;
+            break;
+        }
+        t_len = 32;
+        size_t take = (okm_len - written) < 32U ? (okm_len - written) : 32U;
+        memcpy(okm + written, t_block, take);
+        written += take;
+        counter++;
+    }
+
+    crypto_cleanse(expand_in, expand_cap);
+    free(expand_in);
+    crypto_cleanse(t_block, sizeof(t_block));
+    crypto_cleanse(prk, sizeof(prk));
+    if (status != YUKI_TLS_OK) {
+        crypto_cleanse(okm, okm_len);
+    }
+    return status;
+}
+
+int32_t yuki_tls_crypto_aes256gcm_seal(
+    const uint8_t *key,
+    size_t key_len,
+    const uint8_t *iv,
+    size_t iv_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    const uint8_t *plain,
+    size_t plain_len,
+    uint8_t *out,
+    size_t out_len
+) {
+    if (!crypto_ensure_api()) {
+        return YUKI_TLS_ERR_UNAVAILABLE;
+    }
+    if (key == NULL || key_len != 32 || iv == NULL || iv_len != 12 ||
+        out == NULL || out_len != plain_len + 16U ||
+        plain_len > (size_t)INT_MAX || aad_len > (size_t)INT_MAX ||
+        (aad_len > 0 && aad == NULL) || (plain_len > 0 && plain == NULL)) {
+        return YUKI_TLS_ERR_BAD_ARG;
+    }
+    EVP_CIPHER_CTX *ctx = g_crypto.evp_cipher_ctx_new();
+    if (ctx == NULL) {
+        return YUKI_TLS_ERR_OOM;
+    }
+    int outl = 0;
+    int finl = 0;
+    int aadl = 0;
+    int ok = g_crypto.evp_encrypt_init_ex(ctx, g_crypto.evp_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+        g_crypto.evp_cipher_ctx_ctrl(ctx, YUKI_EVP_CTRL_AEAD_SET_IVLEN, 12, NULL) == 1 &&
+        g_crypto.evp_encrypt_init_ex(ctx, NULL, NULL, key, iv) == 1;
+    if (ok && aad_len > 0) {
+        ok = g_crypto.evp_encrypt_update(ctx, NULL, &aadl, aad, (int)aad_len) == 1;
+    }
+    if (ok && plain_len > 0) {
+        ok = g_crypto.evp_encrypt_update(ctx, out, &outl, plain, (int)plain_len) == 1;
+    }
+    if (ok) {
+        ok = g_crypto.evp_encrypt_final_ex(ctx, out + outl, &finl) == 1 &&
+            (size_t)(outl + finl) == plain_len &&
+            g_crypto.evp_cipher_ctx_ctrl(ctx, YUKI_EVP_CTRL_AEAD_GET_TAG, 16, out + plain_len) == 1;
+    }
+    g_crypto.evp_cipher_ctx_free(ctx);
+    if (!ok) {
+        crypto_cleanse(out, out_len);
+        return YUKI_TLS_ERR_CRYPTO_FAIL;
+    }
+    return YUKI_TLS_OK;
+}
+
+int32_t yuki_tls_crypto_aes256gcm_open(
+    const uint8_t *key,
+    size_t key_len,
+    const uint8_t *iv,
+    size_t iv_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    const uint8_t *sealed,
+    size_t sealed_len,
+    uint8_t *plain_out,
+    size_t plain_out_len
+) {
+    if (!crypto_ensure_api()) {
+        return YUKI_TLS_ERR_UNAVAILABLE;
+    }
+    if (key == NULL || key_len != 32 || iv == NULL || iv_len != 12 ||
+        sealed == NULL || sealed_len < 16U || plain_out_len != sealed_len - 16U ||
+        sealed_len > (size_t)INT_MAX || aad_len > (size_t)INT_MAX ||
+        (aad_len > 0 && aad == NULL) || (plain_out_len > 0 && plain_out == NULL)) {
+        return YUKI_TLS_ERR_BAD_ARG;
+    }
+    EVP_CIPHER_CTX *ctx = g_crypto.evp_cipher_ctx_new();
+    if (ctx == NULL) {
+        return YUKI_TLS_ERR_OOM;
+    }
+    size_t ct_len = sealed_len - 16U;
+    uint8_t tag[16];
+    memcpy(tag, sealed + ct_len, 16U);
+
+    int outl = 0;
+    int finl = 0;
+    int aadl = 0;
+    static uint8_t dummy_out = 0;
+    uint8_t *dst = plain_out_len > 0 ? plain_out : &dummy_out;
+
+    int ok = g_crypto.evp_decrypt_init_ex(ctx, g_crypto.evp_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+        g_crypto.evp_cipher_ctx_ctrl(ctx, YUKI_EVP_CTRL_AEAD_SET_IVLEN, 12, NULL) == 1 &&
+        g_crypto.evp_decrypt_init_ex(ctx, NULL, NULL, key, iv) == 1;
+    if (ok && aad_len > 0) {
+        ok = g_crypto.evp_decrypt_update(ctx, NULL, &aadl, aad, (int)aad_len) == 1;
+    }
+    if (ok && ct_len > 0) {
+        ok = g_crypto.evp_decrypt_update(ctx, dst, &outl, sealed, (int)ct_len) == 1;
+    }
+    if (ok) {
+        ok = g_crypto.evp_cipher_ctx_ctrl(ctx, YUKI_EVP_CTRL_AEAD_SET_TAG, 16, tag) == 1 &&
+            g_crypto.evp_decrypt_final_ex(ctx, dst + outl, &finl) == 1 &&
+            (size_t)(outl + finl) == ct_len;
+    }
+    crypto_cleanse(tag, sizeof(tag));
+    g_crypto.evp_cipher_ctx_free(ctx);
+    if (!ok) {
+        if (plain_out_len > 0) {
+            crypto_cleanse(plain_out, plain_out_len);
+        }
+        return YUKI_TLS_ERR_CRYPTO_AUTH;
+    }
+    return YUKI_TLS_OK;
+}

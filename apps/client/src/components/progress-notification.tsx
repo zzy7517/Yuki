@@ -9,10 +9,12 @@ import {
   control,
   icon,
   opacity,
+  radius,
   shadow,
   space,
   weight,
 } from "../ui";
+import { floatingGlass, floatingHover } from "../ui/glass";
 import type { IconName } from "../ui/icons";
 import {
   cleanup,
@@ -524,19 +526,24 @@ function ProgressCard(props: {
             }
           : undefined
       }
-      hoverStyle={canOpen() ? { backgroundColor: c().surface } : undefined}
+      hoverStyle={canOpen() ? floatingHover(c()) : undefined}
       focusVisibleStyle={canOpen() ? focusRing(c()) : undefined}
       style={{
         width: props.phone() ? "100%" : progressCardWidth,
         maxWidth: "100%",
         padding: space[12],
         gap: space[8],
-        borderWidth: 1,
-        borderLeftWidth: props.entry().phase === "error" ? border.thick : 1,
+        borderRadius: radius.lg,
+        borderWidth: border.hair,
         borderColor: c().border,
-        borderLeftColor: props.entry().phase === "error" ? c().red : c().border,
-        backgroundColor: c().canvas,
         boxShadow: shadow().float,
+        ...(props.entry().phase === "error"
+          ? {
+              borderLeftWidth: border.thick,
+              borderLeftColor: c().red,
+              backgroundColor: c().canvas,
+            }
+          : floatingGlass(c())),
         cursor: canOpen() ? "pointer" : "default",
         pointerEvents: "auto",
       }}

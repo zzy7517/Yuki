@@ -134,9 +134,9 @@ pub struct HostRelayServer {
     priv listener_fd: i32
     priv db: SqliteDb
     priv conns: Map<i32, RelaySrvConn>
-    priv hosts: Map<str, RelaySrvHostEntry>
-    priv pending_attaches: Map<str, RelaySrvPendingAttach>
-    priv splices: Map<str, RelaySrvSplice>
+    priv hosts: std.SecureMap<str, RelaySrvHostEntry>
+    priv pending_attaches: std.SecureMap<str, RelaySrvPendingAttach>
+    priv splices: std.SecureMap<str, RelaySrvSplice>
     priv next_generation: i64
     priv last_sweep_ms: i64
     pub draining: bool
@@ -201,7 +201,7 @@ priv fn relay_srv_close_conn_with(
 /// Binds the Relay TCP listener and opens/initializes `<config.db_path>` with `relay_pairing.blood`.
 pub fn HostRelayServer.start(
     config: HostRelayServerConfig,
-) -> HostRelayServer needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { ServerError } {
+) -> HostRelayServer needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { ServerError } {
     if config.db_path != ":memory:" {
         if (try std.path.parent(config.db_path)) is .Ok(parent) {
             if !parent.is_empty() {
@@ -251,6 +251,19 @@ pub fn HostRelayServer.start(
             fail err
         }
     }
+    let (hosts_map, pending_map, splices_map) = try {
+        (
+            std.SecureMap.new<str, RelaySrvHostEntry>()?,
+            std.SecureMap.new<str, RelaySrvPendingAttach>()?,
+            std.SecureMap.new<str, RelaySrvSplice>()?,
+        )
+    } catch {
+        err => {
+            host_fd_close(listener_fd)
+            db.close_quiet()
+            fail io_err("relay_server.secure_map", err)
+        },
+    }
     HostRelayServer {
         config: HostRelayServerConfig {
             hostname: config.hostname.clone(),
@@ -274,9 +287,9 @@ pub fn HostRelayServer.start(
         listener_fd,
         db,
         conns: Map.new(),
-        hosts: Map.new(),
-        pending_attaches: Map.new(),
-        splices: Map.new(),
+        hosts: hosts_map,
+        pending_attaches: pending_map,
+        splices: splices_map,
         next_generation: 1i64,
         last_sweep_ms: host_now_ms(),
         draining: false,
@@ -299,7 +312,7 @@ pub fn HostRelayServer.owns_token(srv: HostRelayServer, raw_token: u64) -> bool 
 }
 
 priv fn relay_srv_count_pending_for_host(
-    pending: Map<str, RelaySrvPendingAttach>,
+    pending: std.SecureMap<str, RelaySrvPendingAttach>,
     relay_host_id: str,
 ) -> u64 {
     let keys = pending.keys()
@@ -315,7 +328,7 @@ priv fn relay_srv_count_pending_for_host(
 }
 
 priv fn relay_srv_remove_conn_from_host(
-    mut hosts: Map<str, RelaySrvHostEntry>,
+    mut hosts: std.SecureMap<str, RelaySrvHostEntry>,
     relay_host_id: str,
     conn_id: str,
 ) {
@@ -682,7 +695,7 @@ priv fn relay_srv_handle_control_frame(
     mut conn: RelaySrvConn,
     text: str,
     now_ms: i64,
-) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+) -> bool needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let rb = host_str_bytes(text)
     let cur = std.json.Cursor.new(rb.view_of())
     let doc = match try cur.next_doc() {
@@ -1134,7 +1147,7 @@ priv fn relay_srv_process_ws(
     mut poll: std.sys.Poller,
     mut conn: RelaySrvConn,
     now_ms: i64,
-) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+) -> bool needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let max_frame = if conn.role == .HostControlWaitHello
         || conn.role == .HostControlWaitProof
         || conn.role == .HostControlAuthed
@@ -1308,7 +1321,7 @@ priv fn relay_srv_try_handle_http(
     mut poll: std.sys.Poller,
     mut conn: RelaySrvConn,
     now_ms: i64,
-) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+) -> bool needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
     if conn.role != .Http {
         return relay_srv_process_ws(mut srv, mut poll, mut conn, now_ms)
     }
@@ -1525,7 +1538,7 @@ pub fn HostRelayServer.handle_event(
     mut poll: std.sys.Poller,
     ev: std.sys.PollEvent,
     now_ms: i64,
-) needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+) needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
     if ev.token.raw == HOST_RELAY_SRV_TOKEN_LISTENER {
         loop {
             let l = std.os.from_raw(srv.listener_fd)

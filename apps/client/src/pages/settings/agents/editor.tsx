@@ -10,31 +10,57 @@ import {
   BackButton,
   CloseButton,
   avatar,
-  border,
+  Tabs,
   control,
   icon,
   radius,
   space,
   weight,
 } from "../../../ui";
+import type { AgentRuntimeInfo, MachineView } from "@yuki/client-contracts";
 import { type AgentEditorProps, createAgentForm } from "./form";
 import { signal, View, type JSX } from "nsh";
 
 import { AgentFace } from "../../../components/agent-face";
 
 import { localizedText, uiText } from "../../../i18n";
+import { RuntimeConnectionDialog } from "../runtimes/connection-dialog";
+import { createRuntimeListing } from "../runtimes/listing";
 
 import { AgentGeneral } from "./general";
 import { AgentInstructions } from "./instructions";
 
+function InPlaceRuntimeBridge(props: {
+  runtime: AgentRuntimeInfo;
+  machine: MachineView;
+  phone: boolean;
+  onUpdated: () => void;
+  onClose: () => void;
+}): JSX.Element {
+  const listing = createRuntimeListing();
+  return (
+    <RuntimeConnectionDialog
+      mode={{
+        kind: "builtin",
+        runtime: props.runtime,
+        autoStartSignIn: props.runtime.status === "unauthenticated",
+      }}
+      machine={props.machine}
+      listing={listing}
+      phone={props.phone}
+      onUpdated={props.onUpdated}
+      onClose={props.onClose}
+    />
+  );
+}
+
 /** The editor dialog's height off phones, its header (taller on phones and when creating), its
- * tab column and a tab, and the footer when creating. */
+ * tab column, and the footer when creating. */
 const editorHeight = 520;
 const phoneSheetHeight = "90%";
 const headerHeight = 40;
 const headerTallHeight = 48;
 const tabsWidth = 160;
-const tabRow = 32;
 const footerHeight = 52;
 
 const editorTabs = ["general", "instructions"] as const;
@@ -61,11 +87,14 @@ export function AgentEditor(props: AgentEditorProps): JSX.Element {
   const tab = signal<AgentTab>("general");
   const step = signal<1 | 2>(1);
   const deleting = signal(false);
+  const connectRuntime = signal<AgentRuntimeInfo | undefined>();
   const title = (): string =>
     form.runtimeOnly
       ? localizedText("Runtime configuration", "运行配置")
       : (saved?.name ?? localizedText("New agent", "新建智能体"));
-  /** Wide editors pin the row under the Instructions and Plugins tabs; the phone lists it after them. */
+  const tabOptions = (): { value: AgentTab; label: string }[] =>
+    editorTabs.map((value) => ({ value, label: tabLabel(value) }));
+  /** Wide editors pin the delete row below the instructions. */
   const pinned = (): boolean => !props.phone && tab() !== "general";
   function deleteRow(): JSX.Element {
     return (
@@ -203,81 +232,39 @@ export function AgentEditor(props: AgentEditorProps): JSX.Element {
           <View
             style={{ ...grow, flexDirection: props.phone ? "column" : "row" }}
           >
-            <View
-              style={{
-                flexDirection: props.phone ? "row" : "column",
-                padding: props.phone ? 0 : space[8],
-                gap: props.phone ? 0 : space[2],
-                width: props.phone ? undefined : tabsWidth,
-                flexShrink: 0,
-                borderRightWidth: props.phone ? 0 : 1,
-                borderBottomWidth: props.phone ? 1 : 0,
-                borderColor: c().border,
-              }}
+            <If
+              when={props.phone}
+              else={
+                <Tabs
+                  variant="sidebar"
+                  options={tabOptions()}
+                  value={tab()}
+                  onChange={(value) => {
+                    tab.set(value);
+                  }}
+                  style={{ width: tabsWidth }}
+                />
+              }
             >
-              <Each of={editorTabs}>
-                {(entry) => (
-                  <If
-                    when={props.phone}
-                    else={
-                      <View
-                        role="tab"
-                        accessibilityLabel={tabLabel(entry())}
-                        accessibilityState={{ selected: tab() === entry() }}
-                        onPress={() => {
-                          tab.set(entry());
-                        }}
-                        hoverStyle={{ backgroundColor: c().selected }}
-                        style={{
-                          ...row,
-                          height: tabRow,
-                          paddingHorizontal: space[12],
-                          backgroundColor:
-                            tab() === entry() ? c().selected : c().canvas,
-                          cursor: "pointer",
-                        }}
-                      >
-                        <Label tone={tab() === entry() ? "ink" : "mutedInk"}>
-                          {tabLabel(entry())}
-                        </Label>
-                      </View>
-                    }
-                  >
-                    <View
-                      role="tab"
-                      accessibilityLabel={tabLabel(entry())}
-                      accessibilityState={{ selected: tab() === entry() }}
-                      onPress={() => {
-                        tab.set(entry());
-                      }}
-                      style={{
-                        flex: 1,
-                        height: space[40],
-                        alignItems: "center",
-                        justifyContent: "center",
-                        borderBottomWidth: tab() === entry() ? border.thick : 0,
-                        borderColor: c().ink,
-                        cursor: "pointer",
-                      }}
-                    >
-                      <Label
-                        variant="small"
-                        weight={
-                          tab() === entry() ? weight.strong : weight.regular
-                        }
-                        tone={tab() === entry() ? "ink" : "mutedInk"}
-                      >
-                        {tabLabel(entry())}
-                      </Label>
-                    </View>
-                  </If>
-                )}
-              </Each>
-            </View>
+              <Tabs
+                stretch
+                options={tabOptions()}
+                value={tab()}
+                onChange={(value) => {
+                  tab.set(value);
+                }}
+              />
+            </If>
             <View style={grow}>
               <SmoothScroll style={grow} scrollbar={false}>
                 <If when={tab() === "general"}>
-                  <AgentGeneral form={form} onRuntimes={props.onRuntimes} />
+                  <AgentGeneral
+                    form={form}
+                    onRuntimes={props.onRuntimes}
+                    onSignIn={(rt) => {
+                      connectRuntime.set(rt);
+                    }}
+                  />
                   {deleteRow()}
                 </If>
                 <If when={tab() === "instructions"}>
@@ -346,7 +333,13 @@ export function AgentEditor(props: AgentEditorProps): JSX.Element {
           scrollbar={false}
         >
           <If when={step() === 1} else={<AgentInstructions form={form} />}>
-            <AgentGeneral form={form} onRuntimes={props.onRuntimes} />
+            <AgentGeneral
+              form={form}
+              onRuntimes={props.onRuntimes}
+              onSignIn={(rt) => {
+                connectRuntime.set(rt);
+              }}
+            />
           </If>
         </SmoothScroll>
       </If>
@@ -431,6 +424,25 @@ export function AgentEditor(props: AgentEditorProps): JSX.Element {
           />
         </If>
       </View>
+      <If when={connectRuntime()}>
+        {(rt) => (
+          <If when={form.selectedMachine()}>
+            {(targetMachine) => (
+              <InPlaceRuntimeBridge
+                runtime={rt()}
+                machine={targetMachine()}
+                phone={props.phone}
+                onUpdated={() => {
+                  void form.reprobe();
+                }}
+                onClose={() => {
+                  connectRuntime.set(undefined);
+                }}
+              />
+            )}
+          </If>
+        )}
+      </If>
       <If when={deleting()}>
         <Modal
           title={localizedText("Delete agent?", "删除智能体？")}

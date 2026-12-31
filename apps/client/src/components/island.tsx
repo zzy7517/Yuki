@@ -17,6 +17,7 @@ import {
   space,
   weight,
 } from "../ui";
+import { floatingGlass } from "../ui/glass";
 import type {
   ConversationSummary,
   InboxItemView,
@@ -279,6 +280,9 @@ export function Island(props: {
                     backgroundColor: c().canvas,
                     boxShadow:
                       props.compact === true ? undefined : shadow().float,
+                    ...(props.inline === true
+                      ? {}
+                      : floatingGlass(c(), c().canvas, "pill")),
                     cursor: "pointer",
                   }}
                 >

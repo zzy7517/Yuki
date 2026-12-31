@@ -105,15 +105,15 @@ test "M-088 platform PTY gate & canonical 6-op catalog including taskWorkspace.t
         let op = gated_on[i]
         assert op.target == "taskWorkspace"
         assert op.name == "taskWorkspace.${op.action}"
-        assert seen.lookup(op.name).is_none()
+        assert !seen.contains(op.name)
         seen.insert(op.name.clone(), true)
     }
-    assert seen.lookup("taskWorkspace.terminalOpen").is_some()
-    assert seen.lookup("taskWorkspace.terminalList").is_some()
-    assert seen.lookup("taskWorkspace.terminalAttach").is_some()
-    assert seen.lookup("taskWorkspace.terminalInput").is_some()
-    assert seen.lookup("taskWorkspace.terminalResize").is_some()
-    assert seen.lookup("taskWorkspace.terminalClose").is_some()
+    assert seen.contains("taskWorkspace.terminalOpen")
+    assert seen.contains("taskWorkspace.terminalList")
+    assert seen.contains("taskWorkspace.terminalAttach")
+    assert seen.contains("taskWorkspace.terminalInput")
+    assert seen.contains("taskWorkspace.terminalResize")
+    assert seen.contains("taskWorkspace.terminalClose")
 
     assert domain_terminal_platform_supported()
     assert domain_terminal_ops().len() == 6u64
@@ -153,10 +153,10 @@ test "M-088 keptEnvironment whitelists login vars and strips host tokens & secre
     assert local_map.lookup("TERM") == .Some("xterm-256color")
     assert local_map.lookup("COLORTERM") == .Some("truecolor")
     assert local_map.lookup("SHELL") == .Some("/bin/zsh")
-    assert local_map.lookup("YUKI_AUTH_TOKEN").is_none()
-    assert local_map.lookup("YUKI_SUPERVISOR_TOKEN").is_none()
-    assert local_map.lookup("OPENAI_API_KEY").is_none()
-    assert local_map.lookup("AWS_SECRET_ACCESS_KEY").is_none()
+    assert !local_map.contains("YUKI_AUTH_TOKEN")
+    assert !local_map.contains("YUKI_SUPERVISOR_TOKEN")
+    assert !local_map.contains("OPENAI_API_KEY")
+    assert !local_map.contains("AWS_SECRET_ACCESS_KEY")
 
     // Empty source still gets default PATH, SHELL, TERM, COLORTERM for local shell
     let empty_src: Map<str, str> = Map.new()

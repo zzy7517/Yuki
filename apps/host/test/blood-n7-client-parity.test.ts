@@ -50,7 +50,7 @@ const requireBloodBin =
 const localSqlite350 = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
 const tempBaseDir = process.env.TMPDIR ?? "/tmp";
 
-const EXPECTED_TOTAL_CANONICAL_OPS = 325;
+const EXPECTED_TOTAL_CANONICAL_OPS = 326;
 const EXPECTED_EAGER_TARGETS = [
   "agents",
   "projects",
@@ -1179,10 +1179,12 @@ read -r unexpected && echo "$unexpected" > "${dir}/unexpected"
     expect(await probe("claude", true)).toMatchObject({
       models: [{ id: "sonnet" }],
     });
+    // Transient probe failure (empty file -> CLI exits 1) MUST preserve
+    // previously valid cached models under Lody's non-degrading cache rule.
     writeFileSync(models, "");
     expect(await probe("claude", true)).toMatchObject({
       status: "available",
-      models: [],
+      models: [{ id: "sonnet" }],
     });
     expect(existsSync(`${dir}/unexpected`)).toBe(false);
   }, 30_000);
@@ -1204,6 +1206,10 @@ read -r unexpected && echo "$unexpected" > "${dir}/unexpected"
       mode: 0o755,
     });
     chmodSync(`${fakeBinDir}/qwen`, 0o755);
+    writeFileSync(`${fakeBinDir}/opencode`, "#!/bin/sh\necho hi\n", {
+      mode: 0o755,
+    });
+    chmodSync(`${fakeBinDir}/opencode`, 0o755);
 
     const dataDir = `${tmpDir}/data`;
     const readyFile = `${tmpDir}/ready.json`;
@@ -1234,7 +1240,10 @@ read -r unexpected && echo "$unexpected" > "${dir}/unexpected"
     }
     expect(rtById.get("claude")?.status).toBe("missing");
     expect(rtById.get("codex")?.status).toBe("missing");
-    expect(rtById.get("qwen")?.status).toBe("available");
+    // `.Unsupported` runtimes (e.g. `qwen`) never report `"available"`, while
+    // `.NativeAcpDirect` executables (e.g. `opencode`) do.
+    expect(rtById.get("qwen")?.status).toBe("missing");
+    expect(rtById.get("opencode")?.status).toBe("available");
 
     await client.close();
     expect(await host.stop()).toBe(0);

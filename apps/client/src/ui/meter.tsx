@@ -29,14 +29,14 @@ export function Meter(props: {
       accessibilityElementsHidden
       style={{
         height: space[4],
-        borderRadius: radius.sm,
-        backgroundColor: props.linear === true ? c().border : c().surface,
+        borderRadius: radius.pill,
+        backgroundColor: c().border,
         overflow: "hidden",
       }}
     >
       <View
         style={{
-          height: space[4],
+          height: "100%",
           width: `${props.linear === true && props.max > 0 ? Math.min(1, Math.max(0, props.value / props.max)) * 100 : meterPercent(props.value, props.max)}%`,
           backgroundColor: c()[props.tone],
         }}

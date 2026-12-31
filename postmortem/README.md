@@ -287,4 +287,10 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 236  | 2026-12-30 | [独立主机未读取本机 Magpie 额度](236-blood-magpie-quota.md)                                                                            | #460              |
 | 237  | 2026-12-30 | [独立主机远端 SSH 建连阻塞、缺远端额度链路且拒绝远端执行](237-blood-remote-ssh-progress-quota-chat.md)                                 | #460              |
 | 238  | 2026-12-31 | [打包版 Yuki.app 找不到内置 yuki-server 与资产，且重签破坏 darwin 远端清单](238-packaged-mac-blood-launch-and-resign-manifest.md)      | #461              |
+| 239  | 2026-12-31 | [独立 Blood 主机与远端守护无法拉取 Mistral Vibe、Antigravity 与远端 Cursor 订阅额度](239-blood-vibe-antigravity-cursor-quota.md)       | 本地排查          |
+| 240  | 2026-12-31 | [设置页远端 SSH 主机运行方式始终显示不可达且返回原始 Inventory 结构](240-remote-ssh-runtimes-unreachable-and-inventory-shape.md)       | 本地排查          |
+| 241  | 2026-12-31 | [运行方式探测与实际启动不一致](241-runtime-discovery-and-launch.md)                                                                    | PR #463           |
+| 242  | 2026-12-31 | [并发恢复 SSH 守护进程可能移除活动套接字](242-ssh-socket-startup-race.md)                                                              | PR #463           |
+| 243  | 2026-12-31 | [远端运行方式保存后无法读取或丢失条目](243-remote-runtime-config-loss.md)                                                              | PR #463           |
+| 244  | 2026-12-31 | [慢探测可能覆盖其他机器的结果或丢失登录终态](244-runtime-probe-reply-scope.md)                                                         | PR #463           |
 | 245  | 2026-12-31 | [SSH 已连接，订阅额度面板仍显示机器离线](245-ssh-connected-machine-offline.md)                                                         | 本地排查          |

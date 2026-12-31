@@ -1248,10 +1248,10 @@ pub fn host_db_add_task_dependency_checked(
         for i in 0..nodes.len() {
             idx_by_id.insert(nodes[i].id.clone(), i.to_u32())
         }
-        let .Some(subject_idx) = idx_by_id.lookup(task_id) else {
+        let .Some(subject_idx) = idx_by_id.get_view(task_id) else {
             return .TaskNotFound
         }
-        let .Some(target_idx) = idx_by_id.lookup(depends_on_id) else {
+        let .Some(target_idx) = idx_by_id.get_view(depends_on_id) else {
             return .DepNotFound
         }
         let n = nodes.len()
@@ -1259,7 +1259,7 @@ pub fn host_db_add_task_dependency_checked(
         let runs_with_children: Vec<u32> = Vec.with_capacity(n)
         for i in 0..n {
             let p_idx = match nodes[i].parent_id {
-                .Some(pid) => idx_by_id.lookup(pid) ?? TASK_NO_PARENT,
+                .Some(pid) => idx_by_id.get_view(pid) ?? TASK_NO_PARENT,
                 .None => TASK_NO_PARENT,
             }
             parents.push(p_idx)
@@ -1268,8 +1268,8 @@ pub fn host_db_add_task_dependency_checked(
         let existing_deps = host_db_list_task_dependencies(db)?
         let graph_edges: Vec<u32> = []
         for i in 0..existing_deps.len() {
-            if idx_by_id.lookup(existing_deps[i].task_id) is .Some(si) {
-                if idx_by_id.lookup(existing_deps[i].depends_on_id) is .Some(ti) {
+            if idx_by_id.get_view(existing_deps[i].task_id) is .Some(si) {
+                if idx_by_id.get_view(existing_deps[i].depends_on_id) is .Some(ti) {
                     graph_edges.push(si)
                     graph_edges.push(ti)
                 }

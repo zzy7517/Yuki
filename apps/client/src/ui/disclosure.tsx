@@ -1,7 +1,7 @@
 import { type JSX, type ViewRef, type ViewStyle, View } from "nsh";
 
 import { row } from "./theme";
-import { icon, space } from "./tokens";
+import { icon, radius, space, weight } from "./tokens";
 import {
   createDisclosure,
   createPressable,
@@ -11,11 +11,7 @@ import { Icon, Label } from "./text";
 
 export function DisclosureMark(props: { open: boolean }): JSX.Element {
   return (
-    <Icon
-      name={props.open ? "down" : "right"}
-      size={icon.sm}
-      tone={props.open ? "muted" : "faint"}
-    />
+    <Icon name={props.open ? "down" : "right"} size={icon.sm} tone="muted" />
   );
 }
 
@@ -68,7 +64,8 @@ export const Disclosure = definePrimitive({
           focusVisibleStyle={press.focusVisibleStyle()}
           style={{
             ...row,
-            gap: space[4],
+            gap: space[8],
+            borderRadius: radius.sm,
             cursor: "pointer",
             ...press.fade(),
             ...props.style,
@@ -78,7 +75,7 @@ export const Disclosure = definePrimitive({
           <If
             when={props.children}
             else={
-              <Label variant="small" tone="muted">
+              <Label variant="small" weight={weight.medium}>
                 {props.label}
               </Label>
             }

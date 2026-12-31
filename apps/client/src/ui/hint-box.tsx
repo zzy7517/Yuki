@@ -12,13 +12,13 @@ export function HintBox(props: { lines: string[] }): JSX.Element {
         paddingHorizontal: space[12],
         paddingVertical: space[8],
         gap: space[2],
-        borderRadius: radius.sm,
+        borderRadius: radius.md,
         backgroundColor: c().ink,
       }}
     >
       <Each of={props.lines}>
         {(line) => (
-          <Label variant="small" tone="canvas" weight={weight.regular}>
+          <Label variant="caption" tone="canvas" weight={weight.regular}>
             {line()}
           </Label>
         )}

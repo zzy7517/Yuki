@@ -674,13 +674,20 @@ priv fn AcpClient.expire_controls(mut client: AcpClient, now: u64) {
     client.next_expiry_ms = 0
     let keys = client.pending.keys()
     for i in 0..keys.len() {
-        let .Some(p) = client.pending.lookup(keys[i]) else { continue }
-        if p.deadline_ms == 0 { continue }
-        if now >= p.deadline_ms {
-            if p.op == "steer" { let _ = client.machine.steers.remove(p.token) }
+        let expired = false
+        let steer_token: Option<str> = .None
+        if client.pending.get_view(keys[i]) is .Some(p) {
+            if p.deadline_ms == 0 { continue }
+            if now >= p.deadline_ms {
+                expired = true
+                if p.op == "steer" { steer_token = .Some(p.token.clone()) }
+            } else if client.next_expiry_ms == 0 || p.deadline_ms < client.next_expiry_ms {
+                client.next_expiry_ms = p.deadline_ms
+            }
+        }
+        if expired {
+            if steer_token is .Some(tok) { let _ = client.machine.steers.remove(tok) }
             let _ = client.pending.remove(keys[i])
-        } else if client.next_expiry_ms == 0 || p.deadline_ms < client.next_expiry_ms {
-            client.next_expiry_ms = p.deadline_ms
         }
     }
 }

@@ -414,7 +414,8 @@ pub fn da_post_auth_change(
     for i in 0..agent_ids.len() {
         let _ = host_api_reap_sessions_for_agent(mut rt, agent_ids[i], "profile")
     }
-    // 2. Invalidate subscription cache & probe cache and push dirty `"subscription"`.
+    // 2. Invalidate model catalog, subscription cache & probe cache and push dirty `"subscription"`.
+    model_catalog_invalidate(mut rt.subs, machine_id, runtime, profile_id_opt)
     da_invalidate_subscription_cache(db, machine_id, runtime, profile_id_opt, now_ms)
     if da_is_subscription_source(runtime) {
         let w = std.json.Writer.with_capacity(128)
@@ -438,31 +439,6 @@ pub fn da_post_auth_change(
 // Section 4: Per-Runtime CLI Resolution & Real `runtimeAccount` Probing
 // ============================================================================
 
-/// Resolves the runnable CLI executable on the primary machine for `runtime`.
-pub fn da_resolve_primary_cli_bin(
-    db: SqliteDb,
-    data_dir: str,
-    machine_id: str,
-    runtime: str,
-) -> Option<str> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    if (try mcli_load_config(db, machine_id, runtime)) is .Ok(cfg) {
-        if mcli_is_managed_vendor_runtime(runtime) || cfg.explicit_cli_path.is_some() {
-            let res = mcli_resolve_runtime(db, data_dir, cfg, .None, .None, false, 0i64)
-            if res.binary_path.is_some() {
-                return res.binary_path
-            }
-            if cfg.explicit_cli_path.is_some() {
-                return .None
-            }
-            if res.detected_local_path.is_some() {
-                return res.detected_local_path
-            }
-        }
-    }
-    let .Some(entry) = adapter_catalog_lookup(runtime) else { return .None }
-    ab_resolve_vendor_cli(runtime, entry.primary_cmd, entry.alt_cmd, .None, ab_collect_safe_process_env())
-}
-
 /// Returns per-runtime CLI arguments for native logout (`M-039` / `M-041`).
 pub fn da_native_logout_args(runtime: str, provider_opt: Option<str>) -> Vec<str> {
     if provider_opt is .Some(prov) && !prov.is_empty() {
@@ -474,8 +450,14 @@ pub fn da_native_logout_args(runtime: str, provider_opt: Option<str>) -> Vec<str
     ["auth", "logout"]
 }
 
-/// Returns per-runtime CLI arguments for native interactive login (`M-039`).
-pub fn da_native_login_args(runtime: str, provider_opt: Option<str>, method_opt: Option<str>) -> Vec<str> {
+/// Returns Lody-exact per-runtime CLI arguments for native interactive login.
+/// Pass `headless_device_auth = true` for SSH/remote headless hosts (`codex login --device-auth`).
+pub fn da_native_login_args_for(
+    runtime: str,
+    provider_opt: Option<str>,
+    method_opt: Option<str>,
+    headless_device_auth: bool,
+) -> Vec<str> {
     if provider_opt is .Some(prov) && !prov.is_empty() {
         let args: Vec<str> = ["auth", "login", prov.clone()]
         if method_opt is .Some(m) && !m.is_empty() {
@@ -484,16 +466,31 @@ pub fn da_native_login_args(runtime: str, provider_opt: Option<str>, method_opt:
         }
         return args
     }
-    if runtime == "codex" || runtime == "grok" {
-        return ["login"]
+    if runtime == "claude" {
+        return ["auth", "login", "--claudeai"]
+    }
+    if runtime == "codex" {
+        return if headless_device_auth { ["login", "--device-auth"] } else { ["login"] }
+    }
+    if runtime == "antigravity" {
+        return ["acp", "--login", "--disable-telemetry"]
+    }
+    if runtime == "grok" {
+        return ["login", "--device-auth"]
+    }
+    if runtime == "kimi" {
+        return ["acp", "--login"]
     }
     ["auth", "login"]
 }
 
-/// Returns per-runtime CLI arguments for auth status probing (`M-039`).
+/// Returns Lody-exact per-runtime CLI arguments for auth status probing.
 pub fn da_native_auth_status_args(runtime: str) -> Vec<str> {
     if runtime == "codex" {
-        return ["auth", "status"]
+        return ["login", "status"]
+    }
+    if runtime == "claude" {
+        return ["auth", "status", "--json"]
     }
     ["auth", "status"]
 }
@@ -558,7 +555,7 @@ pub fn da_probe_runtime_account(
     profile_id_opt: Option<str>,
     now_ms: i64,
 ) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    let bin_opt = da_resolve_primary_cli_bin(db, rt.subs.data_dir, machine_id, item.id)
+    let bin_opt = ac_resolve_primary_cli_bin(db, rt.subs.data_dir, machine_id, item.id)
     let installed = bin_opt.is_some() || item.bundled
 
     let auth_kind = if installed { "unknown" } else { "logged_out" }
@@ -751,6 +748,7 @@ pub struct DaAdminTicket {
     pub master_fd: i32
     pub child_pid: i32
     pub child_start: u64
+    pub exit_code: Option<i32>
     pub job_id: Option<str>
     pub url: Option<str>
     pub code: Option<str>
@@ -870,6 +868,7 @@ pub fn da_admin_load_ticket_from_path(path: str) -> Option<DaAdminTicket> needs 
         action: acp_json_opt_str(doc, "action") ?? "login",
         owner_pid: acp_json_opt_i64(doc, "ownerPid") ?? 0i64,
         master_fd: (acp_json_opt_i64(doc, "masterFd") ?? -1i64).to_i32(),
+        exit_code: .None,
         child_pid: (acp_json_opt_i64(doc, "childPid") ?? 0i64).to_i32(),
         child_start: acp_json_opt_u64(doc, "childStart") ?? 0u64,
         job_id: acp_json_opt_str(doc, "jobId"),
@@ -1092,6 +1091,7 @@ priv fn da_parse_pty_output_into_ticket(mut t: DaAdminTicket, chunk: str) {
 }
 
 pub fn da_drain_pty_ticket(mut t: DaAdminTicket, wait_ms: i32) -> Option<i32> needs { PtyFfi, std.sys.Clock } {
+    if t.exit_code.is_some() { return t.exit_code }
     let start_prompt_seq = t.prompt_seq
     let deadline_ns = std.sys.Clock.now() + (if wait_ms > 0i32 { wait_ms.to_u64() } else { 0u64 }) * 1_000_000u64
     let buf: Vec<u8> = Vec.with_capacity(4096)
@@ -1246,7 +1246,7 @@ pub fn da_encode_providers_for_runtime(
     machine_id: str,
     runtime: str,
 ) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    let bin_opt = da_resolve_primary_cli_bin(db, data_dir, machine_id, runtime)
+    let bin_opt = ac_resolve_primary_cli_bin(db, data_dir, machine_id, runtime)
     let env_pairs: Vec<str> = match bin_opt {
         .Some(bp) => domain_runtime_profiles_exec_env(data_dir, runtime, .None, .Some(bp.clone())) ?? [],
         .None => [],
@@ -1501,7 +1501,7 @@ pub fn da_handle_runtime_admin_v2(
             .Err(e) => return .Err { message: e.format(), problem_code: .Some("db_error") },
         }
         if !mcli_is_managed_vendor_runtime(runtime) && cfg.source_override.is_none() {
-            if req_action == "install" && da_resolve_primary_cli_bin(db, rt.subs.data_dir, machine_id, runtime).is_some() {
+            if req_action == "install" && ac_resolve_primary_cli_bin(db, rt.subs.data_dir, machine_id, runtime).is_some() {
                 return .Ok { result_json: "{\"kind\":\"done\",\"status\":\"already_installed\"}", events: [] }
             }
             return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"unsupported\"}", events: [] }
@@ -1528,7 +1528,7 @@ pub fn da_handle_runtime_admin_v2(
                         action: req_action,
                         owner_pid: std.os.current_pid().to_i64(),
                         master_fd: -1i32,
-                        child_pid: 0i32,
+                        child_pid: 0i32, exit_code: .None,
                         child_start: 0u64,
                         job_id: .Some(job.job_id),
                         url: .None,
@@ -1556,7 +1556,7 @@ pub fn da_handle_runtime_admin_v2(
 
     // Logout: run per-runtime native logout in isolated env and fire post-auth side effects.
     if req_action == "logout" {
-        let .Some(bin_path) = da_resolve_primary_cli_bin(db, rt.subs.data_dir, machine_id, runtime) else {
+        let .Some(bin_path) = ac_resolve_primary_cli_bin(db, rt.subs.data_dir, machine_id, runtime) else {
             return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"unsupported\"}", events: [] }
         }
         let .Some(env_pairs) = domain_runtime_profiles_exec_env(rt.subs.data_dir, runtime, profile_id_opt, .Some(bin_path.clone())) else {
@@ -1574,7 +1574,7 @@ pub fn da_handle_runtime_admin_v2(
 
     // Interactive PTY-backed Login.
     if req_action == "login" {
-        let .Some(bin_path) = da_resolve_primary_cli_bin(db, rt.subs.data_dir, machine_id, runtime) else {
+        let .Some(bin_path) = ac_resolve_primary_cli_bin(db, rt.subs.data_dir, machine_id, runtime) else {
             return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"unsupported\"}", events: [] }
         }
         if profile_opt is .Some(prof) {
@@ -1583,7 +1583,7 @@ pub fn da_handle_runtime_admin_v2(
         let .Some(env_pairs) = domain_runtime_profiles_exec_env(rt.subs.data_dir, runtime, profile_id_opt, .Some(bin_path.clone())) else {
             return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"profile_storage_error\"}", events: [] }
         }
-        let login_args = da_native_login_args(runtime, req_provider, req_method)
+        let login_args = da_native_login_args_for(runtime, req_provider, req_method, false)
         let safe_cwd = if ab_is_safe_abs_dir(rt.subs.data_dir) { rt.subs.data_dir.clone() } else { "/tmp" }
         let fbytes = host_str_bytes(bin_path)
         let abytes = std.bytes.Bytes.new()
@@ -1614,7 +1614,7 @@ pub fn da_handle_runtime_admin_v2(
             action: "login",
             owner_pid: std.os.current_pid().to_i64(),
             master_fd: fd_out[0],
-            child_pid: pid_out[0],
+            child_pid: pid_out[0], exit_code: .None,
             child_start,
             job_id: .None,
             url: .None,

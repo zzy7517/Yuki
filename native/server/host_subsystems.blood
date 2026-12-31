@@ -66,7 +66,7 @@ pub struct HostSubsystemsState {
     pub plugins: Option<DomainPluginsManager>
     priv ptys: Vec<HostLivePty>
     priv model_probes: Vec<ModelProbe>
-    priv model_catalogs: Map<str, ModelCatalog>
+    priv model_catalogs: Map<str, HostModelCatalog>
     priv magpie_probes: Vec<MagpieProbe>
     priv quota_probes: Vec<DsubProbe>
     priv ssh_connects: Vec<DsshConnectJob>
@@ -1438,7 +1438,7 @@ pub fn host_subsystems_shutdown_all(
         ..
     } = move subs
 
-    for job in move model_probes { job.child.abort() }
+    for job in move model_probes { model_probe_cleanup(move job) }
     for probe in move magpie_probes { probe.child.abort() }
     for probe in move quota_probes {
         probe.child.abort()

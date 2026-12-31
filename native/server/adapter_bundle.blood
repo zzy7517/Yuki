@@ -376,7 +376,7 @@ pub fn adapter_build_minimal_env(
     let keys = env_map.keys_view()
     for i in 0..keys.len() {
         let k = keys[i]
-        if env_map.lookup(k) is .Some(v) {
+        if env_map.get_view(k) is .Some(v) {
             pairs.push("$k=$v")
         }
     }
@@ -1117,8 +1117,12 @@ pub fn AdapterLaunchConfig.to_diagnostic_json(cfg: AdapterLaunchConfig) -> str {
 
 priv fn ab_collect_safe_process_env() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
+    let aug_path = ac_augmented_path_env()
+    if !aug_path.is_empty() {
+        out.push("PATH=$aug_path")
+    }
     for name in [
-        "HOME", "PATH", "USER", "LOGNAME", "LANG", "TMPDIR", "SHELL", "TERM", "TZ",
+        "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "SHELL", "TERM", "TZ",
         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
         "http_proxy", "https_proxy", "no_proxy", "all_proxy",
         "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
@@ -1294,65 +1298,5 @@ pub fn da_runtime_is_installed_primary(
     primary_machine_id: str,
     runtime: str,
 ) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    if da_lookup_builtin_runtime(runtime) is .Some(item) {
-        if item.bundled {
-            return true
-        }
-        if mcli_is_managed_vendor_runtime(runtime) {
-            let cfg = match try mcli_load_config(db, primary_machine_id, runtime) {
-                .Ok(c) => c,
-                .Err(_) => return true,
-            }
-            let res = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, 0i64)
-            if cfg.explicit_cli_path.is_some() {
-                return res.ok
-            }
-            if res.binary_path.is_some() || res.detected_local_path.is_some() {
-                return true
-            }
-            return cfg.auto_install
-        }
-        if (try mcli_load_config(db, primary_machine_id, runtime)) is .Ok(cfg) && cfg.explicit_cli_path.is_some() {
-            let res = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, 0i64)
-            return res.ok
-        }
-        return ab_resolve_vendor_cli(item.id, item.primary_cmd, item.alt_cmd, .None, ab_collect_safe_process_env()).is_some()
-    }
-    if da_is_valid_acp_slug(runtime) {
-        if (try mcli_load_config(db, primary_machine_id, runtime)) is .Ok(cfg) {
-            if cfg.custom_acp_command is .Some(c) && !c.trim().is_empty() { return true }
-        }
-        if (try mcli_load_config(db, primary_machine_id, "acp")) is .Ok(cfg) {
-            if cfg.custom_acp_command is .Some(c) && !c.trim().is_empty() { return true }
-        }
-        if rt.default_acp_cmd is .Some(c) && !c.trim().is_empty() {
-            return true
-        }
-        if std.sys.Env.var("YUKI_ACP_COMMAND") is .Some(v) && !v.trim().is_empty() {
-            return true
-        }
-    }
-    false
-}
-
-pub fn da_encode_acp_runtime_info(
-    db: SqliteDb,
-    rt: HostRuntimeState,
-    primary_machine_id: str,
-    runtime: str,
-) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    let available = da_runtime_is_installed_primary(db, rt, primary_machine_id, runtime)
-    let w = std.json.Writer.with_capacity(192)
-    w.begin_object()
-    w.field_str("id", runtime)
-    w.field_str("label", runtime)
-    w.field_str("status", if available { "available" } else { "missing" })
-    if available {
-        w.field_bool("canLead", false)
-    }
-    w.key("models")
-    w.begin_array()
-    w.end_array()
-    w.end_object()
-    w.finish()
+    ac_runtime_is_installed_primary(db, rt, primary_machine_id, runtime)
 }

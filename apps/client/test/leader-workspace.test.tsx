@@ -972,7 +972,7 @@ test("home asks who should coordinate across projects when the host cannot decid
   await app.waitFor("label:Choose a Leader");
   await app.press("label:Choose a Leader");
   await app.waitFor("label:Search agents");
-  await app.press("role:option[Ada]");
+  await app.press("role:menuitemradio[Ada]");
   await app.waitFor("text:Across all projects.");
   expect(
     called(app, 'call:conversations.ensureGlobalLeader {"agentId":"ada"}'),

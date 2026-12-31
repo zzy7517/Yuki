@@ -55,7 +55,7 @@ priv fn w3d1_seed_base_db(db: SqliteDb, tmp_path: str, now_ms: i64) needs { Sqli
 }
 
 test "W3D1-1: canonical 325-op registry mounts layerfs, rustAcceleration, sshHosts.{sessions,stopSession}, projects rustAcceleration, and excludes unlisted upgrade target" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         let ver_num = sqlite_version_number()?
         if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
         let tmp = std.r#test.TempDir.with_prefix("ys-w3d1-reg")?
@@ -69,26 +69,26 @@ test "W3D1-1: canonical 325-op registry mounts layerfs, rustAcceleration, sshHos
         defer { let _ = host_api_shutdown_all(db, move rt) }
         let caller = CallerContext.local(1u64, now)
 
-        // Exact 325 canonical static ops with zero duplicates.
+        // Exact 326 canonical static ops with zero duplicates.
         let ops = host_registry_ops()
-        assert ops.len() == 325u64
+        assert ops.len() == 326u64
         let seen: Map<str, bool> = Map.new()
         for i in 0..ops.len() {
             assert ops[i].name == "${ops[i].target}.${ops[i].action}"
-            assert seen.lookup(ops[i].name).is_none()
+            assert !seen.contains(ops[i].name)
             seen.insert(ops[i].name.clone(), true)
         }
         // Top-level layerfs (6 ops)
         for act in ["status", "guide", "install", "disable", "setLimit", "installChat"] {
-            assert seen.lookup("layerfs.$act").is_some()
+            assert seen.contains("layerfs.$act")
         }
         // Top-level rustAcceleration (6 ops)
         for act in ["status", "setEnabled", "install", "update", "rollback", "uninstall"] {
-            assert seen.lookup("rustAcceleration.$act").is_some()
+            assert seen.contains("rustAcceleration.$act")
         }
         // Canonical sshHosts.sessions & sshHosts.stopSession
-        assert seen.lookup("sshHosts.sessions").is_some()
-        assert seen.lookup("sshHosts.stopSession").is_some()
+        assert seen.contains("sshHosts.sessions")
+        assert seen.contains("sshHosts.stopSession")
 
         // Top-level dispatch for `layerfs.*` and `rustAcceleration.*` succeeds (never unknown_op!).
         let pmid = host_db_primary_machine_id(db)?

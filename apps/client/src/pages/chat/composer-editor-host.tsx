@@ -1,4 +1,13 @@
-import { colors, border, opacity, radius, shadow, space } from "../../ui";
+import { floatingGlass } from "../../ui/glass";
+import {
+  colors,
+  border,
+  opacity,
+  radius,
+  space,
+  shadow,
+  focusRing,
+} from "../../ui";
 import type { MessageView } from "@yuki/client-contracts";
 import { type DocNode, isBlankDoc } from "@yuki/client-contracts/composer-doc";
 import type {
@@ -9,6 +18,7 @@ import type {
 } from "@yuki/client-contracts/composer-menu";
 
 import {
+  computed,
   effect,
   type JSX,
   keyboardFrame,
@@ -463,7 +473,7 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
   };
 }
 
-/** Floating Tone UI composer box containing the rich editor and its single-row action bar. */
+/** Floating composer containing the rich editor and its single-row action bar. */
 export function ComposerEditorCard(props: {
   editor: EditorHandle;
   suggestion?: string | undefined;
@@ -476,17 +486,23 @@ export function ComposerEditorCard(props: {
 }): JSX.Element {
   const c = colors();
   const hintHeight = signal<number>();
+  const surface = computed(() =>
+    floatingGlass(c(), c().input, props.editor.focused() ? "typing" : "bar"),
+  );
   return (
     <View
       accessibilityState={{ disabled: props.offline }}
       onLayout={(event) => props.onCardWidth?.(event.bounds.size.width)}
       style={{
         position: "relative",
-        borderWidth: border.hair,
-        borderColor: props.editor.focused() ? c().ink : c().border,
         borderRadius: radius.xl,
-        backgroundColor: c().input,
+        borderWidth: border.hair,
+        borderColor: c().border,
         boxShadow: shadow().card,
+        ...surface(),
+        // Reserve the border space on glass to keep editor and action geometry stable.
+        padding: surface().borderWidth === 0 ? border.hair : 0,
+        ...(props.editor.focused() ? focusRing(c(), "inset") : {}),
         opacity: props.offline ? opacity.disabled : 1,
         pointerEvents: props.offline ? "none" : undefined,
       }}
