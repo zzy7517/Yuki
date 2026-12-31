@@ -1,25 +1,45 @@
 namespace yuki_server
 
 // One live CLI per vendor. Cache only the projected catalog, never a vendor frame.
-priv struct ModelCatalog {
-    path: str
-    profile: Option<str>
-    expires: u64
-    json: str
+pub struct ModelCatalog {
+    pub path: str
+    pub profile: Option<str>
+    pub expires: u64
+    pub json: str
 }
 
-priv struct ModelProbe {
-    runtime: str
-    path: str
-    profile: Option<str>
-    child: std.sys.IoChild
-    output: std.bytes.Bytes
-    deadline: u64
-    request: u64
-    models: std.json.Writer
+pub struct ModelProbe {
+    pub runtime: str
+    pub path: str
+    pub profile: Option<str>
+    pub child: std.sys.IoChild
+    pub output: std.bytes.Bytes
+    pub deadline: u64
+    pub request: u64
+    pub models: std.json.Writer
 }
 
-priv fn model_rows(mut w: std.json.Writer, rows: std.json.Cursor, claude: bool) {
+pub struct ModelProbeOutcome {
+    pub status: str
+    pub models_json: str
+    pub message: Option<str>
+}
+
+pub struct RemoteModelProbe {
+    pub runtime: str
+    pub path: str
+    pub profile: Option<str>
+    pub cache_key: str
+    pub child: std.sys.IoChild
+    pub output: std.bytes.Bytes
+    pub stderr_buf: std.bytes.Bytes
+    pub deadline: u64
+    pub request: u64
+    pub models: std.json.Writer
+    pub stream_mode: bool
+}
+
+pub fn model_rows(mut w: std.json.Writer, rows: std.json.Cursor, claude: bool) {
     let arr = rows
     loop {
         let .Some(row) = acp_json_next_elem(mut arr) else { break }
@@ -100,7 +120,7 @@ priv fn model_start(
 
 // Only the initialize control response is needed for Claude. Codex paginates
 // model/list after initialize. Neither protocol opens a session or sends input.
-priv fn model_step(mut job: ModelProbe) -> Option<bool> needs { std.sys.Clock } {
+pub fn model_step(mut job: ModelProbe) -> Option<bool> needs { std.sys.Clock } {
     if std.sys.Clock.now() >= job.deadline { return .Some(false) }
     for _ in 0..32 {
         let line = match try decode_line_frame(job.output, 1_048_576) {
@@ -185,4 +205,572 @@ priv fn model_catalog(
         model_start(mut subs, runtime, path, profile)
     }
     "[]"
+}
+
+// ============================================================================
+// Cursor, OpenCode, Antigravity & Vibe CLI Model Discovery (`cursor-models.ts`)
+// ============================================================================
+
+priv struct CursorListedRow {
+    id: str
+    name: str
+    is_default: bool
+}
+
+priv struct CursorFamilyGroup {
+    id: str
+    variants: Vec<CursorListedRow>
+    efforts: Vec<str>
+}
+
+priv fn model_strip_ansi_and_zwsp(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 27u8 && i + 1u64 < n && raw.byte(i + 1u64) == '[' {
+            i += 2u64
+            while i < n {
+                let c = raw.byte(i)
+                i += 1u64
+                if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { break }
+            }
+            continue
+        }
+        // Strip UTF-8 zero-width space (E2 80 8B).
+        if b == 0xE2u8 && i + 2u64 < n && raw.byte(i + 1u64) == 0x80u8 && raw.byte(i + 2u64) == 0x8Bu8 {
+            i += 3u64
+            continue
+        }
+        if b != '\r' { out.push_byte(b) }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn model_is_unauth_text(text: str) -> bool {
+    let low = host_ascii_lower(text)
+    low.contains("not logged in")
+        || low.contains("login required")
+        || low.contains("please log in")
+        || low.contains("sign in")
+        || low.contains("unauthenticated")
+}
+
+/// Exact port of `splitCursorId()` in `packages/runtimes/src/cursor-models.ts`.
+pub fn model_split_cursor_id(id: str) -> (str, str) {
+    let s = id.clone()
+    let fast = false
+    let thinking = false
+    if host_ends_with(s, "-fast") && s.len() > 5u64 {
+        s = host_str_slice(s, 0u64, s.len() - 5u64)
+        fast = true
+    }
+    if host_ends_with(s, "-thinking") && s.len() > 9u64 {
+        s = host_str_slice(s, 0u64, s.len() - 9u64)
+        thinking = true
+    }
+    let effort = ""
+    let suffixes: Vec<(str, str)> = [
+        ("-extra-high", "xhigh"),
+        ("-xhigh", "xhigh"),
+        ("-minimal", "minimal"),
+        ("-none", "none"),
+        ("-low", "low"),
+        ("-medium", "medium"),
+        ("-high", "high"),
+        ("-max", "max"),
+    ]
+    for i in 0..suffixes.len() {
+        let (suf, lvl) = suffixes[i]
+        if host_ends_with(s, suf) && s.len() > suf.len() {
+            s = host_str_slice(s, 0u64, s.len() - suf.len())
+            effort = lvl.clone()
+            break
+        }
+    }
+    if !thinking && host_ends_with(s, "-thinking") && s.len() > 9u64 {
+        s = host_str_slice(s, 0u64, s.len() - 9u64)
+        thinking = true
+    }
+    if thinking { s = "$s-thinking" }
+    if fast { s = "$s-fast" }
+    (s, effort)
+}
+
+priv fn model_cursor_effort_label(level: str) -> str {
+    if level == "xhigh" { return "Extra High" }
+    if level == "minimal" { return "Minimal" }
+    if level == "none" { return "None" }
+    if level == "low" { return "Low" }
+    if level == "medium" { return "Medium" }
+    if level == "high" { return "High" }
+    if level == "max" { return "Max" }
+    ""
+}
+
+priv fn model_collapse_spaces(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_sp = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == ' ' || b == '\t' {
+            if !prev_sp {
+                out.push_byte(' ')
+                prev_sp = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_sp = false
+        }
+    }
+    out.into_str_lossy().trim()
+}
+
+priv fn model_find_sub(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0..limit {
+        if host_str_slice(hay, i, i + needle.len()) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn model_rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn model_without_words(name: str, words: str) -> (str, bool) {
+    if words.is_empty() { return (name.clone(), false) }
+    let norm = model_collapse_spaces(name)
+    let target = " $words"
+    if host_ends_with(norm, target) && norm.len() > target.len() {
+        return (host_str_slice(norm, 0u64, norm.len() - target.len()).trim(), true)
+    }
+    let mid = " $words "
+    if model_find_sub(norm, mid) is .Some(pos) {
+        let left = host_str_slice(norm, 0u64, pos)
+        let right = host_str_slice(norm, pos + mid.len(), norm.len())
+        return ("$left $right".trim(), true)
+    }
+    (norm, false)
+}
+
+/// Parses `cursor-agent models` stdout/stderr into grouped model rows with `reasoningEfforts` + `efforts`.
+pub fn model_parse_cursor_stdout(stdout_raw: str, stderr_raw: str, exit_ok: bool) -> ModelProbeOutcome {
+    let combined = "${stdout_raw.trim()}\n${stderr_raw.trim()}".trim()
+    if model_is_unauth_text(combined) {
+        return ModelProbeOutcome { status: "unauthenticated", models_json: "[]", message: .Some(combined) }
+    }
+    if !exit_ok {
+        return ModelProbeOutcome {
+            status: "unavailable",
+            models_json: "[]",
+            message: .Some(if combined.is_empty() { "cursor-agent models failed" } else { combined }),
+        }
+    }
+    let clean = model_strip_ansi_and_zwsp(stdout_raw)
+    let rows: Vec<CursorListedRow> = []
+    for raw_line in clean.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let low = host_ascii_lower(line)
+        if low == "available models" || low.starts_with("tip:")
+            || low.starts_with("no models available") || low.starts_with("failed to load models:")
+        {
+            continue
+        }
+        let text = line.clone()
+        let is_def = false
+        if host_ends_with(text, ")") {
+            if model_rfind_byte(text, '(') is .Some(lp) && lp > 0u64 && text.byte(lp - 1u64) == ' ' {
+                let inside = host_str_slice(text, lp + 1u64, text.len() - 1u64)
+                let all_mark = true
+                let saw_any = false
+                let start: u64 = 0u64
+                for idx in 0..(inside.len() + 1u64) {
+                    if idx == inside.len() || inside.byte(idx) == ',' {
+                        let part = host_ascii_lower(host_str_slice(inside, start, idx).trim())
+                        if !part.is_empty() {
+                            saw_any = true
+                            if part == "default" { is_def = true }
+                            else if part != "current" { all_mark = false }
+                        }
+                        start = idx + 1u64
+                    }
+                }
+                if saw_any && all_mark {
+                    text = host_str_slice(text, 0u64, lp).trim()
+                }
+            }
+        }
+        let id = ""
+        let name = ""
+        if model_find_sub(text, " - ") is .Some(sep) {
+            id = host_str_slice(text, 0u64, sep).trim()
+            name = model_collapse_spaces(host_str_slice(text, sep + 3u64, text.len()))
+        } else {
+            let sp = host_str_find_byte(text, ' ', 0u64) ?? text.len()
+            id = host_str_slice(text, 0u64, sp).trim()
+            name = id.clone()
+        }
+        if id.is_empty() || id.starts_with("-") { continue }
+        if name.is_empty() { name = id.clone() }
+        rows.push(CursorListedRow { id, name, is_default: is_def })
+    }
+
+    let groups: Vec<CursorFamilyGroup> = []
+    let idx_by_family: Map<str, u64> = Map.new()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let (fam, eff) = model_split_cursor_id(r.id)
+        if idx_by_family.lookup(fam) is .Some(gi) {
+            groups[gi].variants.push(CursorListedRow { id: r.id.clone(), name: r.name.clone(), is_default: r.is_default })
+            groups[gi].efforts.push(eff)
+        } else {
+            let gi = groups.len()
+            idx_by_family.insert(fam.clone(), gi)
+            groups.push(CursorFamilyGroup {
+                id: fam,
+                variants: [CursorListedRow { id: r.id.clone(), name: r.name.clone(), is_default: r.is_default }],
+                efforts: [eff],
+            })
+        }
+    }
+
+    let ranks: Vec<str> = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_array()
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        if g.variants.len() == 1u64 {
+            let v = g.variants[0]
+            w.begin_object()
+            w.field_str("id", v.id)
+            w.field_str("name", v.name)
+            w.field_bool("default", v.is_default)
+            w.key("efforts"); w.begin_array(); w.end_array()
+            w.key("reasoningEfforts"); w.begin_array(); w.end_array()
+            w.end_object()
+            continue
+        }
+        let def_idx: Option<u64> = .None
+        for vi in 0..g.variants.len() {
+            if g.efforts[vi].is_empty() { def_idx = .Some(vi); break }
+        }
+        if def_idx.is_none() {
+            for vi in 0..g.variants.len() {
+                let (_, had) = model_without_words(g.variants[vi].name, model_cursor_effort_label(g.efforts[vi]))
+                if !had { def_idx = .Some(vi); break }
+            }
+        }
+        if def_idx.is_none() {
+            for vi in 0..g.variants.len() {
+                if g.efforts[vi] == "medium" { def_idx = .Some(vi); break }
+            }
+        }
+        let pick = def_idx ?? 0u64
+        let (clean_name, _) = model_without_words(g.variants[pick].name, model_cursor_effort_label(g.efforts[pick]))
+        let is_def = g.variants[pick].is_default
+        let ordered: Vec<str> = []
+        for ri in 0..ranks.len() {
+            if host_vec_contains_str(g.efforts, ranks[ri]) {
+                ordered.push(ranks[ri].clone())
+            }
+        }
+        w.begin_object()
+        w.field_str("id", g.id)
+        w.field_str("name", if clean_name.is_empty() { g.id } else { clean_name })
+        w.field_bool("default", is_def)
+        host_json_write_str_array(mut w, "efforts", ordered)
+        host_json_write_str_array(mut w, "reasoningEfforts", ordered)
+        if !g.efforts[pick].is_empty() {
+            w.field_str("defaultEffort", g.efforts[pick])
+        }
+        w.end_object()
+    }
+    w.end_array()
+    ModelProbeOutcome { status: "ok", models_json: w.finish(), message: .None }
+}
+
+/// Parses `<cli> models` stdout for `opencode`, `antigravity`, and `vibe`.
+pub fn model_parse_cli_stdout(runtime: str, stdout_raw: str, stderr_raw: str, exit_ok: bool) -> ModelProbeOutcome {
+    let combined = "${stdout_raw.trim()}\n${stderr_raw.trim()}".trim()
+    if model_is_unauth_text(combined) {
+        return ModelProbeOutcome { status: "unauthenticated", models_json: "[]", message: .Some(combined) }
+    }
+    if !exit_ok {
+        return ModelProbeOutcome {
+            status: "unavailable",
+            models_json: "[]",
+            message: .Some(if combined.is_empty() { "$runtime models failed" } else { combined }),
+        }
+    }
+    let clean = model_strip_ansi_and_zwsp(stdout_raw).trim()
+    if !clean.is_empty() && (clean.byte(0) == '{' || clean.byte(0) == '[') {
+        let jb = host_str_bytes(clean)
+        let jc = std.json.Cursor.new(jb.view_of())
+        if (try jc.next_doc()) is .Ok(.Some(doc)) {
+            let arr_opt: Option<std.json.Cursor> = if acp_json_kind_or_null(doc) == .Array {
+                .Some(doc)
+            } else {
+                acp_json_opt_field(doc, "models")
+            }
+            if arr_opt is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+                let w = std.json.Writer.with_capacity(512)
+                w.begin_array()
+                let it = arr
+                loop {
+                    let .Some(el) = acp_json_next_elem(mut it) else { break }
+                    if acp_json_kind_or_null(el) == .Str {
+                        if acp_json_as_str_opt(el) is .Some(id) && !id.trim().is_empty() {
+                            w.begin_object()
+                            w.field_str("id", id.trim())
+                            w.field_str("name", id.trim())
+                            w.field_bool("default", false)
+                            w.key("efforts"); w.begin_array(); w.end_array()
+                            w.end_object()
+                        }
+                    } else if acp_json_kind_or_null(el) == .Object {
+                        let id = acp_json_opt_str(el, "id") ?? (acp_json_opt_str(el, "model") ?? "")
+                        if id.trim().is_empty() { continue }
+                        let name = acp_json_opt_str(el, "name") ?? (acp_json_opt_str(el, "displayName") ?? id.clone())
+                        w.begin_object()
+                        w.field_str("id", id.trim())
+                        w.field_str("name", name.trim())
+                        w.field_bool("default", acp_json_bool_or(el, "default", false) || acp_json_bool_or(el, "isDefault", false))
+                        let effs = broker_parse_str_array_opt(el, "efforts")
+                        host_json_write_str_array(mut w, "efforts", effs)
+                        w.end_object()
+                    }
+                }
+                w.end_array()
+                return ModelProbeOutcome { status: "ok", models_json: w.finish(), message: .None }
+            }
+        }
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_array()
+    for raw_line in clean.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let low = host_ascii_lower(line)
+        if low == "available models" || low.starts_with("tip:") { continue }
+        let id = ""
+        let name = ""
+        if model_find_sub(line, " - ") is .Some(sep) {
+            id = host_str_slice(line, 0u64, sep).trim()
+            name = host_str_slice(line, sep + 3u64, line.len()).trim()
+        } else {
+            let sp = host_str_find_byte(line, ' ', 0u64) ?? line.len()
+            id = host_str_slice(line, 0u64, sp).trim()
+            name = id.clone()
+        }
+        if id.is_empty() || id.starts_with("-") { continue }
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_str("name", if name.is_empty() { id } else { name })
+        w.field_bool("default", false)
+        w.key("efforts"); w.begin_array(); w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    ModelProbeOutcome { status: "ok", models_json: w.finish(), message: .None }
+}
+
+/// Spawns a non-blocking CLI model probe with explicit environment pairs for remote daemon.
+pub fn model_remote_probe_start(
+    runtime: str,
+    path: str,
+    profile: Option<str>,
+    cache_key: str,
+    env_pairs: Vec<str>,
+    timeout_ms: u64,
+) -> Option<RemoteModelProbe> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(path)
+    let stream_mode = runtime == "claude" || runtime == "codex"
+    let args: Vec<str> = if runtime == "claude" {
+        ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config"]
+    } else if runtime == "codex" {
+        ["app-server"]
+    } else {
+        ["models"]
+    }
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    cmd.env = .Some(env_pairs.clone())
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: if stream_mode { .Pipe } else { .Null },
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+    } catch { std.sys.IoError { .. } => return .None }
+    if stream_mode {
+        let init = if runtime == "claude" {
+            r#"{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}"#
+        } else {
+            r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"yuki","version":"1"}}}"#
+        }
+        if !acp_try_write_line(mut child, init) {
+            child.abort()
+            return .None
+        }
+    }
+    let models = std.json.Writer.with_capacity(2048)
+    models.begin_array()
+    .Some(RemoteModelProbe {
+        runtime: runtime.clone(),
+        path: path.clone(),
+        profile: profile.clone(),
+        cache_key: cache_key.clone(),
+        child: move child,
+        output: std.bytes.Bytes.with_capacity(4096),
+        stderr_buf: std.bytes.Bytes.with_capacity(1024),
+        deadline: std.sys.Clock.now() + timeout_ms * 1_000_000u64,
+        request: 1,
+        models: move models,
+        stream_mode,
+    })
+}
+
+priv fn model_remote_drain_stderr(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes) {
+    if buf.len() >= 65_536u64 { return }
+    let _ = try { child.read_stderr_within(mut buf, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+}
+
+/// Non-blocking single step for a `RemoteModelProbe`. Returns `.Some(outcome)` when finished.
+pub fn model_remote_probe_step(mut job: RemoteModelProbe) -> Option<ModelProbeOutcome> needs { std.sys.Clock } {
+    model_remote_drain_stderr(mut job.child, mut job.stderr_buf)
+    if std.sys.Clock.now() >= job.deadline {
+        return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Model discovery timed out") })
+    }
+    if job.stream_mode {
+        for _ in 0..32 {
+            let line = match try decode_line_frame(job.output, 1_048_576) {
+                .Err(_) => return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Invalid model probe frame") }),
+                .Ok(.Ready { line, consumed }) => {
+                    job.output.consume(consumed)
+                    line
+                },
+                .Ok(.Incomplete) => {
+                    let got = try { job.child.read_stdout_within(mut job.output, 0)? } catch {
+                        std.sys.IoError { kind: .TimedOut, .. } => return .None,
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    if got == 0u64 {
+                        let err_txt = job.stderr_buf.clone().into_str_lossy().trim()
+                        if model_is_unauth_text(err_txt) {
+                            return .Some(ModelProbeOutcome { status: "unauthenticated", models_json: "[]", message: .Some(err_txt) })
+                        }
+                        return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some(if err_txt.is_empty() { "CLI exited before returning models" } else { err_txt }) })
+                    }
+                    continue
+                },
+            }
+            let doc = std.json.Cursor.new(line)
+            if job.runtime == "claude" {
+                if ext_str(doc, "type") != "control_response" { continue }
+                let .Some(reply) = acp_json_opt_field(doc, "response") else { continue }
+                if ext_str(reply, "request_id") != "1" { continue }
+                if ext_str(reply, "subtype") != "success" {
+                    return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Claude initialize probe failed") })
+                }
+                let .Some(body) = acp_json_opt_field(reply, "response") else {
+                    return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Missing models payload") })
+                }
+                let .Some(rows) = acp_json_opt_field(body, "models") else {
+                    return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Missing models array") })
+                }
+                model_rows(mut job.models, rows, true)
+                let finished = std.mem.replace(mut job.models, std.json.Writer.with_capacity(8))
+                finished.end_array()
+                return .Some(ModelProbeOutcome { status: "ok", models_json: finished.finish(), message: .None })
+            }
+            if acp_json_opt_u64(doc, "id") != .Some(job.request) { continue }
+            let .Some(result) = acp_json_opt_field(doc, "result") else {
+                return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Codex model probe returned error") })
+            }
+            let cursor: Option<str> = .None
+            if job.request == 1u64 {
+                if !acp_try_write_line(mut job.child, r#"{"method":"initialized"}"#) {
+                    return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Failed writing initialized") })
+                }
+            } else {
+                let .Some(rows) = acp_json_opt_field(result, "data") else {
+                    return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Missing data array") })
+                }
+                model_rows(mut job.models, rows, false)
+                cursor = acp_json_opt_str(result, "nextCursor")
+                if cursor.is_none() {
+                    let finished = std.mem.replace(mut job.models, std.json.Writer.with_capacity(8))
+                    finished.end_array()
+                    return .Some(ModelProbeOutcome { status: "ok", models_json: finished.finish(), message: .None })
+                }
+                if job.request >= 32u64 {
+                    return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Model pagination limit reached") })
+                }
+            }
+            job.request += 1u64
+            let params = std.json.Writer.with_capacity(64)
+            params.begin_object()
+            if cursor is .Some(next) { params.field_str("cursor", next) }
+            params.end_object()
+            if !acp_try_write_line(mut job.child, acp_rpc(job.request, "model/list", params.finish())) {
+                return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Failed writing model/list") })
+            }
+        }
+        return .None
+    }
+
+    // One-shot `<cli> models` mode (`cursor`, `opencode`, `antigravity`, `vibe`).
+    for _ in 0..16 {
+        if job.output.len() >= 1_048_576u64 {
+            return .Some(ModelProbeOutcome { status: "unavailable", models_json: "[]", message: .Some("Model output exceeded 1 MiB cap") })
+        }
+        let got = try { job.child.read_stdout_within(mut job.output, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None,
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            model_remote_drain_stderr(mut job.child, mut job.stderr_buf)
+            let exit_ok = match try job.child.try_wait() {
+                .Ok(.Some(.Code { code: 0u8 })) => true,
+                .Ok(.None) => true,
+                _ => false,
+            }
+            let out_s = job.output.clone().into_str_lossy()
+            let err_s = job.stderr_buf.clone().into_str_lossy()
+            if job.runtime == "cursor" {
+                return .Some(model_parse_cursor_stdout(out_s, err_s, exit_ok))
+            }
+            return .Some(model_parse_cli_stdout(job.runtime, out_s, err_s, exit_ok))
+        }
+    }
+    .None
+}
+
+/// Polls a `RemoteModelProbe` non-blockingly up to `budget_ms` milliseconds.
+pub fn model_remote_probe_wait_bounded(
+    mut job: RemoteModelProbe,
+    budget_ms: u64,
+) -> Option<ModelProbeOutcome> needs { std.sys.Clock } {
+    let stop_at = std.sys.Clock.now() + budget_ms * 1_000_000u64
+    loop {
+        if model_remote_probe_step(mut job) is .Some(res) {
+            return .Some(res)
+        }
+        if std.sys.Clock.now() >= stop_at {
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
 }
