@@ -55,7 +55,7 @@ export function ActionMenu(props: {
   icon?: IconName;
   /** As a sheet: a title row with a close button under the grabber. */
   sheetTitle?: string;
-  /** Without the caret after the value, such as a filter button that opens a sheet. */
+  /** Without the caret after the value, or without the fallback "more" glyph when `leading` draws the trigger. */
   noCaret?: boolean;
   /** As a popup: its width, and room above and below its rows (the design's tablet menus). The
    * corner and the shadow of what floats are every menu's (`MenuFrame`). */
@@ -75,6 +75,12 @@ export function ActionMenu(props: {
   const value = (): string | undefined =>
     typeof props.value === "function" ? props.value() : props.value;
   const hasValue = (): boolean => (value() ?? "") !== "";
+  const showIcon = (): boolean =>
+    hasValue()
+      ? props.noCaret !== true
+      : props.icon !== undefined ||
+        props.leading === undefined ||
+        props.noCaret !== true;
   const ground = (): string | undefined => {
     if (props.disabled !== true && open()) {
       return c().selected;
@@ -184,7 +190,7 @@ export function ActionMenu(props: {
               {value()}
             </Label>
           </If>
-          <If when={props.noCaret !== true}>
+          <If when={showIcon()}>
             <Icon
               name={hasValue() ? "down" : (props.icon ?? "more")}
               size={

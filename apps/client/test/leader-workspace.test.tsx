@@ -1,7 +1,14 @@
 import { bloubSeed } from "../src/components/bloub/catalog";
-import { sizes, weight } from "../src/ui";
+import { icon, sizes, weight } from "../src/ui";
 import { expectPresent } from "../../../test/expect-present";
-import { type AccessibilityNode, type App, expect, open, test } from "nsh/test";
+import {
+  type AccessibilityNode,
+  type App,
+  type LayoutTreeNode,
+  expect,
+  open,
+  test,
+} from "nsh/test";
 
 import { palette } from "../src/components/theme";
 
@@ -2441,4 +2448,37 @@ test("Bloub updates only the Leader picture and can be reset", async () => {
     { avatarSeed: "" },
   ]);
   expect(called(app, "call:agents.update ")).toBe(false);
+});
+
+test("desktop sidebar project actions menu trigger renders its more icon beside the new-topic button", async () => {
+  const app = await workspace({ conversation: "main-site" });
+  await app.waitFor("text:Looking at it now.");
+  await app.hover(`${side}id:project-heading-site`);
+
+  const triggerFrame = expectPresent(
+    app.layout(`${side}id:project-heading-site >> label:Project actions`),
+  );
+  const findTrigger = (nodes: LayoutTreeNode[]): LayoutTreeNode | undefined => {
+    for (const node of nodes) {
+      const inside = findTrigger(node.children);
+      if (inside !== undefined) {
+        return inside;
+      }
+      if (
+        Math.abs(node.frame.x - triggerFrame.x) <= 0.5 &&
+        Math.abs(node.frame.y - triggerFrame.y) <= 0.5 &&
+        Math.abs(node.frame.width - triggerFrame.width) <= 0.5 &&
+        Math.abs(node.frame.height - triggerFrame.height) <= 0.5
+      ) {
+        return node;
+      }
+    }
+    return undefined;
+  };
+  const triggerNode = expectPresent(findTrigger(app.layoutTree()));
+  expect(triggerNode.children.length).toBeGreaterThan(0);
+  const iconBox = expectPresent(triggerNode.children[0]);
+  expect(iconBox.frame.width).toBe(icon.sm);
+  expect(iconBox.frame.height).toBe(icon.sm);
+  expect(iconBox.children.length).toBeGreaterThan(0);
 });
