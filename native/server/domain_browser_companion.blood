@@ -12,7 +12,7 @@ namespace yuki_server
 
 /// Companion process idle shutdown threshold (10 minutes in milliseconds).
 pub const DOMAIN_BROWSER_COMP_IDLE_MS: i64 = 600_000
-priv const DOMAIN_BROWSER_COMP_MAX_LINE_BYTES: u64 = 4_194_304
+pub const DOMAIN_BROWSER_COMP_MAX_LINE_BYTES: u64 = 4_194_304
 priv const DOMAIN_BROWSER_COMP_STDERR_CAP: u64 = 4_096
 priv const DOMAIN_BROWSER_COMP_MAX_TIMEOUT_MS: u64 = 60_000
 priv const DOMAIN_BROWSER_SSH_PROBE_TIMEOUT_MS: u64 = 10_000
@@ -83,15 +83,31 @@ priv fn dbrow_is_existing_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Resolves the Scenario A companion command & arguments, searching:
+priv fn dbrow_parent_dir(path: str) -> Option<str> {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return .None }
+    let last_slash: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(0u64) => .Some("/"),
+        .Some(idx) => .Some(host_str_slice(trimmed, 0u64, idx)),
+        .None => .None,
+    }
+}
+
+/// Resolves the companion command & arguments across env override, remote/host data dir,
+/// executable-relative runtime layout, and development repo fallbacks:
 /// 1. `YUKI_BROWSER_AGENT` env var override (if set & exists)
-/// 2. `<cwd>/packages/browser-engine/bin/browser-agent.mjs`
-/// 3. `<cwd>/apps/host/browser-agent.mjs`
-/// 4. `<data_dir>/packages/browser-engine/bin/browser-agent.mjs`
-/// 5. `<data_dir>/apps/host/browser-agent.mjs`
-pub fn domain_browser_resolve_companion_script(
+/// 2. `<data_dir>/browser-agent.mjs` and `<data_dir>/runtime/browser-agent.mjs`
+/// 3. `<exe_dir>/../runtime/browser-agent.mjs` and `<exe_dir>/browser-agent.mjs`
+/// 4. `<cwd>/packages/browser-engine/{bin,dist}/browser-agent.mjs` & `<cwd>/apps/host/browser-agent.mjs`
+/// 5. `<data_dir>/packages/browser-engine/{bin,dist}/browser-agent.mjs` & `<data_dir>/apps/host/browser-agent.mjs`
+pub fn domain_browser_resolve_companion_script_for_exe(
     cwd: str,
     data_dir: str,
+    exec_path: str,
 ) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs } {
     let candidates: Vec<str> = []
     if std.sys.Env.var("YUKI_BROWSER_AGENT") is .Some(env_p) {
@@ -100,12 +116,24 @@ pub fn domain_browser_resolve_companion_script(
             candidates.push(trimmed)
         }
     }
+    if !data_dir.is_empty() {
+        candidates.push(std.path.join(data_dir, "browser-agent.mjs"))
+        candidates.push(std.path.join(std.path.join(data_dir, "runtime"), "browser-agent.mjs"))
+    }
+    if dbrow_parent_dir(exec_path) is .Some(exe_dir) {
+        if dbrow_parent_dir(exe_dir) is .Some(exe_parent) {
+            candidates.push(std.path.join(std.path.join(exe_parent, "runtime"), "browser-agent.mjs"))
+        }
+        candidates.push(std.path.join(exe_dir, "browser-agent.mjs"))
+    }
     if !cwd.is_empty() {
         candidates.push(std.path.join(std.path.join(std.path.join(cwd, "packages"), "browser-engine"), std.path.join("bin", "browser-agent.mjs")))
+        candidates.push(std.path.join(std.path.join(std.path.join(cwd, "packages"), "browser-engine"), std.path.join("dist", "browser-agent.mjs")))
         candidates.push(std.path.join(std.path.join(cwd, "apps"), std.path.join("host", "browser-agent.mjs")))
     }
     if !data_dir.is_empty() && data_dir != cwd {
         candidates.push(std.path.join(std.path.join(std.path.join(data_dir, "packages"), "browser-engine"), std.path.join("bin", "browser-agent.mjs")))
+        candidates.push(std.path.join(std.path.join(std.path.join(data_dir, "packages"), "browser-engine"), std.path.join("dist", "browser-agent.mjs")))
         candidates.push(std.path.join(std.path.join(data_dir, "apps"), std.path.join("host", "browser-agent.mjs")))
     }
     for i in 0..candidates.len() {
@@ -119,6 +147,14 @@ pub fn domain_browser_resolve_companion_script(
         }
     }
     .None
+}
+
+/// Backward-compatible 2-arg Scenario A companion script resolver.
+pub fn domain_browser_resolve_companion_script(
+    cwd: str,
+    data_dir: str,
+) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs } {
+    domain_browser_resolve_companion_script_for_exe(cwd, data_dir, "")
 }
 
 pub fn domain_browser_companion_new(
@@ -162,7 +198,7 @@ pub fn domain_browser_companion_is_running(comp: DomainBrowserCompanion) -> bool
     !comp.child.is_empty()
 }
 
-priv fn dbrow_comp_encode_command(command_id: str, command_json: str) -> str {
+pub fn dbrow_comp_encode_command(command_id: str, command_json: str) -> str {
     let w = std.json.Writer.with_capacity(command_json.len() + command_id.len() + 48)
     w.begin_object()
     w.field_str("type", "command")
@@ -173,7 +209,7 @@ priv fn dbrow_comp_encode_command(command_id: str, command_json: str) -> str {
     w.finish()
 }
 
-priv fn dbrow_comp_parse_frame(line: str) -> Result<DbrowCompFrame, str> {
+pub fn dbrow_comp_parse_frame(line: str) -> Result<DbrowCompFrame, str> {
     let b = host_str_bytes(if line.is_empty() { "{}" } else { line })
     let cur = std.json.Cursor.new(b.view_of())
     let doc = host_json_parse_object(mut cur)?

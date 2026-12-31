@@ -1,0 +1,694 @@
+namespace yuki_server
+
+// ============================================================================
+// Track 1 Revert-Fails Hermetic Parity Tests (Gaps 1 & 4)
+// (`native/server/remote_browser_sched_parity_tests.blood`)
+//
+// Strictly hermetic `std.r#test.TempDir` tests — NEVER touches `~/.yuki`,
+// `~/.ssh`, live network endpoints, or real coding CLIs / browsers.
+// ============================================================================
+
+priv fn rbsp_write_exec(path: str, content: str) needs { std.sys.Fs } fails { ServerError } {
+    if std.path.OsPath.from_str(path).parent() is .Some(pbytes) {
+        let pb = std.bytes.Bytes.with_capacity(pbytes.len)
+        pb.push_bytes(pbytes)
+        let pdir = pb.into_str_lossy()
+        if !pdir.is_empty() {
+            try { std.sys.Fs.make_dir_all(pdir)? } catch { err => fail io_err("rbsp.mkdir", err) }
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 0o700u32)?
+    } catch {
+        err => fail io_err("rbsp.open_exec", err),
+    }
+    let bytes = host_str_bytes(content)
+    let werr: Option<ServerError> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        .None
+    } catch {
+        err => .Some(io_err("rbsp.write_exec", err)),
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    if werr is .Some(e) { fail e }
+}
+
+priv fn rbsp_drain_client_frames(mut cli: BrokerClient) -> Vec<str> fails { ServerError } {
+    let out: Vec<str> = []
+    loop {
+        match decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES)? {
+            .Incomplete => break,
+            .Ready { frame, consumed } => {
+                cli.outbox.consume(consumed)
+                out.push(frame.payload.into_str_lossy())
+                continue
+            },
+        }
+    }
+    out
+}
+
+priv fn rbsp_dispatch_brw(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut cli: BrokerClient,
+    req_id: i64,
+    method: str,
+    params_json: str,
+    now_ms: i64,
+) -> Vec<str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let pb = host_str_bytes(params_json)
+    let cur = std.json.Cursor.new(pb.view_of())
+    assert remote_brw_handle_rpc(mut state, mut brw, mut cli, req_id, method, cur, now_ms)
+    rbsp_drain_client_frames(mut cli)?
+}
+
+priv fn rbsp_dispatch_sched(
+    mut state: BrokerState,
+    mut sched: RemoteSchedState,
+    login_env: LoginShellCapture,
+    mut cli: BrokerClient,
+    req_id: i64,
+    method: str,
+    params_json: str,
+    now_ms: i64,
+) -> Vec<str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let pb = host_str_bytes(params_json)
+    let cur = std.json.Cursor.new(pb.view_of())
+    assert remote_sched_handle_rpc(mut state, mut sched, login_env, mut cli, req_id, method, cur, now_ms)
+    rbsp_drain_client_frames(mut cli)?
+}
+
+priv fn rbsp_valid_jpeg_b64() -> str {
+    let b = std.bytes.Bytes.with_capacity(24)
+    b.push_byte(0xFFu8); b.push_byte(0xD8u8); b.push_byte(0xFFu8); b.push_byte(0xE0u8)
+    for i in 0..18 { b.push_byte((i % 250).to_u8()) }
+    b.push_byte(0xFFu8); b.push_byte(0xD9u8)
+    pty_serve_b64_encode(b.view_of())
+}
+
+priv fn rbsp_poll_pause(ms: u64) needs { std.sys.Poll } {
+    if (try std.sys.Poll.open()) is .Ok(p) {
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+        let _ = try { std.sys.Poll.wait(mut p, mut evs, .Some(ms * 1_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+        std.sys.Poll.close(mut p) ?? ()
+    }
+}
+
+priv fn rbsp_poll_until_idle(
+    mut state: BrokerState,
+    mut sched: RemoteSchedState,
+    timeout_ms: u64,
+) needs { PtyFfi, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let dl = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while remote_sched_has_in_flight(sched) && std.sys.Clock.now() < dl {
+        remote_sched_poll_jobs(mut state, mut sched, host_now_ms())
+        if remote_sched_has_in_flight(sched) {
+            rbsp_poll_pause(15u64)
+        }
+    }
+}
+
+// ============================================================================
+// Test 1 (Gap 1): Companion Script Precedence & Real Loopback `/json/version`
+// ============================================================================
+
+test "Gap 1: companion script search precedence and real loopback /json/version CDP attach probe" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-gap1-probe")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let exe_dir = std.path.join(tmp.path(), "pkg/bin")
+        let exe_path = std.path.join(exe_dir, "yuki-server")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(exe_dir)?
+
+        // 1. Companion resolution order: exe_dir -> exe_dir/../runtime -> data_dir/runtime -> data_dir.
+        assert domain_browser_resolve_companion_script_for_exe("", root, exe_path).is_none()
+
+        let p_exe_same = std.path.join(exe_dir, "browser-agent.mjs")
+        rbsp_write_exec(p_exe_same, "#!/bin/sh\nexit 0\n")?
+        let .Some((_, a1)) = domain_browser_resolve_companion_script_for_exe("", root, exe_path) else {
+            fail ServerError.Assertion { detail: "expected exe_dir/browser-agent.mjs" }
+        }
+        assert a1[0] == p_exe_same
+
+        let p_exe_rt = std.path.join(tmp.path(), "pkg/runtime/browser-agent.mjs")
+        rbsp_write_exec(p_exe_rt, "#!/bin/sh\nexit 0\n")?
+        let .Some((_, a2)) = domain_browser_resolve_companion_script_for_exe("", root, exe_path) else {
+            fail ServerError.Assertion { detail: "expected exe_dir/../runtime/browser-agent.mjs" }
+        }
+        assert a2[0] == p_exe_rt
+
+        let p_data_rt = std.path.join(root, "runtime/browser-agent.mjs")
+        rbsp_write_exec(p_data_rt, "#!/bin/sh\nexit 0\n")?
+        let .Some((_, a3)) = domain_browser_resolve_companion_script_for_exe("", root, exe_path) else {
+            fail ServerError.Assertion { detail: "expected data_dir/runtime/browser-agent.mjs" }
+        }
+        assert a3[0] == p_data_rt
+
+        let p_data_top = std.path.join(root, "browser-agent.mjs")
+        rbsp_write_exec(p_data_top, "#!/bin/sh\nexit 0\n")?
+        let .Some((_, a4)) = domain_browser_resolve_companion_script_for_exe("", root, exe_path) else {
+            fail ServerError.Assertion { detail: "expected data_dir/browser-agent.mjs" }
+        }
+        assert a4[0] == p_data_top
+
+        // 2. Real loopback HTTP server serving `/json/version` with `Chrome/136.0.0.0`.
+        let .Some(node_bin) = places_find_in_path("node") else { return }
+        let srv_js = std.path.join(tmp.path(), "cdp-stub.mjs")
+        rbsp_write_exec(srv_js, r#"import http from "node:http";
+const srv = http.createServer((req, res) => {
+  if (req.url === "/json/version") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ Browser: "Chrome/136.0.0.0", webSocketDebuggerUrl: "ws://127.0.0.1/devtools/browser/1" }));
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+srv.listen(0, "127.0.0.1", () => {
+  const addr = srv.address();
+  process.stdout.write("PORT=" + addr.port + "\n");
+});
+setTimeout(() => process.exit(0), 15000);
+"#)?
+        let srv_cmd = std.sys.command(node_bin)
+        std.sys.arg(mut srv_cmd, srv_js)
+        let srv_child = std.sys.spawn_io(srv_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null,
+            own_group: true, reset_sigpipe: true, detached: false,
+        })?
+        defer srv_child.abort()
+
+        let port_buf = std.bytes.Bytes.with_capacity(64)
+        let port_dl = std.sys.Clock.now() + 5_000_000_000u64
+        let port_i64: i64 = 0i64
+        while std.sys.Clock.now() < port_dl {
+            let _ = try srv_child.read_stdout_within(mut port_buf, 50_000_000u64)
+            let s = port_buf.clone().into_str_lossy()
+            if s.starts_with("PORT=") && s.contains("\n") {
+                let nl = host_str_find_byte(s, '\n', 0u64) ?? s.len()
+                let num_s = host_str_slice(s, 5u64, nl).trim()
+                let v: i64 = 0i64
+                for k in 0..num_s.len() { v = v * 10i64 + (num_s.byte(k) - '0').to_i64() }
+                port_i64 = v
+                break
+            }
+        }
+        assert port_i64 > 0i64
+
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "fp-gap1-probe")
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 5001u32, now_ms, std.sys.Clock.now())
+        let brw = remote_brw_state_new(root, 60_000u64, 60_000u64)
+        let cli = BrokerClient.new(1u64, 101i32, now_ms)
+
+        let r_ok = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 1i64, "browser.probe",
+            "{\"checkAttachPort\":$port_i64}", now_ms,
+        )?
+        assert r_ok.len() == 1
+        assert r_ok[0].contains("\"available\":true")
+        assert r_ok[0].contains("\"attach\"")
+        assert r_ok[0].contains("\"browserVersion\":\"Chrome/136.0.0.0\"")
+        assert !r_ok[0].contains("attach_unreachable")
+        // If Chromium is absent on this test box, `chromium_missing` MUST be downgraded to `warning`!
+        if r_ok[0].contains("\"chromium_missing\"") {
+            assert r_ok[0].contains("\"severity\":\"warning\"")
+            assert !r_ok[0].contains("\"severity\":\"error\"")
+        }
+
+        // Unreachable loopback port MUST report `attach_unreachable` warning (never fake reachable!).
+        let r_bad = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 2i64, "browser.probe",
+            "{\"checkAttachPort\":1}", now_ms,
+        )?
+        assert r_bad.len() == 1
+        assert r_bad[0].contains("\"attach_unreachable\"")
+
+        // Live status JSON writer contract check.
+        let sw = std.json.Writer.with_capacity(128)
+        remote_brw_write_status_json(brw, mut sw)
+        let status_json = sw.finish()
+        assert status_json == "{\"activeTabs\":0,\"engines\":0,\"viewers\":0,\"inFlightCommands\":0}"
+    }
+}
+
+// ============================================================================
+// Test 2 (Gap 1): Fail-Closed `-32011` Without Companion + Full Mock Companion
+//                 Open / 12 Commands / Stream / Frame / Close / Idle Reap
+// ============================================================================
+
+test "Gap 1: fail-closed -32011 without companion and real mock browser-agent.mjs open/command/stream/close/idle-reap" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-gap1-comp")?
+        defer tmp.close_quiet()
+        let root_empty = std.path.join(tmp.path(), "daemon-empty")
+        let paths_e = BrokerPaths.for_root(root_empty)
+        broker_ensure_dirs(paths_e)?
+        let now_ms = host_now_ms()
+        let state_e = BrokerState.new(
+            BrokerConfig.default_for(root_empty, "fp-gap1-e"), move paths_e, 5002u32, now_ms, std.sys.Clock.now(),
+        )
+        let brw_e = remote_brw_state_new(root_empty, 500u64, 60_000u64)
+        let cli_e = BrokerClient.new(1u64, 102i32, now_ms)
+
+        // Part A: With NO companion on disk, real browser automation commands MUST fail closed (-32011)!
+        let r_open_e = rbsp_dispatch_brw(
+            mut state_e, mut brw_e, mut cli_e, 1i64, "browser.open",
+            "{\"scope\":\"ws-a\",\"url\":\"https://example.com\"}", now_ms,
+        )?
+        assert r_open_e[0].contains("\"browserId\":\"brw-1\"")
+        for kind in ["snapshot", "screenshot", "click", "type", "evaluate", "wait", "readDownload", "discardDownload"] {
+            let r_fail = rbsp_dispatch_brw(
+                mut state_e, mut brw_e, mut cli_e, 2i64, "browser.command",
+                "{\"browserId\":\"brw-1\",\"actor\":\"agent\",\"command\":{\"kind\":\"$kind\"}}", now_ms,
+            )?
+            assert r_fail[0].contains("-32011")
+            assert !r_fail[0].contains("\"ok\":true")
+        }
+
+        // Part B: With mock `browser-agent.mjs` in `<root>/browser-agent.mjs`, exercise full real NDJSON roundtrip!
+        let root = std.path.join(tmp.path(), "daemon-live")
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let jpeg = rbsp_valid_jpeg_b64()
+        let agent_path = std.path.join(root, "browser-agent.mjs")
+        let mock_sh = "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"ready\",\"registration\":{\"label\":\"RemoteMock\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\"],\"browserVersion\":\"Chromium 136.0\"}}'\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *'\"type\":\"shutdown\"'*) exit 0 ;;\n  esac\n  cid=$$(printf '%s' \"$$line\" | sed -n 's/.*\"commandId\":\"\\([^\"]*\\)\".*/\\1/p')\n  case \"$$line\" in\n    *'\"kind\":\"open\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"browserId\":\"comp-tab-7\",\"mode\":\"managed\",\"startedAt\":5000,\"state\":{\"browserId\":\"comp-tab-7\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://remote.test\",\"title\":\"Remote Loaded\",\"loading\":false,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"updatedAt\":5001}}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"snapshot\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"snapshot\",\"tree\":\"- heading Remote Loaded\",\"refCount\":1,\"truncated\":false,\"delta\":false,\"url\":\"https://remote.test\",\"title\":\"Remote Loaded\"}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"streamAttach\"'*)\n      printf '{\"type\":\"event\",\"event\":{\"kind\":\"frame\",\"browserId\":\"comp-tab-7\",\"jpegBase64\":\"$jpeg\",\"cursor\":\"pointer\",\"timestamp\":5010}}\\n'\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"attached\":true}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"streamAck\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"ok\":true}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"streamDetach\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"detached\":true}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"close\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"closed\":true}}\\n' \"$$cid\"\n      ;;\n    *)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"action\",\"state\":{\"browserId\":\"comp-tab-7\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://remote.test/done\",\"title\":\"Done\",\"loading\":false,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"updatedAt\":5020}}}\\n' \"$$cid\"\n      ;;\n  esac\ndone\n"
+        rbsp_write_exec(agent_path, mock_sh)?
+
+        let state = BrokerState.new(
+            BrokerConfig.default_for(root, "fp-gap1-live"), move paths, 5003u32, now_ms, std.sys.Clock.now(),
+        )
+        let brw = remote_brw_state_new(root, 500u64, 60_000u64)
+        let cli = BrokerClient.new(10u64, 103i32, now_ms)
+
+        let r_open = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 10i64, "browser.open",
+            "{\"scope\":\"ws-live\",\"url\":\"https://remote.test\"}", now_ms,
+        )?
+        assert r_open[0].contains("\"browserId\":\"comp-tab-7\"")
+        assert r_open[0].contains("\"title\":\"Remote Loaded\"")
+
+        // Status JSON reports 1 activeTab + 1 running engine!
+        let sw1 = std.json.Writer.with_capacity(128)
+        remote_brw_write_status_json(brw, mut sw1)
+        assert sw1.finish() == "{\"activeTabs\":1,\"engines\":1,\"viewers\":0,\"inFlightCommands\":0}"
+
+        // Real snapshot roundtrip returns companion ARIA tree!
+        let r_snap = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 11i64, "browser.command",
+            "{\"browserId\":\"comp-tab-7\",\"actor\":\"agent\",\"command\":{\"kind\":\"snapshot\"}}", now_ms + 10i64,
+        )?
+        assert r_snap[0].contains("\"tree\":\"- heading Remote Loaded\"")
+
+        // streamAttach receives pushed companion `browser.frame` notification!
+        let r_att = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 12i64, "browser.streamAttach",
+            "{\"browserId\":\"comp-tab-7\",\"viewerId\":\"v-live\",\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1}}",
+            now_ms + 20i64,
+        )?
+        let saw_frame = false
+        for i in 0..r_att.len() {
+            if r_att[i].contains("\"browser.frame\"") && r_att[i].contains("\"comp-tab-7\"") { saw_frame = true }
+        }
+        assert saw_frame
+
+        // streamAck + streamDetach + close.
+        let r_ack = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 13i64, "browser.streamAck",
+            "{\"browserId\":\"comp-tab-7\",\"viewerId\":\"v-live\",\"seq\":1}", now_ms + 30i64,
+        )?
+        assert r_ack[0].contains("\"ok\":true")
+        let r_det = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 14i64, "browser.streamDetach",
+            "{\"browserId\":\"comp-tab-7\",\"viewerId\":\"v-live\"}", now_ms + 40i64,
+        )?
+        assert r_det.len() >= 2 && r_det[0].contains("\"browser.state\"")
+        assert r_det[r_det.len() - 1].contains("\"detached\":true")
+
+        let comp_pid = match brw.companion { .Some(c) => c.child_pid, .None => 0i32 }
+        assert comp_pid > 1i32
+
+        let r_cls = rbsp_dispatch_brw(
+            mut state, mut brw, mut cli, 15i64, "browser.close",
+            "{\"browserId\":\"comp-tab-7\",\"reason\":\"user_closed\"}", now_ms + 50i64,
+        )?
+        assert r_cls[r_cls.len() - 1].contains("\"closed\":true")
+
+        // Before idle threshold (500ms): companion stays warm.
+        remote_brw_tick(mut state, mut brw, now_ms + 200i64, true)
+        let sw2 = std.json.Writer.with_capacity(128)
+        remote_brw_write_status_json(brw, mut sw2)
+        assert sw2.finish().contains("\"engines\":1")
+
+        // Past idle threshold (`50 + 500 = 550`): companion reaped cleanly!
+        remote_brw_tick(mut state, mut brw, now_ms + 600i64, true)
+        let sw3 = std.json.Writer.with_capacity(128)
+        remote_brw_write_status_json(brw, mut sw3)
+        assert sw3.finish().contains("\"engines\":0")
+        assert sysmon_read_proc_stat(comp_pid.to_u32()).is_none()
+    }
+}
+
+// ============================================================================
+// Test 3 (Gap 4): Non-Blocking Sleeping CLI Schedule, Concurrent RPC Latency,
+//                 Stripped `--model`/`--effort` & `-m`/`model_reasoning_effort`
+// ============================================================================
+
+test "Gap 4: non-blocking sleeping CLI schedules stay responsive and forward stripped model/thinkingLevel flags" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-gap4-nonblock")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let work_cwd = std.path.join(tmp.path(), "ws")
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let claude_argv_log = std.path.join(tmp.path(), "claude-argv.txt")
+        let codex_argv_log = std.path.join(tmp.path(), "codex-argv.txt")
+        std.sys.Fs.make_dir_all(work_cwd)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+
+        // Fake `claude`: logs argv, sleeps 300ms, outputs `--output-format json` payload.
+        rbsp_write_exec(
+            std.path.join(bin_dir, "claude"),
+            "#!/bin/sh\nprintf '%s\\n' \"$$@\" > \"$claude_argv_log\"\nsleep 0.3\nprintf '%s\\n' '{\"result\":\"claude-nonblock-ok\",\"session_id\":\"cl-sid-9\"}'\n",
+        )?
+        // Fake `codex`: logs argv and outputs text.
+        rbsp_write_exec(
+            std.path.join(bin_dir, "codex"),
+            "#!/bin/sh\nprintf '%s\\n' \"$$@\" > \"$codex_argv_log\"\nprintf 'codex-nonblock-ok\\n'\n",
+        )?
+
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(
+            BrokerConfig.default_for(root, "fp-gap4-nb"), move paths, 5004u32, now_ms, std.sys.Clock.now(),
+        )
+        let sched = remote_sched_state_new(root)
+        let login_env = login_env_skipped()
+        let cur_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        login_env.overlay.insert("PATH", "$bin_dir:$cur_path")
+
+        let cli = BrokerClient.new(20u64, 201i32, now_ms)
+        let _ = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli, 1i64, "schedules.bind",
+            "{\"scope\":\"host-nb\",\"localIds\":[]}", now_ms,
+        )?
+        let cwd_enc = std.json.encode<str>(work_cwd)
+        let spec_claude = "{\"id\":\"sched-cl\",\"name\":\"ClaudeNB\",\"prompt\":\"audit code\",\"cwd\":$cwd_enc,\"runtimeId\":\"claude\",\"model\":\"claude:claude-sonnet-4-6\",\"thinkingLevel\":\"high\",\"cron\":\"0 * * * *\",\"timezone\":\"UTC\",\"isolation\":\"local\",\"status\":\"active\",\"updatedAt\":$now_ms}"
+        let _ = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli, 2i64, "schedules.upsert",
+            "{\"schedule\":$spec_claude}", now_ms,
+        )?
+
+        // 1. Launch sleeping `claude` via `schedules.runNow` -> MUST return immediately (non-blocking)!
+        let t0 = std.sys.Clock.now()
+        let r_launch = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli, 3i64, "schedules.runNow",
+            "{\"id\":\"sched-cl\"}", now_ms,
+        )?
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert elapsed_ms < 250u64
+        assert remote_sched_has_in_flight(sched)
+        // `runNow` reply is deferred until job completes (not prematurely returned!).
+        assert r_launch.is_empty()
+
+        // 2. Concurrent RPC (`schedules.pullRuns`) executes immediately while child sleeps!
+        let t1 = std.sys.Clock.now()
+        let r_pull = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli, 4i64, "schedules.pullRuns", "{}", now_ms,
+        )?
+        let pull_ms = (std.sys.Clock.now() - t1) / 1_000_000u64
+        assert pull_ms < 50u64
+        assert r_pull.len() == 1 && r_pull[0].contains("\"status\":\"running\"")
+
+        // Place client back in `state.clients` (just like `remote_daemon.blood` event loop) and poll until done.
+        state.clients.insert(201i32, move cli)
+        rbsp_poll_until_idle(mut state, mut sched, 5_000u64)
+        assert !remote_sched_has_in_flight(sched)
+
+        let .Some(cli_after) = state.clients.remove(201i32) else {
+            fail ServerError.Assertion { detail: "missing client after poll" }
+        }
+        let frames = rbsp_drain_client_frames(mut cli_after)?
+        let saw_reply = false
+        for i in 0..frames.len() {
+            if frames[i].contains("\"id\":3") && frames[i].contains("claude-nonblock-ok") && frames[i].contains("cl-sid-9") {
+                saw_reply = true
+            }
+        }
+        assert saw_reply
+
+        // Verify stripped `--model claude-sonnet-4-6` and `--effort high` argv!
+        let cl_argv = std.sys.Fs.read_text(claude_argv_log)?
+        assert cl_argv.contains("--model\nclaude-sonnet-4-6\n")
+        assert cl_argv.contains("--effort\nhigh\n")
+        assert cl_argv.contains("--disallowedTools\nAskUserQuestion\n")
+        assert !cl_argv.contains("claude:claude-sonnet-4-6")
+
+        // 3. Also verify `codex` stripped `-m o3` and `-c model_reasoning_effort="medium"`.
+        let spec_codex = "{\"id\":\"sched-cx\",\"name\":\"CodexNB\",\"prompt\":\"check diff\",\"cwd\":$cwd_enc,\"runtimeId\":\"codex\",\"model\":\"codex:o3\",\"thinkingLevel\":\"medium\",\"cron\":\"0 * * * *\",\"timezone\":\"UTC\",\"isolation\":\"local\",\"status\":\"active\",\"updatedAt\":$now_ms}"
+        let _ = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli_after, 5i64, "schedules.upsert",
+            "{\"schedule\":$spec_codex}", now_ms,
+        )?
+        let _ = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli_after, 6i64, "schedules.runNow",
+            "{\"id\":\"sched-cx\"}", now_ms,
+        )?
+        state.clients.insert(201i32, move cli_after)
+        rbsp_poll_until_idle(mut state, mut sched, 5_000u64)
+        assert !remote_sched_has_in_flight(sched)
+        let cx_argv = std.sys.Fs.read_text(codex_argv_log)?
+        assert cx_argv.contains("exec\ncheck diff\n")
+        assert cx_argv.contains("--skip-git-repo-check\n")
+        assert cx_argv.contains("-m\no3\n")
+        assert cx_argv.contains("model_reasoning_effort=\"medium\"\n")
+        assert !cx_argv.contains("codex:o3")
+    }
+}
+
+// ============================================================================
+// Test 4 (Gap 4): Mid-Run `guard(pause)` Process-Group Kill + Worktree Cleanup
+//                 + Provisional Receipt Removal + `schedules.runDiscarded`
+// ============================================================================
+
+test "Gap 4: mid-run guard(pause) kills process group, cleans worktree, removes provisional receipt, and emits schedules.runDiscarded" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-gap4-abort")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let repo = std.path.join(tmp.path(), "git-repo")
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let pids_file = std.path.join(tmp.path(), "pids.txt")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.write(std.path.join(repo, "README.md"), std.bytes.of_str("abort test\n"))?
+        for args in [
+            ["init", "-b", "main"],
+            ["config", "user.email", "test@invalid.local"],
+            ["config", "user.name", "Test"],
+            ["add", "--", "."],
+            ["commit", "-m", "init"],
+        ] {
+            let cmd = std.sys.command("git")
+            std.sys.arg(mut cmd, "-C"); std.sys.arg(mut cmd, repo)
+            for a in args { std.sys.arg(mut cmd, a) }
+            let out = std.sys.Process.run_status(cmd)?
+            assert out.status is .Code { code: 0u8 }
+        }
+
+        // Sleeping fake `claude` that spawns a background child in the same process group and records both PIDs.
+        rbsp_write_exec(
+            std.path.join(bin_dir, "claude"),
+            "#!/bin/sh\nsleep 30 &\nchild_pid=$$!\nprintf '%s %s\\n' \"$$$$\" \"$$child_pid\" > \"$pids_file\"\nwait\n",
+        )?
+
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(
+            BrokerConfig.default_for(root, "fp-gap4-abort"), move paths, 5005u32, now_ms, std.sys.Clock.now(),
+        )
+        let sched = remote_sched_state_new(root)
+        let login_env = login_env_skipped()
+        let cur_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        login_env.overlay.insert("PATH", "$bin_dir:$cur_path")
+        let cli = BrokerClient.new(30u64, 301i32, now_ms)
+
+        let _ = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli, 1i64, "schedules.bind",
+            "{\"scope\":\"host-ab\",\"localIds\":[]}", now_ms,
+        )?
+        let repo_enc = std.json.encode<str>(repo)
+        let spec_json = "{\"id\":\"sched-ab\",\"name\":\"AbortWT\",\"prompt\":\"long task\",\"cwd\":$repo_enc,\"runtimeId\":\"claude\",\"cron\":\"0 * * * *\",\"timezone\":\"UTC\",\"isolation\":\"worktree\",\"status\":\"active\",\"updatedAt\":$now_ms}"
+        let _ = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli, 2i64, "schedules.upsert",
+            "{\"schedule\":$spec_json}", now_ms,
+        )?
+        let _ = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli, 3i64, "schedules.runNow",
+            "{\"id\":\"sched-ab\"}", now_ms,
+        )?
+        assert remote_sched_has_in_flight(sched)
+        assert sched.pending_runs.len() == 1u64
+
+        // Wait briefly for fake CLI to spawn background sleeper and write `pids.txt`.
+        let wait_dl = std.sys.Clock.now() + 3_000_000_000u64
+        while std.sys.Clock.now() < wait_dl {
+            if (try std.sys.Fs.stat(pids_file)) is .Ok(_) { break }
+            rbsp_poll_pause(15u64)
+        }
+        let pids_txt = std.sys.Fs.read_text(pids_file)?.trim()
+        let sp = host_str_find_byte(pids_txt, ' ', 0u64) ?? 0u64
+        assert sp > 0u64
+        let parent_s = host_str_slice(pids_txt, 0u64, sp)
+        let grand_s = host_str_slice(pids_txt, sp + 1u64, pids_txt.len()).trim()
+        let parent_pid: u32 = 0u32
+        for k in 0..parent_s.len() { parent_pid = parent_pid * 10u32 + (parent_s.byte(k) - '0').to_u32() }
+        let grand_pid: u32 = 0u32
+        for k in 0..grand_s.len() { grand_pid = grand_pid * 10u32 + (grand_s.byte(k) - '0').to_u32() }
+        assert parent_pid > 1u32 && grand_pid > 1u32
+
+        // Isolated worktree exists while running.
+        let wt_during = match try std.sys.Fs.list(sched.worktree_root) { .Ok(e) => e.len(), .Err(_) => 0u64 }
+        assert wt_during == 1u64
+
+        // Trigger mid-run `schedules.guard(prepare -> apply: pause)`!
+        let r_prep = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli, 4i64, "schedules.guard",
+            "{\"phase\":\"prepare\",\"token\":\"tok-ab\",\"operation\":\"pause\",\"ids\":[\"sched-ab\"]}", now_ms,
+        )?
+        assert r_prep[0].contains("\"status\":\"ready\"")
+        let r_apply = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli, 5i64, "schedules.guard",
+            "{\"phase\":\"apply\",\"token\":\"tok-ab\"}", now_ms,
+        )?
+
+        let saw_discarded = false
+        let saw_run_now_err = false
+        let saw_applied = false
+        for i in 0..r_apply.len() {
+            if r_apply[i].contains("\"schedules.runDiscarded\"") && r_apply[i].contains("\"scheduleId\":\"sched-ab\"") {
+                saw_discarded = true
+            }
+            if r_apply[i].contains("\"id\":3") && r_apply[i].contains("\"error\"") {
+                saw_run_now_err = true
+            }
+            if r_apply[i].contains("\"id\":5") && r_apply[i].contains("\"status\":\"applied\"") {
+                saw_applied = true
+            }
+        }
+        assert saw_discarded
+        assert saw_run_now_err
+        assert saw_applied
+        assert !remote_sched_has_in_flight(sched)
+        assert sched.pending_runs.is_empty()
+        assert sched.schedules[0].status == "paused"
+
+        // Worktree MUST be cleaned up!
+        let wt_after = match try std.sys.Fs.list(sched.worktree_root) { .Ok(e) => e.len(), .Err(_) => 0u64 }
+        assert wt_after == 0u64
+
+        // Both parent AND background grandchild in the process group MUST be dead!
+        let dead_dl = std.sys.Clock.now() + 2_000_000_000u64
+        while std.sys.Clock.now() < dead_dl {
+            let p_dead = (try std.sys.Process.kill(parent_pid.to_u64(), 0)) is .Err(_)
+            let g_dead = (try std.sys.Process.kill(grand_pid.to_u64(), 0)) is .Err(_)
+            if p_dead && g_dead { break }
+            rbsp_poll_pause(20u64)
+        }
+        assert (try std.sys.Process.kill(parent_pid.to_u64(), 0)) is .Err(_)
+        assert (try std.sys.Process.kill(grand_pid.to_u64(), 0)) is .Err(_)
+    }
+}
+
+// ============================================================================
+// Test 5 (Gap 4): Single-Turn Non-Interactive ACP Handshake (`opencode`) &
+//                 Immediate Abort on `session/request_permission`
+// ============================================================================
+
+test "Gap 4: non-interactive single-turn ACP schedule completes cleanly and aborts on interactive permission request" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-gap4-acp")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let work_cwd = std.path.join(tmp.path(), "ws")
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let mode_file = std.path.join(tmp.path(), "acp-mode.txt")
+        std.sys.Fs.make_dir_all(work_cwd)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+
+        // Fake `opencode` speaking ACP stdio (`opencode acp`): switches behavior via `mode_file`.
+        rbsp_write_exec(
+            std.path.join(bin_dir, "opencode"),
+            "#!/bin/sh\nmode=$$(cat \"$mode_file\")\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *'\"method\":\"initialize\"'*)\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\n      ;;\n    *'\"method\":\"session/new\"'*)\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-sess-42\"}}'\n      ;;\n    *'\"method\":\"session/prompt\"'*)\n      if [ \"$$mode\" = \"ask\" ]; then\n        printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/request_permission\",\"params\":{\"tool\":\"bash\"}}'\n        sleep 30\n      else\n        printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"content\":{\"text\":\"acp-result-ok\"}}}}'\n        printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}'\n      fi\n      ;;\n  esac\ndone\n",
+        )?
+
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(
+            BrokerConfig.default_for(root, "fp-gap4-acp"), move paths, 5006u32, now_ms, std.sys.Clock.now(),
+        )
+        let sched = remote_sched_state_new(root)
+        let login_env = login_env_skipped()
+        let cur_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        login_env.overlay.insert("PATH", "$bin_dir:$cur_path")
+        let cli = BrokerClient.new(40u64, 401i32, now_ms)
+
+        let _ = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli, 1i64, "schedules.bind",
+            "{\"scope\":\"host-acp\",\"localIds\":[]}", now_ms,
+        )?
+        let cwd_enc = std.json.encode<str>(work_cwd)
+        let spec_acp = "{\"id\":\"sched-oc\",\"name\":\"OpenCodeACP\",\"prompt\":\"summarize\",\"cwd\":$cwd_enc,\"runtimeId\":\"opencode\",\"model\":\"opencode:glm-5\",\"thinkingLevel\":\"low\",\"cron\":\"0 * * * *\",\"timezone\":\"UTC\",\"isolation\":\"local\",\"status\":\"active\",\"updatedAt\":$now_ms}"
+        let _ = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli, 2i64, "schedules.upsert",
+            "{\"schedule\":$spec_acp}", now_ms,
+        )?
+
+        // Case A: clean single-turn ACP completes with `acp-result-ok` and `acp-sess-42`.
+        std.sys.Fs.write(mode_file, std.bytes.of_str("ok"))?
+        let _ = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli, 3i64, "schedules.runNow",
+            "{\"id\":\"sched-oc\"}", now_ms,
+        )?
+        state.clients.insert(401i32, move cli)
+        rbsp_poll_until_idle(mut state, mut sched, 5_000u64)
+        assert !remote_sched_has_in_flight(sched)
+        let .Some(cli2) = state.clients.remove(401i32) else { fail ServerError.Assertion { detail: "missing cli2" } }
+        let frames1 = rbsp_drain_client_frames(mut cli2)?
+        let saw_ok = false
+        for i in 0..frames1.len() {
+            if frames1[i].contains("\"id\":3") && frames1[i].contains("acp-result-ok") && frames1[i].contains("acp-sess-42") {
+                saw_ok = true
+            }
+        }
+        assert saw_ok
+
+        // Case B: interactive permission request MUST abort immediately and fail with explicit message!
+        std.sys.Fs.write(mode_file, std.bytes.of_str("ask"))?
+        let _ = rbsp_dispatch_sched(
+            mut state, mut sched, login_env, mut cli2, 4i64, "schedules.runNow",
+            "{\"id\":\"sched-oc\"}", now_ms + 100i64,
+        )?
+        state.clients.insert(401i32, move cli2)
+        rbsp_poll_until_idle(mut state, mut sched, 5_000u64)
+        assert !remote_sched_has_in_flight(sched)
+        let .Some(cli3) = state.clients.remove(401i32) else { fail ServerError.Assertion { detail: "missing cli3" } }
+        let frames2 = rbsp_drain_client_frames(mut cli3)?
+        let saw_perm_abort = false
+        for i in 0..frames2.len() {
+            if frames2[i].contains("\"id\":4")
+                && frames2[i].contains("\"status\":\"failed\"")
+                && frames2[i].contains("Interactive approval requested during unattended scheduled run") {
+                saw_perm_abort = true
+            }
+        }
+        assert saw_perm_abort
+    }
+}

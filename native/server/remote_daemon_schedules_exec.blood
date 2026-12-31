@@ -1,0 +1,1175 @@
+namespace yuki_server
+
+// ============================================================================
+// Gap 4 Non-Blocking Concurrent Remote Schedules Execution Engine
+// (`native/server/remote_daemon_schedules_exec.blood`)
+//
+// Pre-split from `remote_daemon_schedules.blood` (keeping both files well under
+// the 1,800-line ceiling):
+// - Non-blocking concurrent `in_flight` job pool (default max 2) with raw-mode
+//   process-group isolation (`setsid()`) and zero event-loop blocking, while
+//   keeping `RemoteSchedState` non-linear for full compatibility with existing
+//   callers.
+// - Stripped `<runtime>:` `model` and `thinkingLevel` argv forwarding for `claude`
+//   and `codex`, plus single-turn non-interactive ACP stdio handshake for other
+//   catalog runtimes (immediately aborting on interactive permission/question
+//   requests).
+// - `(pid, starttime_ticks)`-verified process-group termination (PM 141/146) and
+//   `(dev, ino)`-verified isolated Git worktree cleanup (PM 040) on completion,
+//   timeout, `guard(pause|archive|delete)`, `delete`, `upsert(paused)`, and
+//   `shutdown` (emitting `schedules.runDiscarded`, PM 017/068).
+// ============================================================================
+
+priv const REMOTE_SCHED_DEFAULT_TIMEOUT_MS: i64 = 1_800_000i64
+priv const REMOTE_SCHED_MAX_OUTPUT_BYTES: u64 = 65_536u64
+priv const REMOTE_SCHED_ACP_MAX_LINE_BYTES: u64 = 1_048_576u64
+
+pub enum RemoteSchedAcpStage {
+    None
+    InitSent
+    SessionSent
+    PromptSent { native_session_id: str }
+}
+
+pub struct RemoteSchedWorktreeGuard {
+    pub source_cwd: str
+    pub target_cwd: str
+    pub file_id: std.sys.FileId
+    pub env_pairs: Vec<str>
+}
+
+pub struct RemoteSchedInFlightJob {
+    pub schedule_id: str
+    pub claim_token: str
+    pub run_id: str
+    pub spec: RemoteSchedSpec
+    pub running_run: RemoteSchedRun
+    pub trigger: str                // "schedule" | "manual"
+    pub effective_cwd: str
+    pub manual_req_id: Option<i64>
+    pub manual_client_fd: Option<i32>
+    pub manual_client_id: Option<u64>
+    pub master_fd: i32
+    pub child_pid: i32
+    pub child_starttime: Option<u64>
+    pub stderr_path: str
+    pub stdout_buf: std.bytes.Bytes
+    pub acp_mode: bool
+    pub acp_stage: RemoteSchedAcpStage
+    pub acp_line_buf: std.bytes.Bytes
+    pub acp_text_out: std.bytes.Bytes
+    pub started_at_ms: i64
+    pub deadline_ms: i64
+    pub worktree: Option<RemoteSchedWorktreeGuard>
+    pub aborted_reason: Option<str>
+}
+
+pub enum RemoteSchedStartOutcome {
+    Finished { run: RemoteSchedRun }
+    Pending { run_id: str }
+    Failed { error: str }
+}
+
+/// Returns `true` when any scheduled subprocess is currently running in `in_flight`
+/// (used by `remote_daemon.blood` to drop the event-loop poll wait to 10ms).
+pub fn remote_sched_has_in_flight(state: RemoteSchedState) -> bool {
+    !state.in_flight.is_empty()
+}
+
+// ----------------------------------------------------------------------------
+// Worktree Isolation & Cleanup (`(dev, ino)` verified — PM 040)
+// ----------------------------------------------------------------------------
+
+priv fn remote_sched_run_git(cwd: str, args: Vec<str>, env_pairs: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, cwd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let clean_env: Vec<str> = ["GIT_TERMINAL_PROMPT=0"]
+    for i in 0..env_pairs.len() {
+        let p = env_pairs[i]
+        if p.starts_with("GIT_DIR=") || p.starts_with("GIT_WORK_TREE=") || p.starts_with("GIT_INDEX_FILE=") { continue }
+        clean_env.push(p.clone())
+    }
+    cmd.env = .Some(clean_env)
+    std.sys.timeout(mut cmd, 60_000_000_000u64)
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(err) => return .Err("git could not be run: ${io_err("schedules.git", err).format()}"),
+    }
+    let code: u8 = match out.status { .Code { code: c } => c, _ => 1u8 }
+    if code != 0u8 {
+        let se = out.stderr.trim()
+        return .Err(if se.is_empty() { "git exited with $code" } else { se })
+    }
+    .Ok(out.stdout.trim())
+}
+
+priv fn remote_sched_create_worktree(
+    source_cwd: str,
+    worktree_root: str,
+    run_id: str,
+    env_pairs: Vec<str>,
+) -> Result<RemoteSchedWorktreeGuard, str> needs { std.sys.Fs, std.sys.Process } {
+    let repo_root = match remote_sched_run_git(source_cwd, ["rev-parse", "--show-toplevel"], env_pairs) {
+        .Ok(r) if !r.is_empty() => r,
+        .Ok(_) => return .Err("Cannot run worktree-isolated schedule in $source_cwd: directory is not inside a Git worktree"),
+        .Err(e) => return .Err("Cannot run worktree-isolated schedule in $source_cwd: $e"),
+    }
+    let pref_len = if run_id.len() < 12u64 { run_id.len() } else { 12u64 }
+    let prefix = host_str_slice(run_id, 0u64, pref_len)
+    if prefix.is_empty() || host_str_contains_byte(prefix, '/') || host_str_contains_byte(prefix, '\\') {
+        return .Err("Invalid schedule run ID")
+    }
+    if (try broker_ensure_private_dir(worktree_root)) is .Err(e) { return .Err(e.format()) }
+    let target = std.path.join(worktree_root, "sched-$prefix")
+    // Atomic exclusive directory reservation — collision fails before any cleanup path (PM 040).
+    if (try std.sys.Fs.create_dir_mode(target, HOST_DIR_MODE)) is .Err(err) {
+        return .Err("Failed to reserve schedule worktree directory '$target': ${io_err("schedules.wt_mkdir", err).format()}")
+    }
+    let st = match try std.sys.Fs.lstat(target) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(io_err("schedules.wt_lstat", err).format()),
+    }
+    let .Some(file_id) = st.file_id() else {
+        return .Err("Failed to capture schedule worktree identity")
+    }
+    if remote_sched_run_git(repo_root, ["worktree", "add", "--detach", target.clone(), "HEAD"], env_pairs) is .Err(err) {
+        if (try std.sys.Fs.lstat(target)) is .Ok(cur) && cur.kind == .Dir && cur.file_id() == .Some(file_id) {
+            std.sys.Fs.remove_tree(target) ?? ()
+        }
+        return .Err("Failed to create isolated Git worktree from $repo_root: $err")
+    }
+    .Ok(RemoteSchedWorktreeGuard { source_cwd: source_cwd.clone(), target_cwd: target, file_id, env_pairs: env_pairs.clone() })
+}
+
+priv fn remote_sched_cleanup_worktree(wt: RemoteSchedWorktreeGuard) needs { std.sys.Fs, std.sys.Process } {
+    let still_owned = match try std.sys.Fs.lstat(wt.target_cwd) {
+        .Ok(cur) => cur.kind == .Dir && cur.file_id() == .Some(wt.file_id),
+        .Err(_) => false,
+    }
+    if !still_owned { return }
+    if remote_sched_run_git(wt.source_cwd, ["worktree", "remove", "--force", wt.target_cwd.clone()], wt.env_pairs) is .Err(_) {
+        if (try std.sys.Fs.lstat(wt.target_cwd)) is .Ok(cur) && cur.kind == .Dir && cur.file_id() == .Some(wt.file_id) {
+            std.sys.Fs.remove_tree(wt.target_cwd) ?? ()
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Pending-Run Store Helpers & Model/ThinkingLevel Flag Builders
+// ----------------------------------------------------------------------------
+
+priv fn remote_sched_set_pending_run(mut st: RemoteSchedState, move run: RemoteSchedRun) {
+    for i in 0..st.pending_runs.len() {
+        if st.pending_runs[i].id == run.id {
+            st.pending_runs[i] = move run
+            return
+        }
+    }
+    st.pending_runs.push(move run)
+}
+
+priv fn remote_sched_delete_pending_run(mut st: RemoteSchedState, run_id: str) {
+    let kept: Vec<RemoteSchedRun> = []
+    for r in move std.mem.take(mut st.pending_runs) {
+        if r.id != run_id { kept.push(move r) }
+    }
+    st.pending_runs = move kept
+}
+
+priv fn remote_sched_can_start(st: RemoteSchedState, spec: RemoteSchedSpec, manual: bool) -> bool {
+    let .Some(idx) = remote_sched_find_idx(st, spec.id) else { return false }
+    let latest = st.schedules[idx]
+    if latest.cwd != spec.cwd { return false }
+    if manual { return true }
+    let aborted = st.claims.lookup(spec.id) ?? true
+    !aborted && latest.status == "active"
+}
+
+/// Strips `<runtime>:` prefix from an agent model id (e.g. `"claude:claude-sonnet-4-6"` -> `"claude-sonnet-4-6"`).
+priv fn remote_sched_strip_model_prefix(model_opt: Option<str>) -> Option<str> {
+    let .Some(raw) = model_opt else { return .None }
+    let cut: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw.byte(i) == ':' {
+            cut = .Some(i)
+            break
+        }
+    }
+    let stripped = match cut {
+        .Some(idx) if idx > 0u64 => host_str_slice(raw, idx + 1u64, raw.len()).trim(),
+        _ => raw.trim(),
+    }
+    if stripped.is_empty() { .None } else { .Some(stripped) }
+}
+
+priv fn remote_sched_append_bounded(mut dst: std.bytes.Bytes, chunk: [u8], cap: u64) {
+    if dst.len() >= cap || chunk.len == 0u64 { return }
+    let room = cap - dst.len()
+    let take = if chunk.len < room { chunk.len } else { room }
+    for i in 0..take { dst.push_byte(chunk[i]) }
+}
+
+priv fn remote_sched_encode_acp_session_new(
+    id: u64,
+    cwd: str,
+    model_opt: Option<str>,
+    thinking_opt: Option<str>,
+) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.field_str("method", "session/new")
+    w.key("params")
+    w.begin_object()
+    w.field_str("cwd", cwd)
+    w.key("mcpServers"); w.begin_array(); w.end_array()
+    if model_opt is .Some(m) { w.field_str("model", m) }
+    if thinking_opt is .Some(t) { w.field_str("thinkingLevel", t) }
+    if model_opt.is_some() || thinking_opt.is_some() {
+        w.key("_meta")
+        w.begin_object()
+        if model_opt is .Some(m) { w.field_str("model", m) }
+        if thinking_opt is .Some(t) { w.field_str("effort", t) }
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn remote_sched_parse_claude_output(raw: str) -> (Option<str>, Option<str>) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return (.None, .None) }
+    if trimmed.byte(0) == '{' {
+        let b = host_str_bytes(trimmed)
+        let cur = std.json.Cursor.new(b.view_of())
+        if host_json_parse_object(mut cur) is .Ok(doc) {
+            let sid: Option<str> = match acp_json_opt_str(doc, "session_id") {
+                .Some(s) => .Some(s),
+                .None => acp_json_opt_str(doc, "sessionId"),
+            }
+            if acp_json_opt_str(doc, "result") is .Some(res_txt) {
+                let rt = res_txt.trim()
+                return (if rt.is_empty() { .None } else { .Some(rt) }, sid)
+            }
+        }
+    }
+    (.Some(trimmed), .None)
+}
+
+priv fn remote_sched_read_and_remove_stderr(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let read_ok = match try std.sys.Fs.read_into(path, mut buf) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    std.sys.Fs.remove(path) ?? ()
+    if !read_ok { return "" }
+    if buf.len() > REMOTE_SCHED_MAX_OUTPUT_BYTES {
+        let cap = std.bytes.Bytes.with_capacity(REMOTE_SCHED_MAX_OUTPUT_BYTES)
+        for i in 0..REMOTE_SCHED_MAX_OUTPUT_BYTES { cap.push_byte(buf.byte(i)) }
+        return cap.into_str_lossy().trim()
+    }
+    buf.into_str_lossy().trim()
+}
+
+// ----------------------------------------------------------------------------
+// Verified Process-Group Termination (`(pid, starttime_ticks)` — PM 141/146)
+// ----------------------------------------------------------------------------
+
+priv fn remote_sched_pid_matches(pid: i32, expected_start: Option<u64>) -> bool needs { PtyFfi, std.sys.Fs } {
+    if pid <= 1i32 { return false }
+    match expected_start {
+        .Some(exp) => match sysmon_read_proc_stat(pid.to_u32()) {
+            .Some(cur) => cur.id.starttime_ticks == exp,
+            .None => false,
+        },
+        .None => true,
+    }
+}
+
+priv fn remote_sched_kill_job_group(
+    master_fd: i32,
+    pid: i32,
+    exp: Option<u64>,
+    stderr_path: str,
+) needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
+    let oc: Vec<i32> = [0i32]
+    let os: Vec<i32> = [0i32]
+    let exited = if pid > 1i32 {
+        PtyFfi.try_wait(pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) != 0i32
+    } else {
+        true
+    }
+    if !exited && remote_sched_pid_matches(pid, exp) {
+        let _ = PtyFfi.kill_group(pid, PTY_SIG_TERM)
+        let term_dl = std.sys.Clock.now() + 150_000_000u64
+        while std.sys.Clock.now() < term_dl {
+            if PtyFfi.try_wait(pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) != 0i32 {
+                exited = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        if !exited && remote_sched_pid_matches(pid, exp) {
+            let _ = PtyFfi.kill_group(pid, PTY_SIG_KILL)
+            let kill_dl = std.sys.Clock.now() + 300_000_000u64
+            while std.sys.Clock.now() < kill_dl {
+                if PtyFfi.try_wait(pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) != 0i32 {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
+    }
+    if master_fd >= 0i32 {
+        let _ = PtyFfi.close_fd(master_fd)
+    }
+    if !stderr_path.is_empty() {
+        std.sys.Fs.remove(stderr_path) ?? ()
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Finalization, Reply Delivery & Abort Cleanup
+// ----------------------------------------------------------------------------
+
+priv fn remote_sched_send_manual_reply(
+    mut state: BrokerState,
+    client_fd_opt: Option<i32>,
+    client_id_opt: Option<u64>,
+    req_id_opt: Option<i64>,
+    run_res: Result<RemoteSchedRun, str>,
+) {
+    let .Some(req_id) = req_id_opt else { return }
+    let .Some(cfd) = client_fd_opt else { return }
+    let .Some(cid) = client_id_opt else { return }
+    if state.clients.remove(cfd) is .Some(cli) {
+        if cli.id == cid && !cli.closed {
+            match run_res {
+                .Ok(run) => {
+                    let w = std.json.Writer.with_capacity(512)
+                    w.begin_object()
+                    w.key("run")
+                    remote_sched_write_run(mut w, run)
+                    w.end_object()
+                    remote_send_result(mut state, mut cli, req_id, w.finish())
+                },
+                .Err(msg) => remote_send_error(mut state, mut cli, req_id, BROKER_ERR_RUNTIME_ERROR, msg, .None),
+            }
+        }
+        state.clients.insert(cfd, move cli)
+    }
+}
+
+priv fn remote_sched_finalize_run(
+    mut state: BrokerState,
+    mut st: RemoteSchedState,
+    spec: RemoteSchedSpec,
+    move running_in: RemoteSchedRun,
+    trigger: str,
+    effective_cwd: str,
+    output: Option<str>,
+    err_opt: Option<str>,
+    native_sid: Option<str>,
+    target_gone: bool,
+    finished_at: i64,
+) -> RemoteSchedRun needs { std.sys.Fs, std.sys.Random } {
+    let manual = trigger == "manual"
+    let schedule_id = spec.id.clone()
+    let latest_idx = remote_sched_find_idx(st, schedule_id)
+    let base_count = match latest_idx {
+        .Some(idx) => st.schedules[idx].run_count,
+        .None => spec.run_count,
+    }
+    let new_count = base_count + (if trigger == "schedule" { 1i64 } else { 0i64 })
+    let new_status = spec.status.clone()
+    let new_next: Option<i64> = .None
+
+    if target_gone {
+        new_status = "completed"
+        new_next = .None
+    } else if latest_idx is .Some(idx) {
+        let latest = st.schedules[idx]
+        let plan = remote_sched_to_plan(latest, false, false)
+        let trig_enum = if manual { SchedTrigger.Manual } else { SchedTrigger.Schedule }
+        let claim_floor: Option<i64> = match latest.next_run_at {
+            .Some(v) => .Some(v),
+            .None => running_in.next_run_at,
+        }
+        match try sched_after_run(plan, spec.cron, 0i32, trig_enum, new_count, finished_at, claim_floor) {
+            .Ok(prog) => {
+                new_status = match prog.status {
+                    .Active => "active",
+                    .Paused => "paused",
+                    .Completed => "completed",
+                }
+                if new_status == "active" && !manual {
+                    let computed = remote_sched_next_run(latest.cron, finished_at, latest.timezone)
+                    let same_cad = latest.cron == spec.cron && latest.timezone == spec.timezone
+                    let floor_opt = if same_cad { claim_floor } else { latest.next_run_at }
+                    new_next = match (computed, floor_opt) {
+                        (.Some(c), .Some(f)) => .Some(if f > c { f } else { c }),
+                        (.Some(c), .None) => .Some(c),
+                        (.None, _) => .None,
+                    }
+                } else {
+                    new_next = prog.next_run_at
+                }
+            },
+            .Err(_) => {
+                new_status = latest.status.clone()
+                new_next = latest.next_run_at
+            },
+        }
+    }
+
+    if latest_idx is .Some(idx) {
+        st.schedules[idx].status = new_status.clone()
+        st.schedules[idx].next_run_at = new_next
+        st.schedules[idx].run_count = new_count
+        st.schedules[idx].updated_at = finished_at
+    }
+
+    let receipt = move running_in
+    receipt.cwd = effective_cwd.clone()
+    receipt.native_session_id = native_sid.clone()
+    receipt.output = output.clone()
+    receipt.error = err_opt.clone()
+    receipt.target_gone = target_gone
+    receipt.finished_at = .Some(finished_at)
+    receipt.status = if err_opt.is_none() { "succeeded" } else { "failed" }
+    receipt.next_run_at = new_next
+    receipt.schedule_status = new_status
+    receipt.run_count = new_count
+
+    let _ = st.claims.remove(schedule_id)
+    remote_sched_set_pending_run(mut st, move receipt.clone())
+    let final_scope = st.owners.lookup(schedule_id)
+    let _ = remote_sched_persist(mut st)
+    remote_sched_notify_run_updated(mut state, st, final_scope, receipt)
+    receipt
+}
+
+priv fn remote_sched_discard_job(
+    mut state: BrokerState,
+    mut st: RemoteSchedState,
+    move job: RemoteSchedInFlightJob,
+    reason: str,
+) needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    remote_sched_kill_job_group(job.master_fd, job.child_pid, job.child_starttime, job.stderr_path)
+    if job.worktree is .Some(wt) {
+        remote_sched_cleanup_worktree(wt)
+    }
+    let scope_opt = st.owners.lookup(job.schedule_id)
+    let _ = st.claims.remove(job.schedule_id)
+    remote_sched_delete_pending_run(mut st, job.run_id)
+    let _ = remote_sched_persist(mut st)
+    remote_sched_notify_run_discarded(mut state, st, scope_opt, job.schedule_id, job.run_id, reason)
+    remote_sched_send_manual_reply(
+        mut state, job.manual_client_fd, job.manual_client_id, job.manual_req_id, .Err(reason.clone()),
+    )
+}
+
+/// Aborts all in-flight jobs for `schedule_id` during an active RPC dispatch (e.g.
+/// `guard(pause|archive|delete)`, `delete`, `upsert(status=="paused")`).
+priv fn remote_sched_abort_in_flight_active(
+    mut state: BrokerState,
+    mut st: RemoteSchedState,
+    mut client: BrokerClient,
+    schedule_id: str,
+    reason: str,
+) needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let kept: Vec<RemoteSchedInFlightJob> = []
+    let aborted: Vec<RemoteSchedInFlightJob> = []
+    for job in move std.mem.take(mut st.in_flight) {
+        if job.schedule_id == schedule_id {
+            aborted.push(move job)
+        } else {
+            kept.push(move job)
+        }
+    }
+    st.in_flight = move kept
+    for job in move aborted {
+        remote_sched_kill_job_group(job.master_fd, job.child_pid, job.child_starttime, job.stderr_path)
+        if job.worktree is .Some(wt) {
+            remote_sched_cleanup_worktree(wt)
+        }
+        let scope_opt = st.owners.lookup(job.schedule_id)
+        let _ = st.claims.remove(job.schedule_id)
+        remote_sched_delete_pending_run(mut st, job.run_id)
+        let _ = remote_sched_persist(mut st)
+        remote_sched_notify_run_discarded_active(
+            mut state, st, mut client, scope_opt, job.schedule_id, job.run_id, reason,
+        )
+        if job.manual_req_id is .Some(mreq) {
+            if job.manual_client_id == .Some(client.id) {
+                remote_send_error(mut state, mut client, mreq, BROKER_ERR_RUNTIME_ERROR, reason, .None)
+            } else {
+                remote_sched_send_manual_reply(
+                    mut state, job.manual_client_fd, job.manual_client_id, .Some(mreq), .Err(reason.clone()),
+                )
+            }
+        }
+    }
+}
+
+/// Aborts every in-flight job during daemon shutdown (verifies `(pid, starttime_ticks)` & cleans worktrees).
+priv fn remote_sched_abort_all_on_shutdown(
+    mut st: RemoteSchedState,
+) needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let jobs = std.mem.take(mut st.in_flight)
+    for job in move jobs {
+        remote_sched_kill_job_group(job.master_fd, job.child_pid, job.child_starttime, job.stderr_path)
+        if job.worktree is .Some(wt) {
+            remote_sched_cleanup_worktree(wt)
+        }
+        let _ = st.claims.remove(job.schedule_id)
+        remote_sched_delete_pending_run(mut st, job.run_id)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Non-Blocking Raw-Mode Spawn & Event-Loop Polling (`remote_sched_poll_jobs`)
+// ----------------------------------------------------------------------------
+
+priv fn remote_sched_spawn_cli_child(
+    spec: RemoteSchedSpec,
+    effective_cwd: str,
+    env_pairs: Vec<str>,
+    stderr_path: str,
+) -> Result<(i32, i32, Option<u64>, bool), str> needs { PtyFfi, std.sys.Fs } {
+    let .Some(item) = remote_rt_lookup_runtime(spec.runtime_id) else {
+        return .Err("Runtime '${spec.runtime_id}' is not installed on this remote machine")
+    }
+    let env_map = remote_rt_pairs_to_map(env_pairs)
+    let .Some(cli_path) = remote_rt_find_cli(item, env_map) else {
+        return .Err("Runtime '${spec.runtime_id}' CLI binary was not found on this remote machine")
+    }
+    let bare_model = remote_sched_strip_model_prefix(spec.model)
+    let cli_args: Vec<str> = []
+    let acp_mode = false
+
+    if spec.runtime_id == "claude" {
+        cli_args.push("-p")
+        cli_args.push(spec.prompt.clone())
+        cli_args.push("--output-format")
+        cli_args.push("json")
+        cli_args.push("--permission-mode")
+        cli_args.push("acceptEdits")
+        cli_args.push("--disallowedTools")
+        cli_args.push("AskUserQuestion")
+        if bare_model is .Some(m) {
+            cli_args.push("--model")
+            cli_args.push(m)
+        }
+        if spec.thinking_level is .Some(t) {
+            cli_args.push("--effort")
+            cli_args.push(t.clone())
+        }
+    } else if spec.runtime_id == "codex" {
+        cli_args.push("exec")
+        cli_args.push(spec.prompt.clone())
+        cli_args.push("--skip-git-repo-check")
+        cli_args.push("--full-auto")
+        cli_args.push("--color")
+        cli_args.push("never")
+        if bare_model is .Some(m) {
+            cli_args.push("-m")
+            cli_args.push(m)
+        }
+        if spec.thinking_level is .Some(t) {
+            cli_args.push("-c")
+            cli_args.push("model_reasoning_effort=\"$t\"")
+        }
+    } else {
+        // Other catalog runtimes execute via non-interactive single-turn ACP stdio handshake.
+        acp_mode = true
+        for i in 0..item.default_args.len() {
+            cli_args.push(item.default_args[i].clone())
+        }
+    }
+
+    let sh_bin = "/bin/sh"
+    let fbytes = host_str_bytes(sh_bin)
+    let abytes = std.bytes.Bytes.with_capacity(512)
+    abytes.push_str("-c"); abytes.push_byte(0u8)
+    abytes.push_str(r#"stty raw -echo 2>/dev/null; errf="$1"; shift; exec "$@" 2>"$errf""#); abytes.push_byte(0u8)
+    abytes.push_str("sh"); abytes.push_byte(0u8)
+    abytes.push_str(stderr_path); abytes.push_byte(0u8)
+    abytes.push_str(cli_path); abytes.push_byte(0u8)
+    for i in 0..cli_args.len() {
+        abytes.push_str(cli_args[i])
+        abytes.push_byte(0u8)
+    }
+    let cbytes = host_str_bytes(effective_cwd)
+    let ebytes = std.bytes.Bytes.with_capacity(1024)
+    for i in 0..env_pairs.len() {
+        ebytes.push_str(env_pairs[i])
+        ebytes.push_byte(0u8)
+    }
+    let fd_out: Vec<i32> = [-1i32]
+    let pid_out: Vec<i32> = [0i32]
+    let rc = PtyFfi.spawn(
+        fbytes.view_of(), abytes.view_of(), cbytes.view_of(), ebytes.view_of(),
+        120u16, 40u16, mut fd_out.slice_mut(0, 1), mut pid_out.slice_mut(0, 1),
+    )
+    if rc != 0i32 || fd_out[0] < 0i32 || pid_out[0] <= 1i32 {
+        return .Err("Failed to spawn scheduled runtime (rc=$rc)")
+    }
+    let child_starttime: Option<u64> = match sysmon_read_proc_stat(pid_out[0].to_u32()) {
+        .Some(pst) => .Some(pst.id.starttime_ticks),
+        .None => .None,
+    }
+    if acp_mode {
+        let init_line = "${acp_encode_initialize(1u64, 1u64)}\n"
+        if PtyFfi.write(fd_out[0], host_str_bytes(init_line).view_of()) < 0i32 {
+            let _ = PtyFfi.kill_group(pid_out[0], PTY_SIG_KILL)
+            let _ = PtyFfi.close_fd(fd_out[0])
+            let oc: Vec<i32> = [0i32]
+            let os: Vec<i32> = [0i32]
+            let _ = PtyFfi.try_wait(pid_out[0], mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1))
+            return .Err("Failed to write ACP initialize frame")
+        }
+    }
+    .Ok((fd_out[0], pid_out[0], child_starttime, acp_mode))
+}
+
+priv fn remote_sched_start_job(
+    mut state: BrokerState,
+    mut st: RemoteSchedState,
+    login_env: LoginShellCapture,
+    spec: RemoteSchedSpec,
+    trigger: str,
+    scheduled_for: i64,
+    now_ms: i64,
+    manual_req_id: Option<i64>,
+    manual_client_fd: Option<i32>,
+    manual_client_id: Option<u64>,
+) -> RemoteSchedStartOutcome needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let manual = trigger == "manual"
+    let schedule_id = spec.id.clone()
+    st.claims.insert(schedule_id.clone(), false)
+
+    let run_id = try { std.Uuid.v4()?.text() } catch {
+        std.os.Errno { .. } => {
+            let seq = st.next_run_seq
+            st.next_run_seq += 1
+            "run-$now_ms-$seq"
+        },
+    }
+    let next_after_claim: Option<i64> = if manual {
+        spec.next_run_at
+    } else {
+        let floor = if scheduled_for > now_ms { scheduled_for } else { now_ms }
+        let at_limit = match spec.max_runs {
+            .Some(mr) => spec.run_count + 1 >= mr,
+            .None => false,
+        }
+        if at_limit { .None } else { remote_sched_next_run(spec.cron, floor, spec.timezone) }
+    }
+    if !manual {
+        if remote_sched_find_idx(st, schedule_id) is .Some(idx) {
+            st.schedules[idx].next_run_at = next_after_claim
+        }
+    }
+    let running = RemoteSchedRun {
+        id: run_id.clone(),
+        schedule_id: schedule_id.clone(),
+        profile_id: match spec.profile { .Some(p) => .Some(p.id.clone()), .None => .None },
+        def_owner: spec.owner.clone(),
+        def_prompt: spec.prompt.clone(),
+        def_name: spec.name.clone(),
+        def_cwd: spec.cwd.clone(),
+        def_cron: spec.cron.clone(),
+        def_timezone: spec.timezone.clone(),
+        def_max_runs: spec.max_runs,
+        def_archive_on_finish: spec.archive_on_finish,
+        trigger: trigger.clone(),
+        scheduled_for,
+        started_at: now_ms,
+        finished_at: .None,
+        status: "running",
+        runtime_id: spec.runtime_id.clone(),
+        cwd: spec.cwd.clone(),
+        native_session_id: .None,
+        output: .None,
+        error: .None,
+        target_gone: false,
+        next_run_at: next_after_claim,
+        schedule_status: spec.status.clone(),
+        run_count: spec.run_count,
+    }
+    remote_sched_set_pending_run(mut st, move running.clone())
+    if remote_sched_persist(mut st) is .Err(err) {
+        let _ = st.claims.remove(schedule_id)
+        remote_sched_delete_pending_run(mut st, run_id)
+        return .Failed { error: err }
+    }
+    let scope_opt = st.owners.lookup(schedule_id)
+    remote_sched_notify_run_updated(mut state, st, scope_opt, running)
+
+    let effective_cwd = spec.cwd.clone()
+    let wt_guard: Option<RemoteSchedWorktreeGuard> = .None
+    let setup_err: Option<(str, bool)> = match try std.sys.Fs.stat(spec.cwd) {
+        .Ok(cst) => if cst.kind == .Dir { .None } else { .Some(("Working directory is not a directory: ${spec.cwd}", true)) },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Some(("Working directory no longer exists: ${spec.cwd}", true)),
+        .Err(err) => .Some(("Working directory could not be accessed (${spec.cwd}): ${io_err("schedules.stat_cwd", err).format()}", false)),
+    }
+
+    let env_pairs = login_env_build_child_env_pairs(login_env_current_map(), login_env, [], true)
+    if setup_err.is_none() && spec.isolation == "worktree" {
+        match remote_sched_create_worktree(spec.cwd, st.worktree_root, run_id, env_pairs) {
+            .Ok(wt) => {
+                effective_cwd = wt.target_cwd.clone()
+                wt_guard = .Some(wt)
+            },
+            .Err(msg) => setup_err = .Some((msg, false)),
+        }
+    }
+    if setup_err.is_none() && spec.profile is .Some(prof) {
+        if !rp_is_isolated_runtime(spec.runtime_id) {
+            setup_err = .Some(("Runtime '${spec.runtime_id}' does not support isolated account profiles on this machine", false))
+        } else if (try rp_prepare_local_dir(st.root, spec.runtime_id, prof.id)) is .Err(err) {
+            setup_err = .Some((err.format(), false))
+        } else {
+            let home = std.sys.Env.var("HOME") ?? state.config.home
+            remote_rt_sync_shared_assets(RemoteRtSharedAssetsSync {
+                data_dir: st.root.clone(),
+                runtime_id: spec.runtime_id.clone(),
+                profile_id: prof.id.clone(),
+                host_home: home,
+                enabled: prof.shared_host_assets,
+            })
+            match domain_runtime_profiles_exec_env(st.root, spec.runtime_id, .Some(prof.id.clone()), .None) {
+                .Some(penv) => {
+                    env_pairs = if login_env.overlay.is_empty() { penv } else { login_env_overlay_path_only(penv, login_env) }
+                },
+                .None => setup_err = .Some(("Failed to prepare isolated profile environment", false)),
+            }
+        }
+    }
+
+    // Re-check `canStart` before launching child (PM 017 / PM 018 / PM 068).
+    if !remote_sched_can_start(st, spec, manual) {
+        if wt_guard is .Some(wt) { remote_sched_cleanup_worktree(wt) }
+        let disc_scope = st.owners.lookup(schedule_id)
+        let _ = st.claims.remove(schedule_id)
+        remote_sched_delete_pending_run(mut st, run_id)
+        let _ = remote_sched_persist(mut st)
+        let reason = if remote_sched_find_idx(st, schedule_id).is_none() {
+            "Schedule was deleted before run started"
+        } else {
+            "Schedule was revoked before run started"
+        }
+        remote_sched_notify_run_discarded(mut state, st, disc_scope, schedule_id, run_id, reason)
+        let disc_run = move running
+        disc_run.finished_at = .Some(host_now_ms())
+        disc_run.status = "failed"
+        disc_run.cwd = effective_cwd
+        disc_run.error = .Some(reason)
+        return .Finished { run: disc_run }
+    }
+
+    if setup_err is .Some((emsg, tg)) {
+        if wt_guard is .Some(wt) { remote_sched_cleanup_worktree(wt) }
+        let rec = remote_sched_finalize_run(
+            mut state, mut st, spec, move running, trigger, effective_cwd,
+            .None, .Some(emsg), .None, tg, host_now_ms(),
+        )
+        return .Finished { run: rec }
+    }
+
+    // Deterministic built-in in-process test runtimes complete synchronously without spawning.
+    if spec.runtime_id == "blood-echo" || spec.runtime_id == "blood-script" {
+        if wt_guard is .Some(wt) { remote_sched_cleanup_worktree(wt) }
+        let out = "echo:${spec.prompt} @ $effective_cwd"
+        let rec = remote_sched_finalize_run(
+            mut state, mut st, spec, move running, trigger, effective_cwd,
+            .Some(out), .None, .Some("sched-native-${spec.id}"), false, host_now_ms(),
+        )
+        return .Finished { run: rec }
+    }
+
+    // Non-blocking subprocess launch (`setsid()` process group, `(pid, starttime_ticks)` tracked).
+    let stderr_path = std.path.join(st.sched_dir, "run-$run_id.stderr")
+    let (master_fd, child_pid, child_starttime, acp_mode) = match remote_sched_spawn_cli_child(spec, effective_cwd, env_pairs, stderr_path) {
+        .Ok(tup) => tup,
+        .Err(emsg) => {
+            if wt_guard is .Some(wt) { remote_sched_cleanup_worktree(wt) }
+            let rec = remote_sched_finalize_run(
+                mut state, mut st, spec, move running, trigger, effective_cwd,
+                .None, .Some(emsg), .None, false, host_now_ms(),
+            )
+            return .Finished { run: rec }
+        },
+    }
+    let timeout_ms = if st.run_timeout_ms > 0i64 { st.run_timeout_ms } else { REMOTE_SCHED_DEFAULT_TIMEOUT_MS }
+    st.in_flight.push(RemoteSchedInFlightJob {
+        schedule_id,
+        claim_token: run_id.clone(),
+        run_id: run_id.clone(),
+        spec: spec.clone(),
+        running_run: move running,
+        trigger: trigger.clone(),
+        effective_cwd,
+        manual_req_id,
+        manual_client_fd,
+        manual_client_id,
+        master_fd,
+        child_pid,
+        child_starttime,
+        stderr_path,
+        stdout_buf: std.bytes.Bytes.with_capacity(4096),
+        acp_mode,
+        acp_stage: if acp_mode { .InitSent } else { .None },
+        acp_line_buf: std.bytes.Bytes.with_capacity(4096),
+        acp_text_out: std.bytes.Bytes.with_capacity(4096),
+        started_at_ms: now_ms,
+        deadline_ms: now_ms + timeout_ms,
+        worktree: wt_guard,
+        aborted_reason: .None,
+    })
+    .Pending { run_id }
+}
+
+priv enum RemoteSchedAcpPollResult {
+    Continue
+    Done { output: Option<str>, error: Option<str>, native_sid: Option<str> }
+}
+
+priv fn remote_sched_step_acp_line(
+    mut job: RemoteSchedInFlightJob,
+    line: str,
+) -> RemoteSchedAcpPollResult needs { PtyFfi } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '{' { return .Continue }
+    let b = host_str_bytes(trimmed)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return .Continue }
+
+    let method_opt = acp_json_opt_str(doc, "method")
+    let id_field = acp_json_opt_field(doc, "id")
+
+    // Defense-in-depth: ignore any echoed client->agent RPC if `stty -echo` was unavailable.
+    if method_opt == .Some("initialize") || method_opt == .Some("session/new") || method_opt == .Some("session/prompt") {
+        return .Continue
+    }
+
+    // Any incoming interactive request (`id` + `method`, e.g. `session/request_permission` or question)
+    // MUST immediately abort the unattended scheduled run!
+    if method_opt is .Some(_) && id_field.is_some() {
+        let nsid: Option<str> = match job.acp_stage {
+            .PromptSent { native_session_id } => .Some(native_session_id.clone()),
+            _ => .None,
+        }
+        return .Done {
+            output: .None,
+            error: .Some("Interactive approval requested during unattended scheduled run"),
+            native_sid: nsid,
+        }
+    }
+
+    if method_opt == .Some("session/update") {
+        if acp_json_opt_field(doc, "params") is .Some(pc) {
+            if acp_json_opt_field(pc, "update") is .Some(uc) {
+                let txt_opt: Option<str> = match acp_json_opt_field(uc, "content") {
+                    .Some(cc) => acp_json_opt_str(cc, "text"),
+                    .None => acp_json_opt_str(uc, "text"),
+                }
+                if txt_opt is .Some(txt) && !txt.is_empty() {
+                    remote_sched_append_bounded(mut job.acp_text_out, host_str_bytes(txt).view_of(), REMOTE_SCHED_MAX_OUTPUT_BYTES)
+                }
+            }
+        }
+        return .Continue
+    }
+
+    let id_num = acp_json_opt_i64(doc, "id") ?? 0i64
+    let err_msg: Option<str> = match acp_json_opt_field(doc, "error") {
+        .Some(ef) if acp_json_kind_or_null(ef) == .Object => {
+            .Some(acp_json_opt_str(ef, "message") ?? "ACP runtime returned an error")
+        },
+        _ => .None,
+    }
+    if err_msg is .Some(em) {
+        let nsid: Option<str> = match job.acp_stage {
+            .PromptSent { native_session_id } => .Some(native_session_id.clone()),
+            _ => .None,
+        }
+        return .Done { output: .None, error: .Some(em), native_sid: nsid }
+    }
+
+    match job.acp_stage {
+        .InitSent if id_num == 1i64 => {
+            let bare_model = remote_sched_strip_model_prefix(job.spec.model)
+            let req = "${remote_sched_encode_acp_session_new(2u64, job.effective_cwd, bare_model, job.spec.thinking_level)}\n"
+            if PtyFfi.write(job.master_fd, host_str_bytes(req).view_of()) < 0i32 {
+                return .Done { output: .None, error: .Some("Failed to write ACP session/new frame"), native_sid: .None }
+            }
+            job.acp_stage = .SessionSent
+            .Continue
+        },
+        .SessionSent if id_num == 2i64 => {
+            let sid = match acp_json_opt_field(doc, "result") {
+                .Some(rf) => acp_json_opt_str(rf, "sessionId") ?? "",
+                .None => "",
+            }
+            if sid.is_empty() {
+                return .Done { output: .None, error: .Some("ACP session/new returned empty sessionId"), native_sid: .None }
+            }
+            let no_imgs: Vec<AcpImageBlock> = []
+            let prompt_wire = match try acp_encode_session_prompt_blocks(
+                3u64, sid, job.spec.prompt, no_imgs.slice(0, 0), DriverImageSupport.Unsupported, "",
+            ) {
+                .Ok(l) => "$l\n",
+                .Err(err) => return .Done { output: .None, error: .Some(err.format()), native_sid: .Some(sid) },
+            }
+            if PtyFfi.write(job.master_fd, host_str_bytes(prompt_wire).view_of()) < 0i32 {
+                return .Done { output: .None, error: .Some("Failed to write ACP session/prompt frame"), native_sid: .Some(sid) }
+            }
+            job.acp_stage = .PromptSent { native_session_id: sid }
+            .Continue
+        },
+        .PromptSent { native_session_id } if id_num == 3i64 => {
+            let text_out = job.acp_text_out.clone().into_str_lossy().trim()
+            let final_out: Option<str> = if text_out.is_empty() {
+                match acp_json_opt_field(doc, "result") {
+                    .Some(rf) => match acp_json_opt_str(rf, "output") {
+                        .Some(o) if !o.trim().is_empty() => .Some(o.trim()),
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+            } else {
+                .Some(text_out)
+            }
+            .Done { output: final_out, error: .None, native_sid: .Some(native_session_id.clone()) }
+        },
+        _ => .Continue,
+    }
+}
+
+priv fn remote_sched_drain_job_stdout_nb(mut job: RemoteSchedInFlightJob) needs { PtyFfi } {
+    if job.master_fd < 0i32 { return }
+    let chunk = std.bytes.Bytes.new()
+    chunk.resize(4096, 0u8)
+    for _ in 0..8 {
+        let n = PtyFfi.read(job.master_fd, mut chunk.slice_mut(0, 4096), 0i32)
+        if n <= 0i32 { break }
+        let clean = std.bytes.Bytes.with_capacity(n.to_u64())
+        for i in 0..n.to_u64() {
+            if chunk.byte(i) != '\r' { clean.push_byte(chunk.byte(i)) }
+        }
+        if job.acp_mode {
+            job.acp_line_buf.push_bytes(clean.view_of())
+        } else {
+            remote_sched_append_bounded(mut job.stdout_buf, clean.view_of(), REMOTE_SCHED_MAX_OUTPUT_BYTES)
+        }
+    }
+}
+
+/// Non-blocking poll for all running scheduled subprocesses in `st.in_flight`.
+/// Drains stdout non-blockingly (`0ms`), advances single-turn ACP handshakes, enforces
+/// deadlines, reaps completed/failed children, cleans up Git worktrees, finalizes
+/// receipts, and delivers deferred `schedules.runNow` RPC replies.
+pub fn remote_sched_poll_jobs(
+    mut state: BrokerState,
+    mut st: RemoteSchedState,
+    now_ms: i64,
+) needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    if st.in_flight.is_empty() { return }
+    let remaining: Vec<RemoteSchedInFlightJob> = []
+    let oc: Vec<i32> = [0i32]
+    let os: Vec<i32> = [0i32]
+
+    for job in move std.mem.take(mut st.in_flight) {
+        // 1. Check if claim was aborted externally (e.g. pause/delete/sync).
+        let claim_aborted = match st.claims.lookup(job.schedule_id) {
+            .Some(flag) => flag,
+            .None => true,
+        }
+        if claim_aborted || job.aborted_reason.is_some() {
+            let reason = match job.aborted_reason {
+                .Some(r) => r.clone(),
+                .None => "Schedule was revoked while running",
+            }
+            remote_sched_discard_job(mut state, mut st, move job, reason)
+            continue
+        }
+
+        // 2. Non-blocking stdout drain (`0ms`).
+        remote_sched_drain_job_stdout_nb(mut job)
+
+        // 3. Drive single-turn ACP state machine on any complete stdout frames.
+        let acp_done: Option<(Option<str>, Option<str>, Option<str>)> = .None
+        if job.acp_mode {
+            for _ in 0..64 {
+                let decoded: Result<LineDecode, ()> = try {
+                    Result.Ok(decode_line_frame(job.acp_line_buf, REMOTE_SCHED_ACP_MAX_LINE_BYTES)?)
+                } catch {
+                    _ => Result.Err(()),
+                }
+                match decoded {
+                    .Ok(.Ready { line, consumed }) => {
+                        job.acp_line_buf.consume(consumed)
+                        if line.trim().is_empty() { continue }
+                        if remote_sched_step_acp_line(mut job, line) is .Done { output, error, native_sid } {
+                            acp_done = .Some((output, error, native_sid))
+                            break
+                        }
+                    },
+                    _ => break,
+                }
+            }
+        }
+        if acp_done is .Some((out_opt, err_opt, nsid)) {
+            remote_sched_kill_job_group(job.master_fd, job.child_pid, job.child_starttime, job.stderr_path)
+            if job.worktree is .Some(wt) {
+                remote_sched_cleanup_worktree(wt)
+            }
+            let rec = remote_sched_finalize_run(
+                mut state, mut st, job.spec, move job.running_run, job.trigger,
+                job.effective_cwd, out_opt, err_opt, nsid, false, now_ms,
+            )
+            remote_sched_send_manual_reply(
+                mut state, job.manual_client_fd, job.manual_client_id, job.manual_req_id, .Ok(rec),
+            )
+            continue
+        }
+
+        // 4. Enforce execution deadline.
+        if now_ms >= job.deadline_ms {
+            remote_sched_kill_job_group(job.master_fd, job.child_pid, job.child_starttime, job.stderr_path)
+            if job.worktree is .Some(wt) {
+                remote_sched_cleanup_worktree(wt)
+            }
+            let rec = remote_sched_finalize_run(
+                mut state, mut st, job.spec, move job.running_run, job.trigger,
+                job.effective_cwd, .None, .Some("Scheduled run timed out"), .None, false, now_ms,
+            )
+            remote_sched_send_manual_reply(
+                mut state, job.manual_client_fd, job.manual_client_id, job.manual_req_id, .Ok(rec),
+            )
+            continue
+        }
+
+        // 5. Non-blocking child exit check (`waitpid(WNOHANG)`).
+        let wrc = PtyFfi.try_wait(job.child_pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1))
+        if wrc == 0i32 {
+            remaining.push(move job)
+            continue
+        }
+
+        // Final drain of remaining kernel-buffered PTY bytes after child exit.
+        remote_sched_drain_job_stdout_nb(mut job)
+        if job.master_fd >= 0i32 {
+            let _ = PtyFfi.close_fd(job.master_fd)
+            job.master_fd = -1i32
+        }
+        let err_txt = remote_sched_read_and_remove_stderr(job.stderr_path)
+        if job.worktree is .Some(wt) {
+            remote_sched_cleanup_worktree(wt)
+        }
+
+        let exit_code = if os[0] != 0i32 { 128i32 + os[0] } else { oc[0] }
+        let (out_opt, err_opt, nsid): (Option<str>, Option<str>, Option<str>) = if job.acp_mode {
+            (.None, .Some(if err_txt.is_empty() { "ACP scheduled runtime exited before completing prompt (code $exit_code)" } else { err_txt }), .None)
+        } else if exit_code == 0i32 && wrc == 1i32 {
+            let raw_out = job.stdout_buf.into_str_lossy()
+            if job.spec.runtime_id == "claude" {
+                let (o, s) = remote_sched_parse_claude_output(raw_out)
+                (o, .None, s)
+            } else {
+                let t = raw_out.trim()
+                (if t.is_empty() { .None } else { .Some(t) }, .None, .None)
+            }
+        } else {
+            (.None, .Some(if err_txt.is_empty() { "Scheduled command exited with $exit_code" } else { err_txt }), .None)
+        }
+        let rec = remote_sched_finalize_run(
+            mut state, mut st, job.spec, move job.running_run, job.trigger,
+            job.effective_cwd, out_opt, err_opt, nsid, false, now_ms,
+        )
+        remote_sched_send_manual_reply(
+            mut state, job.manual_client_fd, job.manual_client_id, job.manual_req_id, .Ok(rec),
+        )
+    }
+    st.in_flight = move remaining
+}
+
+/// 1s offline-capable autonomous schedule runner tick (`M-034` + Gap 4 non-blocking pool).
+/// Polls any already-running jobs first, then spawns due schedules up to `max_concurrent_runs`.
+pub fn remote_sched_tick(
+    mut state: BrokerState,
+    mut st: RemoteSchedState,
+    login_env: LoginShellCapture,
+    now_ms: i64,
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    remote_sched_poll_jobs(mut state, mut st, now_ms)
+    if st.stopped || st.schedules.is_empty() {
+        return
+    }
+    // Order candidate IDs deterministically by (next_run_at ASC, updated_at ASC).
+    let order: Vec<str> = []
+    for i in 0..st.schedules.len() {
+        order.push(st.schedules[i].id.clone())
+    }
+    for i in 0..order.len() {
+        let best = i
+        for j in (i + 1)..order.len() {
+            let a_idx = remote_sched_find_idx(st, order[best]) ?? 0u64
+            let b_idx = remote_sched_find_idx(st, order[j]) ?? 0u64
+            let a = st.schedules[a_idx]
+            let b = st.schedules[b_idx]
+            let a_due = a.next_run_at ?? 9_223_372_036_854_775_807i64
+            let b_due = b.next_run_at ?? 9_223_372_036_854_775_807i64
+            if b_due < a_due || (b_due == a_due && b.updated_at < a.updated_at) {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp = order[i].clone()
+            order[i] = order[best].clone()
+            order[best] = tmp
+        }
+    }
+
+    for i in 0..order.len() {
+        if st.stopped { return }
+        let .Some(idx) = remote_sched_find_idx(st, order[i]) else { continue }
+        let spec = st.schedules[idx].clone()
+        let in_flight = st.claims.lookup(spec.id).is_some()
+        let guarded = remote_sched_is_guarded(st, spec.id)
+        let plan = remote_sched_to_plan(spec, in_flight, guarded)
+        let decision = sched_tick_decision(
+            plan,
+            now_ms,
+            st.in_flight.len().to_i64(),
+            st.max_concurrent_runs,
+        )
+        match decision {
+            .Skip => continue,
+            .Full => break,
+            .Complete => {
+                st.schedules[idx].status = "completed"
+                st.schedules[idx].next_run_at = .None
+                st.schedules[idx].updated_at = now_ms
+                let _ = remote_sched_persist(mut st)
+                continue
+            },
+            .Run { scheduled_for } => {
+                let _ = remote_sched_start_job(
+                    mut state, mut st, login_env, spec, "schedule", scheduled_for, now_ms,
+                    .None, .None, .None,
+                )
+            },
+        }
+    }
+}
