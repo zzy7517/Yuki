@@ -154,12 +154,14 @@ priv struct BrokerMcpBridge {
 /// Manages all MCP stdio-shim <-> host bridges for a `yuki-server broker` / `remote-daemon`.
 pub struct BrokerMcpBridges {
     pub hold_ms: u64
+    pub local_proxies: LocalMcpProxyPool
     priv by_id: Map<str, BrokerMcpBridge>
 }
 
 pub fn BrokerMcpBridges.new(hold_ms: u64) -> BrokerMcpBridges {
     BrokerMcpBridges {
         hold_ms,
+        local_proxies: LocalMcpProxyPool.new(),
         by_id: Map.new(),
     }
 }
@@ -333,6 +335,9 @@ pub fn BrokerMcpBridges.bridge_ids_for_host(m: BrokerMcpBridges, host_id: str) -
             out.push(b.bridge_id.clone())
         }
     }
+    if m.local_proxies.has_host(host_id) {
+        out.push("$LOCAL_MCP_PROXY_SENTINEL_PREFIX$host_id")
+    }
     out
 }
 
@@ -353,35 +358,30 @@ pub fn BrokerMcpBridges.end_session(
     mut m: BrokerMcpBridges,
     ids: Vec<str>,
     reason: Option<str>,
-) -> Vec<BrokerMcpNotify> {
+) -> Vec<BrokerMcpNotify> needs { std.sys.Fs } {
     let out: Vec<BrokerMcpNotify> = []
+    let ended_hosts: Vec<str> = []
     for i in 0..ids.len() {
         let bid = ids[i]
+        if bid.starts_with(LOCAL_MCP_PROXY_SENTINEL_PREFIX) {
+            let hid = host_str_slice(bid, LOCAL_MCP_PROXY_SENTINEL_PREFIX.len(), bid.len())
+            if !hid.is_empty() && !host_vec_contains_str(ended_hosts, hid) { ended_hosts.push(hid) }
+            continue
+        }
         if m.by_id.remove(bid) is .Some(b) {
+            if !host_vec_contains_str(ended_hosts, b.host_id) { ended_hosts.push(b.host_id.clone()) }
             if reason is .Some(r) {
                 if b.owner_fd is .Some(ofd) && b.owner_id is .Some(oid) {
-                    out.push(BrokerMcpNotify {
-                        target_fd: ofd,
-                        target_client_id: oid,
-                        method: "mcp.close",
-                        params_json: mcp_close_params_json(bid, r),
-                    })
+                    out.push(BrokerMcpNotify { target_fd: ofd, target_client_id: oid, method: "mcp.close", params_json: mcp_close_params_json(bid, r) })
                 }
             }
             if b.shim_fd is .Some(sfd) && b.shim_id is .Some(sid) {
-                let sreason = match reason {
-                    .Some(r) => r.clone(),
-                    .None => MCP_OPEN_FAILED,
-                }
-                out.push(BrokerMcpNotify {
-                    target_fd: sfd,
-                    target_client_id: sid,
-                    method: "mcp.close",
-                    params_json: mcp_close_params_json(bid, sreason),
-                })
+                let sreason = match reason { .Some(r) => r.clone(), .None => MCP_OPEN_FAILED }
+                out.push(BrokerMcpNotify { target_fd: sfd, target_client_id: sid, method: "mcp.close", params_json: mcp_close_params_json(bid, sreason) })
             }
         }
     }
+    for hi in 0..ended_hosts.len() { m.local_proxies.end_for_host(ended_hosts[hi]) }
     out
 }
 
@@ -1537,29 +1537,20 @@ pub fn host_mcp_run_local_socket_shim(
     exit_code
 }
 
-/// CLI entrypoint for `yuki-server mcp`:
-///   - `yuki-server mcp --bridge <id> [--socket <path> | --root <dir>] [--max-line-bytes <N>]`
-///   - `yuki-server mcp --local-socket <endpoint> [--max-line-bytes <N>]`
-///   - `yuki-server mcp --serve --role <yuki|yuki-browser|yuki-mcp|plugins|memory>
-///       [--name <name>] [--port <port> | --socket <uds_path>] [--db <sqlite_path>]
-///       [--token <tok>] [--instructions <text>] [--max-requests <N>] [--ready-stdout]`
+/// CLI entrypoint for `yuki-server mcp` (`--bridge`, `--local-socket`, `--local-proxy-socket`, `--dump-library-catalog`, `--serve`).
 pub fn host_mcp_shim_cli(
     args: Vec<str>,
 ) -> u8 needs {
-    SqliteFfi,
-    std.sys.Env,
-    std.sys.Fs,
-    std.sys.Unix,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Process,
-    std.sys.Random,
-    std.sys.Signals,
-    std.sys.Stdio,
+    SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net,
+    std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio,
 } {
     let bridge_id = ""
     let local_socket = ""
+    let local_proxy_socket = ""
+    let alive_file = ""
+    let dump_catalog_db = ""
+    let dump_catalog_rt = ""
+    let parent_pid: u32 = 0u32
     let socket_path = ""
     let root_dir = ""
     let serve_mode = false
@@ -1585,6 +1576,16 @@ pub fn host_mcp_shim_cli(
         } else if a == "--local-socket" && idx + 1u64 < args.len() {
             local_socket = args[idx + 1u64].clone()
             idx += 2u64
+        } else if a == "--local-proxy-socket" && idx + 1u64 < args.len() {
+            local_proxy_socket = args[idx + 1u64].clone(); idx += 2u64
+        } else if a == "--parent-pid" && idx + 1u64 < args.len() {
+            parent_pid = (std.num.parse_u64(args[idx + 1u64]) ?? 0u64).to_u32(); idx += 2u64
+        } else if a == "--alive-file" && idx + 1u64 < args.len() {
+            alive_file = args[idx + 1u64].clone(); idx += 2u64
+        } else if a == "--dump-library-catalog" && idx + 1u64 < args.len() {
+            dump_catalog_db = args[idx + 1u64].clone(); idx += 2u64
+        } else if a == "--runtime" && idx + 1u64 < args.len() {
+            dump_catalog_rt = args[idx + 1u64].clone(); idx += 2u64
         } else if a == "--socket" && idx + 1u64 < args.len() {
             socket_path = args[idx + 1u64].clone()
             idx += 2u64
@@ -1743,6 +1744,12 @@ pub fn host_mcp_shim_cli(
         return outcome
     }
 
+    if !dump_catalog_db.is_empty() {
+        return host_mcp_dump_library_catalog_cli(dump_catalog_db, dump_catalog_rt)
+    }
+    if !local_proxy_socket.is_empty() {
+        return host_mcp_run_local_proxy_server(local_proxy_socket, parent_pid, alive_file, max_line_bytes)
+    }
     if !local_socket.is_empty() {
         return host_mcp_run_local_socket_shim(local_socket, max_line_bytes)
     }

@@ -13,7 +13,7 @@ namespace yuki_server
 // - Post-login/logout `releaseProfile` + `subscription_machine_cache` invalidation + dirty event
 // ============================================================================
 
-priv const DA_ADMIN_TICKET_TTL_MS: i64 = 600_000i64
+pub const DA_ADMIN_TICKET_TTL_MS: i64 = 600_000i64
 priv const DA_ADMIN_OUTPUT_TAIL_CAP: u64 = 8_192u64
 
 // ============================================================================
@@ -475,7 +475,7 @@ pub fn da_native_logout_args(runtime: str, provider_opt: Option<str>) -> Vec<str
 }
 
 /// Returns per-runtime CLI arguments for native interactive login (`M-039`).
-priv fn da_native_login_args(runtime: str, provider_opt: Option<str>, method_opt: Option<str>) -> Vec<str> {
+pub fn da_native_login_args(runtime: str, provider_opt: Option<str>, method_opt: Option<str>) -> Vec<str> {
     if provider_opt is .Some(prov) && !prov.is_empty() {
         let args: Vec<str> = ["auth", "login", prov.clone()]
         if method_opt is .Some(m) && !m.is_empty() {
@@ -491,11 +491,61 @@ priv fn da_native_login_args(runtime: str, provider_opt: Option<str>, method_opt
 }
 
 /// Returns per-runtime CLI arguments for auth status probing (`M-039`).
-priv fn da_native_auth_status_args(runtime: str) -> Vec<str> {
+pub fn da_native_auth_status_args(runtime: str) -> Vec<str> {
     if runtime == "codex" {
         return ["auth", "status"]
     }
     ["auth", "status"]
+}
+
+/// Classifies stdout/stderr/exit code from a native CLI auth status probe into
+/// `(auth_kind, email, plan, method, detail)`.
+pub fn da_classify_auth_probe_failure(
+    code: u8,
+    stdout_raw: str,
+    stderr_raw: str,
+) -> (str, Option<str>, Option<str>, Option<str>, Option<str>) {
+    let trimmed = stdout_raw.trim()
+    let parsed_logged_in: Option<bool> = .None
+    let parsed_status: Option<str> = .None
+    let auth_email: Option<str> = .None
+    let auth_plan: Option<str> = .None
+    let auth_method: Option<str> = .None
+    let auth_detail: Option<str> = .None
+    if !trimmed.is_empty() && trimmed.byte(0) == '{' {
+        let jb = host_str_bytes(trimmed)
+        let jc = std.json.Cursor.new(jb.view_of())
+        if (try jc.next_doc()) is .Ok(.Some(jdoc)) {
+            parsed_logged_in = acp_json_opt_bool(jdoc, "loggedIn")
+            parsed_status = acp_json_opt_str(jdoc, "status")
+            auth_email = match acp_json_opt_str(jdoc, "email") { .Some(v) => .Some(v), .None => acp_json_opt_str(jdoc, "account") }
+            auth_plan = acp_json_opt_str(jdoc, "plan")
+            auth_method = match acp_json_opt_str(jdoc, "method") { .Some(v) => .Some(v), .None => acp_json_opt_str(jdoc, "authMethod") }
+            if acp_json_opt_str(jdoc, "detail") is .Some(d) {
+                auth_detail = .Some(d)
+            }
+        }
+    }
+    let combined_lower = host_ascii_lower("$trimmed ${stderr_raw.trim()}")
+    let is_out = parsed_logged_in == .Some(false) || parsed_status == .Some("needs_login")
+        || parsed_status == .Some("logged_out") || code == 2u8
+        || combined_lower.contains("not logged in") || combined_lower.contains("needs_login")
+        || combined_lower.contains("logged out") || combined_lower.contains("login required")
+        || combined_lower.contains("unauthenticated")
+    let is_in = !is_out && (parsed_logged_in == .Some(true) || parsed_status == .Some("ready")
+        || parsed_status == .Some("ok") || parsed_status == .Some("logged_in")
+        || (code == 0u8 && (auth_email.is_some() || combined_lower.contains("logged in") || combined_lower.contains("authenticated"))))
+    let auth_kind = if is_in {
+        auth_detail = .None
+        "logged_in"
+    } else if is_out {
+        if auth_detail.is_none() { auth_detail = .Some(if !stderr_raw.trim().is_empty() { stderr_raw.trim() } else { "Not signed in" }) }
+        "logged_out"
+    } else {
+        if code != 0u8 && auth_detail.is_none() && !stderr_raw.trim().is_empty() { auth_detail = .Some(stderr_raw.trim()) }
+        "unknown"
+    }
+    (auth_kind, auth_email, auth_plan, auth_method, auth_detail)
 }
 
 /// Probes real CLI auth status & usage for `agents.runtimeAccount` / `runtimeAdmin(account)`,
@@ -534,50 +584,13 @@ pub fn da_probe_runtime_account(
             let status_args = da_native_auth_status_args(item.id)
             match mcli_run_cli_probe(bin_path, status_args, env_pairs) {
                 .Ok((code, stdout_raw, stderr_raw)) => {
-                    let trimmed = stdout_raw.trim()
-                    let parsed_logged_in: Option<bool> = .None
-                    let parsed_status: Option<str> = .None
-                    if !trimmed.is_empty() && trimmed.byte(0) == '{' {
-                        let jb = host_str_bytes(trimmed)
-                        let jc = std.json.Cursor.new(jb.view_of())
-                        if (try jc.next_doc()) is .Ok(.Some(jdoc)) {
-                            parsed_logged_in = acp_json_opt_bool(jdoc, "loggedIn")
-                            parsed_status = acp_json_opt_str(jdoc, "status")
-                            auth_email = match acp_json_opt_str(jdoc, "email") { .Some(v) => .Some(v), .None => acp_json_opt_str(jdoc, "account") }
-                            auth_plan = acp_json_opt_str(jdoc, "plan")
-                            auth_method = match acp_json_opt_str(jdoc, "method") { .Some(v) => .Some(v), .None => acp_json_opt_str(jdoc, "authMethod") }
-                            if acp_json_opt_str(jdoc, "detail") is .Some(d) {
-                                auth_detail = .Some(d)
-                            }
-                        }
-                    }
-                    let combined_lower = host_ascii_lower("$trimmed ${stderr_raw.trim()}")
-                    let is_out = parsed_logged_in == .Some(false)
-                        || parsed_status == .Some("needs_login")
-                        || parsed_status == .Some("logged_out")
-                        || code == 2u8
-                        || combined_lower.contains("not logged in")
-                        || combined_lower.contains("needs_login")
-                        || combined_lower.contains("logged out")
-                        || combined_lower.contains("login required")
-                    let is_in = !is_out && (
-                        parsed_logged_in == .Some(true)
-                            || parsed_status == .Some("ready")
-                            || parsed_status == .Some("ok")
-                            || parsed_status == .Some("logged_in")
-                            || (code == 0u8 && (auth_email.is_some() || combined_lower.contains("logged in") || combined_lower.contains("authenticated")))
-                    )
-                    if is_in {
-                        auth_kind = "logged_in"
-                        auth_detail = .None
-                    } else if is_out {
-                        auth_kind = "logged_out"
-                        if auth_detail.is_none() {
-                            auth_detail = .Some(if !stderr_raw.trim().is_empty() { stderr_raw.trim() } else { "Not signed in" })
-                        }
-                    } else if code != 0u8 && !stderr_raw.trim().is_empty() {
-                        auth_kind = "unknown"
-                        auth_detail = .Some(stderr_raw.trim())
+                    let (ck, ce, cp, cm, cd) = da_classify_auth_probe_failure(code, stdout_raw, stderr_raw)
+                    auth_kind = ck
+                    auth_email = ce
+                    auth_plan = cp
+                    auth_method = cm
+                    if cd.is_some() || auth_kind == "logged_in" {
+                        auth_detail = cd
                     }
                     // Persist probe status into `runtime_profile_probe` table.
                     let probe_state = if auth_kind == "logged_in" { "ready" } else if auth_kind == "logged_out" { "needs_login" } else { "failed" }
@@ -727,28 +740,28 @@ priv fn da_pools_to_usage_windows(pools_cur: std.json.Cursor) -> str {
 // Section 5: Ticket-Backed Interactive PTY/CLI Admin Flows (`M-039`)
 // ============================================================================
 
-priv struct DaAdminTicket {
-    ticket: str
-    lock_key: str
-    machine_id: str
-    runtime: str
-    profile_id: Option<str>
-    action: str
-    owner_pid: i64
-    master_fd: i32
-    child_pid: i32
-    child_start: u64
-    job_id: Option<str>
-    url: Option<str>
-    code: Option<str>
-    instructions: Option<str>
-    prompt_id: Option<str>
-    prompt_kind: Option<str>
-    prompt_message: Option<str>
-    prompt_seq: i64
-    output_tail: str
-    created_at: i64
-    expires_at: i64
+pub struct DaAdminTicket {
+    pub ticket: str
+    pub lock_key: str
+    pub machine_id: str
+    pub runtime: str
+    pub profile_id: Option<str>
+    pub action: str
+    pub owner_pid: i64
+    pub master_fd: i32
+    pub child_pid: i32
+    pub child_start: u64
+    pub job_id: Option<str>
+    pub url: Option<str>
+    pub code: Option<str>
+    pub instructions: Option<str>
+    pub prompt_id: Option<str>
+    pub prompt_kind: Option<str>
+    pub prompt_message: Option<str>
+    pub prompt_seq: i64
+    pub output_tail: str
+    pub created_at: i64
+    pub expires_at: i64
 }
 
 priv fn da_admin_tickets_dir(data_dir: str) -> str {
@@ -781,21 +794,21 @@ priv fn da_admin_ensure_tickets_dir(data_dir: str) -> Result<str, str> needs { s
     .Ok(dir)
 }
 
-priv fn da_admin_ticket_path(data_dir: str, ticket: str) -> Option<str> {
+pub fn da_admin_ticket_path(data_dir: str, ticket: str) -> Option<str> {
     if ticket.is_empty() || !domain_attachments_valid_id(ticket) {
         return .None
     }
     .Some(std.path.join(da_admin_tickets_dir(data_dir), "$ticket.json"))
 }
 
-priv fn da_admin_lock_key(runtime: str, profile_id_opt: Option<str>) -> str {
+pub fn da_admin_lock_key(runtime: str, profile_id_opt: Option<str>) -> str {
     match profile_id_opt {
         .Some(pid) if !pid.is_empty() => "$runtime:$pid",
         _ => runtime.clone(),
     }
 }
 
-priv fn da_admin_save_ticket(data_dir: str, t: DaAdminTicket) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+pub fn da_admin_save_ticket(data_dir: str, t: DaAdminTicket) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
     let _ = da_admin_ensure_tickets_dir(data_dir)?
     let .Some(path) = da_admin_ticket_path(data_dir, t.ticket) else {
         return .Err("invalid ticket id")
@@ -840,7 +853,7 @@ priv fn da_admin_save_ticket(data_dir: str, t: DaAdminTicket) -> Result<(), str>
     }
 }
 
-priv fn da_admin_load_ticket_from_path(path: str) -> Option<DaAdminTicket> needs { std.sys.Fs } {
+pub fn da_admin_load_ticket_from_path(path: str) -> Option<DaAdminTicket> needs { std.sys.Fs } {
     let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
     let .Some(raw) = raw_opt else { return .None }
     let b = host_str_bytes(raw)
@@ -873,13 +886,13 @@ priv fn da_admin_load_ticket_from_path(path: str) -> Option<DaAdminTicket> needs
     })
 }
 
-priv fn da_admin_delete_ticket_file(data_dir: str, ticket: str) needs { std.sys.Fs } {
+pub fn da_admin_delete_ticket_file(data_dir: str, ticket: str) needs { std.sys.Fs } {
     if da_admin_ticket_path(data_dir, ticket) is .Some(path) {
         match try std.sys.Fs.remove(path) { .Ok(_) | .Err(_) => () }
     }
 }
 
-priv fn da_admin_cleanup_ticket_process(t: DaAdminTicket) needs { PtyFfi, std.sys.Fs } {
+pub fn da_admin_cleanup_ticket_process(t: DaAdminTicket) needs { PtyFfi, std.sys.Fs } {
     let cur_pid = std.os.current_pid().to_i64()
     if t.owner_pid == cur_pid {
         if t.child_pid > 1i32 {
@@ -906,7 +919,7 @@ priv fn da_admin_cleanup_ticket_process(t: DaAdminTicket) needs { PtyFfi, std.sy
     }
 }
 
-priv fn da_admin_find_active_for_lock(
+pub fn da_admin_find_active_for_lock(
     data_dir: str,
     lock_key: str,
     now_ms: i64,
@@ -1078,7 +1091,7 @@ priv fn da_parse_pty_output_into_ticket(mut t: DaAdminTicket, chunk: str) {
     }
 }
 
-priv fn da_drain_pty_ticket(mut t: DaAdminTicket, wait_ms: i32) -> Option<i32> needs { PtyFfi, std.sys.Clock } {
+pub fn da_drain_pty_ticket(mut t: DaAdminTicket, wait_ms: i32) -> Option<i32> needs { PtyFfi, std.sys.Clock } {
     let start_prompt_seq = t.prompt_seq
     let deadline_ns = std.sys.Clock.now() + (if wait_ms > 0i32 { wait_ms.to_u64() } else { 0u64 }) * 1_000_000u64
     let buf: Vec<u8> = Vec.with_capacity(4096)
@@ -1136,7 +1149,7 @@ priv fn da_drain_pty_ticket(mut t: DaAdminTicket, wait_ms: i32) -> Option<i32> n
     .None
 }
 
-priv fn da_encode_pending_ticket(t: DaAdminTicket) -> str {
+pub fn da_encode_pending_ticket(t: DaAdminTicket) -> str {
     let w = std.json.Writer.with_capacity(384)
     w.begin_object()
     w.field_str("kind", "pending")
@@ -1156,67 +1169,90 @@ priv fn da_encode_pending_ticket(t: DaAdminTicket) -> str {
     w.finish()
 }
 
-priv fn da_encode_providers_for_runtime(
-    db: SqliteDb,
-    data_dir: str,
-    machine_id: str,
+priv fn da_env_has_key(env_map: Map<str, str>, k: str) -> bool {
+    match env_map.lookup(k) {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
+    }
+}
+
+pub fn da_encode_providers_for_env(
     runtime: str,
-) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    // Check if CLI supports `providers --json` first; fall back to authoritative vendor descriptor.
-    if da_resolve_primary_cli_bin(db, data_dir, machine_id, runtime) is .Some(bin_path) {
-        if domain_runtime_profiles_exec_env(data_dir, runtime, .None, .Some(bin_path.clone())) is .Some(env_pairs) {
-            if mcli_run_cli_probe(bin_path, ["providers", "--json"], env_pairs) is .Ok((0u8, out, _)) {
-                let t = out.trim()
-                if !t.is_empty() && t.byte(0) == '[' {
-                    return "{\"kind\":\"providers\",\"providers\":$t}"
-                }
-                if !t.is_empty() && t.byte(0) == '{' {
-                    let b = host_str_bytes(t)
-                    let c = std.json.Cursor.new(b.view_of())
-                    if (try c.next_doc()) is .Ok(.Some(doc)) {
-                        if acp_json_opt_field(doc, "providers") is .Some(pf) {
-                            if (try acp_cursor_raw_str(pf)) is .Ok(pr) && !pr.is_empty() {
-                                return "{\"kind\":\"providers\",\"providers\":$pr}"
-                            }
+    bin_opt: Option<str>,
+    env_pairs: Vec<str>,
+    env_map: Map<str, str>,
+) -> str needs { std.sys.Process } {
+    if bin_opt is .Some(bin_path) {
+        if mcli_run_cli_probe(bin_path, ["providers", "--json"], env_pairs) is .Ok((0u8, out, _)) {
+            let t = out.trim()
+            if !t.is_empty() && t.byte(0) == '[' {
+                return "{\"kind\":\"providers\",\"providers\":$t}"
+            }
+            if !t.is_empty() && t.byte(0) == '{' {
+                let b = host_str_bytes(t)
+                let c = std.json.Cursor.new(b.view_of())
+                if (try c.next_doc()) is .Ok(.Some(doc)) {
+                    if acp_json_opt_field(doc, "providers") is .Some(pf) {
+                        if (try acp_cursor_raw_str(pf)) is .Ok(pr) && !pr.is_empty() {
+                            return "{\"kind\":\"providers\",\"providers\":$pr}"
                         }
                     }
                 }
             }
         }
     }
-    let w = std.json.Writer.with_capacity(256)
+    let w = std.json.Writer.with_capacity(384)
     w.begin_object()
     w.field_str("kind", "providers")
     w.key("providers")
     w.begin_array()
-    if runtime == "claude" {
-        w.begin_object()
-        w.field_str("id", "anthropic")
-        w.field_str("name", "Anthropic")
-        w.field_bool("configured", std.sys.Env.var("ANTHROPIC_API_KEY").is_some())
-        w.key("methods"); w.begin_array(); w.str("oauth"); w.str("api_key"); w.end_array()
-        w.field_bool("canLogout", true)
-        w.end_object()
+    let rows: Vec<(str, str, str, bool)> = if runtime == "opencode" {
+        [
+            ("anthropic", "Anthropic", "ANTHROPIC_API_KEY", false),
+            ("openai", "OpenAI", "OPENAI_API_KEY", false),
+            ("google", "Google Gemini", "GEMINI_API_KEY", false),
+            ("openrouter", "OpenRouter", "OPENROUTER_API_KEY", false),
+            ("xai", "xAI", "XAI_API_KEY", false),
+            ("deepseek", "DeepSeek", "DEEPSEEK_API_KEY", false),
+        ]
+    } else if runtime == "claude" {
+        [("anthropic", "Anthropic", "ANTHROPIC_API_KEY", true)]
     } else if runtime == "codex" {
-        w.begin_object()
-        w.field_str("id", "openai")
-        w.field_str("name", "OpenAI")
-        w.field_bool("configured", std.sys.Env.var("OPENAI_API_KEY").is_some())
-        w.key("methods"); w.begin_array(); w.str("oauth"); w.str("api_key"); w.end_array()
-        w.field_bool("canLogout", true)
-        w.end_object()
+        [("openai", "OpenAI", "OPENAI_API_KEY", true)]
     } else if runtime == "grok" {
+        [("xai", "xAI", "XAI_API_KEY", true)]
+    } else { [] }
+    for i in 0..rows.len() {
+        let (pid, pname, penv, has_oauth) = rows[i]
         w.begin_object()
-        w.field_str("id", "xai")
-        w.field_str("name", "xAI")
-        w.field_bool("configured", std.sys.Env.var("XAI_API_KEY").is_some())
-        w.key("methods"); w.begin_array(); w.str("api_key"); w.str("oauth"); w.end_array()
+        w.field_str("id", pid)
+        w.field_str("name", pname)
+        w.field_bool("configured", da_env_has_key(env_map, penv))
+        w.key("methods"); w.begin_array()
+        if has_oauth { w.str("oauth") }
+        w.str("api_key")
+        w.end_array()
         w.field_bool("canLogout", true)
         w.end_object()
     }
     w.end_array()
     w.end_object()
     w.finish()
+}
+
+pub fn da_encode_providers_for_runtime(
+    db: SqliteDb,
+    data_dir: str,
+    machine_id: str,
+    runtime: str,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let bin_opt = da_resolve_primary_cli_bin(db, data_dir, machine_id, runtime)
+    let env_pairs: Vec<str> = match bin_opt {
+        .Some(bp) => domain_runtime_profiles_exec_env(data_dir, runtime, .None, .Some(bp.clone())) ?? [],
+        .None => [],
+    }
+    let env_map = login_env_current_map()
+    da_encode_providers_for_env(runtime, bin_opt, env_pairs, env_map)
 }
 
 /// Complete `agents.runtimeAccount` handler (local real CLI probe + remote SSH forwarding).
