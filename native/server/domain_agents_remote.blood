@@ -831,6 +831,7 @@ priv fn remote_rt_build_inventory_entry_json(
     fresh: bool,
     wait_ms: u64,
     persist_cache: bool,
+    include_models: bool,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
     let is_custom = runtime_id.starts_with("acp.")
     let env = remote_rt_daemon_env_map(remote, state.config.home)
@@ -865,7 +866,7 @@ priv fn remote_rt_build_inventory_entry_json(
     } else if cli_opt is .Some(cmd_path) {
         inst_kind = "available"
         detail_opt = .Some(cmd_path.clone())
-        if list_models {
+        if include_models && list_models {
             let acp_args = remote_rt_probe_acp_args(runtime_id, item_opt, cfg_opt)
             let (mj, st_ovr, det_ovr, got_fresh) = remote_rt_probe_inline_models(
                 state, remote, mut rt_ext, runtime_id, label, cmd_path, acp_args, fresh, wait_ms, persist_cache,
@@ -898,7 +899,7 @@ priv fn remote_rt_build_inventory_entry_json(
     if final_err_code is .Some(ec) { w.field_str("errorCode", ec) }
     remote_rt_write_config_view(mut w, cfg_opt, detected_local, is_custom)
     w.key("models"); w.raw(models_json) ?? { w.begin_array(); w.end_array() }
-    w.field_bool("modelsInline", true)
+    if include_models { w.field_bool("modelsInline", true) }
     if models_fresh { w.field_bool("modelsFresh", true) }
     w.key("refusedSessionOptions"); w.begin_object(); w.end_object()
     w.key("resumedSessionOptions"); w.begin_object(); w.end_object()
@@ -933,7 +934,7 @@ pub fn remote_rt_build_configured_info_json(
     let item_opt = remote_rt_lookup_runtime(runtime_id)
     let wait_ms = if test_only { REMOTE_RT_CONFIGURE_PROBE_MS } else { REMOTE_RT_MODEL_FAST_WAIT_MS }
     remote_rt_build_inventory_entry_json(
-        state, remote, mut rt_ext, runtime_id, item_opt, cfg_opt, true, wait_ms, !test_only,
+        state, remote, mut rt_ext, runtime_id, item_opt, cfg_opt, true, wait_ms, !test_only, true,
     )
 }
 
@@ -948,6 +949,7 @@ pub fn remote_rt_handle_inventory(
 ) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
     remote_rt_tick(mut rt_ext, now_ms)
     let fresh = acp_json_bool_or(params, "fresh", false)
+    let include_models = acp_json_bool_or(params, "includeModels", true)
     let is_batch = acp_json_bool_or(params, "batch", false) || acp_json_opt_field(params, "runtimeId").is_none()
     let configs = match remote_rt_load_configs(state.config.root) {
         .Ok(c) => c,
@@ -964,7 +966,7 @@ pub fn remote_rt_handle_inventory(
         for item in move cat {
             let rid = item.id.clone()
             let entry = remote_rt_build_inventory_entry_json(
-                state, remote, mut rt_ext, rid, .Some(move item), configs.lookup(rid), fresh, REMOTE_RT_MODEL_FAST_WAIT_MS, true,
+                state, remote, mut rt_ext, rid, .Some(move item), configs.lookup(rid), fresh, REMOTE_RT_MODEL_FAST_WAIT_MS, true, include_models,
             )
             if emitted > 0u64 { out.push_byte(',') }
             out.push_str(entry); emitted += 1u64
@@ -974,7 +976,7 @@ pub fn remote_rt_handle_inventory(
             let rid = ckeys[i]
             if !rid.starts_with("acp.") { continue }
             let entry = remote_rt_build_inventory_entry_json(
-                state, remote, mut rt_ext, rid, .None, configs.lookup(rid), fresh, REMOTE_RT_MODEL_FAST_WAIT_MS, true,
+                state, remote, mut rt_ext, rid, .None, configs.lookup(rid), fresh, REMOTE_RT_MODEL_FAST_WAIT_MS, true, include_models,
             )
             if emitted > 0u64 { out.push_byte(',') }
             out.push_str(entry); emitted += 1u64
@@ -995,7 +997,7 @@ pub fn remote_rt_handle_inventory(
         return
     }
     let entry = remote_rt_build_inventory_entry_json(
-        state, remote, mut rt_ext, runtime_id, item_opt, cfg_opt, fresh, REMOTE_RT_MODEL_FAST_WAIT_MS, true,
+        state, remote, mut rt_ext, runtime_id, item_opt, cfg_opt, fresh, REMOTE_RT_MODEL_FAST_WAIT_MS, true, include_models,
     )
     remote_send_result(mut state, mut client, req_id, entry)
 }

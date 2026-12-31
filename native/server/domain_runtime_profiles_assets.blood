@@ -922,6 +922,7 @@ pub fn rp_forward_remote_management_op(
     let pw = std.json.Writer.with_capacity(96)
     pw.begin_object()
     pw.field_str("runtimeId", runtime)
+    pw.field_bool("includeModels", false)
     pw.end_object()
     match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.inventory", pw.finish(), 60_000u64, .None) {
         .Ok((raw, _)) => {
@@ -1127,6 +1128,7 @@ priv fn da_check_remote_runtime_available(
         let pw = std.json.Writer.with_capacity(96)
         pw.begin_object()
         pw.field_str("runtimeId", runtime)
+        pw.field_bool("includeModels", false)
         pw.end_object()
         let ok_custom = match client.rpc_call("runtime.inventory", pw.finish(), 10_000u64) {
             .Ok(raw) => {

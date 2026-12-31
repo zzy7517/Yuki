@@ -494,11 +494,6 @@ pub fn da_native_login_args_for(
     ["auth", "login"]
 }
 
-/// Returns per-runtime CLI arguments for native interactive login (`M-039`).
-pub fn da_native_login_args(runtime: str, provider_opt: Option<str>, method_opt: Option<str>) -> Vec<str> {
-    da_native_login_args_for(runtime, provider_opt, method_opt, false)
-}
-
 /// Returns Lody-exact per-runtime CLI arguments for auth status probing.
 pub fn da_native_auth_status_args(runtime: str) -> Vec<str> {
     if runtime == "codex" {

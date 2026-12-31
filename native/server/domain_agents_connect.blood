@@ -1153,12 +1153,7 @@ pub fn da_handle_configure_runtime(
         return e
     }
     if !is_primary {
-        // INTEGRATOR HOOKUP (Track 3): replace refusal below with:
-        // return da_forward_remote_configure_runtime(db, rt, machine_id, doc, now_ms)
-        return .Err {
-            message: "Remote runtime configuration is not yet wired for machine '$machine_id'",
-            problem_code: .Some("remote_configure_unwired"),
-        }
+        return da_forward_remote_configure_runtime(db, rt, machine_id, doc, now_ms)
     }
 
     let test_only = match host_json_opt_bool_checked(doc, "testOnly") {

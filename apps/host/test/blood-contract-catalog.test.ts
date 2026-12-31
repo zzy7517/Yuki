@@ -217,8 +217,8 @@ const CORE_OPERATION_TARGETS = new Set<string>(Object.keys(OPERATION_ACTIONS));
  */
 export const KNOWN_LEGACY_NON_CANONICAL_OPS: ReadonlySet<string> = new Set();
 
-/** Exact canonical static core ops count (all 325 canonical operations in `OPERATION_ACTIONS`). */
-const EXACT_CANONICAL_BLOOD_OPS = 325;
+/** Exact canonical static core ops count (all 326 canonical operations in `OPERATION_ACTIONS`). */
+const EXACT_CANONICAL_BLOOD_OPS = 326;
 /** Built-in default-enabled plugin ops (`yuki.generative-ui` 1 + `yuki.code-review` 5 = 6). */
 const DEFAULT_ENABLED_PLUGIN_OPS: ReadonlySet<string> = new Set([
   "generativeUi.resolveDiff",
@@ -779,7 +779,7 @@ describe.skipIf(!hasBloodBin)(
       const wireState = client.state();
       expect(wireState.status).toBe("open");
 
-      // 1. No duplicate ops, all well-formed `target.action`, 325 canonical core + 6 default-enabled plugin ops
+      // 1. No duplicate ops, all well-formed `target.action`, 326 canonical core + 6 default-enabled plugin ops
       const uniqueOps = new Set(wireState.ops);
       expect(uniqueOps.size).toBe(wireState.ops.length);
       expect(wireState.ops.length).toBe(

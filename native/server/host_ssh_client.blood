@@ -1059,8 +1059,10 @@ pub fn ssh_thin_runtime_query(
         if thin.cached_inventory_json is .Some(cached) { return .Ok(cached.clone()) }
     }
     let req_params = if params_json.is_empty() || params_json == "{}" {
-        let w = std.json.Writer.with_capacity(64)
-        w.begin_object(); w.field_str("runtimeId", thin.runtime_id); w.end_object(); w.finish()
+        let w = std.json.Writer.with_capacity(80)
+        w.begin_object(); w.field_str("runtimeId", thin.runtime_id)
+        if op is .Inventory { w.field_bool("includeModels", false) }
+        w.end_object(); w.finish()
     } else { params_json.clone() }
     match client.rpc_call(method, req_params, 120_000u64) {
         .Ok(raw) => {
