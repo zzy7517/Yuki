@@ -194,6 +194,11 @@ function ToastRow(props: {
         maxWidth: "100%",
         cursor: "pointer",
         pointerEvents: "auto",
+        borderRadius: radius.lg,
+        borderWidth: border.hair,
+        borderColor: c().border,
+        boxShadow: shadow().float,
+        ...floatingGlass(c()),
         ...moving.style(),
       }}
     >
@@ -213,11 +218,9 @@ function ToastRow(props: {
           gap: space[8],
           paddingVertical: space[12],
           paddingHorizontal: space[16],
-          borderRadius: radius.lg,
-          borderWidth: border.hair,
-          borderColor: c().border,
-          boxShadow: shadow().float,
-          ...floatingGlass(c()),
+          borderWidth: 0,
+          boxShadow: "none",
+          backgroundColor: "transparent",
         }}
       >
         <View

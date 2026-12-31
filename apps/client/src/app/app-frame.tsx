@@ -1,6 +1,12 @@
 import { computed, colorScheme, effect, View, windowSize, type JSX } from "nsh";
-import { Scrollbar } from "nsh/base";
-import { type Layout, Fonts, Palette, SafeArea, Screen } from "../ui";
+import {
+  type Layout,
+  Scrollbar,
+  Fonts,
+  Palette,
+  SafeArea,
+  Screen,
+} from "../ui";
 import { applyClientTheme, palette } from "../components/theme";
 import { scrollbarTheme } from "../components/scrollbar";
 import {

@@ -1,3 +1,9 @@
+export { ShortcutInput } from "shadcn-nsh/shortcut-input";
+export {
+  Scrollbar,
+  scrollbarTheme as defaultScrollbar,
+  type ScrollbarTheme,
+} from "shadcn-nsh/scrollbar";
 export {
   Collapsible,
   CollapsibleContent,

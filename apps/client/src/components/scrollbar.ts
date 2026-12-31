@@ -1,5 +1,11 @@
-import { type light, motion, radius, scrollbar } from "../ui";
-import type { ScrollbarTheme } from "nsh/base";
+import {
+  type light,
+  motion,
+  radius,
+  scrollbar,
+  defaultScrollbar,
+  type ScrollbarTheme,
+} from "../ui";
 import type { ViewStyle } from "nsh";
 
 /**
@@ -25,11 +31,17 @@ export function scrollbarTheme(c: typeof light): ScrollbarTheme {
     minThumbLength: scrollbar.thumbMin,
     vertical: {
       style: { ...bar, top: 0, bottom: 0, right: 0, width: scrollbar.bar },
-      thumbStyle: { ...thumb, width: "100%" },
+      thumbStyle: [
+        defaultScrollbar.vertical?.thumbStyle ?? null,
+        { ...thumb, width: "100%" },
+      ],
     },
     horizontal: {
       style: { ...bar, left: 0, right: 0, bottom: 0, height: scrollbar.bar },
-      thumbStyle: { ...thumb, height: "100%" },
+      thumbStyle: [
+        defaultScrollbar.horizontal?.thumbStyle ?? null,
+        { ...thumb, height: "100%" },
+      ],
     },
   };
 }

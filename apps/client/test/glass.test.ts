@@ -178,6 +178,11 @@ test("the toast host paints a dense Windows popup and a solid Linux popup", asyn
       light.canvas + (platform === "windows" ? "f5" : "ff"),
     );
     expect(toast?.borderWidths?.[0] ?? 0).toBe(platform === "windows" ? 0 : 1);
+    // The nested library surface must leave the platform background visible.
+    const content = app.viewStyle("id:toast >> role:alert");
+    expect(app.count("id:toast >> role:alert")).toBe(1);
+    expect(content?.backgroundColor).toBeUndefined();
+    expect(content?.borderWidths?.[0] ?? 0).toBe(0);
     await app.press("id:toast");
     expect(app.shows("id:toast")).toBe(false);
   }

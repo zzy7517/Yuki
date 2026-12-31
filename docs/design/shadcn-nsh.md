@@ -42,6 +42,7 @@
 | [头像](../../apps/client/src/components/agent-face.tsx)与[链接](../../apps/client/src/pages/chat/run/tool-result.tsx)                                                                                           | `avatar` 绘制自定义图片与图案，`link` 展示工具结果、任务和设置跳转                        | 运行时图标、字符头像、动态头像和链接打开方式                                                        |
 | [文件树](../../apps/client/src/pages/chat/workspace-list.tsx)、[表格工具栏](../../apps/client/src/ui/data-table.tsx)与[列表](../../apps/client/src/ui/list-row.tsx)                                             | `tree` 的桌面文件夹行、`toolbar` 的筛选排序栏、`item` 的列表行及正文                      | 虚拟列表、展开状态、文件操作、数据排序和[分栏宽度](../../apps/client/src/components/split-pane.tsx) |
 | [空态](../../apps/client/src/ui/empty.tsx)、[骨架屏](../../apps/client/src/components/loading-skeleton.tsx)、[提示条](../../apps/client/src/components/toast.tsx)与[警告](../../apps/client/src/ui/callout.tsx) | `empty`、`skeleton`、`toast`、`alert`                                                     | 加载前延迟、最短显示时间、撤销操作、弹窗层级与通知队列。普通说明保持静默                            |
+| [快捷键设置](../../apps/client/src/pages/settings/shortcuts.tsx)与[滚动条](../../apps/client/src/components/scrollbar.ts)                                                                                       | `shortcut-input` 录入按键，`scrollbar` 提供滚动条主题和滑块动效                           | 快捷键冲突检查、保存与恢复，滚动条颜色、尺寸与显示时机                                              |
 
 ## 其他可用模块
 
@@ -51,10 +52,10 @@
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------- |
 | 消息与内容   | `message-scroller`、`emoji-picker`、`carousel`                                                                                                               | 历史锚点、表情输入与多图切换                   |
 | 菜单与弹层   | `menubar`、`context-menu`、`hover-card`、`alert-dialog`                                                                                                      | 关闭后焦点归还、Escape、手机返回手势、玻璃材质 |
-| 检索与选择   | `combobox`、`listbox`、`toggle`、`button-group`、`shortcut-input`                                                                                            | 输入法组字时不抢回车，保留键盘导航与无障碍角色 |
+| 检索与选择   | `combobox`、`listbox`、`toggle`、`button-group`                                                                                                              | 输入法组字时不抢回车，保留键盘导航与无障碍角色 |
 | 输入         | `number-input`、`password-input`、`otp-input`、`file-input`、`label`、`slider`、`rating`、`calendar`、`date-picker`、`time-field`、`color-picker`            | 受控值、校验、语言、时区及平台权限             |
 | 工作区与数据 | `data-table`、`pagination`、`plot`                                                                                                                           | 大列表回收、选择复制、排序与图表单位           |
 | 导航和布局   | `adaptive-nav`、`nav-columns`、`nav-drawer`、`nav-stack`、`nav-tabs`、`dock-area`、`split-view`、`resizable`、`title-bar`、`breadcrumb`、`collapsing-header` | 会话恢复、多栏宽度和平台窗口按钮               |
-| 列表和反馈   | `accordion`、`pressable`、`swipe-actions`、`scrollbar`、`refresh-indicator`、`status`                                                                        | 长按与点击互斥、减少动效、状态播报及空态操作   |
+| 列表和反馈   | `accordion`、`pressable`、`swipe-actions`、`refresh-indicator`、`status`                                                                                     | 长按与点击互斥、减少动效、状态播报及空态操作   |
 
 [源码分发清单](https://github.com/aningdev/shadcn-nsh/blob/v0.33.0/registry.json)还列出 `system-switch`、`system-segmented-control` 和 `system-date-time-picker`。它们需要移动端的 `nsh-system-controls`，不在当前 [TSX 包的导出清单](https://github.com/aningdev/shadcn-nsh/blob/v0.33.0/nsh.json)中。
