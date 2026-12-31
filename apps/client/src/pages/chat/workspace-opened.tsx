@@ -73,8 +73,6 @@ export function OpenedFile(props: {
                 <Segmented
                   value={String(group().index)}
                   height={control.md}
-                  labelVariant="caption"
-                  boldActive
                   options={group().items.map((item, index) => {
                     const counts = countsOf(item);
                     const short = baseName(item.path);

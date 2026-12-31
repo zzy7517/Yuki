@@ -27,8 +27,10 @@ import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import {
   Callout,
+  RadioGroup,
+  RadioOption,
   Disclosure,
-  DownloadProgressBar,
+  Progress,
   Segmented,
   Button,
   colors,
@@ -42,12 +44,9 @@ import {
   SmoothScroll,
   textFaces,
   textStyle,
-  border,
   control,
   icon,
-  radius,
   space,
-  weight,
   FormField,
 } from "../../ui";
 
@@ -403,12 +402,10 @@ export function GitCheckoutDialog(props: {
 
           <If when={cloning() ? currentClone()?.progress : undefined}>
             {(progress) => (
-              <View style={{ gap: space[4] }}>
-                <Label variant="caption" tone="muted">
-                  {progress().phase}
-                </Label>
-                <DownloadProgressBar value={progress().percent ?? undefined} />
-              </View>
+              <Progress
+                label={progress().phase}
+                value={progress().percent ?? undefined}
+              />
             )}
           </If>
 
@@ -529,30 +526,20 @@ export function GitCheckoutDialog(props: {
                   <Label variant="small" tone="muted">
                     {uiText("gitFoundExisting", { name: machineName() })}
                   </Label>
-                  <Each of={candidates()} key={(item) => item.path}>
-                    {(item) => {
-                      const chosen = (): boolean =>
-                        selectedPath() === item().path;
-                      return (
-                        <View
-                          role="radio"
-                          accessibilityLabel={item().display}
-                          accessibilityState={{ checked: chosen() }}
-                          onPress={() => {
+                  <RadioGroup
+                    label={uiText("gitFoundExisting", { name: machineName() })}
+                    items={candidates().map((item) => ({ id: item.path }))}
+                    style={{ gap: space[12] }}
+                  >
+                    <Each of={candidates()} key={(item) => item.path}>
+                      {(item) => (
+                        <RadioOption
+                          id={item().path}
+                          card
+                          label={item().display}
+                          checked={selectedPath() === item().path}
+                          onSelect={() => {
                             selectedPath.set(item().path);
-                          }}
-                          style={{
-                            ...row,
-                            alignItems: "center",
-                            gap: space[8],
-                            padding: space[12],
-                            borderWidth: border.hair,
-                            borderColor: chosen() ? c().ink : c().border,
-                            borderRadius: radius.lg,
-                            backgroundColor: chosen()
-                              ? c().selectedSoft
-                              : c().canvas,
-                            cursor: "pointer",
                           }}
                         >
                           <Icon name="gitBranch" size={icon.md} tone="muted" />
@@ -566,13 +553,10 @@ export function GitCheckoutDialog(props: {
                                 .join(" · ")}
                             </Label>
                           </View>
-                          <If when={chosen()}>
-                            <Icon name="check" size={icon.sm} />
-                          </If>
-                        </View>
-                      );
-                    }}
-                  </Each>
+                        </RadioOption>
+                      )}
+                    </Each>
+                  </RadioGroup>
 
                   <View
                     style={{

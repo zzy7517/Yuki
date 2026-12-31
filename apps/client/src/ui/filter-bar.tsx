@@ -27,7 +27,6 @@ export function FilterBar(props: {
             <Chip
               label={item().label}
               selected
-              style={{ maxWidth: "100%" }}
               onRemove={() => {
                 item().remove();
               }}
@@ -37,7 +36,7 @@ export function FilterBar(props: {
         <If when={props.items.length > 1}>
           <Button
             label={props.clearLabel ?? uiText("clearFilters")}
-            tone="ghost"
+            tone="link"
             size={control.md}
             onPress={props.clear}
           />

@@ -5,7 +5,7 @@ import {
   context,
   platform,
 } from "nsh";
-import { readingColors } from "./colors";
+import { contrastingInk, readingColors } from "./colors";
 import { type DensityName, type TextVariant, densities, focus } from "./tokens";
 
 import inter from "../../assets/Inter-Variable.woff2";
@@ -79,6 +79,8 @@ const warm = {
 
 export const light = {
   ...warm,
+  destructiveFill: warm.red,
+  destructiveInk: contrastingInk(warm.red),
   foreground: warm.ink,
   strongInk: warm.ink,
   ...readingColors(warm.ink, warm.blue, warm.green),
@@ -135,6 +137,8 @@ const cool: typeof warm = {
 
 export const dark: typeof light = {
   ...cool,
+  destructiveFill: cool.red,
+  destructiveInk: contrastingInk(cool.red),
   foreground: "#d7d8da",
   strongInk: "#eff0f2",
   ...readingColors(cool.ink, cool.blue, cool.green),
@@ -146,7 +150,7 @@ export function colors(): () => typeof light {
   return Palette();
 }
 
-/** The design's keyboard focus, in `ring`: 2px outside the view, or `inset` 1px inside it for a
+/** The design's keyboard focus, in `ring`: 3px outside the view, or `inset` 1px inside it for a
  * row against an edge that would cut a ring outside it off (tokens.ts `focus`).
  * Only keyboard focus shows it (`focusVisibleStyle`); a press shows none. */
 export function focusRing(
@@ -190,7 +194,7 @@ const systemMono =
 export const systemFont = `${systemSans}, ${systemCjk}, system-ui, sans-serif`;
 export const displayFont = `${instrumentSans}, ${systemFont}`;
 
-/** Code, paths and aligned numbers follow Tone UI v1.3 IBM Plex Mono + CJK stack. */
+/** Code, paths and aligned numbers use the IBM Plex Mono + CJK stack. */
 export const monospaceFont = `${ibmPlexMono}, ${systemMono}, ${systemCjk}, monospace`;
 
 export const Fonts = context<() => { interface: string; mono: string }>(() => ({

@@ -34,11 +34,11 @@ import {
   SmoothScroll,
   StatusDot,
   control,
-  icon,
   opacity,
   space,
   weight,
   CheckControl,
+  FormCheckbox,
 } from "../../../ui";
 
 import { uiText } from "../../../i18n";
@@ -457,11 +457,12 @@ export function AddProjectDialog(props: {
                   paddingBottom: space[12],
                 }}
               >
-                <CheckControl
-                  size={icon.md}
+                <FormCheckbox
                   checked={saveAsGit()}
                   label={uiText("apSaveAsGitProject")}
-                  onChange={saveAsGit.set}
+                  onChange={(checked) => {
+                    saveAsGit.set(checked);
+                  }}
                 />
               </View>
             </If>
@@ -946,18 +947,15 @@ function NestedStep(props: {
                 backgroundColor: c().surface,
               }}
             >
-              <CheckControl
+              <FormCheckbox
+                style={grow}
                 label={uiText("apSelectAll")}
                 checked={all()}
                 disabled={pending().length === 0}
-                size={control.md}
                 onChange={(on) => {
                   unticked.set(on ? [] : pending().map((one) => one.path));
                 }}
               />
-              <Label variant="small" style={grow}>
-                {uiText("apSelectAll")}
-              </Label>
               <Label variant="caption" tone="muted">
                 {uiText("apSelectedCount", {
                   chosen: chosen().length,

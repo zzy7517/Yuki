@@ -1,10 +1,78 @@
-import { type ViewStyle, View, type JSX } from "nsh";
-import { type TextVariant, colors, focusRing, row } from "./theme";
+import { Tab } from "ely/shadcn";
+import { type ViewRef, type ViewStyle, View, type JSX } from "nsh";
+import { colors, focusRing, row } from "./theme";
 
+import { glassControl } from "./glass";
 import { chosenFade, hoverFade } from "./motion";
-import { border, radius, shadow, space, weight } from "./tokens";
+import { border, radius, space, weight } from "./tokens";
 import { createRovingFocus } from "./behaviors";
+import { hint } from "./tooltip";
+import { canHover, touchSlop } from "./pointer";
 import { Label } from "./text";
+
+/** A tab with custom content. A closable tab shares its fallback fill with its sibling close button. */
+export function TabItem(props: {
+  label: string;
+  description?: string;
+  testID?: string;
+  tooltip?: string;
+  selected: boolean;
+  disabled?: boolean;
+  focusable: boolean;
+  controlRef: (node: ViewRef) => void;
+  variant: "line" | "toolbar" | "closable";
+  style: ViewStyle;
+  onPress: () => void;
+  children: JSX.Element;
+}): JSX.Element {
+  const c = colors();
+  return (
+    <View
+      ref={props.controlRef}
+      testID={props.testID}
+      role="tab"
+      focusable={props.focusable && props.disabled !== true}
+      accessibilityLabel={props.label}
+      accessibilityDescription={props.description}
+      accessibilityState={{
+        selected: props.selected,
+        disabled: props.disabled,
+      }}
+      tooltip={hint(props.tooltip, c)}
+      hitSlop={
+        props.variant === "toolbar" ? touchSlop(props.style.height) : undefined
+      }
+      onPress={() => {
+        if (props.disabled !== true) {
+          props.onPress();
+        }
+      }}
+      hoverStyle={
+        canHover && !props.selected && props.disabled !== true
+          ? { backgroundColor: c().selectedSoft }
+          : undefined
+      }
+      focusVisibleStyle={focusRing(c(), "inset")}
+      style={{
+        ...row,
+        cursor: props.disabled === true ? "default" : "pointer",
+        ...props.style,
+        ...(props.variant === "toolbar"
+          ? {
+              backgroundColor: props.selected ? c().selected : "transparent",
+              ...hoverFade(),
+              ...chosenFade(props.selected),
+            }
+          : {}),
+        ...(props.variant !== "line" && props.selected
+          ? glassControl(props.disabled === true)
+          : {}),
+      }}
+    >
+      {props.children}
+    </View>
+  );
+}
 
 interface TabOption<T extends string = string> {
   value: T;
@@ -23,12 +91,13 @@ export function Tabs<T extends string>(props: {
   variant?: "underline" | "sidebar";
   /** Equal-width tabs stretched across the bar (phone underline layout). */
   stretch?: boolean;
-  labelVariant?: TextVariant;
-  boldActive?: boolean;
   style?: ViewStyle;
   onChange: (value: T) => void;
 }): JSX.Element {
   const c = colors();
+  // Keep the label and the changing count independently readable on counted strips.
+  const withCounts = (): boolean =>
+    props.options.some((item) => item.count !== undefined);
   const sidebar = (): boolean => props.variant === "sidebar";
   const roving = createRovingFocus<T>({
     orientation: props.variant === "sidebar" ? "vertical" : "horizontal",
@@ -60,7 +129,7 @@ export function Tabs<T extends string>(props: {
             }
           : {
               ...row,
-              alignItems: "center",
+              alignItems: "stretch",
               height: space[40],
               flexShrink: 0,
               gap: space[4],
@@ -74,97 +143,90 @@ export function Tabs<T extends string>(props: {
       <Each of={props.options} key={(option) => option.value}>
         {(option) => {
           const active = (): boolean => props.value === option().value;
-          const resolveTone = (): "ink" | "mutedInk" | "muted" => {
-            if (active()) {
-              return "ink";
+          const register = (node: ViewRef): void => {
+            roving.register(option().value, node);
+          };
+          const choose = (): void => {
+            if (option().disabled !== true) {
+              props.onChange(option().value);
             }
-            return sidebar() || props.stretch === true ? "mutedInk" : "muted";
           };
           return (
-            <View
-              ref={(node) => {
-                roving.register(option().value, node);
-              }}
-              role="tab"
-              focusable={roving.isTabStop(option().value)}
-              accessibilityLabel={option().label}
-              accessibilityState={{
-                selected: active(),
-                disabled: option().disabled,
-              }}
-              onPress={() => {
-                if (option().disabled !== true) {
-                  props.onChange(option().value);
-                }
-              }}
-              hoverStyle={
-                option().disabled !== true
-                  ? {
-                      backgroundColor: active()
-                        ? sidebar()
-                          ? c().selected
-                          : c().canvas
-                        : c().selectedSoft,
-                    }
-                  : undefined
-              }
-              focusVisibleStyle={focusRing(c(), "inset")}
-              style={
-                sidebar()
-                  ? {
-                      ...row,
-                      height: space[32],
-                      paddingHorizontal: space[12],
-                      borderRadius: radius.md,
-                      backgroundColor: active() ? c().selected : "transparent",
-                      cursor:
-                        option().disabled === true ? "default" : "pointer",
-                      ...hoverFade(),
-                      ...chosenFade(active()),
-                    }
-                  : {
-                      ...row,
-                      height: space[24] + space[4],
-                      paddingHorizontal: space[12],
-                      gap: space[4],
-                      ...(props.stretch === true
-                        ? { flex: 1, justifyContent: "center" }
-                        : {}),
-                      borderRadius: radius.pill,
-                      borderWidth: border.hair,
-                      borderColor: active() ? c().border : "transparent",
-                      backgroundColor: active() ? c().canvas : "transparent",
-                      boxShadow: active() ? shadow().control : undefined,
-                      cursor:
-                        option().disabled === true ? "default" : "pointer",
-                      ...hoverFade(),
-                      ...chosenFade(active()),
-                    }
+            <If
+              when={withCounts()}
+              else={
+                <Tab
+                  ref={register}
+                  label={option().label}
+                  variant={sidebar() ? "default" : "line"}
+                  selected={active()}
+                  disabled={option().disabled}
+                  focusable={roving.isTabStop(option().value)}
+                  onPress={choose}
+                  style={{
+                    minWidth: 0,
+                    paddingHorizontal:
+                      props.stretch === true ? space[4] : space[12],
+                    height: sidebar() ? space[32] : "100%",
+                    flex: props.stretch === true && !sidebar() ? 1 : undefined,
+                    ...(sidebar()
+                      ? {
+                          alignItems: "flex-start",
+                          ...(active()
+                            ? glassControl(option().disabled === true)
+                            : {}),
+                        }
+                      : {}),
+                  }}
+                />
               }
             >
-              <Label
-                variant={
-                  props.labelVariant ??
-                  (props.stretch === true ? "small" : undefined)
-                }
-                weight={
-                  active() && (props.boldActive ?? props.stretch) === true
-                    ? weight.strong
-                    : active()
-                      ? weight.medium
-                      : weight.regular
-                }
-                tone={resolveTone()}
-                style={chosenFade(active())}
+              <TabItem
+                variant={sidebar() ? "toolbar" : "line"}
+                controlRef={register}
+                label={option().label}
+                selected={active()}
+                disabled={option().disabled}
+                focusable={roving.isTabStop(option().value)}
+                onPress={choose}
+                style={{
+                  minWidth: 0,
+                  paddingHorizontal:
+                    props.stretch === true ? space[4] : space[12],
+                  gap: space[4],
+                  ...(sidebar()
+                    ? { height: space[32], borderRadius: radius.sm }
+                    : {
+                        borderBottomWidth: border.thick,
+                        borderBottomColor: active() ? c().ink : "transparent",
+                      }),
+                  flex: props.stretch === true && !sidebar() ? 1 : undefined,
+                  justifyContent:
+                    props.stretch === true && !sidebar()
+                      ? "center"
+                      : "flex-start",
+                }}
               >
-                {option().label}
-              </Label>
-              <If when={option().count !== undefined}>
-                <Label variant="small" tone="muted">
-                  {option().count}
+                <Label
+                  variant={props.stretch === true ? "small" : undefined}
+                  weight={
+                    active() && props.stretch === true
+                      ? weight.strong
+                      : weight.medium
+                  }
+                  lines={1}
+                  tone={active() ? "ink" : "mutedInk"}
+                  style={{ minWidth: 0, flexShrink: 1 }}
+                >
+                  {option().label}
                 </Label>
-              </If>
-            </View>
+                <If when={option().count !== undefined}>
+                  <Label variant="small" tone="muted">
+                    {option().count}
+                  </Label>
+                </If>
+              </TabItem>
+            </If>
           );
         }}
       </Each>
@@ -173,26 +235,31 @@ export function Tabs<T extends string>(props: {
 }
 
 /**
- * Zero-track airy pill switcher aligned with Tone UI v1.3 Lock 4 (`ToneSegmentedControl`),
- * backed by `createRovingFocus`: Board / List / Plan, Overview / Plan.
+ * A compact ELY track. The active tab owns the interactive glass on supported devices.
  */
 export function Segmented<T extends string>(props: {
   options: readonly { value: T; label: string; disabled?: boolean }[];
   value: T;
   height?: number;
-  /** The labels' role; `small` by default. */
-  labelVariant?: TextVariant;
-  /** Draw the chosen label semibold. */
-  boldActive?: boolean;
   paddingHorizontal?: number;
   bordered?: boolean;
-  /** A lighter chosen state: crisp elevated paper capsule instead of solid ink pill. */
+  /** The surrounding toolbar provides the track and its inset. */
+  flush?: boolean;
+  /** Show the chosen segment on a light raised surface. */
   subtle?: boolean;
   /** The darker outline the tablet header draws. */
   strong?: boolean;
   onChange: (value: T) => void;
 }): JSX.Element {
   const c = colors();
+  const bordered = (): boolean =>
+    props.bordered === true || props.strong === true;
+  const trackInset = (): number => {
+    if (props.flush === true) {
+      return 0;
+    }
+    return bordered() ? space[1] : space[2];
+  };
   const roving = createRovingFocus<T>({
     orientation: "horizontal",
     activeId: () => props.value,
@@ -214,6 +281,14 @@ export function Segmented<T extends string>(props: {
         ...row,
         alignItems: "stretch",
         height: props.height ?? space[24],
+        backgroundColor:
+          props.bordered === true && props.subtle !== true
+            ? c().input
+            : c().surface,
+        borderRadius: radius.lg,
+        borderWidth: bordered() ? border.hair : 0,
+        borderColor: props.strong === true ? c().strong : c().border,
+        padding: trackInset(),
         gap: space[2],
         flexShrink: 0,
       }}
@@ -221,77 +296,27 @@ export function Segmented<T extends string>(props: {
       <Each of={props.options} key={(option) => option.value}>
         {(option) => {
           const active = (): boolean => props.value === option().value;
-          const resolveBorderColor = (): string => {
-            if (active()) {
-              if (props.subtle === true) {
-                return props.strong === true ? c().strong : c().border;
-              }
-              return c().ink;
-            }
-            return "transparent";
-          };
-          const resolveBackgroundColor = (): string | undefined => {
-            if (active()) {
-              return props.subtle === true ? c().canvas : c().ink;
-            }
-            return undefined;
-          };
-          const getTone = (): "ink" | "muted" | "buttonInk" => {
-            if (active()) {
-              return props.subtle === true ? "ink" : "buttonInk";
-            }
-            return "muted";
-          };
           return (
-            <View
+            <Tab
               ref={(node) => {
                 roving.register(option().value, node);
               }}
-              role="tab"
+              label={option().label}
+              selected={active()}
+              disabled={option().disabled}
               focusable={roving.isTabStop(option().value)}
-              accessibilityLabel={option().label}
-              accessibilityState={{
-                selected: active(),
-                disabled: option().disabled,
-              }}
               onPress={() => {
                 if (option().disabled !== true) {
                   props.onChange(option().value);
                 }
               }}
-              hoverStyle={
-                active() || option().disabled === true
-                  ? undefined
-                  : { backgroundColor: c().selectedSoft }
-              }
-              focusVisibleStyle={focusRing(c(), "inset")}
               style={{
-                ...row,
+                height: "100%",
+                minWidth: 0,
                 paddingHorizontal: props.paddingHorizontal ?? space[8],
-                borderRadius: radius.pill,
-                borderWidth: border.hair,
-                borderColor: resolveBorderColor(),
-                // The chosen segment is the palette's ink or paper capsule, not its brand (DESIGN §3).
-                backgroundColor: resolveBackgroundColor(),
-                boxShadow: active() ? shadow().control : undefined,
-                cursor: option().disabled === true ? "default" : "pointer",
-                ...hoverFade(),
-                ...chosenFade(active()),
+                ...(active() ? glassControl(option().disabled === true) : {}),
               }}
-            >
-              <Label
-                variant={props.labelVariant ?? "small"}
-                weight={
-                  active() && props.boldActive === true
-                    ? weight.strong
-                    : weight.regular
-                }
-                tone={getTone()}
-                style={chosenFade(active())}
-              >
-                {option().label}
-              </Label>
-            </View>
+            />
           );
         }}
       </Each>

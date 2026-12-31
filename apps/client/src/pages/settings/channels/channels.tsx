@@ -29,6 +29,7 @@ import {
   SettingCell,
   SettingGroup,
   SettingRow,
+  SettingSwitch,
   settingTriggerStyle,
   ToggleSwitch,
   ActionMenu,
@@ -887,27 +888,21 @@ function ChannelForm(props: {
               senders.set(value);
             }}
           />
-          <SettingRow
+          <SettingSwitch
             name={uiText("channelsMirror")}
             hint={uiText("channelsMirrorHint")}
-          >
-            <ToggleSwitch
-              checked={mirror()}
-              label={uiText("channelsMirror")}
-              onChange={(value) => {
-                mirror.set(value);
-              }}
-            />
-          </SettingRow>
-          <SettingRow name={uiText("channelsEnabled")}>
-            <ToggleSwitch
-              checked={enabled()}
-              label={uiText("channelsEnabled")}
-              onChange={(value) => {
-                enabled.set(value);
-              }}
-            />
-          </SettingRow>
+            checked={mirror()}
+            onChange={(value) => {
+              mirror.set(value);
+            }}
+          />
+          <SettingSwitch
+            name={uiText("channelsEnabled")}
+            checked={enabled()}
+            onChange={(value) => {
+              enabled.set(value);
+            }}
+          />
         </View>
       </SmoothScroll>
       <View style={{ padding: space[12] }}>

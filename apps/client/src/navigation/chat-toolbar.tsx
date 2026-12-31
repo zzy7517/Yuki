@@ -13,7 +13,6 @@ import {
   Header,
   Icon,
   row,
-  border,
   control,
   icon,
   space,
@@ -239,12 +238,7 @@ export function ChatToolbar(input: { state: ChatListState }): JSX.Element {
                       { value: "tasks", label: uiText("sidebarTasks") },
                     ]}
                     subtle
-                    labelVariant="caption"
-                    paddingHorizontal={
-                      props.inSidebar === true
-                        ? space[8] - border.hair
-                        : space[8]
-                    }
+                    flush={props.inSidebar}
                     value={sidebarMode.get()}
                     onChange={switchMode}
                   />

@@ -3,7 +3,7 @@ import { type JSX, View } from "nsh";
 import { touchScreen } from "./pointer";
 import { StatusDot } from "./status-dot";
 import { colors, focusRing, row } from "./theme";
-import { border, control, space, weight } from "./tokens";
+import { border, control, radius, space, weight } from "./tokens";
 import { Label } from "./text";
 
 /** Each event has one primary action. Optional secondary actions are siblings, so
@@ -69,10 +69,11 @@ export function TimelineItem(props: {
             .join(" · ")}
           onPress={props.onOpen}
           focusVisibleStyle={focusRing(c(), "inset")}
-          hoverStyle={{ backgroundColor: c().selectedSoft }}
+          hoverStyle={{ backgroundColor: c().surface }}
           style={{
             gap: space[4],
             padding: space[8],
+            borderRadius: radius.md,
             minHeight: touchScreen ? control.touch : control.lg,
             cursor: "pointer",
           }}

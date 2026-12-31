@@ -16,6 +16,7 @@ import {
   View,
   type JSX,
 } from "nsh";
+import { glassMaterial } from "./glass";
 import { type light, colors, row } from "./theme";
 
 import { border, control, icon, layer, opacity, space } from "./tokens";
@@ -157,7 +158,14 @@ export function useDesktopFrame(): WindowRef | undefined {
 }
 
 export function desktopTranslucent(): boolean {
-  return isAvailable && colorScheme() === "dark";
+  // Keep the window and rails solid on macOS 26+. A full-window material would
+  // composite on every scroll frame, even behind an opaque conversation.
+  return (
+    isAvailable &&
+    colorScheme() === "dark" &&
+    (platform.os === "windows" ||
+      (nativeWindowControls && glassMaterial(platform) === "blur"))
+  );
 }
 
 export function useWindowBackdrop(
@@ -171,7 +179,7 @@ export function useWindowBackdrop(
     const glass = translucent();
     win.set({
       transparent: glass,
-      backdrop: glass && platform.os === "linux" ? "sidebar" : "none",
+      backdrop: "none",
     });
   });
 }

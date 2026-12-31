@@ -10,6 +10,16 @@
 - **把杠杆留下来。** 值得留的脚本变成测试，不留成仓库里的散文件。
 - **留给下一个人能接着做的东西。** 跨多轮的工作要写下现在的结论和下一步。一句没有下文的状态不是积累下来的结果。
 
+## 客户端的 Rust 构建环境
+
+客户端使用 NSH 0.11.1，从 [Cargo.toml](../apps/client/ely/Cargo.toml) 引入固定版本的 ELY。开发、类型检查、客户端测试和打包都需要 Rust。CI 使用 `rustup toolchain install 1.97.0 --profile minimal` 和 `RUSTUP_TOOLCHAIN=1.97.0`。首次构建需下载 Cargo 依赖和固定提交的 ELY 源码，缓存后可离线复用。NSH 自动生成 `ely/shadcn` 类型声明。最终应用包含编译后的组件，用户无需安装 Cargo 或 Rust。
+
+- `pnpm dev:client` 和 `pnpm build:web` 需要 Clang、LLVM 和 `rustup target add wasm32-unknown-unknown`。
+- macOS 通用包在 macOS 上构建，需要 Xcode 和 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`。打包脚本检查可执行文件同时包含两种架构。
+- Android 发布需 Android NDK 和 `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`。
+
+Linux 系统的 glibc 过旧时，`scripts/nsh.mjs` 会尝试 Docker。Web 构建首次运行时从 Rust 镜像安装 Wasm 目标与 Clang、LLVM。已有这些工具的镜像可通过 `YUKI_NSH_IMAGE` 指定。
+
 ## Blood 与 WebAssembly
 
 服务端默认加载随包分发的 Wasm。修改 Blood 源码时才需要本地编译器。现有模块、生成和部署见 [Blood 模块](../native/README.md)。接手重构前先读[服务端迁移手册](blood-server-migration.md)，按职责选择任务、确认依赖方向并运行示例。

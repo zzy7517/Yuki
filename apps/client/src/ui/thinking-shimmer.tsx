@@ -1,5 +1,6 @@
 import {
   type TextStyle,
+  cleanup,
   createMotion,
   effect,
   reduceMotion,
@@ -13,9 +14,7 @@ import { Label } from "./text";
 const shimmerDuration = 1400;
 
 /**
- * Monochrome shimmer label aligned with Tone UI v1.3 (`ToneThinkingShimmer`):
- * calm opacity breath for live AI reasoning and tool-execution status labels;
- * holds steady when `reduceMotion()` is enabled.
+ * Live tool status pulses quietly and stays readable at rest with reduced motion.
  */
 export function ThinkingShimmer(props: {
   text: string;
@@ -38,8 +37,13 @@ export function ThinkingShimmer(props: {
       { iterations: "infinite" },
     );
   });
+  cleanup(() => {
+    pulse.stop();
+  });
   return (
-    <View style={props.active === false ? undefined : pulse.style}>
+    <View
+      style={props.active === false || reduceMotion() ? undefined : pulse.style}
+    >
       <Label
         variant={props.variant ?? "caption"}
         tone="muted"

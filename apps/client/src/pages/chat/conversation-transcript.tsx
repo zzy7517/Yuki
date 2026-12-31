@@ -8,6 +8,7 @@ import {
   shadow,
   space,
 } from "../../ui";
+import { floatingGlass } from "../../ui/glass";
 import {
   coordinationMachines,
   projectChatLocation,
@@ -242,8 +243,8 @@ export function ConversationTranscript(view: TranscriptProps): JSX.Element {
               borderWidth: 1,
               borderColor: c().border,
               borderRadius: radius.lg,
-              backgroundColor: c().canvas,
               boxShadow: shadow().float,
+              ...floatingGlass(c()),
               cursor: "pointer",
             }}
           >

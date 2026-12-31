@@ -1,7 +1,9 @@
+export { Kbd } from "ely/shadcn";
 export { Badge, UnreadPill } from "./badge";
 export { StatusDot, dotSize } from "./status-dot";
 export { Banner, type BannerTone } from "./banner";
-export { BackButton, Button, CloseButton } from "./button";
+export { Button } from "./button";
+export { BackButton, CloseButton } from "./navigation-button";
 export { Callout, WarningLine } from "./callout";
 export { FilterBar, type ActiveFilter } from "./filter-bar";
 export { FloatingBar } from "./floating-bar";
@@ -22,8 +24,9 @@ export { Header } from "./header";
 export { createFieldValidation, Field, FormField } from "./input";
 export { ListRow, SectionHeader } from "./list-row";
 export { ActionItem, ActionMenu, ActionSub } from "./menu";
+export { menuSheetSurface, popupSurface } from "./popup-surface";
 export { Popover } from "./popover";
-export { DownloadProgressBar, Progress, type ProgressTone } from "./progress";
+export { Progress } from "./progress";
 export {
   ProgressRing,
   type ProgressRingSize,
@@ -38,12 +41,19 @@ export {
   settingFieldStyle,
   SettingGroup,
   SettingRow,
+  SettingSwitch,
   settingTriggerStyle,
   SettingTitle,
 } from "./setting";
-export { CheckControl, ToggleSwitch } from "./selection-controls";
+export {
+  CheckControl,
+  FormCheckbox,
+  RadioGroup,
+  RadioOption,
+  ToggleSwitch,
+} from "./selection-controls";
 export { Card, Separator } from "./surface";
-export { Segmented, Tabs } from "./tabs";
+export { Segmented, TabItem, Tabs } from "./tabs";
 export { Caption, Icon, Label, RowChevron } from "./text";
 export { ThinkingShimmer } from "./thinking-shimmer";
 export { hint, Tooltip } from "./tooltip";

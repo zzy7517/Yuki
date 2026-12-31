@@ -29,7 +29,7 @@ import {
   type JSX,
 } from "nsh";
 
-import { iconPaths, type IconName } from "../../ui/icons";
+import { iconPaths } from "../../ui/icons";
 
 import { formatLocale, uiText } from "../../i18n";
 import { HintBox } from "../../ui/hint-box";
@@ -114,7 +114,7 @@ function AnimatedMetricText(props: {
 }
 
 function WatermarkGlyph(props: {
-  icon: IconName;
+  icon: "coins" | "currencyDollar";
   rotate?: number | undefined;
   compact?: boolean;
 }): JSX.Element {
@@ -157,7 +157,7 @@ function HeroTile(props: {
   value: string;
   sub: string;
   delta?: string | undefined;
-  watermark: IconName;
+  watermark: "coins" | "currencyDollar";
   watermarkRotate?: number | undefined;
   compact?: boolean;
   hint?: string[] | undefined;

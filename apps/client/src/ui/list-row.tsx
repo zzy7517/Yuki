@@ -1,7 +1,7 @@
 import { type JSX, type ViewRef, type ViewStyle, View } from "nsh";
 
 import { colors, row } from "./theme";
-import { control, icon, space, weight } from "./tokens";
+import { border, control, icon, opacity, space, weight } from "./tokens";
 import { createPressable } from "./behaviors";
 import { Icon, Label } from "./text";
 
@@ -38,13 +38,14 @@ export function ListRow(props: {
   const baseStyle = (): ViewStyle => ({
     ...row,
     minHeight: listRowHeight,
-    gap: space[8],
+    gap: space[12],
     paddingHorizontal: space[16],
     paddingVertical: space[8],
-    borderBottomWidth: 1,
+    borderBottomWidth: border.hair,
     borderColor: c().border,
     backgroundColor: props.selected === true ? c().selected : undefined,
     cursor: props.onPress && props.disabled !== true ? "pointer" : undefined,
+    opacity: props.disabled === true ? opacity.disabled : undefined,
     ...press.fade(),
     ...props.style,
   });
@@ -111,7 +112,7 @@ export function SectionHeader(props: {
         gap: space[2],
         paddingHorizontal: space[16],
         paddingVertical: space[8],
-        borderBottomWidth: 1,
+        borderBottomWidth: border.hair,
         borderColor: c().border,
       }}
     >

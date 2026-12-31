@@ -1,4 +1,4 @@
-import { colors, row, avatar, icon, opacity, space } from "../ui";
+import { colors, row, avatar, icon, opacity, radius, space } from "../ui";
 import {
   type JSX,
   type ViewStyle,
@@ -75,7 +75,7 @@ export function SkeletonReveal(props: {
 }
 
 /**
- * A square placeholder bar using the palette tokens with a synchronized 1.2 s shimmer sweep
+ * A rounded placeholder bar using the palette tokens with a synchronized 1.2 s shimmer sweep
  * (static when reduced motion is enabled).
  */
 export function SkeletonBar(props: {
@@ -110,6 +110,7 @@ export function SkeletonBar(props: {
         height: props.height,
         flexShrink: 0,
         overflow: "hidden",
+        borderRadius: props.width === props.height ? radius.pill : radius.md,
         borderWidth: props.borderless === true ? 0 : 1,
         borderColor: c().border,
         backgroundColor: c().selected,

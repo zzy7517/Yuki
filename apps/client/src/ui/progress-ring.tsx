@@ -11,6 +11,7 @@ import {
   View,
 } from "nsh";
 
+import { border, space } from "./tokens";
 import { motion } from "./motion";
 import { colors, fill } from "./theme";
 import { hint } from "./tooltip";
@@ -27,12 +28,12 @@ export type ProgressRingTone =
   | "completion"
   | "usage";
 
-/** Tone UI optical ring presets (`ToneProgressRing`: xs 16 / sm 24 / md 42 / lg 64). */
+/** Keep the two inline sizes compact. Larger rings use ELY's 48 and 64 point metrics. */
 const ringMetrics: Record<ProgressRingSize, { px: number; stroke: number }> = {
-  xs: { px: 16, stroke: 1.5 },
-  sm: { px: 24, stroke: 1.5 },
-  md: { px: 42, stroke: 2 },
-  lg: { px: 64, stroke: 2.5 },
+  xs: { px: space[16], stroke: border.thick },
+  sm: { px: space[24], stroke: border.thick },
+  md: { px: space[48], stroke: space[4] },
+  lg: { px: space[64], stroke: space[4] + space[2] },
 };
 
 /** Keep the shorter arc visible and fade the longer arc in or out as the reading changes. */
@@ -85,7 +86,7 @@ function ringSvg(
   const base = `<circle cx="${center}" cy="${center}" r="${radius}" fill="none" stroke-width="${strokeWidth}"`;
   const track =
     parts.track !== undefined && parts.track !== ""
-      ? `${base} stroke="${parts.track}" stroke-opacity="0.18"/>`
+      ? `${base} stroke="${parts.track}"/>`
       : "";
   const arc =
     parts.arc && length > 0
@@ -96,10 +97,7 @@ function ringSvg(
   )}`;
 }
 
-/**
- * Calibrated optical circular progress ring adapted from Tone UI `ToneProgressRing`
- * (`/r/tone/api/progress-ring.md`) for nsh's cross-platform renderer.
- */
+/** A full track under the arc, with optional readout in the centre. */
 export function ProgressRing(props: {
   value: number;
   max?: number;
@@ -140,10 +138,10 @@ export function ProgressRing(props: {
     if (resolved === "destructive") {
       return c().red;
     }
-    return c().mutedInk;
+    return c().ink;
   };
 
-  const track = (): string => ringSvg(box(), stroke(), { track: c().ink });
+  const track = (): string => ringSvg(box(), stroke(), { track: c().border });
   const arcImage = (f: number): string =>
     ringSvg(box(), stroke(), {
       arc: { color: strokeColor(), fraction: f },
@@ -217,9 +215,7 @@ export function ProgressRing(props: {
           : undefined
       }
       style={{
-        // design-value: optical size preset from Tone UI ToneProgressRing (xs 16 / sm 24 / md 42 / lg 64)
         width: box(),
-        // design-value: optical size preset from Tone UI ToneProgressRing (xs 16 / sm 24 / md 42 / lg 64)
         height: box(),
         alignItems: "center",
         justifyContent: "center",

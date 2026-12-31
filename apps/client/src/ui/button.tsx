@@ -1,10 +1,25 @@
-import { type ViewRef, type ViewStyle, keymap, View, type JSX } from "nsh";
-import type { IconName } from "./icons";
+import {
+  Button as ElyButton,
+  IconButton as ElyIconButton,
+  type ButtonVariant,
+  type IconGlyph,
+  type IconButtonVariant,
+} from "ely/shadcn";
+import {
+  type AccessibilityState,
+  type ViewRef,
+  type ViewStyle,
+  keymap,
+  View,
+  type JSX,
+} from "nsh";
+import { elyGlyph, type IconName } from "./icons";
 import {
   type light,
   type TextVariant,
   colors,
   densityDefaults,
+  focusRing,
   row,
 } from "./theme";
 
@@ -13,13 +28,23 @@ import { touchSlop } from "./pointer";
 import { shownWhile } from "./pending";
 import { Spinner, SpinningIcon } from "./spinner";
 
-import { icon, opacity, radius, shadow, sheen, space, weight } from "./tokens";
-import { useText } from "../i18n";
+import { contrastingInk, mix } from "./colors";
+import { border, icon, opacity, radius, shadow, space, weight } from "./tokens";
 import { createPressable } from "./behaviors";
 import { Icon, Label } from "./text";
 import { hint } from "./tooltip";
 
-export function Button(props: {
+/** ELY's default, outline, secondary, ghost, destructive and link faces.
+ * Retain Yuki's names for existing callers, including plain as the default. */
+type ButtonTone =
+  | "primary"
+  | "plain"
+  | "secondary"
+  | "ghost"
+  | "danger"
+  | "link";
+
+interface ButtonProps {
   testID?: string;
   label: string;
   /** What a screen reader says when the label alone is ambiguous; `label` by default. */
@@ -30,7 +55,7 @@ export function Button(props: {
   iconOnly?: boolean;
   iconSize?: number;
   iconTestID?: string;
-  tone?: "primary" | "plain" | "ghost" | "danger";
+  tone?: ButtonTone;
   selected?: boolean;
   disabled?: boolean;
   /** Its action is under way: presses do nothing, nothing dims, and after `motion.reveal` a
@@ -68,13 +93,172 @@ export function Button(props: {
   onPress: () => void;
   onPressDown?: () => void;
   onPressUp?: () => void;
-}): JSX.Element {
+}
+
+const buttonVariants: Record<ButtonTone, ButtonVariant> = {
+  primary: "default",
+  plain: "outline",
+  secondary: "secondary",
+  danger: "destructive",
+  ghost: "ghost",
+  link: "link",
+};
+
+const iconVariants: Partial<Record<ButtonTone, IconButtonVariant>> = {
+  primary: "primary",
+  plain: "outline",
+  secondary: "secondary",
+  ghost: "ghost",
+};
+
+/** Keep the same focus target for the entire lifetime of a busy or hold action. */
+export function Button(props: ButtonProps): JSX.Element {
+  const picker = pickerTarget("Button", "apps/client/src/ui/button.tsx");
+  const glyph = (): IconGlyph | undefined => elyGlyph(props.icon);
+  const native = (): boolean =>
+    picker.onLongPress === undefined &&
+    props.busy === undefined &&
+    props.spinIcon !== true &&
+    props.onPressDown === undefined &&
+    props.onPressUp === undefined &&
+    props.shortcut === undefined &&
+    props.end === undefined &&
+    props.iconTestID === undefined &&
+    props.selected === undefined &&
+    props.labelVariant === undefined &&
+    props.labelWeight === undefined &&
+    props.labelTone === undefined &&
+    props.hoverTone === undefined &&
+    props.dimDisabled !== false &&
+    props.style?.glassEffect === undefined &&
+    (props.icon === undefined ||
+      (glyph() !== undefined &&
+        (props.iconSize === undefined || props.iconSize === icon.md))) &&
+    (props.iconOnly !== true ||
+      (glyph() !== undefined &&
+        iconVariants[props.tone ?? "plain"] !== undefined));
+  return (
+    <If when={native()} else={<ComposedButton {...props} picker={picker} />}>
+      <StandardButton {...props} picker={picker} />
+    </If>
+  );
+}
+
+type ButtonTarget = ButtonProps & { picker: ReturnType<typeof pickerTarget> };
+
+function StandardButton(props: ButtonTarget): JSX.Element {
+  const c = colors();
+  const density = densityDefaults();
+  const side = (): number => props.size ?? density().button;
+  const tone = (): ButtonTone => props.tone ?? "plain";
+  const host = {
+    get testID(): string | undefined {
+      return props.testID;
+    },
+    ref(node: ViewRef): void {
+      props.picker.ref(node);
+      props.controlRef?.(node);
+    },
+    onMouseEnter: props.picker.onMouseEnter,
+    onMouseLeave: props.picker.onMouseLeave,
+    get focusable(): boolean | undefined {
+      return props.focusable;
+    },
+    get accessibilityLabel(): string {
+      return props.accessibilityLabel ?? props.label;
+    },
+    get accessibilityState(): AccessibilityState {
+      return { disabled: props.disabled, expanded: props.expanded };
+    },
+    get tooltip(): JSX.Element {
+      return hint(props.tooltip, c);
+    },
+    get disabled(): boolean | undefined {
+      return props.disabled;
+    },
+    get focusVisibleStyle(): ViewStyle {
+      return focusRing(c(), props.focusRingKind);
+    },
+    get style(): ViewStyle {
+      return {
+        height: side(),
+        minHeight: side(),
+        minWidth: side(),
+        width: props.iconOnly === true ? side() : undefined,
+        flexShrink: 0,
+        paddingHorizontal: props.iconOnly === true ? 0 : space[8],
+        borderWidth: tone() === "plain" ? border.hair : 0,
+        ...props.style,
+      };
+    },
+    onPress(): void {
+      if (props.disabled !== true) {
+        props.onPress();
+      }
+    },
+  };
+  return (
+    <If
+      when={props.iconOnly}
+      else={
+        <ElyButton
+          {...host}
+          label={props.label}
+          variant={buttonVariants[tone()]}
+          size="small"
+          icon={elyGlyph(props.icon)}
+        />
+      }
+    >
+      <ElyIconButton
+        {...host}
+        label={props.label}
+        variant={iconVariants[tone()]}
+        size="small"
+        glyph={elyGlyph(props.icon)}
+      />
+    </If>
+  );
+}
+
+/** ELY's buttons do not expose arbitrary children, a glass press target or a press/release pair. */
+function ComposedButton(props: ButtonTarget): JSX.Element {
   const color = colors();
   const density = densityDefaults();
   const size = (): number => props.size ?? density().button;
-  const picker = pickerTarget("Button", "apps/client/src/ui/button.tsx");
-  const primary = (): boolean => props.tone === "primary";
-  const ghost = (): boolean => props.tone === "ghost";
+  const tone = (): ButtonTone => props.tone ?? "plain";
+  const outline = (): boolean => tone() === "plain";
+  const background = (): string | undefined => {
+    if (tone() === "primary") {
+      return color().brand;
+    }
+    if (tone() === "danger") {
+      return color().destructiveFill;
+    }
+    if (tone() === "secondary") {
+      return color().surface;
+    }
+    if (tone() === "link") {
+      return undefined;
+    }
+    if (props.selected === true) {
+      return color().selected;
+    }
+    return outline() ? color().input : undefined;
+  };
+  const hover = (): string | undefined => {
+    if (tone() === "primary") {
+      return mix(color().brand, color().canvas, 0.9);
+    }
+    if (tone() === "danger") {
+      return mix(
+        color().destructiveFill,
+        contrastingInk(color().destructiveInk),
+        0.9,
+      );
+    }
+    return tone() === "link" ? undefined : color().selected;
+  };
   const press = createPressable({
     label: () => props.accessibilityLabel ?? props.label,
     disabled: () => Boolean(props.disabled),
@@ -82,28 +266,17 @@ export function Button(props: {
     selected: () => props.selected,
     expanded: () => props.expanded,
     focusRingKind: props.focusRingKind,
-    hoverBackground: () => (primary() ? color().ink : color().selected),
-    pressedStyle: () => pressed(),
+    hoverBackground: hover,
+    pressedStyle: () =>
+      props.exit === true || tone() === "link"
+        ? undefined
+        : { backgroundColor: hover() },
     onPress: () => {
       props.onPress();
     },
     onPressDown: () => props.onPressDown?.(),
     onPressUp: () => props.onPressUp?.(),
   });
-  /** The fill and line a press takes: a primary button's ground one step off the resting one,
-   * the others' line at its strongest. */
-  const pressed = (): ViewStyle | undefined => {
-    if (props.exit === true || ghost()) {
-      return undefined;
-    }
-    if (primary()) {
-      return {
-        backgroundColor: color().mutedInk,
-        borderColor: color().mutedInk,
-      };
-    }
-    return { borderColor: color().ink };
-  };
   const waiting = shownWhile(
     () => props.busy === true && props.spinIcon !== true,
   );
@@ -111,32 +284,23 @@ export function Button(props: {
   const shortcutLabel = (): string | undefined =>
     props.shortcut === undefined ? undefined : keymap.label(props.shortcut);
   const iconSize = (): number => props.iconSize ?? density().buttonIcon;
-  const textTone = () =>
-    primary()
-      ? "buttonInk"
-      : props.tone === "danger"
-        ? "red"
-        : press.hovered() && props.hoverTone
-          ? props.hoverTone
-          : (props.labelTone ?? "foreground");
-  const buttonShadow = (): ViewStyle["boxShadow"] => {
-    if (primary()) {
-      return shadow().primary;
+  const textTone = (): keyof typeof light => {
+    if (tone() === "primary") {
+      return "buttonInk";
     }
-    return ghost() || props.selected === true ? undefined : shadow().control;
-  };
-  const resolveBorderColor = (): string => {
-    if (props.selected === true) {
-      return color().ink;
+    if (tone() === "danger") {
+      return "destructiveInk";
     }
-    return primary() ? color().brand : color().border;
+    return press.hovered() && props.hoverTone
+      ? props.hoverTone
+      : (props.labelTone ?? "foreground");
   };
   return (
     <View
-      {...picker}
+      onLongPress={props.picker.onLongPress}
       testID={props.testID}
       ref={(node) => {
-        picker.ref(node);
+        props.picker.ref(node);
         props.controlRef?.(node);
       }}
       role="button"
@@ -145,13 +309,25 @@ export function Button(props: {
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       accessibilityState={press.accessibilityState()}
       tooltip={hint(props.tooltip, color)}
-      onMouseEnter={press.onMouseEnter}
-      onMouseLeave={press.onMouseLeave}
+      onMouseEnter={() => {
+        props.picker.onMouseEnter();
+        press.onMouseEnter();
+      }}
+      onMouseLeave={() => {
+        props.picker.onMouseLeave();
+        press.onMouseLeave();
+      }}
       onPress={press.press}
       onPressDown={props.onPressDown ? press.pressDown : undefined}
       onPressUp={props.onPressUp ? press.pressUp : undefined}
-      hoverStyle={press.hoverStyle()}
-      activeStyle={press.pressedStyle()}
+      hoverStyle={
+        props.style?.glassEffect !== undefined ? undefined : press.hoverStyle()
+      }
+      activeStyle={
+        props.style?.glassEffect !== undefined
+          ? undefined
+          : press.pressedStyle()
+      }
       focusVisibleStyle={press.focusVisibleStyle()}
       style={{
         ...row,
@@ -161,23 +337,11 @@ export function Button(props: {
         height: size(),
         minWidth: size(),
         paddingHorizontal: props.iconOnly === true ? space[4] : space[8],
-        borderWidth: ghost() ? 0 : 1,
-        borderColor: resolveBorderColor(),
-        // A primary button's ground is the brand: one of the three places it shows (DESIGN §3).
-        // A ghost button is bare text on whatever it sits on.
-        backgroundColor: primary()
-          ? color().brand
-          : props.selected === true
-            ? color().selected
-            : ghost()
-              ? undefined
-              : color().canvas,
+        borderWidth: outline() ? border.hair : 0,
+        borderColor: props.selected === true ? color().ink : color().strong,
+        backgroundColor: background(),
         borderRadius: radius.md,
-        // A button stands a hair above what it sits on (DESIGN §8): the primary one takes the
-        // light on its face, a boxed one a contact shadow. A chosen one is pressed in, and a
-        // ghost has no box to lift.
-        backgroundImage: primary() ? sheen : undefined,
-        boxShadow: buttonShadow(),
+        boxShadow: outline() ? shadow().control : undefined,
         opacity:
           props.disabled === true && props.dimDisabled !== false
             ? opacity.disabled
@@ -218,12 +382,14 @@ export function Button(props: {
       <If when={props.iconOnly !== true}>
         <Label
           variant={props.labelVariant ?? "small"}
-          weight={
-            props.labelWeight ??
-            (props.selected === true ? weight.strong : weight.regular)
-          }
+          weight={props.labelWeight ?? weight.medium}
           tone={textTone()}
+          lines={1}
           style={{
+            minWidth: 0,
+            flexShrink: 1,
+            textDecorationLine:
+              tone() === "link" && press.hovered() ? "underline" : undefined,
             opacity: waiting() && props.icon === undefined ? 0 : 1,
           }}
         >
@@ -259,56 +425,12 @@ export function Button(props: {
       <If when={props.end !== undefined}>
         <Icon
           name={props.end!}
-          tone={primary() ? "buttonInk" : "muted"}
+          tone={
+            tone() === "primary" || tone() === "danger" ? textTone() : "muted"
+          }
           size={icon.sm}
         />
       </If>
     </View>
-  );
-}
-
-interface NavigationButtonProps {
-  onPress: () => void;
-  disabled?: boolean;
-  size?: number;
-  iconSize?: number;
-  /** Replaces the default glyph, such as an arrow on desktop task pages. */
-  icon?: IconName;
-  style?: ViewStyle;
-}
-
-export function BackButton(props: NavigationButtonProps): JSX.Element {
-  const text = useText();
-  return (
-    <Button
-      label={text("back")}
-      icon={props.icon ?? "back"}
-      iconOnly
-      tone="ghost"
-      exit
-      onPress={props.onPress}
-      disabled={props.disabled}
-      size={props.size}
-      iconSize={props.iconSize}
-      style={props.style}
-    />
-  );
-}
-
-export function CloseButton(props: NavigationButtonProps): JSX.Element {
-  const text = useText();
-  return (
-    <Button
-      label={text("close")}
-      icon={props.icon ?? "close"}
-      iconOnly
-      tone="ghost"
-      exit
-      onPress={props.onPress}
-      disabled={props.disabled}
-      size={props.size}
-      iconSize={props.iconSize}
-      style={props.style}
-    />
   );
 }

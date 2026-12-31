@@ -6,7 +6,7 @@ import { pickerTarget } from "./element-picker";
 
 import { control, icon, sizes, space, weight } from "./tokens";
 import { StatusDot } from "./status-dot";
-import { BackButton } from "./button";
+import { BackButton } from "./navigation-button";
 import { WindowChrome } from "./desktop-frame";
 import { Label } from "./text";
 
@@ -37,7 +37,7 @@ export function Header(props: {
   dialog?: boolean;
   /** Bar fill; defaults to canvas on phones and dialogs, surface elsewhere. */
   background?: "canvas" | "surface" | "none";
-  /** Bar height; defaults to 48 on phones (44 compact) and 40 elsewhere. */
+  /** Bar height; defaults to 48 (44 on compact phones). */
   height?: number;
   /** The bottom border; on by default. */
   divider?: boolean;
@@ -145,10 +145,7 @@ export function Header(props: {
           when={props.titleSlot}
           else={
             <Label
-              weight={
-                props.titleWeight ??
-                (props.dialog === true ? weight.regular : weight.strong)
-              }
+              weight={props.titleWeight ?? weight.strong}
               variant={titleVariant()}
               lines={1}
             >

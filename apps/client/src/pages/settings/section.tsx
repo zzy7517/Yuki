@@ -285,7 +285,7 @@ export function LibraryGlyph(props: {
       : props.size === "md"
         ? space[32]
         : space[24];
-  const corner = (): 16 | 6 | 10 =>
+  const corner = (): number =>
     props.size === "lg"
       ? radius.lg
       : props.size === "md"

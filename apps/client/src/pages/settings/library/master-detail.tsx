@@ -24,6 +24,7 @@ import {
   icon,
   opacity,
   radius,
+  shadow,
   space,
   weight,
 } from "../../../ui";
@@ -388,7 +389,7 @@ export function DiffPill(props: {
   );
 }
 
-/** Compact bordered group container for hairline-separated library list rows (aligned with Magpie & Tone UI v1.3). */
+/** Compact bordered group container for hairline-separated library list rows. */
 export function LibraryListGroup(props: {
   children: JSX.Element;
   roving?: ReturnType<typeof createRovingFocus> | undefined;
@@ -399,7 +400,8 @@ export function LibraryListGroup(props: {
       captureKeys={props.roving?.captureKeys}
       onKeyDown={props.roving?.onKeyDown}
       style={{
-        borderRadius: radius.lg,
+        borderRadius: radius.xl,
+        boxShadow: shadow().card,
         borderWidth: border.hair,
         borderColor: c().border,
         backgroundColor: c().canvas,

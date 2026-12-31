@@ -12,7 +12,15 @@ import {
 } from "./menu-frame";
 import { canHover, touchRow, touchScreen, touchSlop } from "./pointer";
 
-import { control, icon, opacity, radius, space, weight } from "./tokens";
+import {
+  control,
+  icon,
+  opacity,
+  radius,
+  shadow,
+  space,
+  weight,
+} from "./tokens";
 import { useText } from "../i18n";
 import { Button } from "./button";
 import { Icon, Label } from "./text";
@@ -66,10 +74,15 @@ export function ActionMenu(props: {
   const open = signal(false);
   const value = (): string | undefined =>
     typeof props.value === "function" ? props.value() : props.value;
+  const hasValue = (): boolean => (value() ?? "") !== "";
+  const ground = (): string | undefined => {
+    if (props.disabled !== true && open()) {
+      return c().selected;
+    }
+    return hasValue() ? c().input : undefined;
+  };
   const pressed = (): boolean =>
-    open() &&
-    (value() ?? "") === "" &&
-    props.triggerStyle?.borderWidth === undefined;
+    open() && !hasValue() && props.triggerStyle?.borderWidth === undefined;
   const layout = Screen();
   const titled = (): boolean =>
     menuPresentation(layout()) === "sheet" &&
@@ -88,9 +101,6 @@ export function ActionMenu(props: {
       popupStyle={{
         width: props.popupWidth ?? menuWidth,
         paddingVertical: space[4],
-        borderWidth: 1,
-        borderColor: c().border,
-        backgroundColor: c().canvas,
       }}
       sheetHeader={
         <If when={props.sheetTitle}>
@@ -136,15 +146,16 @@ export function ActionMenu(props: {
           focusVisibleStyle={focusRing(c())}
           style={{
             ...row,
-            justifyContent: (value() ?? "") !== "" ? "space-between" : "center",
+            justifyContent: hasValue() ? "space-between" : "center",
             minWidth: space[32],
             height: control.lg,
             paddingHorizontal: space[8],
             gap: space[8],
             cursor: props.disabled === true ? "default" : "pointer",
             opacity: props.disabled === true ? opacity.disabled : undefined,
-            borderWidth: (value() ?? "") !== "" ? 1 : 0,
+            borderWidth: hasValue() ? 1 : 0,
             borderColor: c().strong,
+            boxShadow: hasValue() ? shadow().control : undefined,
             borderRadius: radius.md,
             ...(pressed()
               ? {
@@ -154,10 +165,7 @@ export function ActionMenu(props: {
                   outlineOffset: -1,
                 }
               : {}),
-            backgroundColor:
-              props.disabled !== true && open() && (value() ?? "") === ""
-                ? c().selected
-                : undefined,
+            backgroundColor: ground(),
             ...props.triggerStyle,
           }}
         >
@@ -178,9 +186,9 @@ export function ActionMenu(props: {
           </If>
           <If when={props.noCaret !== true}>
             <Icon
-              name={(value() ?? "") !== "" ? "down" : (props.icon ?? "more")}
+              name={hasValue() ? "down" : (props.icon ?? "more")}
               size={
-                (value() ?? "") !== ""
+                hasValue()
                   ? props.valueTone
                     ? icon.md
                     : icon.sm
@@ -220,8 +228,8 @@ function itemStyle(roomy: boolean): ViewStyle {
       : {
           ...row,
           minHeight: touchScreen ? touchRow : checkRowHeight,
-          paddingHorizontal: space[8],
-          gap: space[4],
+          paddingHorizontal: space[12],
+          gap: space[8],
         };
 }
 
@@ -255,6 +263,7 @@ export function ActionItem(props: {
     >
       <Label
         variant={props.roomy === true ? "body" : "small"}
+        weight={checked() === true ? weight.medium : weight.regular}
         tone={props.disabled === true ? "muted" : props.tone}
         style={{ flex: 1 }}
       >

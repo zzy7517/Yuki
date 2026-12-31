@@ -13,7 +13,7 @@ export function CopyButton(props: {
   label: string;
   copiedLabel?: string;
   iconOnly?: boolean;
-  tone?: "primary" | "plain" | "ghost" | "danger";
+  tone?: Parameters<typeof Button>[0]["tone"];
   labelTone?: keyof typeof light;
   hoverTone?: keyof typeof light;
   size?: number;

@@ -39,8 +39,8 @@ import {
   control,
   icon,
   radius,
-  shadow,
   space,
+  popupSurface,
 } from "../ui";
 import {
   nextCarouselMachineId,
@@ -662,12 +662,8 @@ export function SubscriptionBar(props: {
               style={{ flexShrink: 1, minWidth: 0 }}
               popupStyle={{
                 width: Math.min(overviewWidth, windowSize().width - space[16]),
-                borderWidth: border.hair,
-                borderColor: c().border,
-                borderRadius: radius.lg,
-                backgroundColor: c().canvas,
+                ...popupSurface(c()),
                 overflow: "hidden",
-                boxShadow: shadow().popover,
                 ...rise().style,
               }}
               popupStartingStyle={rise().starting}

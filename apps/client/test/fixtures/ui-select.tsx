@@ -2,6 +2,7 @@ import type { ProvidersView } from "@yuki/client-contracts";
 import { mount, signal, Text, View } from "nsh";
 
 import { createHost, Host } from "../../src/services/host";
+import { LeaderSelect } from "../../src/components/leader-select";
 import { ModelSelect } from "../../src/components/host-model-picker";
 import { Label, LayoutSelect, Screen } from "../../src/ui";
 
@@ -65,6 +66,7 @@ function App() {
   const skillValue = signal("macbook");
   const desktopModel = signal("llm:claude-sonnet");
   const phoneModel = signal("llm:claude-sonnet");
+  const creatingAgent = signal(false);
   return (
     <Host.Provider value={host}>
       <View style={{ padding: 16, gap: 12 }}>
@@ -78,6 +80,14 @@ function App() {
           trigger={<Label>{desktopValue()}</Label>}
         />
         <Text>{`desktop:${desktopValue()}`}</Text>
+        <LayoutSelect
+          accessibilityLabel="Toolbar version"
+          items={choices}
+          value={desktopValue()}
+          onChange={({ value }) => {
+            desktopValue.set(value ?? "alpha");
+          }}
+        />
 
         <LayoutSelect
           accessibilityLabel="Branch select"
@@ -125,6 +135,18 @@ function App() {
           itemStyle={[{ minHeight: 48 }, false, [{ minHeight: 40 }, null]]}
           trigger={<Label>Styled</Label>}
         />
+        <LeaderSelect
+          value={undefined}
+          machineId={undefined}
+          candidates={() => []}
+          onChange={() => {}}
+          onCreateAgent={() => {
+            creatingAgent.set(true);
+          }}
+        />
+        <If when={creatingAgent()}>
+          <Text>Creating agent</Text>
+        </If>
       </View>
     </Host.Provider>
   );

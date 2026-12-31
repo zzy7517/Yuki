@@ -7,6 +7,8 @@ import {
   type JSX,
 } from "nsh";
 
+import { SearchField as ElySearchField } from "ely/shadcn";
+import { touchScreen } from "./pointer";
 import { control, icon, space } from "./tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
@@ -14,7 +16,7 @@ import { Field } from "./input";
 import { Icon } from "./text";
 
 /**
- * Search input with a trailing search glyph that switches to a clear button while non-empty.
+ * Keep the search glyph and caret fixed when a clear action appears.
  */
 export function SearchField(props: {
   label: string;
@@ -33,57 +35,99 @@ export function SearchField(props: {
   onKeyDown?: (event: KeyEvent) => void;
   onCompositionChange?: (event: { composing: boolean }) => void;
 }): JSX.Element {
+  // ELY handles basic search and Escape. Comboboxes need the original input
+  // events and active descendant, and compact/touch fields have different metrics.
+  const simpleSearch = (): boolean =>
+    !touchScreen &&
+    props.compact !== true &&
+    props.clearable !== false &&
+    props.autoFocus !== true &&
+    props.inputStyle === undefined &&
+    props.accessibilityActiveDescendant === undefined &&
+    props.onSubmit === undefined &&
+    props.onBlur === undefined &&
+    props.onKeyDown === undefined &&
+    props.onCompositionChange === undefined;
   const showClear = (): boolean =>
     props.clearable !== false && props.value.length > 0;
   return (
     <View style={{ position: "relative", minWidth: 0, ...props.style }}>
-      <Field
-        label={props.label}
-        autoFocus={props.autoFocus}
-        placeholder={props.placeholder ?? props.label}
-        value={props.value}
-        compact={props.compact}
-        accessibilityActiveDescendant={props.accessibilityActiveDescendant}
-        onChange={props.onChange}
-        onSubmit={props.onSubmit}
-        onBlur={props.onBlur}
-        onKeyDown={props.onKeyDown}
-        onCompositionChange={props.onCompositionChange}
-        style={{
-          width: "100%",
-          paddingRight: space[24],
-          ...props.inputStyle,
-        }}
-      />
-      <View
-        style={{
-          position: "absolute",
-          right: showClear() ? space[2] : space[8],
-          top: 0,
-          bottom: 0,
-          justifyContent: "center",
-          pointerEvents: showClear() ? "auto" : "none",
-        }}
+      <If
+        when={simpleSearch()}
+        else={
+          <>
+            <Field
+              label={props.label}
+              autoFocus={props.autoFocus}
+              placeholder={props.placeholder ?? props.label}
+              value={props.value}
+              compact={props.compact}
+              accessibilityActiveDescendant={
+                props.accessibilityActiveDescendant
+              }
+              onChange={props.onChange}
+              onSubmit={props.onSubmit}
+              onBlur={props.onBlur}
+              onKeyDown={props.onKeyDown}
+              onCompositionChange={props.onCompositionChange}
+              style={{
+                width: "100%",
+                ...props.inputStyle,
+                paddingLeft: space[32],
+                paddingRight: props.clearable === false ? space[8] : space[32],
+              }}
+            />
+            <View
+              style={{
+                position: "absolute",
+                left: space[8],
+                top: 0,
+                bottom: 0,
+                justifyContent: "center",
+                pointerEvents: "none",
+              }}
+            >
+              <Icon name="search" size={icon.md} tone="muted" />
+            </View>
+            <If when={showClear()}>
+              <View
+                style={{
+                  position: "absolute",
+                  right: space[2],
+                  top: 0,
+                  bottom: 0,
+                  justifyContent: "center",
+                }}
+              >
+                <Button
+                  label={props.clearLabel ?? uiText("close")}
+                  exit
+                  focusable={false}
+                  icon="close"
+                  iconOnly
+                  tone="ghost"
+                  size={control.sm}
+                  iconSize={icon.sm}
+                  onPress={() => {
+                    props.onChange("");
+                  }}
+                />
+              </View>
+            </If>
+          </>
+        }
       >
-        <If
-          when={showClear()}
-          else={<Icon name="search" size={icon.sm} tone="muted" />}
-        >
-          <Button
-            label={props.clearLabel ?? uiText("close")}
-            exit
-            focusable={false}
-            icon="close"
-            iconOnly
-            tone="ghost"
-            size={control.sm}
-            iconSize={icon.sm}
-            onPress={() => {
-              props.onChange("");
-            }}
-          />
-        </If>
-      </View>
+        <ElySearchField
+          label={props.label}
+          value={props.value}
+          placeholder={props.placeholder ?? props.label}
+          clear={props.clearLabel ?? uiText("close")}
+          size="small"
+          onChange={({ value }: { value: string }) => {
+            props.onChange(value);
+          }}
+        />
+      </If>
     </View>
   );
 }

@@ -169,7 +169,6 @@ function MermaidFullscreenDialog(props: {
             <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
               <Segmented
                 value={mode()}
-                labelVariant="caption"
                 options={[
                   { value: "diagram", label: uiText("mermaidViewDiagram") },
                   { value: "source", label: uiText("mermaidViewSource") },
@@ -406,7 +405,6 @@ export function MermaidBlock(props: {
             <View style={{ ...row, flexWrap: "wrap", gap: space[4] }}>
               <Segmented
                 value={mode()}
-                labelVariant="caption"
                 options={[
                   { value: "diagram", label: uiText("mermaidViewDiagram") },
                   { value: "source", label: uiText("mermaidViewSource") },

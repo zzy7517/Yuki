@@ -229,7 +229,6 @@ export function UsageRanking(props: {
           value={dimension()}
           onChange={dimension.set}
           height={control.lg}
-          boldActive
         />
         <Label variant="caption" tone="muted">
           {uiText("usageScale")}

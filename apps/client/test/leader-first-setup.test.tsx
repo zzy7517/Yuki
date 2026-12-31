@@ -52,12 +52,19 @@ test("where the default agent cannot be a Leader, the first Leader is left to th
 
   // The one passed over is in the list, saying why it cannot be picked; the others are as before.
   await app.press("label:Choose a Leader");
-  await app.waitFor("role:option[Ada]");
-  expect(app.enabled("role:option[Vibe Worker]")).toBe(false);
-  expect(app.enabled("role:option[Ada]")).toBe(true);
+  await app.waitFor("role:menuitemradio[Ada]");
+  expect(app.enabled("role:menuitemradio[Vibe Worker]")).toBe(false);
+  expect(app.enabled("role:menuitemradio[Ada]")).toBe(true);
+  expect(app.shows("text:Cannot be a Leader")).toBe(true);
+  await app.type("label:Search agents", "vibe");
+  await app.keyboard.press("enter");
+  expect(askedOfLeader(app)).toEqual([UNASKED]);
+  expect(app.shows("role:menuitemradio[Ada]")).toBe(false);
+  await app.press("label:Clear search");
+  await app.waitFor("role:menuitemradio[Ada]");
 
   // The person's own choice is what the host is asked of, and the home is that chat.
-  await app.press("role:option[Ada]");
+  await app.press("role:menuitemradio[Ada]");
   await app.waitUntil(() =>
     askedOfLeader(app).includes(
       'call:conversations.ensureGlobalLeader {"agentId":"ada"}',
@@ -78,7 +85,7 @@ for (const [width, height] of [
     // The list has nobody to pick, and says so; the reason stays over it, not in it.
     await app.press("label:Choose a Leader");
     await app.waitFor("text:No agent on This computer can be a Leader yet");
-    expect(app.shows("role:option[Vibe Worker]")).toBe(false);
+    expect(app.shows("role:menuitemradio[Vibe Worker]")).toBe(false);
     expect(app.texts()).toContain(HINT);
     await app.dispose();
   });

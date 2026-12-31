@@ -10,7 +10,7 @@ export function KpiCard(props: {
   value: string;
   sub: string;
   delta?: string;
-  /** Optional directional glyph aligned with Tone UI v1.3 chromeless 1.5px KPI delta arrows. */
+  /** Optional direction next to the change since the comparison period. */
   deltaDirection?: "up" | "down" | "flat";
   deltaTone?: "mutedInk" | "green" | "red" | "warningInk";
   hint?: string[];
@@ -56,6 +56,7 @@ export function KpiCard(props: {
               </If>
               <Label
                 variant="caption"
+                weight={weight.medium}
                 tone={props.deltaTone ?? "mutedInk"}
                 style={{ flexShrink: 1 }}
               >

@@ -73,11 +73,9 @@ export function ChangeCategories(props: {
         options={props.options}
         value={props.value}
         onChange={props.onChange}
-        labelVariant="caption"
         height={height}
         paddingHorizontal={space[8]}
         subtle
-        boldActive
       />
     </Scroll>
   );

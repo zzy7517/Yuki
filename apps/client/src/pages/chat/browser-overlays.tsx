@@ -34,6 +34,7 @@ import {
   shadow,
   space,
   weight,
+  popupSurface,
 } from "../../ui";
 import {
   browserEndedText,
@@ -338,11 +339,7 @@ export function BrowserSelectPopup(props: {
           minWidth: selectPopupMinWidth,
           maxWidth: selectPopupMaxWidth,
           maxHeight: selectPopupMaxHeight,
-          borderWidth: 1,
-          borderColor: c().border,
-          borderRadius: radius.md,
-          backgroundColor: c().surface,
-          boxShadow: shadow().popover,
+          ...popupSurface(c()),
           overflow: "hidden",
         }}
       >

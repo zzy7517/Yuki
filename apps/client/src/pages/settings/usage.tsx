@@ -465,7 +465,6 @@ export function UsageSettings(
                 value={range()}
                 height={control.md}
                 subtle
-                boldActive
                 onChange={onRangeChange}
               />
               <View style={{ ...row, gap: space[8] }}>

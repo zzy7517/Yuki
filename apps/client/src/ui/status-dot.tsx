@@ -15,11 +15,7 @@ export function dotFace(state: {
   return state.running === true ? "ring" : "disc";
 }
 
-/**
- * Optical 1.5px linear status SVG aligned with Tone UI v1.3 Lock 6 (`TONE-024`):
- * replaces legacy solid status dots with crisp 1.5px stroke glyphs (cross-circle for failed,
- * 270° open arc for running, hollow status ring for steady/idle).
- */
+/** Filled for a steady status, open for activity, crossed for failure. */
 function linearGlyph(face: "cross" | "ring" | "disc", color: string): string {
   const stroke = `fill="none" stroke="${color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"`;
   const body =
@@ -27,7 +23,7 @@ function linearGlyph(face: "cross" | "ring" | "disc", color: string): string {
       ? `<circle cx="8" cy="8" r="6" ${stroke}/><path d="M5.75 5.75L10.25 10.25M10.25 5.75L5.75 10.25" ${stroke}/>`
       : face === "ring"
         ? `<path d="M14 8A6 6 0 1 1 8 2" ${stroke}/>`
-        : `<circle cx="8" cy="8" r="5.5" ${stroke}/><circle cx="8" cy="8" r="2" ${stroke}/>`;
+        : `<circle cx="8" cy="8" r="7" fill="${color}"/>`;
   return `data:image/svg+xml,${encodeURIComponent(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${body}</svg>`,
   )}`;

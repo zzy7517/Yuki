@@ -14,6 +14,8 @@ import {
 } from "../../../components/runtime-mark";
 import {
   SearchField,
+  RadioGroup,
+  RadioOption,
   Button,
   colors,
   dialogWidth,
@@ -29,7 +31,6 @@ import {
   radius,
   space,
 } from "../../../ui";
-import { createRovingFocus } from "../../../ui/behaviors";
 import { agentAllowedOnMachine } from "../../../services/agent-machine";
 import { type JSX, signal, View } from "nsh";
 
@@ -236,7 +237,6 @@ export function RuntimePicker(
   },
 ): JSX.Element {
   const host = useHost();
-  const c = colors();
   const text = useText();
   const supportsNamed = !!props.purpose;
   const page = signal<"choose" | "runtime" | "named">(
@@ -283,14 +283,6 @@ export function RuntimePicker(
           agentAllowedOnMachine(agent, props.machineId, host.primaryId()) &&
           matches(`${agent.name} ${runtimeDetails(agent, host)}`),
       );
-  const roving = createRovingFocus({
-    orientation: "vertical",
-    items: () =>
-      custom().map((one) => ({
-        id: one.id,
-        disabled: offline(one) || noLeader(one),
-      })),
-  });
   const runtimeMatch = () =>
     search()
       ? AGENT_RUNTIMES.find((id) => matches(runtimeName(id)))
@@ -338,40 +330,21 @@ export function RuntimePicker(
                 style={{ flexShrink: 1, maxHeight: choiceHeight }}
                 scrollbar={false}
               >
-                <View
-                  captureKeys={roving.captureKeys}
-                  onKeyDown={roving.onKeyDown}
+                <RadioGroup
+                  label={text("customAgents")}
+                  items={custom().map((item) => ({
+                    id: item.id,
+                    disabled: offline(item) || noLeader(item),
+                  }))}
                 >
                   <Each of={custom()} key={(item) => item.id}>
                     {(item) => (
-                      <View
-                        role="radio"
-                        accessibilityLabel={item().name}
-                        accessibilityState={{
-                          checked: item().id === props.current,
-                          disabled: offline(item()) || noLeader(item()),
-                        }}
-                        ref={(node) => {
-                          roving.register(item().id, node);
-                        }}
-                        focusable={roving.isTabStop(item().id)}
-                        onPress={() => {
-                          if (!offline(item()) && !noLeader(item())) {
-                            select(item().id);
-                          }
-                        }}
-                        hoverStyle={{ backgroundColor: c().selectedSoft }}
-                        focusVisibleStyle={focusRing(c(), "inset")}
-                        style={{
-                          ...row,
-                          minHeight: control.touch,
-                          paddingHorizontal: space[8],
-                          gap: space[8],
-                          cursor:
-                            offline(item()) || noLeader(item())
-                              ? "default"
-                              : "pointer",
-                          borderRadius: radius.md,
+                      <RadioOption
+                        id={item().id}
+                        label={item().name}
+                        checked={item().id === props.current}
+                        onSelect={() => {
+                          select(item().id);
                         }}
                       >
                         <AgentFace id={item().id} />
@@ -400,10 +373,7 @@ export function RuntimePicker(
                               .join(" · ")}
                           </Label>
                         </View>
-                        <If when={item().id === props.current}>
-                          <Icon name="check" size={icon.sm} />
-                        </If>
-                      </View>
+                      </RadioOption>
                     )}
                   </Each>
                   <If when={!custom().length}>
@@ -416,7 +386,7 @@ export function RuntimePicker(
                         : uiText("settingsNoAgents")}
                     </Label>
                   </If>
-                </View>
+                </RadioGroup>
               </SmoothScroll>
               <Label variant="small" tone="muted">
                 {text("runtimes")}

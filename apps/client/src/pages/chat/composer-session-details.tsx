@@ -10,7 +10,7 @@ import {
   control,
   icon,
   radius,
-  shadow,
+  popupSurface,
   space,
   weight,
   dialogWidth,
@@ -49,6 +49,7 @@ export function ComposerUsageCard(props: {
   editor?: EditorHandle;
   narrow: boolean;
 }): JSX.Element {
+  const c = colors();
   const open = signal(false);
   const close = (): void => {
     open.set(false);
@@ -65,6 +66,7 @@ export function ComposerUsageCard(props: {
       <ComposerSessionTray
         details={props.details}
         kind="usage"
+        floating
         archived={false}
         onClose={close}
       />
@@ -80,7 +82,8 @@ export function ComposerUsageCard(props: {
       margin={space[8]}
       popupStyle={{
         width: Math.min(dialogWidth.md, windowSize().width - space[16]),
-        boxShadow: shadow().popover,
+        ...popupSurface(c()),
+        overflow: "hidden",
       }}
       onOpenChange={(event) => {
         // TokenMeter handles touch and keyboard activation once.
@@ -147,6 +150,7 @@ export function ComposerSessionPills(props: {
 export function ComposerSessionTray(props: {
   details: SessionDetails;
   kind: SessionDetailKind | null;
+  floating?: boolean;
   archived: boolean;
   onClose: () => void;
   onOpenSubagent?:
@@ -185,10 +189,14 @@ export function ComposerSessionTray(props: {
         <View
           testID={`composer-tray-${kind()}`}
           style={{
-            borderWidth: 1,
-            borderColor: c().border,
-            borderRadius: radius.lg,
-            backgroundColor: c().surface,
+            ...(props.floating === true
+              ? {}
+              : {
+                  borderWidth: 1,
+                  borderColor: c().border,
+                  borderRadius: radius.lg,
+                  backgroundColor: c().surface,
+                }),
             overflow: "hidden",
           }}
         >

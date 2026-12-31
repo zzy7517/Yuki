@@ -1,6 +1,8 @@
-import { radius } from "./tokens";
+import { Divider, Frame } from "ely/shadcn";
+import { border, radius, shadow } from "./tokens";
 import { type JSX, type ViewRef, type ViewStyle, View } from "nsh";
 
+import { mix } from "./colors";
 import { colors } from "./theme";
 import { createPressable } from "./behaviors";
 
@@ -12,13 +14,12 @@ export function Separator(props: {
   const c = colors();
   const vertical = (): boolean => props.orientation === "vertical";
   return (
-    <View
+    <Divider
+      variant={vertical() ? "vertical" : "horizontal"}
       accessibilityElementsHidden
       style={{
-        width: vertical() ? 1 : "100%",
-        height: vertical() ? "100%" : 1,
-        backgroundColor: c()[props.tone ?? "border"],
         flexShrink: 0,
+        ...(props.tone === "strong" ? { backgroundColor: c().strong } : {}),
         ...props.style,
       }}
     />
@@ -26,7 +27,7 @@ export function Separator(props: {
 }
 
 export function Card(props: {
-  surface?: "canvas" | "surface" | "selected";
+  surface?: "canvas" | "surface" | "selected" | "outline";
   padding?: number;
   gap?: number;
   selected?: boolean;
@@ -38,29 +39,46 @@ export function Card(props: {
   children?: JSX.Element;
 }): JSX.Element {
   const c = colors();
+  const chosenFill = (): string => mix(c().ink, c().canvas, 0.04);
+  const fill = (): string | undefined => {
+    if (props.selected === true) {
+      return chosenFill();
+    }
+    return props.surface === "outline"
+      ? undefined
+      : c()[props.surface ?? "canvas"];
+  };
   const press = createPressable({
     label: () => props.accessibilityLabel,
     selected: () => props.selected,
     hoverBackground: () =>
-      props.selected === true ? c().selected : c().selectedSoft,
+      props.selected === true ? c().selected : chosenFill(),
     onPress: props.onPress,
   });
   const baseStyle = (): ViewStyle => ({
-    borderWidth: 1,
+    borderWidth: border.hair,
     borderColor: props.selected === true ? c().ink : c().border,
-    borderRadius: radius.lg,
-    backgroundColor: props.surface ? c()[props.surface] : undefined,
-    padding: props.padding,
-    gap: props.gap,
+    borderRadius: radius.xl,
+    backgroundColor: fill(),
+    boxShadow:
+      props.selected === true || (props.surface ?? "canvas") !== "canvas"
+        ? undefined
+        : shadow().card,
+    padding: props.padding ?? 0,
+    gap: props.gap ?? 0,
     cursor: props.onPress ? "pointer" : undefined,
     ...press.fade(),
     ...props.style,
   });
   if (!props.onPress) {
     return (
-      <View ref={props.controlRef} testID={props.testID} style={baseStyle()}>
+      <Frame
+        ref={props.controlRef}
+        testID={props.testID}
+        style={{ width: "auto", ...baseStyle() }}
+      >
         {props.children}
-      </View>
+      </Frame>
     );
   }
   return (

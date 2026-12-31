@@ -12,7 +12,7 @@ import {
   textStyle,
   createFieldValidation,
   FormField,
-  DownloadProgressBar,
+  Progress,
   control,
   opacity,
   space,
@@ -437,21 +437,10 @@ export function CloneStep(props: {
         <If when={shown() ? (progress() ?? undefined) : undefined}>
           {(now) => (
             <View style={{ opacity: opacity.muted }}>
-              <View style={{ ...row, justifyContent: "space-between" }}>
-                <Label variant="caption" tone="muted" lines={1} style={grow}>
-                  {now().phase}
-                </Label>
-                <If when={now().percent ?? undefined}>
-                  {(percent) => (
-                    <Label variant="caption" tone="muted">
-                      {`${percent()}%`}
-                    </Label>
-                  )}
-                </If>
-              </View>
-              <DownloadProgressBar
+              <Progress
+                label={now().phase}
                 value={now().percent ?? undefined}
-                monochrome
+                showPercent
               />
             </View>
           )}

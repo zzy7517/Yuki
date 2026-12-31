@@ -33,7 +33,7 @@ const root = resolve(import.meta.dirname, "..");
 /** Prebuilt Android runtime archive published with the pinned nsh version. */
 export const ANDROID_RUNTIME = {
   archive: "nsh-android.tar.gz",
-  sha256: "4684cd0e68c5d2620d7906829942a6c2854c7e9c6095bf5af72810ef7eb69fec",
+  sha256: "551749d79b656a8e786e6e30d475a055b6c01798676589b17dfd4e08494f8f89",
 };
 
 const VALID_ABIS = new Set(["arm64-v8a", "armeabi-v7a", "x86_64"]);
@@ -190,8 +190,8 @@ function downloadReleaseArchive(archive, dest) {
   );
 }
 
-// Fetch and verify both the host nsh CLI and the pinned Android runtime so
-// packaging never cross-compiles or trusts unverified archives.
+// NSH takes classes.dex from the verified Android runtime and builds the
+// app's native library, including ELY, for each selected ABI.
 function androidTools(dir) {
   const hostKey = `${process.platform}-${process.arch}`;
   const hostRelease = RELEASES[hostKey];
