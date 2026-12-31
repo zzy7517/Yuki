@@ -1,3 +1,4 @@
+import { Empty as EmptyRegion } from "shadcn-nsh/empty";
 import {
   type JSX,
   type ViewStyle,
@@ -48,7 +49,8 @@ export function Empty(props: {
     void arriving.play(fadeIn("below", motion.pageSwap), true);
   });
   return (
-    <View
+    <EmptyRegion
+      selectable={false}
       testID={props.testID}
       accessibilityLiveRegion={props.announce === true ? "polite" : undefined}
       style={{
@@ -82,7 +84,7 @@ export function Empty(props: {
         </Label>
       </If>
       {props.children}
-    </View>
+    </EmptyRegion>
   );
 }
 

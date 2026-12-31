@@ -14,6 +14,7 @@ import {
 import { onWindows, wheelScroll } from "../../ui/scroll-follow";
 
 import {
+  TreeRow,
   DisclosureMark,
   grow,
   Icon,
@@ -130,6 +131,7 @@ function FolderRow<T extends { path: string }>(props: {
   });
   return (
     <View
+      class="group"
       role="button"
       accessibilityLabel={`${props.row.path}/`}
       accessibilityState={press.accessibilityState()}
@@ -143,8 +145,35 @@ function FolderRow<T extends { path: string }>(props: {
         ...press.fade(),
       }}
     >
-      <DisclosureMark open={props.row.open} />
-      <TreeEntryName kind="folder" name={props.row.name} />
+      <If
+        when={layout() === "desktop"}
+        else={
+          <>
+            <DisclosureMark open={props.row.open} />
+            <TreeEntryName kind="folder" name={props.row.name} />
+          </>
+        }
+      >
+        <TreeRow
+          entry={{
+            id: props.row.path,
+            label: props.row.name,
+            folder: true,
+            depth: props.row.depth,
+            disabled: false,
+          }}
+          icon={workspaceIconSource("folder", props.row.name)}
+          style={{
+            // The virtual list owns indentation for both files and folders.
+            paddingStart: 0,
+            paddingEnd: 0,
+            gap: space[4],
+            flex: 1,
+            minWidth: 0,
+            height: treeRowHeight(layout()),
+          }}
+        />
+      </If>
     </View>
   );
 }

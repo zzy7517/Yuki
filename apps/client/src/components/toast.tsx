@@ -1,4 +1,5 @@
 import {
+  Toast,
   hoverFade,
   motion,
   passing,
@@ -163,6 +164,9 @@ function ToastRow(props: {
   const c = colors();
   const type = textFaces();
   const moving = passing();
+  const close = (): void => {
+    dismiss(props.toast().id);
+  };
   // It comes in as it is made, its first frame before the mount is drawn.
   effect(() => {
     if (untracked(() => reduceMotion())) {
@@ -183,83 +187,90 @@ function ToastRow(props: {
   });
   return (
     <View
-      role="alert"
       testID="toast"
-      accessibilityLabel={[props.toast().title, props.toast().body]
-        .filter(Boolean)
-        .join(". ")}
-      accessibilityHint={uiText("dismiss")}
-      onPress={() => {
-        dismiss(props.toast().id);
-      }}
+      onPress={close}
       style={{
-        ...row,
-        alignItems: "flex-start",
         width: props.phone() ? "100%" : toastWidth,
         maxWidth: "100%",
-        gap: space[8],
-        paddingVertical: space[12],
-        paddingHorizontal: space[16],
-        borderRadius: radius.lg,
-        borderWidth: border.hair,
-        borderColor: c().border,
-        boxShadow: shadow().float,
-        ...floatingGlass(c()),
         cursor: "pointer",
         pointerEvents: "auto",
         ...moving.style(),
       }}
     >
-      <View
+      <Toast
+        role="alert"
+        accessibilityLiveRegion="assertive"
+        onDismissRequest={close}
+        accessibilityLabel={[props.toast().title, props.toast().body]
+          .filter(Boolean)
+          .join(". ")}
+        accessibilityHint={uiText("dismiss")}
         style={{
-          height: type("small").line,
-          justifyContent: "center",
-          flexShrink: 0,
+          display: "flex",
+          ...row,
+          alignItems: "flex-start",
+          width: "100%",
+          gap: space[8],
+          paddingVertical: space[12],
+          paddingHorizontal: space[16],
+          borderRadius: radius.lg,
+          borderWidth: border.hair,
+          borderColor: c().border,
+          boxShadow: shadow().float,
+          ...floatingGlass(c()),
         }}
       >
-        <StatusDot
-          testID="toast-dot"
-          color={c()[props.toast().tone ?? "green"]}
-        />
-      </View>
-      <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-        <Label variant="small" weight={weight.regular}>
-          {props.toast().title}
-        </Label>
-        <If when={props.toast().body}>
-          {(body) => (
-            <Label variant="small" tone="mutedInk">
-              {body()}
-            </Label>
+        <View
+          style={{
+            height: type("small").line,
+            justifyContent: "center",
+            flexShrink: 0,
+          }}
+        >
+          <StatusDot
+            testID="toast-dot"
+            color={c()[props.toast().tone ?? "green"]}
+          />
+        </View>
+        <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+          <Label variant="small" weight={weight.regular}>
+            {props.toast().title}
+          </Label>
+          <If when={props.toast().body}>
+            {(body) => (
+              <Label variant="small" tone="mutedInk">
+                {body()}
+              </Label>
+            )}
+          </If>
+        </View>
+        <If when={props.toast().action}>
+          {(action) => (
+            <View
+              role="button"
+              accessibilityLabel={action().label}
+              onPress={() => {
+                dismiss(props.toast().id);
+                action().onPress();
+              }}
+              hoverStyle={{ backgroundColor: c().selectedSoft }}
+              focusVisibleStyle={focusRing(c())}
+              style={{
+                alignSelf: "center",
+                paddingHorizontal: space[8],
+                paddingVertical: space[4],
+                borderRadius: radius.md,
+                cursor: "pointer",
+                ...hoverFade(),
+              }}
+            >
+              <Label variant="small" weight={weight.strong}>
+                {action().label}
+              </Label>
+            </View>
           )}
         </If>
-      </View>
-      <If when={props.toast().action}>
-        {(action) => (
-          <View
-            role="button"
-            accessibilityLabel={action().label}
-            onPress={() => {
-              dismiss(props.toast().id);
-              action().onPress();
-            }}
-            hoverStyle={{ backgroundColor: c().selectedSoft }}
-            focusVisibleStyle={focusRing(c())}
-            style={{
-              alignSelf: "center",
-              paddingHorizontal: space[8],
-              paddingVertical: space[4],
-              borderRadius: radius.md,
-              cursor: "pointer",
-              ...hoverFade(),
-            }}
-          >
-            <Label variant="small" weight={weight.strong}>
-              {action().label}
-            </Label>
-          </View>
-        )}
-      </If>
+      </Toast>
     </View>
   );
 }

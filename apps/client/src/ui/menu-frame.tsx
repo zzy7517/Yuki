@@ -13,14 +13,9 @@ import {
 } from "nsh";
 import { type Layout, colors, focusRing, Screen } from "./theme";
 
-import {
-  Menu,
-  MenuItem,
-  MenuSeparator,
-  Popover,
-  Sheet,
-  Submenu,
-} from "nsh/base";
+import { Menu, MenuItem as BaseMenuItem, Popover, Submenu } from "nsh/base";
+import { Sheet, SheetContent } from "shadcn-nsh/sheet";
+import { MenuItem, MenuSeparator } from "shadcn-nsh/menu";
 import { trackPopup } from "./behaviors/dismissable";
 import { uiText } from "../i18n";
 import { Compact } from "./density";
@@ -39,6 +34,47 @@ const grabberWidth = 36;
 const sheetMaxHeight = "80%";
 /** A popup's hover fill is a chip inside the menu, this far in from its sides. */
 const chipInset = space[4];
+
+/** Phone menus share one bottom inset. The list inside owns scrolling. */
+export function MenuSheet(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  sheetStyle?: ViewStyle;
+  children: JSX.Element;
+}): JSX.Element {
+  const c = colors();
+  const surfaceInsets = screenInsets();
+  const bottomInset = (): number =>
+    Math.max(safeArea().bottom, surfaceInsets().bottom);
+  const sheetStyle = (): ViewStyle => {
+    const baseBottom =
+      typeof props.sheetStyle?.paddingBottom === "number"
+        ? props.sheetStyle.paddingBottom
+        : space[8];
+    return {
+      width: "100%",
+      paddingTop: 0,
+      paddingLeft: 0,
+      paddingRight: 0,
+      gap: 0,
+      ...menuSheetSurface(c()),
+      ...props.sheetStyle,
+      paddingBottom: baseBottom + bottomInset(),
+    };
+  };
+  return (
+    <Sheet open={props.open} onOpenChange={props.onOpenChange}>
+      <SheetContent
+        side="bottom"
+        scroll={false}
+        style={{ ...sheetStyle(), maxHeight: sheetMaxHeight }}
+        backdropStyle={{ backgroundColor: c().sheetScrim }}
+      >
+        {props.children}
+      </SheetContent>
+    </Sheet>
+  );
+}
 
 type MenuPresentation = "sheet" | "popup";
 
@@ -184,9 +220,6 @@ export function MenuFrame(props: {
       change(next);
     }
   };
-  const surfaceInsets = screenInsets();
-  const bottomInset = (): number =>
-    Math.max(safeArea().bottom, surfaceInsets().bottom);
   const rise = () => menuMotion(props.align ?? "start", reduceMotion());
   const popupStyle = (): ViewStyle => ({
     ...popupSurface(c()),
@@ -204,18 +237,6 @@ export function MenuFrame(props: {
       return Math.min(available, explicit);
     }
     return available ?? explicit;
-  };
-  const sheetStyle = (): ViewStyle => {
-    const baseBottom =
-      typeof props.sheetStyle?.paddingBottom === "number"
-        ? props.sheetStyle.paddingBottom
-        : space[8];
-    return {
-      width: "100%",
-      ...menuSheetSurface(c()),
-      ...props.sheetStyle,
-      paddingBottom: baseBottom + bottomInset(),
-    };
   };
   // The popover's rows scroll within the room on its side, as a menu's do.
   const room = signal<number | undefined>();
@@ -260,9 +281,9 @@ export function MenuFrame(props: {
       onOpenChange={(event) => {
         asked(event.open);
       }}
-      popupStyle={sheet() ? sheetStyle() : popupStyle()}
-      popupStartingStyle={sheet() ? undefined : rise().starting}
-      popupEndingStyle={sheet() ? undefined : rise().ending}
+      popupStyle={popupStyle()}
+      popupStartingStyle={rise().starting}
+      popupEndingStyle={rise().ending}
       backdropStyle={{ backgroundColor: c().sheetScrim }}
       trigger={props.trigger}
     >
@@ -341,14 +362,10 @@ export function MenuFrame(props: {
       </If>
       {/* The sheet renders children in a top layer, so provide its menu host around it. */}
       <MenuHost.Provider value={host(false)}>
-        <Sheet
-          side="bottom"
+        <MenuSheet
           open={opened()}
-          onOpenChange={(event) => {
-            asked(event.open);
-          }}
-          popupStyle={{ ...sheetStyle(), maxHeight: sheetMaxHeight }}
-          backdropStyle={{ backgroundColor: c().sheetScrim }}
+          onOpenChange={asked}
+          sheetStyle={props.sheetStyle}
         >
           <Grabber />
           <If when={page()} else={props.sheetHeader}>
@@ -364,7 +381,7 @@ export function MenuFrame(props: {
           >
             {contentBody(false)}
           </SmoothScroll>
-        </Sheet>
+        </MenuSheet>
       </MenuHost.Provider>
     </View>
   );
@@ -508,20 +525,37 @@ export function MenuRow(props: {
         </View>
       }
     >
-      <MenuItem
-        disabled={props.disabled}
-        role={props.role ?? "menuitem"}
-        checked={props.checked}
-        closeOnSelect={props.closeOnSelect}
-        accessibilityLabel={props.label}
-        accessibilityDescription={props.description}
-        style={{ ...props.style, ...chip }}
-        hoverStyle={canHover ? fill : undefined}
-        indicatorStyle={{ width: 0 }}
-        onSelect={props.onSelect}
+      <If
+        when={props.role === "menuitemradio" || props.checked !== undefined}
+        else={
+          <MenuItem
+            disabled={props.disabled}
+            closeOnSelect={props.closeOnSelect}
+            accessibilityLabel={props.label}
+            accessibilityDescription={props.description}
+            style={{ ...props.style, ...chip }}
+            hoverStyle={canHover ? fill : undefined}
+            onSelect={props.onSelect}
+          >
+            {props.children}
+          </MenuItem>
+        }
       >
-        {props.children}
-      </MenuItem>
+        <BaseMenuItem
+          disabled={props.disabled}
+          role={props.role ?? "menuitem"}
+          checked={props.checked}
+          closeOnSelect={props.closeOnSelect}
+          accessibilityLabel={props.label}
+          accessibilityDescription={props.description}
+          style={{ ...props.style, ...chip }}
+          hoverStyle={canHover ? fill : undefined}
+          indicatorStyle={{ width: 0 }}
+          onSelect={props.onSelect}
+        >
+          {props.children}
+        </BaseMenuItem>
+      </If>
     </If>
   );
 }

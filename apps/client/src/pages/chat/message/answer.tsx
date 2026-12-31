@@ -19,6 +19,7 @@ import {
   focusRing,
   Label,
   weight,
+  ActionLink,
 } from "../../../ui";
 import type { MessagePart } from "./model";
 import { latestPlanOf, InlinePlan } from "./plan";
@@ -140,8 +141,8 @@ export function MessageAnswer(input: MessagePart): JSX.Element {
               >
                 <If when={report()}>
                   {(header) => (
-                    <View
-                      role="link"
+                    <ActionLink
+                      openWith="app"
                       accessibilityLabel={header().title}
                       onPress={() => {
                         openReport(header().number);
@@ -157,7 +158,7 @@ export function MessageAnswer(input: MessagePart): JSX.Element {
                       <Label tone="blue" weight={weight.medium}>
                         {header().title}
                       </Label>
-                    </View>
+                    </ActionLink>
                   )}
                 </If>
                 <chatText.View

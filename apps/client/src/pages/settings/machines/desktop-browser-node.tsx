@@ -156,6 +156,7 @@ export function DesktopBrowserNodeCard(props: { phone: boolean }): JSX.Element {
           hint={uiText("desktopBrowserModeHint")}
         >
           <Segmented<BrowserBackendMode>
+            choice
             value={bridge.mode()}
             options={[
               { value: "managed", label: uiText("desktopBrowserModeManaged") },

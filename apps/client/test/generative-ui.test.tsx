@@ -249,3 +249,42 @@ test("offscreen Widget does not arm startup timeout until scrolled near the view
 
   app.dispose();
 });
+
+test("OpenUI patch preserves annotations across file gaps and prefers new line numbers", async () => {
+  const app = await open("./fixtures/openui-diff.tsx", {
+    width: 390,
+    height: 800,
+    locale: "en-US",
+  });
+  const top = (text: string): number =>
+    expectPresent(app.layout(`text:${text}`)).y;
+  expect(app.shows("id:openui-patch")).toBe(true);
+  expect(top("Summary")).toBeLessThan(top("oldFirst"));
+  expect(top("Replacement")).toBeGreaterThan(top("newFirst"));
+  expect(top("Replacement")).toBeLessThan(top("shared"));
+  expect(top("Deletion")).toBeGreaterThan(top("removed"));
+  expect(top("Deletion")).toBeLessThan(top("inserted"));
+  expect(top("Addition")).toBeGreaterThan(top("inserted"));
+  expect(top("Outside")).toBeGreaterThan(top("Addition"));
+});
+
+test("OpenUI tables preserve zero values and metrics when their section reopens", async () => {
+  const app = await open(fixture, {
+    platform: "linux",
+    width: 520,
+    height: 2400,
+    locale: "en-US",
+  });
+  const section = "label:Review totals";
+  await app.waitFor(section);
+  expect(app.shows("text:Files changed")).toBe(true);
+  expect(app.shows("text:+1")).toBe(true);
+  expect(app.shows("text:Changes per file")).toBe(true);
+  expect(app.shows("text:Lines")).toBe(true);
+  expect(app.shows("text:store.ts")).toBe(true);
+  await app.press(section);
+  expect(app.shows("text:store.ts")).toBe(false);
+  await app.press(section);
+  expect(app.shows("text:index.ts")).toBe(true);
+  expect(app.shows("text:0")).toBe(true);
+});

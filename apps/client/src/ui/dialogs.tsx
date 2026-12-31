@@ -5,7 +5,7 @@ import { floatingGlass, glassConfirmation } from "./glass";
 import { control, radius, space, weight } from "./tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
-import { dialogWidth, Modal } from "./dialog";
+import { CompactFormDialog, dialogWidth, Modal } from "./dialog";
 import { Field } from "./input";
 import { Selectable } from "./selectable";
 import { Icon, Label } from "./text";
@@ -223,55 +223,58 @@ export function FieldDialog(props: {
     </If>
   );
   return (
-    <Modal
-      title={props.title}
-      phone={props.phone}
-      sheet={props.phone}
-      plainSheetHeader={props.phone}
-      compact={!props.phone}
-      titleWeight={weight.strong}
-      overPhoneNavigation
-      dismissible={!props.busy}
-      onClose={props.onClose}
+    <If
+      when={props.phone}
+      else={
+        <CompactFormDialog
+          title={props.title}
+          busy={props.busy}
+          onClose={props.onClose}
+        >
+          <View style={{ paddingTop: space[12], gap: space[8] }}>
+            {props.description}
+            {field()}
+            {error()}
+          </View>
+          <View
+            style={{
+              ...row,
+              justifyContent: "flex-end",
+              gap: space[8],
+              paddingTop: space[20],
+            }}
+          >
+            <Button
+              label={uiText("cancel")}
+              tone="ghost"
+              exit
+              size={control.md}
+              style={{ paddingHorizontal: space[8] }}
+              disabled={props.busy}
+              onPress={props.onClose}
+            />
+            <Button
+              label={props.saveLabel ?? uiText("save")}
+              tone="primary"
+              size={control.md}
+              style={{ paddingHorizontal: space[8] }}
+              disabled={!props.valid}
+              busy={props.busy}
+              onPress={props.onSave}
+            />
+          </View>
+        </CompactFormDialog>
+      }
     >
-      <If
-        when={props.phone}
-        else={
-          <>
-            <View style={{ paddingTop: space[12], gap: space[8] }}>
-              {props.description}
-              {field()}
-              {error()}
-            </View>
-            <View
-              style={{
-                ...row,
-                justifyContent: "flex-end",
-                gap: space[8],
-                paddingTop: space[20],
-              }}
-            >
-              <Button
-                label={uiText("cancel")}
-                tone="ghost"
-                exit
-                size={control.md}
-                style={{ paddingHorizontal: space[8] }}
-                disabled={props.busy}
-                onPress={props.onClose}
-              />
-              <Button
-                label={props.saveLabel ?? uiText("save")}
-                tone="primary"
-                size={control.md}
-                style={{ paddingHorizontal: space[8] }}
-                disabled={!props.valid}
-                busy={props.busy}
-                onPress={props.onSave}
-              />
-            </View>
-          </>
-        }
+      <Modal
+        title={props.title}
+        phone
+        sheet
+        plainSheetHeader
+        titleWeight={weight.strong}
+        overPhoneNavigation
+        dismissible={!props.busy}
+        onClose={props.onClose}
       >
         <View
           style={{
@@ -302,7 +305,7 @@ export function FieldDialog(props: {
             onPress={props.onClose}
           />
         </View>
-      </If>
-    </Modal>
+      </Modal>
+    </If>
   );
 }

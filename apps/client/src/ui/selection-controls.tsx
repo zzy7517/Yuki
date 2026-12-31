@@ -1,3 +1,4 @@
+import { RadioGroup as ChoiceGroup } from "shadcn-nsh/radio-group";
 import { Checkbox } from "shadcn-nsh/checkbox";
 import {
   type JSX,
@@ -191,8 +192,8 @@ export function RadioGroup(props: {
   const focus = createRovingFocus({ orientation: "vertical", items });
   bindListKeys(focus, { active });
   return (
-    <View
-      role="radiogroup"
+    <ChoiceGroup
+      axis="vertical"
       accessibilityLabel={props.label}
       onFocusIn={() => {
         active.set(true);
@@ -205,7 +206,7 @@ export function RadioGroup(props: {
       <radioGroup.Provider value={{ focus, disabled }}>
         {props.children}
       </radioGroup.Provider>
-    </View>
+    </ChoiceGroup>
   );
 }
 

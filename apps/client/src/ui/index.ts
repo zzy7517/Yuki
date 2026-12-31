@@ -1,9 +1,35 @@
+export {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "shadcn-nsh/collapsible";
+export { Stat } from "shadcn-nsh/stat";
+export {
+  Table,
+  TableBody,
+  TableCaption,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "shadcn-nsh/table";
+export { Link as ActionLink } from "shadcn-nsh/link";
+export { TreeRow } from "shadcn-nsh/tree";
+export { PopoverPanel } from "shadcn-nsh/popover";
+export { CommandEmpty, CommandRow } from "shadcn-nsh/command";
+export { Skeleton } from "shadcn-nsh/skeleton";
+export { Avatar as AvatarImage } from "shadcn-nsh/avatar";
+export { Toast } from "shadcn-nsh/toast";
 export { Attachment } from "shadcn-nsh/attachment";
 export { Bubble, BubbleContent } from "shadcn-nsh/bubble";
 export { Editor as CodeEditor } from "shadcn-nsh/editor";
 export { Terminal } from "shadcn-nsh/terminal";
 export { Marker } from "shadcn-nsh/marker";
-export { MessageActions } from "shadcn-nsh/message";
+export {
+  Message as MessageRow,
+  MessageActions,
+  MessageHeader,
+} from "shadcn-nsh/message";
 export { RichEditor } from "shadcn-nsh/rich-editor";
 export { TextView } from "shadcn-nsh/text-view";
 export {
@@ -38,7 +64,8 @@ export { Header } from "./header";
 export { createFieldValidation, Field, FormField } from "./input";
 export { ListRow, SectionHeader } from "./list-row";
 export { ActionItem, ActionMenu, ActionSub } from "./menu";
-export { menuSheetSurface, popupSurface } from "./popup-surface";
+export { MenuSheet } from "./menu-frame";
+export { popupSurface } from "./popup-surface";
 export { Popover } from "./popover";
 export { Progress } from "./progress";
 export {

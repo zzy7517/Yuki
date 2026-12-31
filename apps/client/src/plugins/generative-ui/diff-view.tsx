@@ -18,8 +18,6 @@ import type {
   WorkspaceDiffHunk,
 } from "@yuki/client-contracts";
 import {
-  Scroll,
-  Text,
   View,
   cleanup,
   computed,
@@ -29,24 +27,17 @@ import {
   type JSX,
 } from "nsh";
 import { SkeletonBar } from "../../components";
-import { mix } from "../../ui/colors";
+import { PatchPreview, type DiffAnnotation } from "../../ui/diff-view";
 
 import { uiText } from "../../i18n";
 import type { OpenReference } from "../../pages/chat/workspace-links";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
 
-import {
-  diffInlineTokens,
-  diffRowsOfHunk,
-  type OpenUiDiffAnnotation,
-  type OpenUiDiffRow,
-} from "./model";
+import { type OpenUiDiffAnnotation } from "./model";
 
-const lineNumberWidth = 32;
-const signWidth = 16;
-const diffMaxHeight = 420;
 const diffSkeletonHeight = 96;
+const diffSigns = { add: "+", del: "-", context: " " };
 const DIFF_REF_CACHE_MAX = 128;
 const DIFF_REF_FRESH_TTL_MS = 10_000;
 
@@ -209,97 +200,6 @@ export function AnnotationCard(props: {
   );
 }
 
-function InlineDiffRow(props: { line: OpenUiDiffRow }): JSX.Element {
-  const c = colors();
-  const tokens = computed(() => diffInlineTokens(props.line));
-  const added = (): boolean => props.line.sign === "+";
-  const removed = (): boolean => props.line.sign === "-";
-  return (
-    <View
-      style={{
-        ...row,
-        alignItems: "baseline",
-        gap: space[8],
-        minHeight: space[20],
-        paddingRight: space[8],
-        borderLeftWidth: props.line.sign ? border.thick : 0,
-        paddingLeft: props.line.sign ? space[4] : space[4] + border.thick,
-        borderColor: added() ? c().green : c().red,
-        backgroundColor: added()
-          ? c().greenFill // design-value: diff addition line tint matching WorkspaceDiff
-          : removed()
-            ? c().redFill // design-value: diff deletion line tint matching WorkspaceDiff
-            : undefined,
-      }}
-    >
-      <Label
-        variant="caption"
-        mono
-        tone="faint"
-        style={{
-          width: lineNumberWidth,
-          textAlign: "right",
-          flexShrink: 0,
-          userSelect: "none",
-        }}
-      >
-        {props.line.old === null ? "" : String(props.line.old)}
-      </Label>
-      <Label
-        variant="caption"
-        mono
-        tone="faint"
-        style={{
-          width: lineNumberWidth,
-          textAlign: "right",
-          flexShrink: 0,
-          userSelect: "none",
-        }}
-      >
-        {props.line.new === null ? "" : String(props.line.new)}
-      </Label>
-      <Label
-        variant="small"
-        mono
-        weight={weight.strong}
-        tone={added() ? "green" : removed() ? "red" : "faint"}
-        style={{ width: signWidth, flexShrink: 0, userSelect: "none" }}
-      >
-        {props.line.sign || " "}
-      </Label>
-      <Selectable style={{ flex: 1, minWidth: 0 }}>
-        <Label variant="small" mono style={{ flex: 1, minWidth: 0 }}>
-          <If when={tokens()} else={props.line.text || " "}>
-            {(parts) => (
-              <Each of={parts()} key="index">
-                {(part) => (
-                  <Text
-                    style={
-                      part().added || part().removed
-                        ? {
-                            color: added() ? c().green : c().red,
-                            backgroundColor: mix(
-                              added() ? c().green : c().red,
-                              // design-value: inline word-diff highlight matching WorkspaceDiff
-                              added() ? c().greenFill : c().redFill,
-                              0.18,
-                            ),
-                          }
-                        : undefined
-                    }
-                  >
-                    {part().value}
-                  </Text>
-                )}
-              </Each>
-            )}
-          </If>
-        </Label>
-      </Selectable>
-    </View>
-  );
-}
-
 export function InlineDiffBlock(props: {
   file: string;
   hunks: readonly WorkspaceDiffHunk[];
@@ -311,52 +211,60 @@ export function InlineDiffBlock(props: {
   onOpenFile?: OpenReference;
 }): JSX.Element {
   const c = colors();
-  const anchored = computed(() => {
-    const byLine = new Map<number, OpenUiDiffAnnotation[]>();
+  // NSH's patch annotation indices count only supplied lines on each side, from zero.
+  // Git line numbers are one-based and can skip large gaps between hunks.
+  const preview = computed(() => {
+    const lines: string[] = [];
+    const old = new Map<number, number>();
+    const next = new Map<number, number>();
+    let oldIndex = 0;
+    let newIndex = 0;
+    for (const hunk of props.hunks) {
+      const header = lines.length;
+      const oldBase = oldIndex;
+      const newBase = newIndex;
+      lines.push("");
+      for (const line of hunk.lines) {
+        if (line.kind !== "add") {
+          const number = hunk.oldStart + (oldIndex - oldBase);
+          if (!old.has(number)) {
+            old.set(number, oldIndex);
+          }
+          oldIndex += 1;
+        }
+        if (line.kind !== "del") {
+          const number = hunk.newStart + (newIndex - newBase);
+          if (!next.has(number)) {
+            next.set(number, newIndex);
+          }
+          newIndex += 1;
+        }
+        lines.push(`${diffSigns[line.kind]}${line.text}`);
+      }
+      // A partial host reply may carry the original hunk's counts.
+      const before = `${String(hunk.oldStart)},${String(oldIndex - oldBase)}`;
+      const after = `${String(hunk.newStart)},${String(newIndex - newBase)}`;
+      lines[header] = `@@ -${before} +${after} @@ ${hunk.heading}`;
+    }
+    const anchors: DiffAnnotation[] = [];
     const hunkLevel: OpenUiDiffAnnotation[] = [];
-    for (const ann of props.annotations) {
+    const unanchored: OpenUiDiffAnnotation[] = [];
+    props.annotations.forEach((ann, index) => {
+      const current = next.get(ann.line);
+      const line = current ?? old.get(ann.line);
       if (ann.line <= 0) {
         hunkLevel.push(ann);
+      } else if (line === undefined) {
+        unanchored.push(ann);
       } else {
-        const list = byLine.get(ann.line) ?? [];
-        list.push(ann);
-        byLine.set(ann.line, list);
+        anchors.push({
+          id: String(index),
+          line,
+          side: current === undefined ? "old" : "new",
+        });
       }
-    }
-    return { byLine, hunkLevel };
-  });
-
-  const renderedLines = computed(() => {
-    const entries = props.hunks.map((hunk) => ({
-      hunk,
-      rows: diffRowsOfHunk(hunk),
-    }));
-    const rowAnnotations = new Map<string, OpenUiDiffAnnotation[]>();
-    const newLineOwners = new Map<number, string>();
-    const oldLineOwners = new Map<number, string>();
-    entries.forEach((entry, hIdx) => {
-      entry.rows.forEach((r, rIdx) => {
-        const key = `${String(hIdx)}:${String(rIdx)}`;
-        if (r.new !== null && !newLineOwners.has(r.new)) {
-          newLineOwners.set(r.new, key);
-        }
-        if (r.old !== null && !oldLineOwners.has(r.old)) {
-          oldLineOwners.set(r.old, key);
-        }
-      });
     });
-    const unanchored: OpenUiDiffAnnotation[] = [];
-    for (const [line, list] of anchored().byLine) {
-      const owner = newLineOwners.get(line) ?? oldLineOwners.get(line);
-      if (owner !== undefined && owner !== "") {
-        const existing = rowAnnotations.get(owner) ?? [];
-        existing.push(...list);
-        rowAnnotations.set(owner, existing);
-      } else {
-        unanchored.push(...list);
-      }
-    }
-    return { entries, rowAnnotations, unanchored };
+    return { patch: `${lines.join("\n")}\n`, anchors, hunkLevel, unanchored };
   });
 
   const firstLine = (): number => props.hunks[0]?.newStart ?? 1;
@@ -445,50 +353,24 @@ export function InlineDiffBlock(props: {
         </View>
       </If>
 
-      <Each of={anchored().hunkLevel} key="index">
+      <Each of={preview().hunkLevel} key="index">
         {(ann) => <AnnotationCard annotation={ann()} />}
       </Each>
 
-      <Scroll style={{ maxHeight: diffMaxHeight }}>
-        <View style={{ paddingVertical: space[4] }}>
-          <Each of={renderedLines().entries} key="index">
-            {(entry, hIdx) => (
-              <View>
-                <If when={Boolean(entry().hunk.heading)}>
-                  <View
-                    style={{
-                      paddingHorizontal: space[12],
-                      paddingVertical: space[4],
-                    }}
-                  >
-                    <Label variant="caption" mono tone="faint">
-                      {`@@ -${String(entry().hunk.oldStart)},${String(entry().hunk.oldLines)} +${String(entry().hunk.newStart)},${String(entry().hunk.newLines)} @@ ${entry().hunk.heading}`}
-                    </Label>
-                  </View>
-                </If>
-                <Each of={entry().rows} key="index">
-                  {(lineRow, rIdx) => {
-                    const matched = (): OpenUiDiffAnnotation[] =>
-                      renderedLines().rowAnnotations.get(
-                        `${String(hIdx())}:${String(rIdx())}`,
-                      ) ?? [];
-                    return (
-                      <View>
-                        <InlineDiffRow line={lineRow()} />
-                        <Each of={matched()} key="index">
-                          {(ann) => <AnnotationCard annotation={ann()} />}
-                        </Each>
-                      </View>
-                    );
-                  }}
-                </Each>
-              </View>
-            )}
-          </Each>
-        </View>
-      </Scroll>
+      <If when={props.hunks.length > 0}>
+        <PatchPreview
+          patch={preview().patch}
+          file={props.file}
+          annotations={preview().anchors}
+          renderAnnotation={(anchor) => (
+            <If when={props.annotations[Number(anchor.id)]}>
+              {(ann) => <AnnotationCard annotation={ann()} />}
+            </If>
+          )}
+        />
+      </If>
 
-      <Each of={renderedLines().unanchored} key="index">
+      <Each of={preview().unanchored} key="index">
         {(ann) => <AnnotationCard annotation={ann()} />}
       </Each>
 

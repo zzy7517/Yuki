@@ -1,30 +1,17 @@
+import { tooltipBubble } from "shadcn-nsh/tooltip";
 import { popupSurface } from "./popup-surface";
-import { type JSX, type ViewStyle, View } from "nsh";
+import { type JSX, type ViewStyle } from "nsh";
 
 import { Tooltip as BaseTooltip } from "nsh/base";
 import { colors } from "./theme";
-import { radius, space } from "./tokens";
-import { Label } from "./text";
+import { space } from "./tokens";
 
 /** A hover hint drawn as a small dark label (a bare string tooltip draws nothing on the web). */
 export function hint(
   text: string | undefined,
-  c: ReturnType<typeof colors>,
+  _colors: ReturnType<typeof colors>,
 ): JSX.Element {
-  return text !== undefined && text !== "" ? (
-    <View
-      style={{
-        paddingHorizontal: space[8],
-        paddingVertical: space[4],
-        backgroundColor: c().ink,
-        borderRadius: radius.md,
-      }}
-    >
-      <Label variant="caption" tone="canvas">
-        {text}
-      </Label>
-    </View>
-  ) : undefined;
+  return text !== undefined && text !== "" ? tooltipBubble(text) : undefined;
 }
 
 /**

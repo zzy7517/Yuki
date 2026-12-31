@@ -1,8 +1,8 @@
 import type { MessageProps } from "./message/props";
-import { type JSX, type ViewStyle, View } from "nsh";
+import { type JSX, type ViewStyle } from "nsh";
 import { createMessageModel } from "./message/model";
 import { useMessageTextActions as MessageTextActions } from "./message/content";
-import { space, radius } from "../../ui";
+import { MessageRow, space, radius } from "../../ui";
 import { UserMessage } from "./message/user";
 import { MessageTaskCard } from "./message/card";
 import { MessageProposal } from "./message/proposal";
@@ -42,7 +42,8 @@ export function Message(props: MessageProps): JSX.Element {
         onOpenFile: () => props.onOpenFile,
       }}
     >
-      <View
+      <MessageRow
+        align={item().author === "user" ? "end" : "start"}
         testID={isActiveSearchHit() ? "search-active-row" : undefined}
         onMouseEnter={reveal.onMouseEnter}
         onMouseLeave={reveal.onMouseLeave}
@@ -50,6 +51,8 @@ export function Message(props: MessageProps): JSX.Element {
         onFocusOut={reveal.onFocusOut}
         style={{
           alignSelf: "stretch",
+          flexDirection: "column",
+          alignItems: "stretch",
           gap: item().author === "user" || card() ? space[4] : space[8],
           ...spacing(),
           ...(isActiveSearchHit()
@@ -67,7 +70,7 @@ export function Message(props: MessageProps): JSX.Element {
           <MessageReply model={model} />
         </If>
         <MessageRunPanel model={model} />
-      </View>
+      </MessageRow>
     </MessageTextActions.Provider>
   );
 }

@@ -1,3 +1,9 @@
+import {
+  Dialog as FormDialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "shadcn-nsh/dialog";
 import { trackPopup } from "./behaviors/dismissable";
 import {
   type JSX,
@@ -34,18 +40,27 @@ const grabberWidth = 36;
 const headerHeight = { sheet: 40, plainSheet: 44, step: 48 } as const;
 
 /** An app can supply a surface for notices above the active native dialog or overlay. */
-export const DialogOverlay = context<
+const useDialogOverlay = context<
   (props: { depth: number; active: boolean; phone?: boolean }) => JSX.Element
 >(() => null);
-const DialogDepth = context<() => number>(() => 0);
+export { useDialogOverlay as DialogOverlay };
+const useDialogDepth = context<() => number>(() => 0);
+
+function useDialogLayer(): {
+  Notices: ReturnType<typeof useDialogOverlay>;
+  depth: () => number;
+} {
+  const Notices = useDialogOverlay();
+  const parentDepth = useDialogDepth();
+  const depth = (): number => parentDepth() + 1;
+  return { Notices, depth };
+}
 
 export function NativeDialog(
   props: DialogProps & { leaving?: boolean; phone?: boolean },
 ): JSX.Element {
   trackPopup(() => props.open !== false);
-  const Notices = DialogOverlay();
-  const parentDepth = DialogDepth();
-  const depth = (): number => parentDepth() + 1;
+  const { Notices, depth } = useDialogLayer();
   // Overlay updates must not remount the dialog body.
   const content = computed(() => props.children);
   return (
@@ -80,13 +95,84 @@ export function NativeDialog(
       ios={props.ios}
       android={props.android}
     >
-      <DialogDepth.Provider value={depth}>{content()}</DialogDepth.Provider>
+      <useDialogDepth.Provider value={depth}>
+        {content()}
+      </useDialogDepth.Provider>
       <Notices
         active={props.open !== false && props.leaving !== true}
         phone={props.phone}
         depth={depth()}
       />
     </Dialog>
+  );
+}
+
+/** A short desktop form. Keep the notification host at the new dialog depth. */
+export function CompactFormDialog(props: {
+  title: string;
+  busy: boolean;
+  onClose: () => void;
+  children: JSX.Element;
+}): JSX.Element {
+  trackPopup(() => true);
+  const c = colors();
+  const { Notices, depth } = useDialogLayer();
+  const close = (): void => {
+    if (!props.busy) {
+      props.onClose();
+    }
+  };
+  // Match Modal: a busy form also blocks Escape from reaching its parent.
+  createDismissable({ onDismiss: close, enabled: () => !props.busy });
+  return (
+    <FormDialog
+      open
+      onOpenChange={(open) => {
+        if (!open) {
+          close();
+        }
+      }}
+    >
+      <DialogContent
+        width={dialogWidth.md}
+        scroll={false}
+        autoFocus={false}
+        accessibilityLabel={props.title}
+        closeOnEscape={false}
+        closeOnBackdropPress={!props.busy}
+        backdropStyle={{ backgroundColor: c().scrim }}
+        style={{
+          padding: space[16],
+          gap: 0,
+          borderRadius: radius.lg,
+          backgroundColor: c().canvas,
+          borderColor: c().border,
+          boxShadow: shadow().modal,
+        }}
+      >
+        <DialogHeader
+          action={
+            <If when={!props.busy}>
+              <CloseButton
+                onPress={close}
+                iconSize={icon.md}
+                style={{ marginVertical: -space[4], marginRight: -space[4] }}
+              />
+            </If>
+          }
+        >
+          <DialogTitle>{props.title}</DialogTitle>
+        </DialogHeader>
+        <WindowChrome.Provider value={() => noWindowChrome}>
+          <Regular>
+            <useDialogDepth.Provider value={depth}>
+              {props.children}
+            </useDialogDepth.Provider>
+          </Regular>
+        </WindowChrome.Provider>
+        <Notices active depth={depth()} />
+      </DialogContent>
+    </FormDialog>
   );
 }
 
@@ -329,7 +415,9 @@ export function Modal(props: {
         leaving={leaving()}
         phone={props.phone}
         onOpenChange={({ open }) => {
-          if (!open) close();
+          if (!open) {
+            close();
+          }
         }}
       >
         {panel()}
@@ -352,18 +440,16 @@ export function Modal(props: {
       {panel()}
     </View>
   );
-  const Notices = DialogOverlay();
-  const parentDepth = DialogDepth();
-  const modalDepth = (): number => parentDepth() + 1;
+  const { Notices, depth: modalDepth } = useDialogLayer();
   return (
     <Each of={[Boolean(props.overPhoneNavigation) || props.phone !== true]}>
       {(overlay) =>
         overlay() ? (
           <>
             <Overlay style={fill}>
-              <DialogDepth.Provider value={modalDepth}>
+              <useDialogDepth.Provider value={modalDepth}>
                 {dialog(true)}
-              </DialogDepth.Provider>
+              </useDialogDepth.Provider>
             </Overlay>
             <Notices
               active={!leaving()}

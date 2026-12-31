@@ -1,8 +1,12 @@
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from "shadcn-nsh/segmented-control";
 import { Tabs as ShadcnTabs, TabsList, TabsTrigger } from "shadcn-nsh/tabs";
 import { colorScheme, type ViewRef, type ViewStyle, View, type JSX } from "nsh";
 import { colors, focusRing, row } from "./theme";
 
-import { glassControl } from "./glass";
+import { glassControl, nativeGlass } from "./glass";
 import { chosenFade, hoverFade } from "./motion";
 import { border, radius, space, weight } from "./tokens";
 import { createRovingFocus } from "./behaviors";
@@ -271,6 +275,8 @@ export function Segmented<T extends string>(props: {
   height?: number;
   paddingHorizontal?: number;
   bordered?: boolean;
+  /** A single form choice, distinct from a strip of navigation tabs. */
+  choice?: boolean;
   /** The surrounding toolbar provides the track and its inset. */
   flush?: boolean;
   /** Show the chosen segment on a light raised surface. */
@@ -280,6 +286,53 @@ export function Segmented<T extends string>(props: {
   onChange: (value: T) => void;
 }): JSX.Element {
   const c = colors();
+  if (props.choice === true && !nativeGlass) {
+    return (
+      <SegmentedControl
+        size="sm"
+        value={props.value}
+        onValueChange={(value) => {
+          const option = props.options.find((item) => item.value === value);
+          if (option && option.disabled !== true) {
+            props.onChange(option.value);
+          }
+        }}
+        style={{
+          height: props.height ?? space[24],
+          minHeight: 0,
+          flexShrink: 0,
+          borderRadius: radius.lg,
+          backgroundColor: c().surface,
+        }}
+      >
+        <Each of={props.options} key={(option) => option.value}>
+          {(option) => (
+            <SegmentedControlItem
+              value={option().value}
+              accessibilityLabel={option().label}
+              disabled={option().disabled}
+              hitSlop={touchSlop(props.height ?? space[24])}
+              style={{
+                height: "100%",
+                minHeight: 0,
+                minWidth: 0,
+                paddingHorizontal: props.paddingHorizontal ?? space[8],
+              }}
+            >
+              <Label
+                variant="small"
+                weight={weight.medium}
+                tone={props.value === option().value ? "ink" : "mutedInk"}
+                lines={1}
+              >
+                {option().label}
+              </Label>
+            </SegmentedControlItem>
+          )}
+        </Each>
+      </SegmentedControl>
+    );
+  }
   const bordered = (): boolean =>
     props.bordered === true || props.strong === true;
   const trackInset = (): number => {

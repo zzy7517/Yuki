@@ -16,3 +16,19 @@ test("ConfirmDialog and FieldDialog complete confirm and save flows", async () =
   await app.press("Save");
   expect(app.shows("text:confirmed:true saved:AlphaBeta")).toBe(true);
 });
+
+test("Escape closes only the desktop rename dialog and allows reopening", async () => {
+  const app = await open("./fixtures/ui-dialogs.tsx", {
+    width: 800,
+    height: 600,
+    locale: "en-US",
+  });
+  await app.press("Ask rename");
+  await app.waitFor("label:Name");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("label:Name"));
+  expect(app.shows("text:confirmed:false saved:")).toBe(true);
+  await app.press("Ask rename");
+  await app.press("label:Close");
+  await app.waitUntil(() => !app.shows("label:Name"));
+});

@@ -303,6 +303,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 聊天使用 [shadcn-nsh 的消息、编辑器和执行记录组件](design/shadcn-nsh.md)。用户气泡和操作栏保持 §5 的间距。思考内容单独折叠，打开执行记录时仍需再点一次才能查看。工作区编辑器和终端沿用当前标签页的空间与快捷键。
 
+表单、菜单、弹层、加载反馈与工作区的分工详见[组件对照表](design/shadcn-nsh.md)。分段控件用于选择表单值时呈现单选语义，用于切换页面时保留页签语义。手机菜单共用底部抽屉，由容器计算一次底部安全区。
+
 **组件放在哪里**
 
 - 多个页面共用的展示和交互放在 `ui/`。组件接收展示所需的数据、当前状态和回调。跨页面共享的业务组件放在 `components/`，例如读取栏宽偏好的 `PaneHandle`。
@@ -460,7 +462,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - **验收完一项**：状态的圆先交叉淡成勾（`motion.check`），那一行亮一下（`services/completed.ts`，`motion.reflow` 那么久）再走。
 - **静止时没有在跑的动画**；列表重排 200 行时没有超过 50 毫秒的长任务。
 
-**循环的动效交给引擎**：转圈、流式回复的光标、骨架的扫光、数字的滚动，用 `createMotion().play(…, { iterations: "infinite" })`，或者 `AnimatedValue` 上的弹簧加派生的节点（`ui/rolling-number.tsx`）。**必须**：不在应用里 `requestAnimationFrame` 加 `signal.set` 去跑一个循环，一个成员跑一小时不能把页面钉在每秒几十帧上。头像是静态的。
+**循环的动效交给引擎**：转圈、流式回复的光标、骨架的呼吸动效、数字的滚动，用 `createMotion().play(…, { iterations: "infinite" })`，或者 `AnimatedValue` 上的弹簧加派生的节点（`ui/rolling-number.tsx`）。**必须**：不在应用里 `requestAnimationFrame` 加 `signal.set` 去跑一个循环，一个成员跑一小时不能把页面钉在每秒几十帧上。头像是静态的。
 
 **不夸口**：界面不说它没做的事。「已删除」只在主机回话以后说；进行中用过程的话，结果的话留给结果（§13）。
 
@@ -616,6 +618,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 ## 17. 决定记录
 
 **2026-12-31 · 聊天阅读排版。** 参照 Lody 的对话页，将用户消息、流式回复、完成后的回复和公开执行说明统一为 14px 字号、24px 行高。深色模式下保留系统的笔画粗细，用更亮的颜色标出重点。舒适模式的正文上限改为 800px，保留用户选择的宽度档位和字体。见[正文样式](../apps/client/src/components/editor/look.ts)、[排版测试](../apps/client/test/text-view.test.tsx)和[消息间距测试](../apps/client/test/conversation-layout.test.tsx)。
+
+**2026-12-31 · 扩展 shadcn-nsh 接入范围。** 骨架屏改用组件库的呼吸动效，减少动态效果时静止。桌面单字段表单沿用统一的关闭规则，命令面板保留原文大小写。见[组件接入](adr/ui/0001-component-library.md)。
 
 **2026-12-31 · 客户端改用 shadcn-nsh。** 通用组件从 TSX 包按需导入，移除自定义 Rust 模块。保留主题切换、原生玻璃材质和手机交互。见[组件接入](adr/ui/0001-component-library.md)和[聊天状态归属](adr/ui/0002-chat-state.md)。
 

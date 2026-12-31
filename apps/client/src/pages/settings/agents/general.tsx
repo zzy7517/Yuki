@@ -7,6 +7,7 @@ import {
   row,
   icon,
   space,
+  ActionLink,
 } from "../../../ui";
 
 import {
@@ -102,8 +103,8 @@ export function AgentGeneral(props: {
     tone: "ink" | "mutedInk",
   ): JSX.Element => (
     <If when={props.onRuntimes}>
-      <View
-        role="link"
+      <ActionLink
+        openWith="app"
         accessibilityLabel={uiText("runtimeSeeInSettings")}
         onPress={props.onRuntimes}
         style={{ cursor: "pointer" }}
@@ -119,7 +120,7 @@ export function AgentGeneral(props: {
         >
           {uiText("runtimeSeeInSettings")}
         </Label>
-      </View>
+      </ActionLink>
     </If>
   );
   function modelWarning(): JSX.Element {

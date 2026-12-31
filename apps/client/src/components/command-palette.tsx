@@ -5,9 +5,10 @@ import {
   colors,
   focusRing,
   row,
+  CommandEmpty,
   Caption,
+  CommandRow,
   Icon,
-  Label,
   control,
   icon,
   radius,
@@ -236,16 +237,14 @@ export function CommandPalette(props: {
           />
           <View testID="palette-rows" role="listbox" style={{ gap: space[2] }}>
             <If when={entries().length === 0}>
-              <Label
-                variant="small"
-                tone="muted"
+              <CommandEmpty
+                label={uiText("paletteNothing")}
                 style={{
+                  textAlign: "left",
                   paddingVertical: space[12],
                   paddingHorizontal: space[4],
                 }}
-              >
-                {uiText("paletteNothing")}
-              </Label>
+              />
             </If>
             <Each of={entries()} key={(entry) => entry.key}>
               {(entry, index) => (
@@ -292,19 +291,22 @@ export function CommandPalette(props: {
                         <Icon name={name()} size={icon.md} tone="muted" />
                       )}
                     </If>
-                    <Label variant="small" lines={1} style={{ flex: 1 }}>
-                      {entry().label}
-                    </Label>
-                    <If when={entry().detail}>
-                      <Label
-                        variant="small"
-                        tone="muted"
-                        mono
-                        style={{ flexShrink: 0 }}
-                      >
-                        {entry().detail}
-                      </Label>
-                    </If>
+                    <CommandRow
+                      entry={{
+                        id: entry().key,
+                        label: entry().label,
+                        keywords: [],
+                        checked: false,
+                        disabled: false,
+                      }}
+                      note={entry().detail}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        minHeight: 0,
+                        paddingHorizontal: 0,
+                      }}
+                    />
                   </View>
                 </>
               )}

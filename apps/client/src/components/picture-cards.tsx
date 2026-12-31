@@ -1,4 +1,4 @@
-import { Label, colors, focusRing, row, space } from "../ui";
+import { Attachment, Label, colors, focusRing, row, space } from "../ui";
 import { type ViewedPicture, picturePreview } from "./picture-viewer";
 import { effect, Image, signal, View, type JSX } from "nsh";
 import { uiText } from "../i18n";
@@ -81,8 +81,16 @@ export function PictureCards(props: {
           effect(() => {
             picture().load();
           });
+          const state = (): "error" | "done" | "processing" => {
+            if (picture().failed()) {
+              return "error";
+            }
+            return picture().src() !== undefined ? "done" : "processing";
+          };
           return (
-            <View
+            <Attachment
+              orientation="vertical"
+              state={state()}
               role="button"
               testID="picture-card"
               accessibilityLabel={openLabel(picture())}
@@ -93,6 +101,10 @@ export function PictureCards(props: {
               hoverStyle={{ borderColor: c().strong }}
               style={{
                 width: width(),
+                minWidth: 0,
+                padding: 0,
+                gap: 0,
+                overflow: "hidden",
                 flexShrink: 0,
                 borderWidth: 1,
                 borderColor: picture().failed() ? c().red : c().border,
@@ -163,7 +175,7 @@ export function PictureCards(props: {
                   {picture().caption}
                 </Label>
               </View>
-            </View>
+            </Attachment>
           );
         }}
       </Each>

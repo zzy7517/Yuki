@@ -170,6 +170,7 @@ export function ArtifactAnnotationBox(props: {
               >
                 <View style={{ marginRight: "auto" }}>
                   <Segmented<"steer" | "queue">
+                    choice
                     options={[
                       { value: "steer", label: uiText("sendModeSteer") },
                       { value: "queue", label: uiText("sendModeQueue") },

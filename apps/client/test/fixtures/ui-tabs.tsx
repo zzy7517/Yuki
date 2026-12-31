@@ -4,6 +4,7 @@ import { Segmented, Tabs } from "../../src/ui";
 function App() {
   const tab = signal<"models" | "connection">("models");
   const view = signal<"board" | "list" | "plan">("board");
+  const delivery = signal<"now" | "later" | "never">("now");
   return (
     <View>
       <Tabs
@@ -23,6 +24,19 @@ function App() {
         ]}
         onChange={view.set}
       />
+      <Segmented
+        choice
+        value={delivery()}
+        options={[
+          { value: "now", label: "Send now" },
+          { value: "later", label: "Queue" },
+          { value: "never", label: "Unavailable", disabled: true },
+        ]}
+        onChange={(next) => {
+          delivery.set(next);
+        }}
+      />
+      <Text>{`delivery:${delivery()}`}</Text>
       <Text>{`tab:${tab()} view:${view()}`}</Text>
     </View>
   );

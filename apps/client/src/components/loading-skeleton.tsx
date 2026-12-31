@@ -1,10 +1,9 @@
-import { colors, row, avatar, icon, opacity, radius, space } from "../ui";
+import { colors, row, avatar, icon, Skeleton, radius, space } from "../ui";
 import {
   type JSX,
   type ViewStyle,
   cleanup,
   createMotion,
-  effect,
   reduceMotion,
   signal,
   View,
@@ -23,9 +22,6 @@ const barWidth = {
   reply: 152,
 } as const;
 
-const shimmerWidth = 64;
-const shimmerTravel = 384;
-const SHIMMER_MS = 1200;
 const REVEAL_FADE_MS = 200;
 const REVEAL_STAGGER_MS = 40;
 
@@ -74,10 +70,7 @@ export function SkeletonReveal(props: {
   );
 }
 
-/**
- * A rounded placeholder bar using the palette tokens with a synchronized 1.2 s shimmer sweep
- * (static when reduced motion is enabled).
- */
+/** The library pulse follows the system reduced-motion preference. */
 export function SkeletonBar(props: {
   width: ViewStyle["width"];
   height: number;
@@ -85,25 +78,9 @@ export function SkeletonBar(props: {
   style?: ViewStyle;
 }): JSX.Element {
   const c = colors();
-  const sweep = createMotion();
-  effect(() => {
-    if (reduceMotion()) {
-      sweep.stop();
-      sweep.reset();
-      return;
-    }
-    void sweep.play({
-      keyframes: { translateX: [-shimmerWidth, shimmerTravel] },
-      duration: SHIMMER_MS,
-      easing: "easeInOut",
-      iterations: "infinite",
-    });
-  });
-  cleanup(() => {
-    sweep.stop();
-  });
   return (
-    <View
+    <Skeleton
+      accessibilityElementsHidden
       style={{
         width: props.width,
         maxWidth: "100%",
@@ -116,22 +93,7 @@ export function SkeletonBar(props: {
         backgroundColor: c().selected,
         ...props.style,
       }}
-    >
-      <If when={!reduceMotion()}>
-        <View
-          style={{
-            position: "absolute",
-            top: 0,
-            bottom: 0,
-            left: 0,
-            width: shimmerWidth,
-            backgroundColor: c().surface,
-            opacity: opacity.muted,
-            transform: sweep.transform,
-          }}
-        />
-      </If>
-    </View>
+    />
   );
 }
 

@@ -12,6 +12,7 @@ import {
   CopyButton,
   Disclosure,
   Selectable,
+  ActionLink,
 } from "../../../ui";
 import { type ToolBlock, commandOf } from "@yuki/client-contracts";
 import { fullOutputOf } from "@yuki/client-contracts/tool-shape";
@@ -195,9 +196,10 @@ function SearchResults(props: { hits: Hit[] }): JSX.Element {
                 }
               >
                 {(href) => (
-                  <View
-                    role="link"
+                  <ActionLink
+                    openWith="app"
                     accessibilityLabel={hit().title}
+                    href={href()}
                     accessibilityDescription={href()}
                     onPress={() => void openUrl(href())}
                     focusVisibleStyle={focusRing(c(), "inset")}
@@ -218,7 +220,7 @@ function SearchResults(props: { hits: Hit[] }): JSX.Element {
                       {hit().title}
                     </Label>
                     <Icon name="external" size={icon.sm} tone="blue" />
-                  </View>
+                  </ActionLink>
                 )}
               </If>
               <If when={url()}>

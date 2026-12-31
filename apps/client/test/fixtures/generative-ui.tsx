@@ -18,7 +18,8 @@ import { createHost, Host } from "../../src/services/host";
 
 const SAMPLE_CODE = [
   "$showExtra = false",
-  'root = Walkthrough("Fix concurrent publish race", "Serialized per-artifact writes and guarded reconnect.", [sec1, sec2, checks, actions], "Low Risk", "success")',
+  'root = Walkthrough("Fix concurrent publish race", "Serialized per-artifact writes and guarded reconnect.", [sec1, sec2, checks, actions, stats], "Low Risk", "success")',
+  'stats = Section("Review totals", [Metric("Files changed", 2, "+1", "success"), Table(["Name", "Lines"], [["store.ts", 7], ["index.ts", 0]], "Changes per file")])',
   'sec1 = Section("1. Store write lock", [h1], "Prevents concurrent temp file overwrites.")',
   String.raw`h1 = DiffHunk("apps/host/src/artifacts/store.ts", "@@ -142,3 +142,5 @@\n const tmp = stagingPath(id);\n-await rename(tmp, dest);\n+await withLock(id, async () => {\n+  await rename(tmp, dest);\n+});", [a1], 142, "Serialized rename")`,
   'a1 = Annotation(143, "Why changed", "Parallel publishes for the same artifactId previously raced on rename.", "warning")',

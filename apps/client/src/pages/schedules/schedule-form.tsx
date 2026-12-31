@@ -352,6 +352,7 @@ export function ScheduleFormModal(props: {
                 {uiText("schedulesFieldIsolation")}
               </Label>
               <Segmented<ScheduleIsolation>
+                choice
                 value={isolation()}
                 options={[
                   { value: "local", label: uiText("schedulesIsolationLocal") },

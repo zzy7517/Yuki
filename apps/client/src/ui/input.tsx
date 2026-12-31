@@ -6,7 +6,7 @@ import {
   signal,
 } from "nsh";
 
-import { Input } from "nsh/base";
+import { Input } from "shadcn-nsh/input";
 import {
   Field as ShadcnField,
   FieldLabel,
@@ -34,7 +34,6 @@ type FieldInputProps = Pick<
   | "accessibilityControls"
   | "accessibilityActiveDescendant"
   | "onKeyDown"
-  | "readonly"
   | "onContentSizeChange"
   | "onSelectionChange"
   | "onFocus"
@@ -62,6 +61,7 @@ export function createFieldValidation(check: () => string | undefined) {
 
 export function Field(
   props: FieldInputProps & {
+    readonly?: boolean;
     label: string;
     value: string;
     placeholder?: string;
@@ -107,7 +107,9 @@ export function Field(
       accessibilityControls={props.accessibilityControls}
       accessibilityActiveDescendant={props.accessibilityActiveDescendant}
       onKeyDown={props.onKeyDown}
-      readonly={props.readonly}
+      readOnly={props.readonly}
+      invalid={props.invalid}
+      size={props.compact === true ? "sm" : "md"}
       onContentSizeChange={props.onContentSizeChange}
       onSelectionChange={props.onSelectionChange}
       onFocus={props.onFocus}
@@ -126,9 +128,7 @@ export function Field(
       maxLength={props.maxLength}
       multiline={props.multiline}
       submitBehavior={resolveSubmitBehavior()}
-      onChange={({ value }) => {
-        props.onChange(value);
-      }}
+      onValueChange={props.onChange}
       onSubmit={() => {
         if (!composing) {
           props.onSubmit?.();
@@ -150,6 +150,7 @@ export function Field(
         fontFamily: fontFamily(fonts().interface),
         fontSmoothing: textSmoothing(),
         ...textStyle(type(props.compact === true ? "small" : "body")),
+        minHeight: 0,
         height: props.compact === true ? control.md : control.lg,
         paddingHorizontal: props.compact === true ? space[8] : space[12],
         paddingVertical: props.compact === true ? 0 : space[4],

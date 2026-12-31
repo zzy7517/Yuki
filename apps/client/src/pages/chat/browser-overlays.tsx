@@ -34,6 +34,7 @@ import {
   shadow,
   space,
   weight,
+  PopoverPanel,
   popupSurface,
 } from "../../ui";
 import {
@@ -329,13 +330,15 @@ export function BrowserSelectPopup(props: {
         }}
         style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
       />
-      <View
+      <PopoverPanel
         role="listbox"
         testID="browser-select-popup"
         style={{
           position: "absolute",
           top: anchorTop(),
           left: anchorLeft(),
+          padding: 0,
+          gap: 0,
           minWidth: selectPopupMinWidth,
           maxWidth: selectPopupMaxWidth,
           maxHeight: selectPopupMaxHeight,
@@ -474,7 +477,7 @@ export function BrowserSelectPopup(props: {
             />
           </View>
         </If>
-      </View>
+      </PopoverPanel>
     </View>
   );
 }

@@ -1,7 +1,7 @@
 import type { MessagePart } from "./model";
 import { type JSX, type ViewRef, effect, cleanup, View } from "nsh";
 import { cardOpen, setCardOpen } from "../card-folds";
-import { row, space, avatar, Label, weight } from "../../../ui";
+import { MessageHeader, row, space, avatar, Label, weight } from "../../../ui";
 import { AgentFace } from "../../../components/agent-face";
 import { uiText } from "../../../i18n";
 import { chatText } from "../../../components/editor";
@@ -47,7 +47,7 @@ export function MessageTaskCard(input: MessagePart): JSX.Element {
   return (
     <If when={isTaskCard() || item().kind === "task_draft"}>
       <If when={isTaskCard() && item().author === "captain"}>
-        <View
+        <MessageHeader
           testID="captain-task-header"
           style={{
             ...row,
@@ -73,7 +73,7 @@ export function MessageTaskCard(input: MessagePart): JSX.Element {
               </Label>
             )}
           </If>
-        </View>
+        </MessageHeader>
         <If when={captainNote()}>
           {(note) => (
             <View style={{ paddingHorizontal: space[2] }}>
