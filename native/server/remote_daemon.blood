@@ -1082,7 +1082,7 @@ priv fn remote_run_server(
         if state.stopping {
             break
         }
-        let poll_timeout_ns = if drivers.has_live() || remote_has_live_ptys(remote) || remote_has_pending_rpcs(remote) || remote_ws_has_pending(ws_state) {
+        let poll_timeout_ns = if drivers.has_live() || remote_has_live_ptys(remote) || remote_has_pending_rpcs(remote) || remote_ws_has_pending(ws_state) || remote_sched_has_in_flight(sched_ext) {
             10_000_000u64
         } else {
             100_000_000u64
@@ -1138,6 +1138,7 @@ priv fn remote_run_server(
                         // Always run 1s maintenance (evict dead WALs, reap unattended ACP children)
                         // even when PTYs are open; live PTYs/schedules/browsers gate idle-exit (M-005, W3B-1B).
                         remote_sched_tick(mut state, mut sched_ext, remote.login_env, now_ms)
+                        remote_rt_tick(mut rt_ext, now_ms)
                         let (live_b, _, _) = broker_work_counts(state)
                         remote_brw_tick(mut state, mut brw_ext, now_ms, state.clients.len() > 0 || live_b > 0)
                         let _ = broker_maintenance_tick_with_drivers(
@@ -1338,6 +1339,11 @@ priv fn remote_run_server(
             remote_ws_poll_places(mut state, mut ws_state)
             remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
         }
+        if remote_sched_has_in_flight(sched_ext) {
+            remote_sched_poll_jobs(mut state, mut sched_ext, host_now_ms())
+            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+        }
+        remote_rt_tick(mut rt_ext, host_now_ms())
         if !state.stopping && remote.draining && remote.stop_when_idle {
             let (live_c, unread_c, pending_c) = broker_work_counts(state)
             if broker_can_idle_stop(live_c, unread_c, state.starting_or_controlling, pending_c)

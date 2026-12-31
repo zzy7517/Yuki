@@ -1196,9 +1196,12 @@ test "Track3 Gap5: hello.runtimes emits 16 remote catalog runtimes (no pi) and l
         assert host_vec_contains_str(rts, "blood-script")
         assert !host_vec_contains_str(rts, "pi")
 
-        // 2. Register 1 live MCP bridge, 1 active browser tab, and 1 active place op -> live `daemon.status`.
+        // 2. Register 1 live MCP bridge, 1 active browser tab (with real mock companion), and 1 active place op -> live `daemon.status`.
         let br_ids = state.mcp_bridges.register("host-g5", cli.fd, cli.id, [BrokerMcpServerRef { bridge_id: "br-live-1", name: "yuki" }])
         assert br_ids.len() == 1u64 && br_ids[0] == "br-live-1"
+        let mock_agent = std.path.join(root, "browser-agent.mjs")
+        let mock_agent_sh = "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"ready\",\"registration\":{\"label\":\"Mock\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\"]}}'\nwhile IFS= read -r line; do\n  case \"$$line\" in *'\"type\":\"shutdown\"'*) exit 0 ;; esac\n  cid=$$(printf '%s' \"$$line\" | sed -n 's/.*\"commandId\":\"\\([^\"]*\\)\".*/\\1/p')\n  printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"browserId\":\"comp-1\",\"mode\":\"managed\",\"startedAt\":1,\"state\":{\"browserId\":\"comp-1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://example.com\",\"title\":\"Example\",\"loading\":false,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"updatedAt\":2}}}\\n' \"$$cid\"\ndone\n"
+        t3_write_bytes_mode(mock_agent, host_str_bytes(mock_agent_sh).view_of(), 493u32)?
         let open_req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"browser.open\",\"params\":{\"scope\":\"sc-1\",\"mode\":\"managed\",\"url\":\"https://example.com\"}}"
         let oc = std.json.Cursor.new(host_str_bytes(open_req).view_of())
         let op = acp_json_opt_field(oc, "params") ?? oc
@@ -1225,6 +1228,7 @@ test "Track3 Gap5: hello.runtimes emits 16 remote catalog runtimes (no pi) and l
         })
 
         let status_json = remote_status_result_json(state, remote, ws_ext, brw_ext, cli, now_ms + 50i64)
+        remote_brw_shutdown(mut state, mut brw_ext)
         assert status_json.contains("\"bridges\":[")
         assert status_json.contains("\"br-live-1\"")
         assert status_json.contains("\"places\":[\"place-call-42\"]")

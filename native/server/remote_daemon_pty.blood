@@ -1107,19 +1107,7 @@ priv fn remote_status_result_json(
     }
     w.end_array()
     w.key("browsers")
-    // Track 1 integrator hookup: swap block below with `remote_brw_write_status_json(brw_ext, mut w)`
-    {
-        let viewers: u64 = 0
-        for i in 0..brw_ext.tabs.len() {
-            viewers += brw_ext.tabs[i].viewers.len()
-        }
-        w.begin_object()
-        w.field_u64("activeTabs", brw_ext.tabs.len())
-        w.field_u64("engines", if brw_ext.tabs.is_empty() { 0u64 } else { 1u64 })
-        w.field_u64("viewers", viewers)
-        w.field_u64("inFlightCommands", brw_ext.in_flight_commands)
-        w.end_object()
-    }
+    remote_brw_write_status_json(brw_ext, mut w)
     w.key("clients")
     w.begin_array()
     remote_write_status_client(mut w, active_client, now_ms)
