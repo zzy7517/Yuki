@@ -689,7 +689,6 @@ pub fn adapter_build_launch_config(
                 bundle_sha256: .None,
                 js_runtime_path: .None,
                 vendor_cli_path: .Some(cli_path),
-                legacy_two_file: false,
             })
         }
         // Antigravity restricted Leader requires explicit verification attestation.
@@ -745,7 +744,6 @@ pub fn adapter_build_launch_config(
             bundle_sha256: .None,
             js_runtime_path: .None,
             vendor_cli_path: .Some(agy_bin),
-            legacy_two_file: false,
         })
     }
 
@@ -796,7 +794,6 @@ pub fn adapter_build_launch_config(
             bundle_sha256: .None,
             js_runtime_path: .None,
             vendor_cli_path: req.vendor_cli_path,
-            legacy_two_file: false,
         })
     }
 
@@ -862,44 +859,6 @@ pub fn adapter_build_launch_config(
                         bundle_sha256: .Some(manifest.artifact_sha256),
                         js_runtime_path: .Some(js_runtime_path),
                         vendor_cli_path: .Some(cli_path),
-                        legacy_two_file: false,
-                    })
-                },
-                .LegacyTwoFileFallback { program_path, program_sha256, .. } => {
-                    let (env_pairs, has_profile_env, verified_home) = adapter_build_minimal_env(
-                        req.runtime_id,
-                        req.inherited_env,
-                        profile_home_opt,
-                        managed_root_opt,
-                        .Standard,
-                        .Some(cli_path.clone()),
-                    )?
-                    .Ok(AdapterLaunchConfig {
-                        machine_id: req.machine_id,
-                        runtime_id: req.runtime_id,
-                        transport: .BundledLodyAdapter,
-                        launch_kind: req.launch_kind,
-                        role: .Standard,
-                        executable: program_path,
-                        argv: [],
-                        cwd: clean_cwd,
-                        additional_dirs: clean_add_dirs,
-                        env_pairs,
-                        has_profile_env,
-                        profile_home: verified_home,
-                        model: normalized_model,
-                        effort: effort_opt,
-                        system_prompt: req.system_prompt,
-                        tools: effective_tools,
-                        restricted: false,
-                        leader_enforcement_verified: false,
-                        lody_extensions: false,
-                        resume_native_id: req.resume_native_id,
-                        bundle_version: .Some("legacy-2file"),
-                        bundle_sha256: .Some(program_sha256),
-                        js_runtime_path: .None,
-                        vendor_cli_path: .Some(cli_path),
-                        legacy_two_file: true,
                     })
                 },
             }
@@ -953,7 +912,6 @@ pub fn adapter_build_launch_config(
                 bundle_sha256: .None,
                 js_runtime_path: .None,
                 vendor_cli_path: .Some(cli_path),
-                legacy_two_file: false,
             })
         },
         .CustomAcp => {
@@ -1084,7 +1042,6 @@ pub fn AdapterLaunchConfig.to_diagnostic_json(cfg: AdapterLaunchConfig) -> str {
     w.field_bool("restricted", cfg.restricted)
     w.field_bool("leaderEnforcementVerified", cfg.leader_enforcement_verified)
     w.field_bool("lodyExtensions", cfg.lody_extensions)
-    w.field_bool("legacyTwoFile", cfg.legacy_two_file)
     match cfg.bundle_version {
         .Some(v) => w.field_str("bundleVersion", v),
         .None => w.field_null("bundleVersion"),
@@ -1162,7 +1119,6 @@ pub fn adapter_runtime_admin_check(
                         ("missing_vendor_cli", latest, true)
                     }
                 },
-                .Ok(.LegacyTwoFileFallback { .. }) => ("legacy-2file", latest, false),
                 .Err(err) => (err.code(), latest, true),
             }
         },
@@ -1252,11 +1208,7 @@ pub fn adapter_runtime_admin_plan(
         .Ok(cfg) => {
             let open_req = cfg.to_driver_open_request("plan-probe")
             let diag = cfg.to_diagnostic_json()
-            let source = if cfg.legacy_two_file {
-                "legacy-remote-2file"
-            } else {
-                cfg.transport.as_str()
-            }
+            let source = cfg.transport.as_str()
             steps.push("Verified ${entry.label} via $source (${open_req.runtime_id}, lodyExtensions=${cfg.lody_extensions}).")
             if cfg.bundle_version is .Some(bv) {
                 steps.push("Pinned adapter bundle version $bv (core $ADAPTER_CORE_VERSION@$ADAPTER_CORE_COMMIT/$ADAPTER_CORE_LICENSE, node $ADAPTER_NODE_PINNED_VERSION).")

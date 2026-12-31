@@ -226,7 +226,7 @@ test "W13-02 manifest validation rejects wrong digest, wrong version, symlink, m
     }
 }
 
-test "W13-02 deployment layouts: DesktopBundle, StandaloneLinuxService, SshRemoteCache, and 2-file legacy fallback" {
+test "W13-02 deployment layouts: DesktopBundle, StandaloneLinuxService, and SshRemoteCache (Blood-only, fail-closed)" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w13-02-dep")?
         defer tmp.close_quiet()
@@ -278,53 +278,26 @@ test "W13-02 deployment layouts: DesktopBundle, StandaloneLinuxService, SshRemot
         std.sys.write_text(std.path.join(cache_dir, "adapters/claude/0.79.0/manifest.json"), claude_manifest)?
         let ssh_ok = adapter_locate_bundle(
             "claude",
-            .SshRemoteCache { cache_root: cache_dir, platform: "linux", arch: "x64", legacy_remote_dir: .None },
+            .SshRemoteCache { cache_root: cache_dir, platform: "linux", arch: "x64" },
             .Some(ADAPTER_CLAUDE_VERSION),
             .Some(ADAPTER_CLAUDE_COMMIT),
             true,
         )
         assert ssh_ok is .Ok(.BundledReady { .. })
 
-        // 4. SSH remote cache with missing native bundle -> verified 2-file legacy fallback!
-        let legacy_dir = std.path.join(root, "legacy-remote")
-        std.sys.Fs.make_dir_all(legacy_dir)?
-        let prog_src = "/* yuki-remote legacy */ console.log('ok');\n"
-        let relay_src = "/* yuki-remote-relay legacy */ console.log('relay');\n"
-        let prog_sha = host_sha256_str(prog_src)
-        let relay_sha = host_sha256_str(relay_src)
-        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote.cjs"), prog_src)?
-        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote-relay.cjs"), relay_src)?
-        let meta = "{\"file\":\"apps/remote/dist/yuki-remote.cjs\",\"sha256\":\"$prog_sha\",\"relay\":{\"file\":\"apps/remote/dist/yuki-remote-relay.cjs\",\"sha256\":\"$relay_sha\"}}"
-        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote.meta.json"), meta)?
-        let ssh_legacy = adapter_locate_bundle(
+        // 4. SSH remote cache with missing native bundle fails closed with MissingBundle (legacy 2-file retired).
+        let ssh_missing = adapter_locate_bundle(
             "codex",
             .SshRemoteCache {
                 cache_root: std.path.join(root, "empty-cache"),
                 platform: "linux",
                 arch: "x64",
-                legacy_remote_dir: .Some(legacy_dir.clone()),
             },
             .Some(ADAPTER_CODEX_VERSION),
             .Some(ADAPTER_CODEX_COMMIT),
             true,
         )
-        assert ssh_legacy is .Ok(.LegacyTwoFileFallback { .. })
-
-        // Tamper legacy file -> DigestMismatch!
-        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote.cjs"), "tampered")?
-        let ssh_bad_legacy = adapter_locate_bundle(
-            "codex",
-            .SshRemoteCache {
-                cache_root: std.path.join(root, "empty-cache"),
-                platform: "linux",
-                arch: "x64",
-                legacy_remote_dir: .Some(legacy_dir),
-            },
-            .Some(ADAPTER_CODEX_VERSION),
-            .Some(ADAPTER_CODEX_COMMIT),
-            true,
-        )
-        assert ssh_bad_legacy is .Err(.DigestMismatch { .. })
+        assert ssh_missing is .Err(.MissingBundle { .. })
     }
 }
 
@@ -662,7 +635,7 @@ test "W13-02 verifier regressions: symlinked dataDir ancestor, symlinked manifes
         bad_prof.vendor_cli_path = .Some(fake_codex)
         assert adapter_build_launch_config(move bad_prof) is .Err(.IsolationError { .. })
 
-        // 2. Symlinked `manifest.json` MUST return SymlinkBlocked (NEVER MissingBundle or LegacyTwoFileFallback!).
+        // 2. Symlinked `manifest.json` MUST return SymlinkBlocked (NEVER MissingBundle).
         let outside_dir = std.path.join(root, "outside")
         let entry_src = abt_make_acp_adapter_script("ok", false)
         std.sys.Fs.make_dir_all(outside_dir)?
@@ -684,24 +657,14 @@ test "W13-02 verifier regressions: symlinked dataDir ancestor, symlinked manifes
         )
         assert exp_res is .Err(.SymlinkBlocked { .. })
 
-        // Same symlinked manifest on SshRemoteCache with valid legacy_remote_dir MUST NOT downgrade to LegacyTwoFileFallback!
+        // Same symlinked manifest on SshRemoteCache MUST return SymlinkBlocked!
         let ssh_cache = std.path.join(root, "ssh-sym")
         let ssh_codex = std.path.join(ssh_cache, "adapters/codex/${ADAPTER_CODEX_VERSION}")
         std.sys.Fs.make_dir_all(ssh_codex)?
         std.sys.Fs.symlink(outside_man, std.path.join(ssh_codex, "manifest.json"))?
-        let legacy_dir = std.path.join(root, "legacy-ok")
-        std.sys.Fs.make_dir_all(legacy_dir)?
-        let p_src = "/* prog */\n"
-        let r_src = "/* relay */\n"
-        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote.cjs"), p_src)?
-        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote-relay.cjs"), r_src)?
-        std.sys.write_text(
-            std.path.join(legacy_dir, "yuki-remote.meta.json"),
-            "{\"file\":\"apps/remote/dist/yuki-remote.cjs\",\"sha256\":\"${host_sha256_str(p_src)}\",\"relay\":{\"file\":\"apps/remote/dist/yuki-remote-relay.cjs\",\"sha256\":\"${host_sha256_str(r_src)}\"}}",
-        )?
         let ssh_sym_res = adapter_locate_bundle(
             "codex",
-            .SshRemoteCache { cache_root: ssh_cache, platform: "linux", arch: "x64", legacy_remote_dir: .Some(legacy_dir) },
+            .SshRemoteCache { cache_root: ssh_cache, platform: "linux", arch: "x64" },
             .Some(ADAPTER_CODEX_VERSION),
             .Some(ADAPTER_CODEX_COMMIT),
             false,

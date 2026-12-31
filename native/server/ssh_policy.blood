@@ -1347,12 +1347,6 @@ pub fn ssh_verify_machine_identity(
     }
 }
 
-/// Remote deployment channel negotiated from `uname -s`, `uname -m`, and `ldd --version`.
-pub enum SshRemoteChannel {
-    BloodNative { glibc_version: str }
-    TwoFileJs { reason: str }
-}
-
 priv fn ssh_is_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
@@ -1465,29 +1459,6 @@ pub fn ssh_glibc_meets_min(ver: str, min_major: u32, min_minor: u32) -> bool {
     let .Some(maj) = ssh_parse_u32_slice(ver, 0u64, dot) else { return false }
     let .Some(min) = ssh_parse_u32_slice(ver, dot + 1u64, ver.len()) else { return false }
     maj > min_major || (maj == min_major && min >= min_minor)
-}
-
-/// Negotiates native Blood remote daemon vs two-file JS fallback from remote platform probe.
-pub fn ssh_negotiate_remote_channel(os: str, arch: str, ldd_output: str) -> SshRemoteChannel {
-    let os_l = to_ascii_lower(os.trim())
-    if os_l != "linux" {
-        return .TwoFileJs { reason: "unsupported_os" }
-    }
-    let arch_l = to_ascii_lower(arch.trim())
-    if arch_l != "x86_64" && arch_l != "amd64" {
-        return .TwoFileJs { reason: "unsupported_arch" }
-    }
-    let (libc, ver_opt) = ssh_parse_ldd_glibc(ldd_output)
-    if libc == "musl" {
-        return .TwoFileJs { reason: "musl_libc" }
-    }
-    let .Some(ver) = ver_opt else {
-        return .TwoFileJs { reason: "unknown_libc" }
-    }
-    if !ssh_glibc_meets_min(ver, 2u32, 34u32) {
-        return .TwoFileJs { reason: "glibc_too_old" }
-    }
-    .BloodNative { glibc_version: ver }
 }
 
 priv fn ssh_hex_nibble(b: u8) -> Option<u8> {

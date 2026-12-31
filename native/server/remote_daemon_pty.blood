@@ -855,6 +855,29 @@ priv fn remote_libc_str() -> Option<str> needs { std.sys.Fs } {
     broker_detect_libc()
 }
 
+/// Emits all remote-offered runtimes: all 16 remote catalog runtimes from `adapter_catalog_all()`
+/// (excluding host-only `"pi"`, matching `BUILDS.remote` in `packages/runtimes/src/offer.ts`)
+/// plus `"acp"`, `"blood-echo"`, and `"blood-script"`.
+pub fn remote_write_offered_runtimes(mut w: std.json.Writer) {
+    let cat = adapter_catalog_all()
+    let has_acp = false
+    for i in 0..cat.len() {
+        let id = cat[i].id
+        if id == "pi" {
+            continue
+        }
+        if id == "acp" {
+            has_acp = true
+        }
+        w.str(id)
+    }
+    if !has_acp {
+        w.str("acp")
+    }
+    w.str("blood-echo")
+    w.str("blood-script")
+}
+
 priv fn remote_hello_result_json(
     mut state: BrokerState,
     remote: RemoteDaemonExt,
@@ -919,9 +942,7 @@ priv fn remote_hello_result_json(
     w.end_array()
     w.key("runtimes")
     w.begin_array()
-    w.str("blood-echo")
-    w.str("blood-script")
-    w.str("acp")
+    remote_write_offered_runtimes(mut w)
     w.end_array()
     w.key("loginShell")
     login_env_write_json(mut w, remote.login_env, false)
@@ -984,6 +1005,8 @@ priv fn remote_write_status_client(mut w: std.json.Writer, c: BrokerClient, now_
 priv fn remote_status_result_json(
     state: BrokerState,
     remote: RemoteDaemonExt,
+    ws_ext: RemoteWsState,
+    brw_ext: RemoteBrwState,
     active_client: BrokerClient,
     now_ms: i64,
 ) -> str needs { PtyFfi, std.sys.Fs } {
@@ -1076,8 +1099,27 @@ priv fn remote_status_result_json(
     }
     w.end_array()
     w.key("bridges")
+    state.mcp_bridges.write_status_json(mut w)
+    w.key("places")
     w.begin_array()
+    for i in 0..ws_ext.active_places.len() {
+        w.str(ws_ext.active_places[i].call_id)
+    }
     w.end_array()
+    w.key("browsers")
+    // Track 1 integrator hookup: swap block below with `remote_brw_write_status_json(brw_ext, mut w)`
+    {
+        let viewers: u64 = 0
+        for i in 0..brw_ext.tabs.len() {
+            viewers += brw_ext.tabs[i].viewers.len()
+        }
+        w.begin_object()
+        w.field_u64("activeTabs", brw_ext.tabs.len())
+        w.field_u64("engines", if brw_ext.tabs.is_empty() { 0u64 } else { 1u64 })
+        w.field_u64("viewers", viewers)
+        w.field_u64("inFlightCommands", brw_ext.in_flight_commands)
+        w.end_object()
+    }
     w.key("clients")
     w.begin_array()
     remote_write_status_client(mut w, active_client, now_ms)
@@ -1087,9 +1129,7 @@ priv fn remote_status_result_json(
     w.end_array()
     w.key("runtimes")
     w.begin_array()
-    w.str("blood-echo")
-    w.str("blood-script")
-    w.str("acp")
+    remote_write_offered_runtimes(mut w)
     w.end_array()
     w.end_object()
     w.finish()
