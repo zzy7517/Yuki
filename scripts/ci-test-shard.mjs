@@ -17,6 +17,12 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 
 const CLIENT_TEST_FILE = /\.test\.tsx?$/u;
+// Each file took about 90s in the gate. NSH sorts by path before dispatch,
+// so other files in the same shard can delay the start of these long runs.
+const SOLO_CLIENT_FILES = [
+  "task-workspace.test.tsx",
+  "leader-workspace.test.tsx",
+];
 
 function compareCodeUnits(a, b) {
   if (a < b) {
@@ -242,11 +248,20 @@ export function runClientShard(spec, repoRoot) {
   if (files.length === 0) {
     throw new Error(`No client test files found under ${testDir}.`);
   }
-  const entries = files.map((file) => ({
-    file,
-    weight: weightClientTestFile(join(testDir, file)),
-  }));
-  const shards = partitionShards(entries, spec.total);
+  const solo =
+    spec.total === 8
+      ? SOLO_CLIENT_FILES.filter((file) => files.includes(file))
+      : [];
+  const entries = files
+    .filter((file) => !solo.includes(file))
+    .map((file) => ({
+      file,
+      weight: weightClientTestFile(join(testDir, file)),
+    }));
+  const shards = [
+    ...solo.map((file) => [file]),
+    ...partitionShards(entries, spec.total - solo.length),
+  ];
   const selected = shards[spec.index - 1];
   console.log(
     `[ci-shard] client ${String(spec.index)}/${String(spec.total)}: ${String(selected.length)}/${String(files.length)} files`,

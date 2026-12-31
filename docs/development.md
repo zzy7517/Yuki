@@ -51,9 +51,9 @@ PR 与 `main` 上的 GitHub Actions `Commit gate`（`.github/workflows/check.yml
 2. `dprint check`。
 3. 现有的 `lint:client`。
 4. 增量 `pnpm lint:changed`（仅挡变更与新增文件上的新 `oxlint` 违规，不挡旧债）。
-5. 单测：根 vitest（4 分片），以及客户端 `nsh test`（`pnpm test:client`，4 分片）。
+5. 单测：根 vitest（4 分片），以及客户端 `nsh test`（`pnpm test:client`，8 分片）。
 
-客户端门禁将 `apps/client/ely` 的 `cargo test` 放在静态检查中执行一次。准备任务在缓存未命中时用 `glass.test.ts` 构建并验证 NSH 无头测试程序，完成后四个分片恢复同一份 Cargo 工作区和编译产物。分片只把各自的测试文件传给 NSH，所有用例仍按原权重分配。静态检查和无头测试分开缓存，Rust 源码、依赖锁、NSH 配置或门禁配置变化会更新缓存键。仅 Linux 无头测试使用 [CI 编译配置](../.github/client-test.toml)，本地和发布构建沿用原配置。
+客户端门禁将 `apps/client/ely` 的 `cargo test` 放在静态检查中执行一次。准备任务在缓存未命中时用 `glass.test.ts` 构建并验证 NSH 无头测试程序，完成后八个分片恢复同一份 Cargo 工作区和编译产物。`task-workspace.test.tsx` 和 `leader-workspace.test.tsx` 各占一个分片，其余文件按原权重分到另外六片。每个分片只把自己的测试文件传给 NSH。静态检查和无头测试分开缓存，Rust 源码、依赖锁、NSH 配置或门禁配置变化会更新缓存键。仅 Linux 无头测试使用 [CI 编译配置](../.github/client-test.toml)，本地和发布构建沿用原配置。
 
 **已在 `Commit gate` 覆盖的测试不需要在本机重复跑**，直接推上 PR 由 CI `Commit gate` 执行并以其全绿结果为准；本机只需按需跑开发调试用的定向测试以及不在 `Commit gate` 里的检查（如 macOS/Windows 专有路径、真实环境/实验 sshd 或原生 LayerFS 验证）。
 
