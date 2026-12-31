@@ -45,6 +45,24 @@ function Reading() {
           <chatText.View label="Custom" text={{ text: "选择`customCode`" }} />
           <Markdown value="笔记`customNote`" variant="reading" />
         </Fonts.Provider>
+        <chatText.View
+          streaming
+          text={{
+            text: "1. 第一组\n   - 详情一 `main`\n   - 详情二\n2. 第二组",
+          }}
+        />
+        <chatText.View
+          label="Nested"
+          text={{
+            text: "引言\n\n1. 主项\n   - 子项\n   - 同级\n     - 末级\n2. 回到上级\n\n结语\n\n- 无序项",
+          }}
+        />
+        <chatText.View
+          label="Report"
+          text={{
+            text: "任务概述\n\n补充说明\n\n---\n\n**问题同步**\n\n### 现象\n\n- 影响范围\n\n### 根因\n\n1. 修复方案\n   - 检查入口",
+          }}
+        />
       </View>
     </Palette.Provider>
   );

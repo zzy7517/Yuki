@@ -125,3 +125,59 @@ test("chat paragraphs have breathing room without padding single breaks or compa
   expect(height("List") - height("Lines")).toBe(2);
   app.dispose();
 });
+
+test("chat list levels preserve the reading gaps and indentation", async () => {
+  const app = await open("./fixtures/reading.tsx", {
+    width: 600,
+    height: 1600,
+    locale: "zh-CN",
+  });
+  await app.waitFor("text:无序项");
+  const pos = (word: string) => expectPresent(app.layout(`text:${word}`));
+  const step = (from: string, to: string) => {
+    const a = pos(from);
+    const b = pos(to);
+    return [b.x - a.x, b.y - a.y];
+  };
+  // Streaming: enter a sublist, read its next item, return to the parent.
+  expect(step("第一组", "详情一 main")).toEqual([24, 28]);
+  expect(step("详情一 main", "详情二")).toEqual([0, 26]);
+  expect(step("详情二", "第二组")).toEqual([-24, 28]);
+
+  // Finished reply. Native flex margins accumulate on a two-level return.
+  expect(step("引言", "主项")).toEqual([24, 36]);
+  expect(step("主项", "子项")).toEqual([24, 28]);
+  expect(step("子项", "同级")).toEqual([0, 26]);
+  expect(step("同级", "末级")).toEqual([24, 28]);
+  expect(step("末级", "回到上级")).toEqual([-48, 30]);
+  // The native column keeps the paragraph gap on plain list transitions.
+  // List margins here would also reduce heading-to-list spacing a second time.
+  expect(step("回到上级", "结语")).toEqual([-24, 36]);
+  expect(step("结语", "无序项")).toEqual([24, 36]);
+
+  // The first heading has no top margin. A note uses the same reading rules.
+  expect(pos("一级").y).toBe(expectPresent(app.layout("label:Sections")).y);
+  expect(step("过程标题", "说明 重点 和 example")).toEqual([0, 32]);
+  app.dispose();
+});
+
+test("a complete reply keeps headings close to their lists and separates sections", async () => {
+  const app = await open("./fixtures/reading.tsx", {
+    platform: "macos",
+    width: 800,
+    height: 2100,
+    locale: "zh-CN",
+  });
+  await app.waitFor("text:检查入口");
+  const y = (name: string) => expectPresent(app.layout(`text:${name}`)).y;
+  expect(y("任务概述")).toBe(expectPresent(app.layout("label:Report")).y);
+  expect(y("补充说明") - y("任务概述")).toBe(36);
+  // A 1pt rule with 16pt on each side, plus the previous 24pt line.
+  expect(y("问题同步") - y("补充说明")).toBe(57);
+  expect(y("现象") - y("问题同步")).toBe(40);
+  expect(y("影响范围") - y("现象")).toBe(32);
+  expect(y("根因") - y("影响范围")).toBe(40);
+  expect(y("修复方案") - y("根因")).toBe(32);
+  expect(y("检查入口") - y("修复方案")).toBe(28);
+  app.dispose();
+});

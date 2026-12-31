@@ -440,14 +440,24 @@ priv fn dplug_ws_call_status(
 } {
     if !target.is_local {
         if target.root_path.is_empty() { return dplug_cb_err(-32_000, "no_workspace", "This workspace is unavailable") }
+        let scope = dws_make_scope(DwsScopeParts {
+            owner_kind: "task",
+            owner_id: target.task_id.clone(),
+            directory_id: target.directory_id.clone(),
+            machine_id: target.machine_id.clone(),
+        })
         let pw = std.json.Writer.with_capacity(256)
         pw.begin_object()
         pw.field_str("root", target.root_path)
+        pw.field_str("scope", scope)
         pw.field_bool("refreshRemote", false)
         if target.base_ref is .Some(b) { pw.field_str("base", b) }
         pw.end_object()
-        return match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.status", pw.finish(), 20_000u64, .None) {
-            .Ok((raw, _)) => .Ok(raw),
+        return match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.status", pw.finish(), 20_000u64, .Some("workspace.status")) {
+            .Ok((raw, _)) => match dws_extract_remote_status_or_err(raw) {
+                .Ok(sjson) => .Ok(sjson),
+                .Err((code, msg)) => dplug_cb_err(-32_000, code, msg),
+            },
             .Err((code, msg)) => dplug_cb_err(-32_000, code, msg),
         }
     }
@@ -477,14 +487,21 @@ priv fn dplug_ws_call_diff(
 } {
     if !target.is_local {
         if target.root_path.is_empty() { return dplug_cb_err(-32_000, "no_workspace", "This workspace is unavailable") }
+        let scope = dws_make_scope(DwsScopeParts {
+            owner_kind: "task",
+            owner_id: target.task_id.clone(),
+            directory_id: target.directory_id.clone(),
+            machine_id: target.machine_id.clone(),
+        })
         let pw = std.json.Writer.with_capacity(256)
         pw.begin_object()
         pw.field_str("root", target.root_path)
+        pw.field_str("scope", scope)
         pw.field_str("path", path)
         if from_opt is .Some(f) && !f.is_empty() { pw.field_str("from", f) }
         if committed_opt is .Some(c) && !c.is_empty() { pw.field_str("committed", c) }
         pw.end_object()
-        return match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.diff", pw.finish(), 20_000u64, .None) {
+        return match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.diff", pw.finish(), 20_000u64, .Some("workspace.diff")) {
             .Ok((raw, _)) => {
                 let rb = host_str_bytes(raw)
                 let rc = std.json.Cursor.new(rb.view_of())
@@ -677,9 +694,15 @@ priv fn dplug_ws_handle_read_diffs(
 
     let batch_raw = if !target.is_local {
         if target.root_path.is_empty() { return dplug_cb_err(-32_000, "no_workspace", "This workspace is unavailable") }
+        let scope = dws_make_scope(DwsScopeParts {
+            owner_kind: "task",
+            owner_id: target.task_id.clone(),
+            directory_id: target.directory_id.clone(),
+            machine_id: target.machine_id.clone(),
+        })
         let c_part = match committed_opt { .Some(c) => ",\"committed\":${std.json.encode<str>(c)}", .None => "" }
-        let req_p = "{\"root\":${std.json.encode<str>(target.root_path)},\"items\":$items_json$c_part}"
-        match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.diffBatch", req_p, 20_000u64, .None) {
+        let req_p = "{\"root\":${std.json.encode<str>(target.root_path)},\"scope\":${std.json.encode<str>(scope)},\"items\":$items_json$c_part}"
+        match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.diffBatch", req_p, 20_000u64, .Some("workspace.diffBatch")) {
             .Ok((raw, _)) => raw,
             .Err((code, msg)) => return dplug_cb_err(-32_000, code, msg),
         }

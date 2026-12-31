@@ -31,7 +31,12 @@ import {
   referenceDocument,
   referenceIcon,
 } from "./editor/plugins/github-references";
-import { readingStyles, tableStyles, useTextTheme } from "./editor/look";
+import {
+  readingClasses,
+  readingStyles,
+  tableStyles,
+  useTextTheme,
+} from "./editor/look";
 
 export function Markdown(props: {
   value?: string;
@@ -145,6 +150,7 @@ export function Markdown(props: {
           <Text>{node.text ?? ""}</Text>
         )
       }
+      classes={chat() ? readingClasses : undefined}
       styles={{
         ...(chat()
           ? readingStyles(theme())

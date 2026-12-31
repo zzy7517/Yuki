@@ -30,8 +30,61 @@ pub fn dpl_json_extract_raw_field(raw: str, key: str) -> Option<str> {
     }
 }
 
+priv fn dpl_remote_places_serve_call(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    call_id: str,
+    op_json: str,
+    timeout_ms: u64,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let params = "{\"callId\":${std.json.encode<str>(call_id)},\"op\":$op_json}"
+    let (raw_reply, _) = ssh_remote_machine_rpc(
+        db,
+        rt,
+        machine_id,
+        "places.serve",
+        params,
+        timeout_ms,
+        .Some("places.serve"),
+    )?
+    let rb = host_str_bytes(raw_reply)
+    let rcur = std.json.Cursor.new(rb.view_of())
+    let rdoc = match host_json_parse_object(mut rcur) {
+        .Ok(d) => d,
+        .Err(_) => return .Err(("other", "Invalid remote places.serve response")),
+    }
+    let ok_flag = acp_json_bool_or(rdoc, "ok", false)
+    if ok_flag {
+        match dpl_json_extract_raw_field(raw_reply, "value") {
+            .Some(v) => .Ok(v),
+            .None => .Err(("other", "Missing value in remote places.serve reply")),
+        }
+    } else {
+        let code = match acp_json_opt_field(rdoc, "failure") {
+            .Some(f) => acp_json_opt_str(f, "code") ?? "other",
+            .None => "other",
+        }
+        let detail = match acp_json_opt_field(rdoc, "failure") {
+            .Some(f) => acp_json_opt_str(f, "detail") ?? "Remote place operation failed",
+            .None => "Remote place operation failed",
+        }
+        .Err((code, detail))
+    }
+}
+
 /// Invokes remote daemon `places.serve` RPC (`{ callId, op }`) and unwraps `MachinePlaceReply`
-/// (`{ ok: true, value }` or `{ ok: false, failure: { code, detail } }`).
+/// (`{ ok: true, value }` or `{ ok: false, failure: { code, detail } }`) without requiring `Random`.
+pub fn dpl_remote_places_serve_raw(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    op_json: str,
+    timeout_ms: u64,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    dpl_remote_places_serve_call(db, rt, machine_id, "place-${host_now_ms()}", op_json, timeout_ms)
+}
+
 pub fn dpl_remote_places_serve(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -43,41 +96,9 @@ pub fn dpl_remote_places_serve(
         .Ok(id) => id,
         .Err(_) => "place-${host_now_ms()}",
     }
-    let params = "{\"callId\":${std.json.encode<str>(call_id)},\"op\":$op_json}"
-    let (raw_reply, _) = match ssh_remote_machine_rpc(
-        db,
-        rt,
-        machine_id,
-        "places.serve",
-        params,
-        timeout_ms,
-        .Some("places.serve"),
-    ) {
-        .Ok(pair) => pair,
-        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
-    }
-    let rb = host_str_bytes(raw_reply)
-    let rcur = std.json.Cursor.new(rb.view_of())
-    let rdoc = match host_json_parse_object(mut rcur) {
-        .Ok(d) => d,
-        .Err(_) => return .Err(.Err { message: "Invalid remote places.serve response", problem_code: .Some("other") }),
-    }
-    let ok_flag = acp_json_bool_or(rdoc, "ok", false)
-    if ok_flag {
-        match dpl_json_extract_raw_field(raw_reply, "value") {
-            .Some(v) => .Ok(v),
-            .None => .Err(.Err { message: "Missing value in remote places.serve reply", problem_code: .Some("other") }),
-        }
-    } else {
-        let code = match acp_json_opt_field(rdoc, "failure") {
-            .Some(f) => acp_json_opt_str(f, "code") ?? "other",
-            .None => "other",
-        }
-        let detail = match acp_json_opt_field(rdoc, "failure") {
-            .Some(f) => acp_json_opt_str(f, "detail") ?? "Remote place operation failed",
-            .None => "Remote place operation failed",
-        }
-        .Err(.Err { message: detail, problem_code: .Some(code) })
+    match dpl_remote_places_serve_call(db, rt, machine_id, call_id, op_json, timeout_ms) {
+        .Ok(v) => .Ok(v),
+        .Err((code, msg)) => .Err(.Err { message: msg, problem_code: .Some(code) }),
     }
 }
 

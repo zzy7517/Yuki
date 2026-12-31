@@ -773,9 +773,9 @@ priv struct AbArtifactCheck {
     runtime: str
 }
 
-priv fn ab_read_verified_artifact(
+priv fn ab_load_verified_artifact(
     chk: AbArtifactCheck,
-) -> Result<str, AdapterError> needs { std.sys.Fs } {
+) -> Result<(str, std.bytes.Bytes), AdapterError> needs { std.sys.Fs } {
     let root = chk.root
     let rel = chk.rel
     let expected_sha256 = chk.expected_sha256
@@ -837,6 +837,13 @@ priv fn ab_read_verified_artifact(
             actual: actual_sha,
         })
     }
+    .Ok((full, move bytes))
+}
+
+priv fn ab_read_verified_artifact(
+    chk: AbArtifactCheck,
+) -> Result<str, AdapterError> needs { std.sys.Fs } {
+    let (full, _) = ab_load_verified_artifact(chk)?
     .Ok(full)
 }
 
@@ -1239,6 +1246,35 @@ priv fn ab_find_first_exec(candidates: Vec<str>) -> Option<str> needs { std.sys.
     .None
 }
 
+priv fn ab_collect_managed_runtime_nodes(
+    root: str,
+    plat_arch: str,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let rt_dir = std.path.join(root, "runtimes")
+    match try std.sys.Fs.lstat(rt_dir) {
+        .Ok(st) if st.kind == .Dir => (),
+        _ => return,
+    }
+    let entries = match try std.sys.Fs.list(rt_dir) {
+        .Ok(es) => es,
+        .Err(_) => return,
+    }
+    let suffix = "-$plat_arch"
+    let matched: Vec<str> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if name.starts_with("node-") && name.ends_with(suffix) {
+            matched.push(name)
+        }
+    }
+    // Prefer higher versions first deterministically regardless of filesystem readdir order.
+    matched.sort_by { a, b => b.cmp(a) }
+    for i in 0..matched.len() {
+        out.push(std.path.join(std.path.join(rt_dir, matched[i]), "bin/node"))
+    }
+}
+
 priv fn ab_locate_manifest_file(
     runtime: str,
     bundle_roots: Vec<str>,
@@ -1256,6 +1292,13 @@ priv fn ab_locate_manifest_file(
         }
     }
     .None
+}
+
+/// Verified local standalone adapter bundle bytes ready for offline SSH transfer.
+pub struct AdapterLocalBundlePayload {
+    pub manifest: AdapterManifestEntry
+    pub manifest_bytes: std.bytes.Bytes
+    pub entrypoint_bytes: std.bytes.Bytes
 }
 
 /// Locates and verifies a standalone LodyAI Adapter bundle and compatible bundled JS runtime
@@ -1301,6 +1344,9 @@ pub fn adapter_locate_bundle(
             bundle_roots.push(adapters_dir)
             node_candidates.push(std.path.join(std.path.join(std.path.join(root, "node"), plat_arch), "bin/node"))
             node_candidates.push(std.path.join(std.path.join(std.path.join(root, "runtime"), plat_arch), "bin/node"))
+            ab_collect_managed_runtime_nodes(root, plat_arch, mut node_candidates)
+            node_candidates.push(std.path.join(std.path.join(std.path.join(root, "node"), norm_arch), "bin/node"))
+            node_candidates.push(std.path.join(root, "node/bin/node"))
         },
         .ExplicitBundleDir { bundle_dir, node_bin, .. } => {
             let root = ab_strip_trailing_slashes(bundle_dir)
@@ -1446,6 +1492,13 @@ pub fn adapter_locate_deployment_from_env(
             arch: broker_arch_str(),
         }
     }
+    if machine_id == "remote" {
+        return .SshRemoteCache {
+            cache_root: data_dir.clone(),
+            platform: server_platform(),
+            arch: broker_arch_str(),
+        }
+    }
     if machine_id != "primary" {
         let cache = std.path.join(std.path.join(data_dir, "remote-cache"), machine_id)
         return .SshRemoteCache {
@@ -1458,5 +1511,114 @@ pub fn adapter_locate_deployment_from_env(
         service_root: data_dir.clone(),
         arch: broker_arch_str(),
     }
+}
+
+/// Offline lookup & full integrity verification of a local platform-independent LodyAI adapter
+/// bundle (`manifest.json` + standalone JS entrypoint) for SSH distribution, without probing a
+/// local Node binary. Returns `.Ok(.None)` when no local bundle exists, or `.Err(...)` if a
+/// discovered local bundle fails schema, pin, symlink, credential, or SHA-256 verification.
+pub fn adapter_locate_local_bundle_payload(
+    runtime: str,
+    data_dir: str,
+    exe_dir_opt: Option<str>,
+) -> Result<Option<AdapterLocalBundlePayload>, AdapterError> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(entry) = adapter_catalog_lookup(runtime) else { return .Ok(.None) }
+    if entry.transport != .BundledLodyAdapter {
+        return .Ok(.None)
+    }
+
+    let candidates: Vec<(str, str)> = []
+    if std.sys.Env.var("YUKI_ADAPTER_BUNDLE_DIR") is .Some(bdir) && !bdir.trim().is_empty() {
+        let clean = ab_strip_trailing_slashes(bdir.trim())
+        candidates.push((clean.clone(), clean))
+    }
+    if std.sys.Env.var("YUKI_DESKTOP_RESOURCES_DIR") is .Some(rdir) && !rdir.trim().is_empty() {
+        let host_dir = std.path.join(ab_strip_trailing_slashes(rdir.trim()), "host")
+        candidates.push((host_dir.clone(), std.path.join(host_dir, "adapters")))
+    }
+    if std.sys.Env.var("YUKI_SERVICE_ROOT") is .Some(sroot) && !sroot.trim().is_empty() {
+        let clean = ab_strip_trailing_slashes(sroot.trim())
+        candidates.push((clean.clone(), std.path.join(clean, "adapters")))
+    }
+    if !data_dir.trim().is_empty() {
+        let clean = ab_strip_trailing_slashes(data_dir.trim())
+        candidates.push((clean.clone(), std.path.join(clean, "adapters")))
+    }
+    let resolved_exe_dir: Option<str> = match exe_dir_opt {
+        .Some(ed) if !ed.trim().is_empty() => .Some(ab_strip_trailing_slashes(ed.trim())),
+        _ => match ssh_resolve_self_exe_path_env() {
+            .Some(ep) => places_parent_path(ep),
+            .None => .None,
+        },
+    }
+    if resolved_exe_dir is .Some(ed) {
+        if places_parent_path(ed) is .Some(p1) {
+            candidates.push((p1.clone(), std.path.join(p1, "adapters")))
+            if places_parent_path(p1) is .Some(p2) && places_parent_path(p2) is .Some(p3) {
+                let dist_dir = std.path.join(p3, "dist")
+                candidates.push((dist_dir.clone(), std.path.join(dist_dir, "adapters")))
+            }
+        }
+    }
+
+    let found: Option<(str, str, str)> = .None
+    for i in 0..candidates.len() {
+        let lroot = candidates[i].0.clone()
+        let broot = candidates[i].1.clone()
+        if ab_locate_manifest_file(runtime, [broot]) is .Some((bundle_root, manifest_path)) {
+            found = .Some((lroot, bundle_root, manifest_path))
+            break
+        }
+    }
+    let .Some((layout_root, bundle_root, manifest_path)) = found else {
+        return .Ok(.None)
+    }
+
+    let layout_prefix = "$layout_root/"
+    if manifest_path.starts_with(layout_prefix) {
+        let rel_m = host_str_slice(manifest_path, layout_prefix.len(), manifest_path.len())
+        if ab_has_symlink_under(layout_root, rel_m) {
+            return .Err(.SymlinkBlocked {
+                path: manifest_path,
+                detail: "adapter manifest path contains a symlink inside deployment root",
+            })
+        }
+    } else if ab_has_symlink_under(bundle_root, "manifest.json") {
+        return .Err(.SymlinkBlocked {
+            path: manifest_path,
+            detail: "adapter manifest must not be a symlink",
+        })
+    }
+
+    let manifest_bytes = match ab_read_file_bounded(manifest_path, ADAPTER_MAX_MANIFEST_BYTES) {
+        .Ok(b) => move b,
+        .Err(msg) => {
+            return .Err(.InvalidManifest {
+                runtime: runtime.clone(),
+                detail: msg,
+            })
+        },
+    }
+    let manifest_str_buf = std.bytes.Bytes.with_capacity(manifest_bytes.len())
+    manifest_str_buf.push_bytes(manifest_bytes.view_of())
+    let manifest = adapter_parse_manifest_json(
+        manifest_str_buf.into_str_lossy(),
+        runtime,
+        entry.pinned_version,
+        entry.pinned_commit,
+    )?
+
+    let (_, entrypoint_bytes) = ab_load_verified_artifact(AbArtifactCheck {
+        root: bundle_root.clone(),
+        rel: manifest.entrypoint_rel.clone(),
+        expected_sha256: manifest.artifact_sha256.clone(),
+        runtime: runtime.clone(),
+    })?
+
+    .Ok(.Some(AdapterLocalBundlePayload {
+        manifest,
+        manifest_bytes: move manifest_bytes,
+        entrypoint_bytes: move entrypoint_bytes,
+    }))
 }
 

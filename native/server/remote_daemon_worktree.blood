@@ -403,12 +403,17 @@ priv fn rwt_handle_create(
                     _ => "",
                 }
                 let br = if on.is_empty() || on == "HEAD" { known_opt ?? "yuki/task-$number" } else { on }
+                let head_oid = match try ws_git_run(wt_path, ["rev-parse", "--verify", "HEAD"], RWT_WORKTREE_GIT_MS) {
+                    .Ok(r) if r.ok => r.stdout.into_str_lossy().trim(),
+                    _ => "",
+                }
                 let w = std.json.Writer.with_capacity(256)
                 w.begin_object()
                 w.field_str("path", wt_path)
                 w.field_str("cwd", cwd)
                 w.field_str("branch", br)
                 w.field_bool("created", false)
+                if !head_oid.is_empty() { w.field_str("commit", head_oid) }
                 w.end_object()
                 return .Ok(w.finish())
             }
@@ -498,12 +503,17 @@ priv fn rwt_handle_create(
         }
         match try ws_git_run(project_path, args, RWT_WORKTREE_GIT_MS) {
             .Ok(r) if r.ok => {
+                let head_oid = match try ws_git_run(wt_path, ["rev-parse", "--verify", "HEAD"], RWT_WORKTREE_GIT_MS) {
+                    .Ok(hr) if hr.ok => hr.stdout.into_str_lossy().trim(),
+                    _ => "",
+                }
                 let w = std.json.Writer.with_capacity(256)
                 w.begin_object()
                 w.field_str("path", wt_path)
                 w.field_str("cwd", cwd)
                 w.field_str("branch", br)
                 w.field_bool("created", true)
+                if !head_oid.is_empty() { w.field_str("commit", head_oid) }
                 if base_gone { w.field_bool("baseGone", true) }
                 w.end_object()
                 return .Ok(w.finish())
