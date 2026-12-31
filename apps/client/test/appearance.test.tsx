@@ -320,6 +320,25 @@ test("removing the last local theme restores the two mode previews and undo rest
   expect(app.shows("label:Light >> id:theme-preview")).toBe(false);
 });
 
+test("theme import accepts one JSON file and cancellation keeps the current choice", async () => {
+  const app = await page();
+  app.onPick(() => [
+    {
+      name: "custom.json",
+      type: "application/json",
+      data: new TextEncoder().encode(
+        JSON.stringify({ name: "Custom", light: set("#fafafa") }),
+      ),
+    },
+  ]);
+  await app.press("label:Import theme");
+  await app.waitFor("label:Custom");
+  expect(app.accessibility("label:Custom")?.selected).toBe(true);
+  app.onPick(() => null);
+  await app.press("label:Import theme");
+  expect(app.accessibility("label:Custom")?.selected).toBe(true);
+});
+
 test("the theme file is shown to copy, and the dialog closes", async () => {
   const app = await page();
   await app.press("label:Export theme");

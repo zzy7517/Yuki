@@ -1,3 +1,29 @@
+export { DockTab } from "shadcn-nsh/dock-area";
+export { PageHeader } from "shadcn-nsh/nav-stack";
+export { SplitViewHeader } from "shadcn-nsh/split-view";
+export { Carousel, CarouselContent, CarouselItem } from "shadcn-nsh/carousel";
+export {
+  HoverCard,
+  HoverCardContent,
+  HoverCardTrigger,
+} from "shadcn-nsh/hover-card";
+export { ComboboxOption } from "shadcn-nsh/combobox";
+export {
+  ContextMenu,
+  ContextMenuTrigger,
+  ContextMenuContent,
+  ContextMenuItem,
+} from "shadcn-nsh/context-menu";
+export {
+  Accordion,
+  AccordionItem,
+  AccordionHeader,
+  AccordionTrigger,
+  AccordionPanel,
+} from "shadcn-nsh/accordion";
+export { ButtonGroup } from "shadcn-nsh/button-group";
+export { Listbox, ListboxItem } from "shadcn-nsh/listbox";
+export { Status } from "shadcn-nsh/status";
 export { ShortcutInput } from "shadcn-nsh/shortcut-input";
 export {
   Scrollbar,

@@ -16,13 +16,15 @@ import {
   windowSize,
   type JSX,
 } from "nsh";
-import { HoverCard } from "nsh/base";
 import { showToast } from "../components/toast";
 import { uiText, useText } from "../i18n";
 import { holdHostWhile } from "../pages/settings/host-switch";
 import { follow, useHost } from "../services/host";
 import {
   Button,
+  HoverCard,
+  HoverCardContent,
+  HoverCardTrigger,
   Label,
   Modal,
   SettingGroup,
@@ -54,16 +56,12 @@ import {
   Segment,
   AllHostsOverview,
   Details,
-  overviewMotion,
 } from "./subscription-overview";
 
 const timeoutMs = 40_000;
 const carouselIntervalMs = 30_000;
 const fullWidth = 880;
 const overviewWidth = 360;
-
-const rise = (): ReturnType<typeof overviewMotion> =>
-  overviewMotion(reduceMotion());
 
 interface SubscriptionTarget {
   source: SubscriptionSource;
@@ -651,104 +649,109 @@ export function SubscriptionBar(props: {
                 {uiText("subOffline")}
               </Label>
             </If>
-            <HoverCard
-              open={overviewOpen() && selected() === null}
-              placement="top"
-              align="start"
-              offset={space[4]}
-              openDelay={motion.menuIn}
-              closeDelay={motion.menuIn}
-              margin={space[8]}
-              style={{ flexShrink: 1, minWidth: 0 }}
-              popupStyle={{
-                width: Math.min(overviewWidth, windowSize().width - space[16]),
-                ...popupSurface(c()),
-                overflow: "hidden",
-                ...rise().style,
-              }}
-              popupStartingStyle={rise().starting}
-              popupEndingStyle={rise().ending}
-              onOpenChange={(event) => {
-                if (event.reason === "triggerPress") {
-                  return;
-                }
-                if (event.open && selected() !== null) {
-                  return;
-                }
-                overviewOpen.set(event.open);
-              }}
-              trigger={
-                <Scroll
-                  testID="subscription-bar-segments"
-                  horizontal
-                  scrollbar={false}
+            <View style={{ flexShrink: 1, minWidth: 0 }}>
+              <HoverCard
+                open={overviewOpen() && selected() === null}
+                openDelay={motion.menuIn}
+                closeDelay={motion.menuIn}
+                onOpenChange={(next, event) => {
+                  if (event.reason === "triggerPress") {
+                    return;
+                  }
+                  if (next && selected() !== null) {
+                    return;
+                  }
+                  overviewOpen.set(next);
+                }}
+              >
+                <HoverCardTrigger>
+                  <Scroll
+                    testID="subscription-bar-segments"
+                    horizontal
+                    scrollbar={false}
+                    style={{
+                      flexShrink: 1,
+                      minWidth: 0,
+                      height: props.phone ? control.touch : control.md,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <View style={{ position: "relative" }}>
+                      <View style={{ ...row, ...stripMotion.style() }}>
+                        <Each of={visible()} key={(item) => item.key}>
+                          {(r) => (
+                            <Segment
+                              data={r()}
+                              compact={compact()}
+                              phone={props.phone}
+                              now={now()}
+                              open={() => {
+                                overviewOpen.set(false);
+                                selected.set({
+                                  source: r().reading.source,
+                                  ...((r().reading.profileId ?? "") !== ""
+                                    ? { profileId: r().reading.profileId }
+                                    : {}),
+                                  key: r().key,
+                                });
+                              }}
+                            />
+                          )}
+                        </Each>
+                      </View>
+                      <If when={leaving()}>
+                        {(items) => (
+                          <View
+                            style={{
+                              ...row,
+                              position: "absolute",
+                              left: 0,
+                              top: 0,
+                              pointerEvents: "none",
+                              ...leavingMotion.style(),
+                            }}
+                          >
+                            <Each of={items()} key={(item) => item.key}>
+                              {(r) => (
+                                <SegmentGhost
+                                  data={r()}
+                                  compact={compact()}
+                                  phone={props.phone}
+                                />
+                              )}
+                            </Each>
+                          </View>
+                        )}
+                      </If>
+                    </View>
+                  </Scroll>
+                </HoverCardTrigger>
+                <HoverCardContent
+                  side="top"
+                  align="start"
+                  sideOffset={space[4]}
+                  collisionPadding={space[8]}
                   style={{
-                    flexShrink: 1,
-                    minWidth: 0,
-                    height: props.phone ? control.touch : control.md,
+                    padding: 0,
+                    width: Math.min(
+                      overviewWidth,
+                      windowSize().width - space[16],
+                    ),
+                    ...popupSurface(c()),
                     overflow: "hidden",
                   }}
                 >
-                  <View style={{ position: "relative" }}>
-                    <View style={{ ...row, ...stripMotion.style() }}>
-                      <Each of={visible()} key={(item) => item.key}>
-                        {(r) => (
-                          <Segment
-                            data={r()}
-                            compact={compact()}
-                            phone={props.phone}
-                            now={now()}
-                            open={() => {
-                              overviewOpen.set(false);
-                              selected.set({
-                                source: r().reading.source,
-                                ...((r().reading.profileId ?? "") !== ""
-                                  ? { profileId: r().reading.profileId }
-                                  : {}),
-                                key: r().key,
-                              });
-                            }}
-                          />
-                        )}
-                      </Each>
-                    </View>
-                    <If when={leaving()}>
-                      {(items) => (
-                        <View
-                          style={{
-                            ...row,
-                            position: "absolute",
-                            left: 0,
-                            top: 0,
-                            pointerEvents: "none",
-                            ...leavingMotion.style(),
-                          }}
-                        >
-                          <Each of={items()} key={(item) => item.key}>
-                            {(r) => (
-                              <SegmentGhost
-                                data={r()}
-                                compact={compact()}
-                                phone={props.phone}
-                              />
-                            )}
-                          </Each>
-                        </View>
-                      )}
-                    </If>
-                  </View>
-                </Scroll>
-              }
-            >
-              <AllHostsOverview
-                entries={allHosts()}
-                currentMachineId={displayedMachineId()}
-                onSelect={selectHostFromOverview}
-                onClose={() => {
-                  overviewOpen.set(false);
-                }}
-              />
-            </HoverCard>
+                  <AllHostsOverview
+                    entries={allHosts()}
+                    currentMachineId={displayedMachineId()}
+                    onSelect={selectHostFromOverview}
+                    onClose={() => {
+                      overviewOpen.set(false);
+                    }}
+                  />
+                </HoverCardContent>
+              </HoverCard>
+            </View>
           </If>
         </View>
       </If>

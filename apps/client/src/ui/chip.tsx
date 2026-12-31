@@ -1,3 +1,5 @@
+import { Pressable } from "shadcn-nsh/pressable";
+import { Toggle } from "shadcn-nsh/toggle";
 import { type ViewStyle, View, type JSX } from "nsh";
 import type { IconName } from "./icons";
 
@@ -59,8 +61,27 @@ export function Chip(props: {
     }
     return props.selected === true ? "ink" : "mutedInk";
   };
+  const content = (): JSX.Element => (
+    <>
+      <If when={props.icon}>
+        {(name) => <Icon name={name()} size={icon.sm} tone={textTone()} />}
+      </If>
+      <Label variant="small" weight={weight.medium} tone={textTone()} lines={1}>
+        {props.label}
+      </Label>
+    </>
+  );
+  const name = (): string => props.accessibilityLabel ?? props.label;
+  const inner: ViewStyle = {
+    ...row,
+    gap: space[4],
+    flexShrink: 1,
+    minWidth: 0,
+  };
   return (
     <View
+      onMouseEnter={press.onMouseEnter}
+      onMouseLeave={press.onMouseLeave}
       style={{
         ...row,
         gap: space[4],
@@ -78,55 +99,46 @@ export function Chip(props: {
         ...props.style,
       }}
     >
-      <If
-        when={props.onPress}
-        else={
-          <View style={{ ...row, gap: space[4], flexShrink: 1 }}>
-            <If when={props.icon !== undefined}>
-              <Icon name={props.icon!} size={icon.sm} tone={textTone()} />
-            </If>
-            <Label
-              variant="small"
-              weight={weight.medium}
-              tone={textTone()}
-              lines={1}
+      <If when={props.onPress} else={<View style={inner}>{content()}</View>}>
+        <If
+          when={props.selected !== undefined}
+          else={
+            <Pressable
+              accessibilityLabel={name()}
+              onPress={press.press}
+              hoverStyle={press.hoverStyle()}
+              focusVisibleStyle={press.focusVisibleStyle()}
+              style={inner}
             >
-              {props.label}
-            </Label>
-          </View>
-        }
-      >
-        <View
-          role="button"
-          accessibilityLabel={props.accessibilityLabel ?? props.label}
-          accessibilityState={press.accessibilityState()}
-          onMouseEnter={press.onMouseEnter}
-          onMouseLeave={press.onMouseLeave}
-          onPress={press.press}
-          focusVisibleStyle={press.focusVisibleStyle()}
-          style={{ ...row, gap: space[4], flexShrink: 1, cursor: "pointer" }}
+              {content()}
+            </Pressable>
+          }
         >
-          <If when={props.icon !== undefined}>
-            <Icon name={props.icon!} size={icon.sm} tone={textTone()} />
-          </If>
-          <Label
-            variant="small"
-            weight={weight.medium}
-            tone={textTone()}
-            lines={1}
+          <Toggle
+            pressed={props.selected}
+            accessibilityLabel={name()}
+            onPressedChange={press.press}
+            hoverStyle={press.hoverStyle()}
+            focusVisibleStyle={press.focusVisibleStyle()}
+            style={{
+              ...inner,
+              minHeight: 0,
+              height: "100%",
+              padding: 0,
+              paddingHorizontal: 0,
+              borderWidth: 0,
+              backgroundColor: "transparent",
+            }}
           >
-            {props.label}
-          </Label>
-        </View>
+            {content()}
+          </Toggle>
+        </If>
       </If>
       <If when={props.onRemove}>
-        <View
-          role="button"
+        <Pressable
           accessibilityLabel={removeName()}
           hitSlop={touchSlop(space[16])}
           accessibilityState={removePress.accessibilityState()}
-          onMouseEnter={removePress.onMouseEnter}
-          onMouseLeave={removePress.onMouseLeave}
           onPress={removePress.press}
           hoverStyle={removePress.hoverStyle()}
           focusVisibleStyle={removePress.focusVisibleStyle()}
@@ -141,7 +153,7 @@ export function Chip(props: {
           }}
         >
           <Icon name="close" size={icon.sm} tone="muted" />
-        </View>
+        </Pressable>
       </If>
     </View>
   );

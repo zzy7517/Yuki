@@ -1,3 +1,9 @@
+import { DataTable } from "../../../ui/data-table";
+import {
+  Fonts as useFonts,
+  monoFontFamily,
+  textFaces,
+} from "../../../ui/theme";
 import {
   colors,
   focusRing,
@@ -106,48 +112,120 @@ function SqlTable(props: { data: Table }): JSX.Element {
     props.data.columns,
     ...props.data.rows.slice(0, previewRows),
   ]);
+  const fonts = useFonts();
+  const type = textFaces();
+  const height = (): number => type("caption").line + space[8];
+  const size = (): string =>
+    uiText("toolSqlSize", {
+      rows: props.data.rowCount ?? props.data.rows.length,
+      cols: props.data.columns.length,
+    });
+  // A grid has fixed-height rows. Keep wrapping for multiline and oversized text.
+  const wraps = computed(() =>
+    rows().some((line) =>
+      line.some(
+        (value) =>
+          typeof value === "string" &&
+          (/[\r\n]/u.test(value) ||
+            value.length * type("caption").size > cellWidth - space[16]),
+      ),
+    ),
+  );
+  // Column aliases can repeat. Use the ordinal for identity and keep the SQL name as the title.
+  const columns = computed(() =>
+    props.data.columns.map((title, index) => ({
+      key: String(index),
+      title,
+      width: cellWidth,
+      minWidth: cellWidth,
+      autoFit: true,
+    })),
+  );
+  const cells = computed(() =>
+    props.data.rows
+      .slice(0, previewRows)
+      .map((line) =>
+        Object.fromEntries(
+          line.map((value, index) => [
+            String(index),
+            value === null ? "NULL" : String(value),
+          ]),
+        ),
+      ),
+  );
   return (
     <View style={{ gap: space[4] }}>
-      <Scroll horizontal>
-        <Scroll style={{ maxHeight: previewHeight }}>
-          <Selectable>
-            <Each of={rows()} key="index">
-              {(line, index) => (
-                <View
-                  style={{
-                    ...row,
-                    alignItems: "stretch",
-                    backgroundColor: index() === 0 ? c().selected : c().canvas,
-                    paddingVertical: space[4],
-                  }}
-                >
-                  <Each of={line()} key="index">
-                    {(cell) => (
-                      <Label
-                        mono
-                        variant="caption"
-                        weight={index() === 0 ? weight.medium : weight.regular}
-                        tone={cell() === null ? "muted" : "ink"}
-                        style={{
-                          width: cellWidth,
-                          paddingHorizontal: space[8],
-                        }}
-                      >
-                        {cell() === null ? "NULL" : String(cell())}
-                      </Label>
-                    )}
-                  </Each>
-                </View>
-              )}
-            </Each>
-          </Selectable>
-        </Scroll>
-      </Scroll>
+      <If
+        when={!wraps() && props.data.rows.length > 0}
+        else={
+          <Scroll horizontal>
+            <Scroll style={{ maxHeight: previewHeight }}>
+              <Selectable>
+                <Each of={rows()} key="index">
+                  {(line, index) => (
+                    <View
+                      style={{
+                        ...row,
+                        alignItems: "stretch",
+                        backgroundColor:
+                          index() === 0 ? c().selected : c().canvas,
+                        paddingVertical: space[4],
+                      }}
+                    >
+                      <Each of={line()} key="index">
+                        {(cell) => (
+                          <Label
+                            mono
+                            variant="caption"
+                            weight={
+                              index() === 0 ? weight.medium : weight.regular
+                            }
+                            tone={cell() === null ? "muted" : "ink"}
+                            style={{
+                              width: cellWidth,
+                              paddingHorizontal: space[8],
+                            }}
+                          >
+                            {cell() === null ? "NULL" : String(cell())}
+                          </Label>
+                        )}
+                      </Each>
+                    </View>
+                  )}
+                </Each>
+              </Selectable>
+            </Scroll>
+          </Scroll>
+        }
+      >
+        <DataTable
+          testID="sql-preview"
+          accessibilityLabel={size()}
+          columns={columns()}
+          data={cells()}
+          rowHeader={false}
+          rowSelectable={false}
+          columnSelectable={false}
+          cellSelectable
+          cellRangeSelectable
+          resizableColumns
+          rowHeight={height()}
+          headerHeight={height()}
+          fontSize={type("caption").size}
+          fontFamily={monoFontFamily(fonts())}
+          style={{
+            width: "100%",
+            height: Math.min(previewHeight, rows().length * height()),
+            borderWidth: 0,
+          }}
+          styles={{
+            header: { backgroundColor: c().selected },
+            row: { backgroundColor: c().canvas },
+          }}
+        />
+      </If>
       <Label variant="caption" tone="muted">
-        {uiText("toolSqlSize", {
-          rows: props.data.rowCount ?? props.data.rows.length,
-          cols: props.data.columns.length,
-        })}
+        {size()}
       </Label>
       <If when={props.data.rows.length > previewRows}>
         <Label variant="caption" tone="muted">

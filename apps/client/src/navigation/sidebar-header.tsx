@@ -1,7 +1,7 @@
 import { View, type JSX } from "nsh";
 import { useText } from "../i18n";
 import { PRODUCT } from "../product";
-import { Label, row, control, icon, space, weight } from "../ui";
+import { SplitViewHeader, row, control, icon, space } from "../ui";
 import { FreeChatsControl } from "./free-chats";
 import { RailButton } from "./rail-controls";
 import type { DesktopSidebarProps, SidebarLayout } from "./sidebar-layout";
@@ -47,38 +47,43 @@ export function SidebarHeader(input: {
           />
         </If>
         <If when={!props.collapsed}>
-          <View
+          <SplitViewHeader
+            column="sidebar"
+            title={PRODUCT}
             style={{
-              ...row,
-              width: "100%",
-              justifyContent: "space-between",
+              flex: 1,
+              minHeight: 0,
+              height: "100%",
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+              marginLeft: -space[4],
+              backgroundColor: "transparent",
+              borderBottomWidth: 0,
             }}
-          >
-            <Label variant="subtitle" weight={weight.strong} tone="ink">
-              {PRODUCT}
-            </Label>
-            <View style={{ ...row, alignItems: "center", gap: space[4] }}>
-              <FreeChatsControl
-                taskLinks={props.taskLinks}
-                layout="desktop"
-                selected={input.selectedChat}
-                onConversation={props.onConversation}
-                onCreate={props.onCreate}
-                onArchived={props.onArchived}
-              />
-              <RailButton
-                label={text("collapseSidebar")}
-                icon="sidebar"
-                size={control.md}
-                iconSize={icon.md}
-                iconTestID="sidebar-collapse-icon"
-                expanded
-                style={{ marginRight: collapseButtonRightInset }}
-                attach={attachToggle}
-                onPress={toggleSidebar}
-              />
-            </View>
-          </View>
+            trailing={
+              <View style={{ ...row, alignItems: "center", gap: space[4] }}>
+                <FreeChatsControl
+                  taskLinks={props.taskLinks}
+                  layout="desktop"
+                  selected={input.selectedChat}
+                  onConversation={props.onConversation}
+                  onCreate={props.onCreate}
+                  onArchived={props.onArchived}
+                />
+                <RailButton
+                  label={text("collapseSidebar")}
+                  icon="sidebar"
+                  size={control.md}
+                  iconSize={icon.md}
+                  iconTestID="sidebar-collapse-icon"
+                  expanded
+                  style={{ marginRight: collapseButtonRightInset }}
+                  attach={attachToggle}
+                  onPress={toggleSidebar}
+                />
+              </View>
+            }
+          />
         </If>
       </View>
     </>

@@ -6,6 +6,8 @@ import { uiText } from "../i18n";
 import { Button } from "./button";
 import { Label } from "./text";
 
+export { DataTable } from "shadcn-nsh/data-table";
+
 type Order = "source" | "asc" | "desc";
 
 /** Filtering and ordering stay upstream of grouping, selection and the mobile row renderer. */

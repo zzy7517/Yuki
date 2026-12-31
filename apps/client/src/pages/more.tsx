@@ -2,7 +2,7 @@ import {
   type Layout,
   colors,
   grow,
-  Header,
+  PageHeader,
   Icon,
   Label,
   row,
@@ -35,7 +35,17 @@ export function More(props: {
   const updateWaiting = (): boolean => host.upgradeCheck()?.available === true;
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
-      <Header title={text("more")} layout={props.layout} />
+      <PageHeader
+        title={text("more")}
+        above={() => false}
+        style={{
+          height: space[48],
+          paddingHorizontal: space[16],
+          backgroundColor: c().canvas,
+          borderBottomWidth: 1,
+          borderColor: c().border,
+        }}
+      />
       {props.phoneStatus?.()}
       <If when={features.artifacts() && props.onArtifacts !== undefined}>
         <MoreRow

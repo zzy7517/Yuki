@@ -221,9 +221,11 @@ test("cleanup history moves between recorded runs without requesting a cleanup",
   expect(shows(app, "4s")).toBe(true);
   await app.press("label:0 removed, 0 kept, 1 failed");
   await app.waitFor("text:Directory busy");
+  expect(app.enabled("label:Previous item")).toBe(false);
   await app.press("label:Next item");
   await app.waitFor("text:task:1");
   expect(shows(app, "Directory busy")).toBe(false);
+  expect(app.enabled("label:Next item")).toBe(false);
   await app.press("label:Previous item");
   await app.waitFor("text:Directory busy");
   await app.press("label:Back");

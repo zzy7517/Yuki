@@ -4,9 +4,11 @@ import {
   type TextStyle,
   type ViewStyle,
   signal,
+  split,
 } from "nsh";
 
-import { Input } from "shadcn-nsh/input";
+import { Input, type InputProps } from "shadcn-nsh/input";
+import { PasswordInput } from "shadcn-nsh/password-input";
 import {
   Field as ShadcnField,
   FieldLabel,
@@ -59,6 +61,23 @@ export function createFieldValidation(check: () => string | undefined) {
   };
 }
 
+function FieldControl(props: InputProps): JSX.Element {
+  const [, shared] = split(props, ["masked", "focusStyle"]);
+  return (
+    <If when={props.masked === true} else={<Input {...props} />}>
+      {/* Secrets include tokens and passphrases. Keep the field masked and
+          suppress both the optional reveal button and credential autofill. */}
+      <PasswordInput
+        {...shared}
+        focusWithinStyle={props.focusStyle}
+        visible={false}
+        autoComplete="off"
+        children={false}
+      />
+    </If>
+  );
+}
+
 export function Field(
   props: FieldInputProps & {
     readonly?: boolean;
@@ -96,7 +115,7 @@ export function Field(
     return props.multiline === true ? "newline" : "blurAndSubmit";
   };
   return (
-    <Input
+    <FieldControl
       ref={(ref) => {
         picker.ref(ref);
         props.inputRef?.(ref);

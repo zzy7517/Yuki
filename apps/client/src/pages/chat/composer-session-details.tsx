@@ -1,6 +1,9 @@
 import type { EditorHandle } from "../../components/editor/plugin";
 import {
   Button,
+  HoverCard,
+  HoverCardContent,
+  HoverCardTrigger,
   colors,
   Icon,
   Label,
@@ -17,10 +20,10 @@ import {
 } from "../../ui";
 import type { NativeChildView, ViewCore } from "@yuki/client-contracts";
 import { computed, effect, signal, View, windowSize, type JSX } from "nsh";
-import { HoverCard } from "nsh/base";
 
 import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
+import { canHover } from "../../ui/pointer";
 import { createDismissable } from "../../ui/behaviors";
 
 import { AgentTree } from "./children";
@@ -73,38 +76,47 @@ export function ComposerUsageCard(props: {
     );
   }
 
+  const meter = (): JSX.Element => (
+    <TokenMeter
+      details={props.details}
+      editor={props.editor}
+      active={open()}
+      narrow={props.narrow}
+      onToggle={() => {
+        open.set(!open());
+      }}
+    />
+  );
+  // Touch has no hover target to watch while closed. Remove the popup immediately
+  // so a second tap or a chat switch cannot leave the previous usage tray visible.
   return (
-    <HoverCard
-      open={open()}
-      placement="top"
-      offset={space[4]}
-      openDelay={motion.menuIn}
-      margin={space[8]}
-      popupStyle={{
-        width: Math.min(dialogWidth.md, windowSize().width - space[16]),
-        ...popupSurface(c()),
-        overflow: "hidden",
-      }}
-      onOpenChange={(event) => {
-        // TokenMeter handles touch and keyboard activation once.
-        if (event.reason !== "triggerPress") {
-          open.set(event.open);
-        }
-      }}
-      trigger={
-        <TokenMeter
-          details={props.details}
-          editor={props.editor}
-          active={open()}
-          narrow={props.narrow}
-          onToggle={() => {
-            open.set(!open());
+    <If when={canHover || open()} else={meter()}>
+      <HoverCard
+        open={open()}
+        openDelay={motion.menuIn}
+        onOpenChange={(next, event) => {
+          // TokenMeter handles touch and keyboard activation once.
+          if (event.reason !== "triggerPress") {
+            open.set(next);
+          }
+        }}
+      >
+        <HoverCardTrigger>{meter()}</HoverCardTrigger>
+        <HoverCardContent
+          side="top"
+          sideOffset={space[4]}
+          collisionPadding={space[8]}
+          style={{
+            padding: 0,
+            width: Math.min(dialogWidth.md, windowSize().width - space[16]),
+            ...popupSurface(c()),
+            overflow: "hidden",
           }}
-        />
-      }
-    >
-      <UsageTray />
-    </HoverCard>
+        >
+          <UsageTray />
+        </HoverCardContent>
+      </HoverCard>
+    </If>
   );
 }
 

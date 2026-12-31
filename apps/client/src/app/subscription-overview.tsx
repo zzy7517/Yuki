@@ -22,9 +22,7 @@ import {
   Icon,
   row,
   SmoothScroll,
-  curve,
   hoverFade,
-  motion,
   pressFade,
   StatusDot,
   border,
@@ -52,34 +50,6 @@ const unknown = "--";
 
 function percentage(ratio: number | undefined): string {
   return ratio === undefined ? unknown : percentText(ratio * 100);
-}
-
-export function overviewMotion(reduced: boolean): {
-  style: ViewStyle;
-  starting?: ViewStyle;
-  ending?: ViewStyle;
-} {
-  if (reduced) {
-    return { style: {}, starting: undefined, ending: undefined };
-  }
-  const away: ViewStyle = {
-    opacity: 0,
-    transform: [{ translateY: space[4] }, { scale: motion.menuScale }],
-  };
-  return {
-    style: {
-      transformOrigin: "bottom left",
-      transitionProperty: "opacity, transform",
-      transitionDuration: motion.menuIn,
-      transitionTimingFunction: curve(motion.open),
-    } satisfies ViewStyle,
-    starting: away,
-    ending: {
-      ...away,
-      transitionDuration: motion.menuOut,
-      transitionTimingFunction: curve(motion.close),
-    } satisfies ViewStyle,
-  };
 }
 
 function hostEmptyText(entry: SubscriptionHostEntry): string {

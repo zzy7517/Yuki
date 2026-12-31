@@ -297,6 +297,18 @@ test("native <select> overlay, download relay bar (save without auto-exec), and 
   );
   expect(app.shows("id:browser-select-popup")).toBe(false);
 
+  await app.press("label:Push multi");
+  await app.waitFor("id:browser-select-popup");
+  await app.press("id:browser-select-option-1");
+  expect(app.shows("id:browser-select-popup")).toBe(true);
+  expect(app.enabled("id:browser-select-option-2")).toBe(false);
+  await app.press("id:browser-select-popup >> label:应用");
+  await app.waitUntil(() =>
+    sent(app).includes(
+      "taskWorkspace.browserInput:br-1:selectPopupResponse:0,1",
+    ),
+  );
+
   // 2) Download relay bar shows completed file and invokes AttachmentFiles.save on explicit user click.
   await app.press("label:Push download");
   await app.waitFor("id:browser-download-bar");

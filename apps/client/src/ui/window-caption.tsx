@@ -1,3 +1,4 @@
+import { TitleBar } from "shadcn-nsh/title-bar";
 import type { WindowRef } from "nsh/desktop";
 import { type ViewStyle, Image, View, windowSize, type JSX } from "nsh";
 
@@ -25,15 +26,18 @@ export function WindowCaption(props: {
 }): JSX.Element {
   const c = colors();
   return (
-    <View
+    <TitleBar
       testID="window-caption"
-      desktop={{ windowDrag: true }}
       style={{
-        ...row,
         ...captionStyle(c(), props.win.state()?.focused ?? true),
         ...(desktopTranslucent() ? { backgroundColor: "transparent" } : {}),
         flexShrink: 0,
         height: control.lg,
+        minHeight: control.lg,
+      }}
+      contentStyle={{
+        ...row,
+        paddingHorizontal: 0,
         paddingLeft: space[8],
         paddingRight: space[4],
         gap: space[4],
@@ -60,6 +64,6 @@ export function WindowCaption(props: {
       </If>
       <View style={{ flex: 1 }} />
       <WindowControls win={props.win} />
-    </View>
+    </TitleBar>
   );
 }

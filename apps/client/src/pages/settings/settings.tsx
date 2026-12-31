@@ -9,6 +9,7 @@ import { computed, effect, signal, View, type JSX } from "nsh";
 import { onlyMode } from "../../components/palettes";
 import { EmptyState } from "../../components/empty-state";
 import { ListSkeleton } from "../../components/loading-skeleton";
+import { BreadcrumbList, BreadcrumbSeparator } from "../../ui/breadcrumb";
 import { createDismissable } from "../../ui/behaviors";
 import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
 import {
@@ -648,18 +649,24 @@ function SettingsSession(props: SettingsProps): JSX.Element {
             layout={props.layout}
             background="canvas"
             titleSlot={
-              <View style={{ ...row, gap: space[8], minWidth: 0 }}>
+              <BreadcrumbList
+                style={{ flexWrap: "nowrap", gap: space[8], minWidth: 0 }}
+              >
                 <Label variant="small" tone="muted">
                   {text("settings")}
                 </Label>
                 <If when={section()}>
                   {(current) => (
                     <>
-                      <Icon name="right" size={icon.sm} tone="faint" />
+                      <BreadcrumbSeparator>
+                        <Icon name="right" size={icon.sm} tone="faint" />
+                      </BreadcrumbSeparator>
                       <Label variant="small" tone="muted">
                         {settingsGroup(current())}
                       </Label>
-                      <Icon name="right" size={icon.sm} tone="faint" />
+                      <BreadcrumbSeparator>
+                        <Icon name="right" size={icon.sm} tone="faint" />
+                      </BreadcrumbSeparator>
                       <Label
                         variant="small"
                         lines={1}
@@ -670,7 +677,7 @@ function SettingsSession(props: SettingsProps): JSX.Element {
                     </>
                   )}
                 </If>
-              </View>
+              </BreadcrumbList>
             }
             inset={
               props.layout === "desktop"

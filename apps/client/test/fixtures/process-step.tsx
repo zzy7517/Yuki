@@ -49,6 +49,22 @@ const steps: RunBlock[] = [
     details: { sqlResult: { columns: ["name"], rows: [["Ada"], [null]] } },
     status: "completed",
   },
+  {
+    type: "tool",
+    id: "s6",
+    name: "sql",
+    input: { query: "select a.id, b.id" },
+    details: { sqlResult: { columns: ["id", "id"], rows: [[7, 42]] } },
+    status: "completed",
+  },
+  {
+    type: "tool",
+    id: "s7",
+    name: "sql",
+    input: { query: "select body" },
+    details: { sqlResult: { columns: ["body"], rows: [["one\ntwo"]] } },
+    status: "completed",
+  },
 ];
 
 function Fixture() {

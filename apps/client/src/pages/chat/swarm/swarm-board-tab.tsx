@@ -46,6 +46,7 @@ import {
   Selectable,
   SmoothScroll,
   space,
+  ComboboxOption,
   weight,
 } from "../../../ui";
 import {
@@ -839,12 +840,12 @@ function SwarmBoardCompose(props: {
           }}
         >
           <Each of={mentionOptions()} key={(option) => option.id}>
-            {(option) => {
+            {(option, index) => {
               const selected = (): boolean =>
                 mentionRoving.activeId() === option().id;
               return (
                 <View
-                  role="button"
+                  role="option"
                   accessibilityLabel={uiText("swarmMentionInsert", {
                     name: option().token,
                   })}
@@ -854,23 +855,20 @@ function SwarmBoardCompose(props: {
                   }}
                   hoverStyle={{ backgroundColor: c().selected }}
                   style={{
-                    ...row,
-                    justifyContent: "space-between",
-                    paddingHorizontal: space[8],
-                    paddingVertical: space[4],
                     borderRadius: radius.sm,
                     backgroundColor: selected() ? c().selected : "transparent",
                     cursor: "pointer",
                   }}
                 >
-                  <Label variant="small" weight={weight.medium} tone="ink">
-                    {option().token}
-                  </Label>
-                  <If when={option().detail !== ""}>
-                    <Label variant="caption" tone="muted">
-                      {option().detail}
-                    </Label>
-                  </If>
+                  <ComboboxOption
+                    item={{
+                      title: option().token,
+                      value: option().id,
+                      disabled: false,
+                      index: index(),
+                    }}
+                    note={option().detail}
+                  />
                 </View>
               );
             }}

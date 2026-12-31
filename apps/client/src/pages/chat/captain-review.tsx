@@ -7,13 +7,12 @@ import { uiText } from "../../i18n";
 import {
   Disclosure,
   Selectable,
-  type light,
   colors,
   Fonts,
   Label,
   monoFontFamily,
   row,
-  StatusDot,
+  Status,
   space,
   weight,
 } from "../../ui";
@@ -50,11 +49,11 @@ const kinds: Partial<Record<string, ObservationKind>> = {
   inbox_relay_waiting: { label: "reviewWaiting", tone: "attention" },
 };
 
-const marks: Record<Tone, keyof typeof light> = {
-  danger: "red",
+const marks = {
+  danger: "destructive",
   attention: "warning",
-  neutral: "faint",
-};
+  neutral: "neutral",
+} as const;
 
 /** The observations of a Captain review row: structured, or parsed from older text. */
 export function reviewItemsOf(message: MessageView): CaptainReviewItem[] {
@@ -203,12 +202,11 @@ function Observation(props: {
       }}
     >
       <View style={{ ...row, gap: space[8] }}>
-        <View style={{ ...row, flex: 1, gap: space[4] }}>
-          <StatusDot color={c()[marks[tone()]]} />
-          <Label variant="caption" tone={ordinary() ? "muted" : "ink"}>
-            {uiText(kind()?.label ?? "reviewOther")}
-          </Label>
-        </View>
+        <Status
+          tone={marks[tone()]}
+          label={uiText(kind()?.label ?? "reviewOther")}
+          style={{ flex: 1, minWidth: 0, gap: space[4] }}
+        />
         <Label variant="caption" tone="faint">
           {props.item.kind}
         </Label>

@@ -16,6 +16,7 @@ import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { agentsForMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
+import { NumberField } from "../../ui/number-field";
 import {
   Callout,
   LayoutSelect,
@@ -96,9 +97,7 @@ export function ScheduleFormModal(props: {
   const timezone = signal(initial?.timezone ?? defaultTimezone());
   const isolation = signal<ScheduleIsolation>(initial?.isolation ?? "local");
   const archiveOnFinish = signal(initial?.archiveOnFinish ?? true);
-  const maxRunsText = signal(
-    initial?.maxRuns != null ? String(initial.maxRuns) : "",
-  );
+  const maxRuns = signal<number | null>(initial?.maxRuns ?? null);
   const saving = signal(false);
   const formError = signal("");
 
@@ -177,15 +176,13 @@ export function ScheduleFormModal(props: {
       formError.set(tErr);
       return;
     }
-    let parsedMaxRuns: number | null = null;
-    const maxRaw = maxRunsText().trim();
-    if (maxRaw !== "") {
-      const value = Number(maxRaw);
-      if (!Number.isInteger(value) || value <= 0) {
-        formError.set(uiText("schedulesErrorMaxRuns"));
-        return;
-      }
-      parsedMaxRuns = value;
+    const parsedMaxRuns = maxRuns();
+    if (
+      parsedMaxRuns !== null &&
+      (!Number.isInteger(parsedMaxRuns) || parsedMaxRuns <= 0)
+    ) {
+      formError.set(uiText("schedulesErrorMaxRuns"));
+      return;
     }
 
     formError.set("");
@@ -386,12 +383,13 @@ export function ScheduleFormModal(props: {
               />
             </View>
 
-            <Field
+            <NumberField
+              id="schedule-max-runs"
               label={uiText("schedulesFieldMaxRuns")}
-              value={maxRunsText()}
+              value={maxRuns()}
               placeholder={uiText("schedulesFieldMaxRunsHint")}
               onChange={(value) => {
-                maxRunsText.set(value);
+                maxRuns.set(value);
               }}
             />
 

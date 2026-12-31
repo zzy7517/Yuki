@@ -35,6 +35,8 @@ import {
   space,
   weight,
   PopoverPanel,
+  Listbox,
+  ListboxItem,
   popupSurface,
 } from "../../ui";
 import {
@@ -282,7 +284,7 @@ export function BrowserSelectPopup(props: {
   popup: () => WorkspaceBrowserSelectPopupEvent;
   viewport: () => BrowserViewport;
   multiIndices: () => readonly number[];
-  onToggleMulti: (index: number) => void;
+  onMultiChange: (indices: readonly number[]) => void;
   onRespond: (selectedIndices: readonly number[] | null) => void;
 }): JSX.Element {
   const c = colors();
@@ -317,6 +319,35 @@ export function BrowserSelectPopup(props: {
           props.popup().options.find((opt) => opt.index === index)?.selected,
         );
 
+  const value = (): string | string[] | null => {
+    if (props.popup().multiple) {
+      return props.multiIndices().map(String);
+    }
+    const current = props.popup().options.find((opt) => opt.selected === true);
+    return current === undefined ? null : String(current.index);
+  };
+  const choose = (next: string | string[] | null): void => {
+    if (props.popup().multiple) {
+      const selected = new Set(Array.isArray(next) ? next : []);
+      // Send document order and preserve disabled options during range selection.
+      props.onMultiChange(
+        props
+          .popup()
+          .options.filter((opt) =>
+            opt.disabled === true
+              ? opt.selected === true
+              : selected.has(String(opt.index)),
+          )
+          .map((opt) => opt.index),
+      );
+      return;
+    }
+    // Activating the selected option also commits and closes the browser popup.
+    const index = next ?? value();
+    if (typeof index === "string") {
+      props.onRespond([Number(index)]);
+    }
+  };
   return (
     <View
       testID="browser-select-popup-backdrop"
@@ -331,7 +362,6 @@ export function BrowserSelectPopup(props: {
         style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
       />
       <PopoverPanel
-        role="listbox"
         testID="browser-select-popup"
         style={{
           position: "absolute",
@@ -356,7 +386,20 @@ export function BrowserSelectPopup(props: {
           }}
           scrollbar={false}
         >
-          <View style={{ paddingVertical: space[4] }}>
+          <Listbox
+            value={value()}
+            multiple={props.popup().multiple}
+            deselectable
+            activation="manual"
+            onValueChange={choose}
+            style={{
+              padding: 0,
+              paddingVertical: space[4],
+              gap: 0,
+              backgroundColor: "transparent",
+              borderWidth: 0,
+            }}
+          >
             <Each of={props.popup().options} key={(opt) => String(opt.index)}>
               {(opt) => {
                 const showGroup = (): boolean => {
@@ -391,30 +434,18 @@ export function BrowserSelectPopup(props: {
                         </Label>
                       </View>
                     </If>
-                    <View
+                    <ListboxItem
                       testID={`browser-select-option-${opt().index}`}
-                      role="option"
+                      value={String(opt().index)}
+                      textValue={opt().label}
+                      disabled={opt().disabled}
                       accessibilityLabel={opt().label}
-                      accessibilityState={{
-                        selected: selected(),
-                        disabled: Boolean(opt().disabled),
-                      }}
                       focusVisibleStyle={focusRing(c(), "inset")}
                       hoverStyle={
                         canHover && opt().disabled !== true
                           ? { backgroundColor: c().selectedSoft }
                           : undefined
                       }
-                      onPress={() => {
-                        if (opt().disabled === true) {
-                          return;
-                        }
-                        if (props.popup().multiple) {
-                          props.onToggleMulti(opt().index);
-                        } else {
-                          props.onRespond([opt().index]);
-                        }
-                      }}
                       style={{
                         ...row,
                         alignItems: "center",
@@ -438,12 +469,12 @@ export function BrowserSelectPopup(props: {
                       <If when={selected()}>
                         <Icon name="check" size={icon.sm} tone="ink" />
                       </If>
-                    </View>
+                    </ListboxItem>
                   </>
                 );
               }}
             </Each>
-          </View>
+          </Listbox>
         </SmoothScroll>
         <If when={props.popup().multiple}>
           <View
