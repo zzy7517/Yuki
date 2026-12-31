@@ -4,5 +4,10 @@
 opt-level = 0
 debug = false
 
+# Each layout query walks the mounted tree. Keep NSH's selector and layout
+# code optimized for the 8,000-line editor tests and their 2s JS budget.
+[profile.dev.package.nsh-testing]
+opt-level = 3
+
 [profile.dev]
 debug = false
