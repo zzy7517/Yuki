@@ -793,6 +793,163 @@ pub fn task_checkout(db: SqliteDb, tid: str, root: str) -> str
     batch.primary_path
 }
 
+/// Materializes all bound remote SSH `worktree` slots for task `tid` by calling `worktree.create`
+/// on the remote daemon and persisting the verified remote `path` / `branch` into `task_workspace`
+/// (and `task.worktree_path` / `worktree_branch` for position 0).
+pub fn task_checkout_remote(db: SqliteDb, rt: HostRuntimeState, tid: str) -> str
+    needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let batch = task_checkout_prepare(db, tid, rt.worktrees_dir)?
+    let (task_number, project_id, explicit_base_opt, base_task_num_opt): (i64, str, Option<str>, Option<i64>) = {
+        let s = db.prepare("SELECT number, COALESCE(project_id, ''), base_branch, base_task_number FROM task WHERE id = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, tid)?
+        if s.step()? is .Row {
+            (s.column_i64(0), s.column_text(1)?, s.column_text_opt(2)?, s.column_i64_opt(3)?)
+        } else {
+            fail ServerError.InvalidArg { detail: "task not found" }
+        }
+    }
+    let has_explicit_base = match explicit_base_opt {
+        .Some(b) if !b.trim().is_empty() => true,
+        _ => base_task_num_opt.is_some(),
+    }
+    let primary_cwd = ""
+    for i in 0..batch.entries.len() {
+        let entry = batch.entries[i]
+        match entry.location {
+            .LocalWorktree { path, .. } => {
+                if entry.position == 0 { primary_cwd = path.clone() }
+            },
+            .RemoteDescriptor {
+                machine_id,
+                host_fingerprint,
+                owner_host_id,
+                ssh_conn_gen,
+                repo_path,
+                expected_worktree_path,
+                base_ref,
+                allocated_branch,
+                ..
+            } => {
+                let reserved: Vec<str> = []
+                let rs = db.prepare(
+                    "SELECT COALESCE(branch, allocated_branch) FROM task_workspace
+                     WHERE directory_id = ?1 AND task_id <> ?2 AND COALESCE(branch, allocated_branch) IS NOT NULL;",
+                )?
+                defer rs.finalize_quiet()
+                rs.bind_text(1, entry.directory_id)?
+                rs.bind_text(2, tid)?
+                while rs.step()? is .Row {
+                    let b = rs.column_text(0)?
+                    if !b.is_empty() { reserved.push(b) }
+                }
+                // For implicit default baselines (no explicit `base_branch` or `base_task_number`), verify the
+                // remote ref actually exists before passing `base`; otherwise let `worktree.create` start from HEAD.
+                let eff_base = if base_ref.is_empty() || has_explicit_base {
+                    base_ref.clone()
+                } else {
+                    let gw = std.json.Writer.with_capacity(192)
+                    gw.begin_object()
+                    gw.field_str("cwd", repo_path)
+                    host_json_write_str_array(mut gw, "args", ["rev-parse", "--verify", "--quiet", "$base_ref^{commit}"])
+                    gw.field_u64("limitMs", 15_000u64)
+                    gw.end_object()
+                    let exists = match ssh_remote_machine_rpc(db, rt, machine_id, "git.run", gw.finish(), 15_000u64, .None) {
+                        .Ok((graw, _)) => {
+                            let gb = host_str_bytes(graw)
+                            let gc = std.json.Cursor.new(gb.view_of())
+                            match host_json_parse_object(mut gc) {
+                                .Ok(gd) => (acp_json_opt_i64(gd, "code") ?? -1i64) == 0i64,
+                                .Err(_) => false,
+                            }
+                        },
+                        .Err(_) => false,
+                    }
+                    if exists { base_ref.clone() } else { "" }
+                }
+                let pw = std.json.Writer.with_capacity(384)
+                pw.begin_object()
+                pw.field_str("projectPath", repo_path)
+                pw.field_str("projectId", project_id)
+                pw.field_i64("number", task_number)
+                if entry.resumed {
+                    pw.field_str("known", allocated_branch)
+                    pw.field_str("place", expected_worktree_path)
+                } else {
+                    pw.field_str("branchName", allocated_branch)
+                }
+                host_json_write_str_array(mut pw, "reservedBranches", reserved)
+                if !eff_base.is_empty() { pw.field_str("base", eff_base) }
+                if base_task_num_opt is .Some(btn) { pw.field_i64("baseTaskNumber", btn) }
+                pw.field_bool("primary", entry.position == 0)
+                pw.end_object()
+
+                let (raw, _) = match ssh_remote_machine_rpc(db, rt, machine_id, "worktree.create", pw.finish(), 60_000u64, .Some("worktree.create")) {
+                    .Ok(pair) => pair,
+                    .Err((code, msg)) => fail ServerError.Process { detail: "$code: $msg" },
+                }
+                let rb = host_str_bytes(raw)
+                let rcur = std.json.Cursor.new(rb.view_of())
+                let rdoc = match host_json_parse_object(mut rcur) {
+                    .Ok(d) => d,
+                    .Err(_) => fail ServerError.Process { detail: "Malformed remote worktree.create reply" },
+                }
+                let remote_cwd = acp_json_opt_str(rdoc, "cwd") ?? acp_json_opt_str(rdoc, "path") ?? ""
+                let remote_branch = acp_json_opt_str(rdoc, "branch") ?? allocated_branch.clone()
+                if !checkout_is_safe_posix_abs(remote_cwd) || !ws_is_valid_branch_ref(remote_branch) {
+                    fail ServerError.Process { detail: "Invalid remote worktree.create path or branch" }
+                }
+                let write = db.prepare(
+                    "UPDATE task_workspace
+                     SET path = ?2,
+                         branch = ?3,
+                         allocated_branch = CASE WHEN path IS NULL THEN ?3 ELSE allocated_branch END,
+                         base_ref = CASE WHEN path IS NULL THEN ?4 ELSE base_ref END,
+                         base_sync = json_object(
+                           'status', 'remote_worktree',
+                           'machineId', ?5,
+                           'hostFingerprint', ?6,
+                           'ownerHostId', ?7,
+                           'sshConnGen', ?8,
+                           'baseRef', ?4
+                         )
+                     WHERE task_id = ?1 AND directory_id = ?9 AND (path IS NULL OR path = ?2)
+                       AND NOT EXISTS(SELECT 1 FROM task_workspace WHERE task_id <> ?1 AND path = ?2);",
+                )?
+                defer write.finalize_quiet()
+                write.bind_text(1, tid)?
+                write.bind_text(2, remote_cwd)?
+                write.bind_text(3, remote_branch)?
+                write.bind_text(4, base_ref)?
+                write.bind_text(5, machine_id)?
+                write.bind_text(6, host_fingerprint)?
+                write.bind_text(7, owner_host_id)?
+                write.bind_i64(8, ssh_conn_gen.to_i64())?
+                write.bind_text(9, entry.directory_id)?
+                db.with_transaction() {
+                    let _ = write.step()?
+                    if db.query_i64("SELECT changes();")? != 1 {
+                        fail ServerError.InvalidArg { detail: "remote worktree claim changed" }
+                    }
+                    if entry.position == 0 {
+                        let t = db.prepare("UPDATE task SET worktree_path = ?2, worktree_branch = ?3 WHERE id = ?1;")?
+                        defer t.finalize_quiet()
+                        t.bind_text(1, tid)?
+                        t.bind_text(2, remote_cwd)?
+                        t.bind_text(3, remote_branch)?
+                        let _ = t.step()?
+                    }
+                }?
+                if entry.position == 0 { primary_cwd = remote_cwd }
+            },
+        }
+    }
+    if primary_cwd.is_empty() {
+        fail ServerError.InvalidArg { detail: "remote worktree checkout produced no primary path" }
+    }
+    primary_cwd
+}
+
 test "task_checkout isolates first run, preserves collisions and rechecks a saved checkout" {
     provide { std.sys.Host, SqliteFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-task-checkout")?

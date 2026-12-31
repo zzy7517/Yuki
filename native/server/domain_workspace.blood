@@ -587,11 +587,11 @@ priv fn dws_validate_project_agents(
             .Ok(v) => v,
             .Err(_) => return .Err(("no_workspace", "This workspace is unavailable")),
         }
-        let matches = match ag_mid_opt {
-            .Some(m) if !m.is_empty() => m == dir_machine_id,
-            _ => primary_id == dir_machine_id,
+        let ag_mid = match ag_mid_opt {
+            .Some(m) => m,
+            .None => "",
         }
-        if !matches {
+        if !api_same_machine(ag_mid, dir_machine_id, primary_id) {
             return .Err(("no_workspace", "This workspace is unavailable"))
         }
     }
@@ -907,7 +907,7 @@ pub fn domain_workspace_where(
         let is_local = dir.machine_id == primary_id || dir.machine_id == "primary"
         let root_path: str = if layer_mid_opt is .Some(lmid) && !lmid.is_empty() {
             // M-083: `task.layerfs_machine_id` resolves to `<dataDir>/layerfs-tasks/<taskId>`
-            if rt.subs.data_dir.is_empty() || lmid != primary_id || dir.machine_id != lmid {
+            if rt.subs.data_dir.is_empty() || !api_same_machine(lmid, primary_id, primary_id) || !api_same_machine(dir.machine_id, lmid, primary_id) {
                 return .Err(("no_workspace", "This workspace is unavailable"))
             }
             domain_layerfs_task_directory(rt.subs.data_dir, tid)

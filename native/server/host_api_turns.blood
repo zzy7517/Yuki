@@ -1625,7 +1625,9 @@ priv fn api_run_task_with_mem(
     let swarm = q.column_text(7)? == "swarm"
     let run_role = q.column_text_opt(17)? ?? "executor"
     let is_review = run_role == "reviewer" || run_role == "bug_review"
-    let cwd = if is_remote {
+    let cwd = if is_remote && q.column_text(6)? == "worktree" {
+        task_checkout_remote(db, rt, tid)?
+    } else if is_remote {
         match q.column_text_opt(8)? {
             .Some(p) if !p.is_empty() => p,
             _ => match host_db_get_machine(db, owner_machine)? { .Some(m) => match m.home { .Some(h) if !h.is_empty() => h, _ => "." }, .None => "." },

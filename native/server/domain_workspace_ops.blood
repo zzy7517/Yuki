@@ -38,6 +38,30 @@ priv fn dws_extract_remote_field_or_err(raw: str, field: str) -> Result<str, (st
     }
 }
 
+priv fn dws_extract_remote_status_or_err(raw: str) -> Result<str, (str, str)> {
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return .Err(("git_failed", "Malformed remote workspace reply")),
+    }
+    if acp_json_opt_str(doc, "error") is .Some(code) && !code.is_empty() {
+        let msg = acp_json_opt_str(doc, "detail") ?? "Workspace operation failed: $code"
+        return .Err((code, msg))
+    }
+    if acp_json_opt_field(doc, "status") is .Some(f) && acp_json_kind_or_null(f) == .Object {
+        return match try acp_cursor_raw_str(f) {
+            .Ok(s) => .Ok(s),
+            .Err(_) => .Err(("git_failed", "Malformed remote workspace payload")),
+        }
+    }
+    // Rolling-upgrade compatibility with older remote daemons that returned bare `WorkspaceStatusView`.
+    if acp_json_opt_bool(doc, "isGit").is_some() {
+        return .Ok(raw.clone())
+    }
+    .Err(("file_io", "Missing 'status' in remote workspace reply"))
+}
+
 priv fn dws_remote_git_run(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -48,7 +72,7 @@ priv fn dws_remote_git_run(
     w.begin_object()
     w.field_str("cwd", where.path)
     host_json_write_str_array(mut w, "args", args)
-    w.field_u64("timeoutMs", DWS_GIT_TIMEOUT_MS)
+    w.field_u64("limitMs", DWS_GIT_TIMEOUT_MS)
     w.end_object()
     let (raw, _) = ssh_remote_machine_rpc(db, rt, where.machine_id, "git.run", w.finish(), DWS_GIT_TIMEOUT_MS, .None)?
     let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
@@ -80,7 +104,7 @@ priv fn dws_handle_status_for_where(
         if refresh_remote { w.field_bool("refreshRemote", true) }
         w.end_object()
         return match ssh_remote_machine_rpc(db, rt, where.machine_id, "workspace.status", w.finish(), DWS_GIT_TIMEOUT_MS, .Some("workspace.status")) {
-            .Ok((raw, _)) => match dws_extract_remote_field_or_err(raw, "status") {
+            .Ok((raw, _)) => match dws_extract_remote_status_or_err(raw) {
                 .Ok(sjson) => .Ok { result_json: sjson, events: [] },
                 .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
             },
@@ -932,7 +956,7 @@ priv fn dws_handle_file(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let rel_path = acp_json_opt_str(doc, "path") ?? ""
     if !domain_workspace_valid_rel_path(rel_path) {
         return .Err { message: "Invalid workspace path", problem_code: .Some("bad_path") }
@@ -951,12 +975,12 @@ priv fn dws_handle_file(
         w.field_str("path", rel_path)
         if want_image { w.field_bool("image", true) }
         w.end_object()
-        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "project.workspace", w.finish(), DWS_GIT_TIMEOUT_MS, .Some("project.workspace")) {
-            .Ok((raw, _)) => match dws_extract_remote_field_or_err(raw, "file") {
+        return match dpl_remote_places_serve(db, rt, where.machine_id, w.finish(), DWS_GIT_TIMEOUT_MS) {
+            .Ok(raw) => match dws_extract_remote_field_or_err(raw, "file") {
                 .Ok(fjson) => .Ok { result_json: fjson, events: [] },
                 .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
             },
-            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            .Err(err_res) => err_res,
         }
     }
     match dws_snapshot_file(where, rel_path, true, want_image) {
@@ -969,7 +993,7 @@ priv fn dws_handle_tree(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let where = match domain_workspace_where(db, rt, doc) {
         .Ok(w) => w,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
@@ -982,9 +1006,9 @@ priv fn dws_handle_tree(
         w.field_u64("limit", DWS_TREE_FILES_MAX)
         w.field_bool("confined", true)
         w.end_object()
-        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "places.serve", w.finish(), DWS_GIT_TIMEOUT_MS, .None) {
-            .Ok((raw, _)) => .Ok { result_json: raw, events: [] },
-            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        return match dpl_remote_places_serve(db, rt, where.machine_id, w.finish(), DWS_GIT_TIMEOUT_MS) {
+            .Ok(raw) => .Ok { result_json: raw, events: [] },
+            .Err(err_res) => err_res,
         }
     }
     let (files, truncated) = dws_walk_tree(where.path, DWS_TREE_FILES_MAX)
@@ -1005,7 +1029,7 @@ priv fn dws_handle_search(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let query = acp_json_opt_str(doc, "query") ?? ""
     let mode = acp_json_opt_str(doc, "mode") ?? ""
     if mode != "text" && mode != "definition" && mode != "references" {
@@ -1036,12 +1060,12 @@ priv fn dws_handle_search(
         w.field_str("mode", mode)
         w.end_object()
         w.end_object()
-        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "project.workspace", w.finish(), DWS_GIT_TIMEOUT_MS, .Some("project.workspace")) {
-            .Ok((raw, _)) => match dws_extract_remote_field_or_err(raw, "search") {
+        return match dpl_remote_places_serve(db, rt, where.machine_id, w.finish(), DWS_GIT_TIMEOUT_MS) {
+            .Ok(raw) => match dws_extract_remote_field_or_err(raw, "search") {
                 .Ok(sjson) => .Ok { result_json: sjson, events: [] },
                 .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
             },
-            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            .Err(err_res) => err_res,
         }
     }
     let (files, tree_trunc) = dws_walk_tree(where.path, DWS_TREE_FILES_MAX)
@@ -1107,7 +1131,7 @@ priv fn dws_handle_save(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let rel_path = acp_json_opt_str(doc, "path") ?? ""
     if !domain_workspace_valid_rel_path(rel_path) {
         return .Err { message: "Invalid workspace path", problem_code: .Some("bad_path") }
@@ -1136,12 +1160,12 @@ priv fn dws_handle_save(
         w.field_str("text", text)
         w.end_object()
         w.end_object()
-        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "project.workspace", w.finish(), DWS_GIT_TIMEOUT_MS, .Some("project.workspace")) {
-            .Ok((raw, _)) => match dws_extract_remote_field_or_err(raw, "file") {
+        return match dpl_remote_places_serve(db, rt, where.machine_id, w.finish(), DWS_GIT_TIMEOUT_MS) {
+            .Ok(raw) => match dws_extract_remote_field_or_err(raw, "file") {
                 .Ok(fjson) => .Ok { result_json: fjson, events: [] },
                 .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
             },
-            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            .Err(err_res) => err_res,
         }
     }
     let base = match dws_snapshot_file(where, rel_path, true, false) {

@@ -154,7 +154,7 @@ pub fn remote_ws_serve_workspace_op(
         }
         let query = (acp_json_opt_str(sc, "query") ?? "").trim()
         let mode = acp_json_opt_str(sc, "mode") ?? "text"
-        if query.is_empty() || query.len() > 200 || (mode != "text" && mode != "definition" && mode != "reference") {
+        if query.is_empty() || query.len() > 200 || (mode != "text" && mode != "definition" && mode != "reference" && mode != "references") {
             return "{\"error\":\"bad_path\"}"
         }
         let (files, tree_trunc) = dws_walk_tree(root, DWS_TREE_FILES_MAX)
@@ -319,7 +319,9 @@ priv fn rws_handle_status(
         return .Ok("{\"error\":\"no_workspace\"}")
     }
     if !is_git {
-        let w = std.json.Writer.with_capacity(192)
+        let w = std.json.Writer.with_capacity(208)
+        w.begin_object()
+        w.key("status")
         w.begin_object()
         w.field_bool("isGit", false)
         w.field_null("branch")
@@ -330,6 +332,7 @@ priv fn rws_handle_status(
         w.field_i64("plus", 0)
         w.field_i64("minus", 0)
         w.field_bool("truncated", false)
+        w.end_object()
         w.end_object()
         return .Ok(w.finish())
     }
@@ -581,7 +584,7 @@ priv fn rws_handle_status(
     }
 
     let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("{\"isGit\":true")
+    out.push_str("{\"status\":{\"isGit\":true")
     if head_sha is .Some(hs) {
         out.push_str(",\"headSha\":")
         out.push_str(std.json.encode<str>(hs))
@@ -650,7 +653,7 @@ priv fn rws_handle_status(
         out.push_str(",\"committed\":")
         out.push_str(cj)
     }
-    out.push_str("}}")
+    out.push_str("}}}")
     .Ok(out.into_str_lossy())
 }
 
