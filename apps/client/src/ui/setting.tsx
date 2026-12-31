@@ -1,4 +1,4 @@
-import { Switch } from "ely/shadcn";
+import { Switch } from "shadcn-nsh/switch";
 import { type JSX, type TextStyle, type ViewStyle, View } from "nsh";
 
 import { colors, row, Screen, textFaces, textStyle } from "./theme";
@@ -143,7 +143,7 @@ export function SettingCell(props: {
   );
 }
 
-/** ELY owns the label and hint as well as the track. Use for synchronous preferences. */
+/** Use for synchronous preferences. */
 export function SettingSwitch(props: {
   name: string;
   hint?: string;
@@ -162,15 +162,26 @@ export function SettingSwitch(props: {
       }}
     >
       <Switch
-        variant="row"
-        label={props.name}
-        hint={props.hint}
+        accessibilityLabel={props.name}
         checked={props.checked}
         disabled={props.disabled}
-        onChange={({ value }) => {
-          props.onChange(value);
+        onCheckedChange={props.onChange}
+        style={{
+          flexDirection: "row-reverse",
+          justifyContent: "space-between",
         }}
-      />
+      >
+        <View style={{ flex: 1, gap: space[2] }}>
+          <Label>{props.name}</Label>
+          <If when={props.hint}>
+            {(hint) => (
+              <Label variant="small" tone="muted">
+                {hint()}
+              </Label>
+            )}
+          </If>
+        </View>
+      </Switch>
     </SettingCell>
   );
 }

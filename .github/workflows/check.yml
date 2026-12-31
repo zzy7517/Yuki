@@ -16,34 +16,23 @@ jobs:
   static:
     name: Static checks
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - &install-rust
-        name: Install Rust for the ELY client
-        run: |
-          rustup toolchain install 1.97.0 --profile minimal --no-self-update
-          echo "RUSTUP_TOOLCHAIN=1.97.0" >> "$GITHUB_ENV"
-      - &setup-node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
-      - &setup-pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/yuki-nsh
-            ~/.cargo/registry
-            ~/.cargo/git
-            apps/client/ely/target/debug
-            apps/client/target/describe
-            apps/client/.nsh/rust-describe
-          key: nsh-check-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/nsh.mjs', 'apps/client/nsh.json', 'apps/client/ely/Cargo.*', 'apps/client/ely/*.rs', '.github/workflows/check.yml') }}
+            ~/.nsh/nshms/github.com/aningdev/shadcn-nsh
+          key: nsh-tsx-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/nsh.mjs', 'apps/client/nsh.lock') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/dprint
@@ -58,8 +47,6 @@ jobs:
         run: pnpm typecheck:packages
       - name: Typecheck client
         run: pnpm typecheck:client
-      - name: Test the client Rust crate once
-        run: cargo test --locked --manifest-path apps/client/ely/Cargo.toml --no-fail-fast
       - name: Format check
         run: pnpm format:check
       - name: Client UI lint
@@ -95,61 +82,31 @@ jobs:
         env:
           CI: "1"
 
-  # NSH links ELY into the headless runner. On a cold key build once and
-  # publish the Cargo workspace and fingerprints before the matrix starts.
-  prepare-client:
-    name: Prepare client test runner
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - &client-checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: runner
-        with:
-          lookup-only: true
-          path: &client-test-paths |
-            ~/.cache/yuki-nsh
-            ~/.cargo/registry
-            ~/.cargo/git
-            apps/client/.nsh/rust
-            apps/client/target/debug
-          key: &client-test-key nsh-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/nsh.mjs', 'apps/client/nsh.json', 'apps/client/ely/Cargo.*', 'apps/client/ely/*.rs', '.github/workflows/check.yml', '.github/client-test.toml') }}
-      - *setup-node
-      - *setup-pnpm
-      - name: Build and smoke-test the headless runner on a cache miss
-        if: steps.runner.outputs.cache-hit != 'true'
-        run: |
-          rustup toolchain install 1.97.0 --profile minimal --no-self-update
-          export RUSTUP_TOOLCHAIN=1.97.0
-          install -Dm644 .github/client-test.toml apps/client/.cargo/config.toml
-          pnpm install --frozen-lockfile --ignore-scripts
-          node scripts/nsh.mjs test test/glass.test.ts
-
   test-client:
     name: Client tests (${{ matrix.shard }}/8)
-    needs: prepare-client
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
-      - *client-checkout
-      - *install-rust
-      - *setup-node
-      - *setup-pnpm
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: *client-test-paths
-          key: *client-test-key
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/yuki-nsh
+            ~/.nsh/nshms/github.com/aningdev/shadcn-nsh
+          key: nsh-tsx-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/nsh.mjs', 'apps/client/nsh.lock') }}
       - name: Install dependencies
-        run: |
-          install -Dm644 .github/client-test.toml apps/client/.cargo/config.toml
-          pnpm install --frozen-lockfile --ignore-scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Run client tests shard
         run: node scripts/ci-test-shard.mjs client ${{ matrix.shard }}/8
         env:

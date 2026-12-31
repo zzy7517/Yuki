@@ -2480,5 +2480,7 @@ test("desktop sidebar project actions menu trigger renders its more icon beside 
   const iconBox = expectPresent(triggerNode.children[0]);
   expect(iconBox.frame.width).toBe(icon.sm);
   expect(iconBox.frame.height).toBe(icon.sm);
-  expect(iconBox.children.length).toBeGreaterThan(0);
+  // The SVG image is now the icon itself, with no native glyph wrapper.
+  expect(iconBox.type).toBe("image");
+  expect(iconBox.hidden).toBe(false);
 });

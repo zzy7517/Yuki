@@ -7,8 +7,7 @@
  *   node scripts/ci-test-shard.mjs client <index>/<total>
  *
  * Host shards query `vitest list --filesOnly` directly so `vitest.config.ts` remains the single
- * source of truth. Client shards pass only their own test files to NSH. Running at the app root
- * would also invoke cargo test on every shard. The gate runs the Rust suite separately once.
+ * source of truth. Client shards pass only their own test files to NSH.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";

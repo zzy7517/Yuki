@@ -41,7 +41,7 @@ export const tracking = { code: 0.08, tight: -0.02 } as const;
 /** Border widths. */
 export const border = { hair: 1, thick: 2 } as const;
 
-/** ELY shadcn radii. Keep Yuki's compact control heights and touch targets. */
+/** Shared radii. Keep Yuki's compact control heights and touch targets. */
 export const radius = {
   check: 4,
   sm: 6,
@@ -87,7 +87,7 @@ type ShadowSet = {
   float: ShadowLayer[];
 };
 
-/** ELY xs, sm, md and lg shadows. Dark surfaces need more contact contrast. */
+/** Shared xs, sm, md and lg shadows. Dark surfaces need more contact contrast. */
 function elevations(controlInk: string, ink: string): ShadowSet {
   const contact = [{ x: 0, y: 1, blur: 2, color: controlInk }];
   const modal = [

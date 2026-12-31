@@ -10,15 +10,11 @@
 - **把杠杆留下来。** 值得留的脚本变成测试，不留成仓库里的散文件。
 - **留给下一个人能接着做的东西。** 跨多轮的工作要写下现在的结论和下一步。一句没有下文的状态不是积累下来的结果。
 
-## 客户端的 Rust 构建环境
+## 客户端组件与预编译运行时
 
-客户端使用 NSH 0.11.1，从 [Cargo.toml](../apps/client/ely/Cargo.toml) 引入固定版本的 ELY。开发、类型检查、客户端测试和打包都需要 Rust。CI 使用 `rustup toolchain install 1.97.0 --profile minimal` 和 `RUSTUP_TOOLCHAIN=1.97.0`。首次构建需下载 Cargo 依赖和固定提交的 ELY 源码，缓存后可离线复用。NSH 自动生成 `ely/shadcn` 类型声明。最终应用包含编译后的组件，用户无需安装 Cargo 或 Rust。
+客户端沿用 NSH 0.11.1，通过 [nsh.json](../apps/client/nsh.json) 引用 [shadcn-nsh v0.33.0](https://github.com/aningdev/shadcn-nsh/tree/v0.33.0) 的 TSX 组件。[nsh.lock](../apps/client/nsh.lock) 固定 Git 提交，升级时一起提交。首次检查、测试或打包需要 Git 和 GitHub 访问权限。NSH 安装到 `~/.nsh/nshms`，工具和依赖齐备后可在 NSH 命令中加 `--offline`。客户端无需安装 Rust 工具链。
 
-- `pnpm dev:client` 和 `pnpm build:web` 需要 Clang、LLVM 和 `rustup target add wasm32-unknown-unknown`。
-- macOS 通用包在 macOS 上构建，需要 Xcode 和 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`。打包脚本检查可执行文件同时包含两种架构。
-- Android 发布需 Android NDK 和 `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`。
-
-Linux 系统的 glibc 过旧时，`scripts/nsh.mjs` 会尝试 Docker。Web 构建首次运行时从 Rust 镜像安装 Wasm 目标与 Clang、LLVM。已有这些工具的镜像可通过 `YUKI_NSH_IMAGE` 指定。
+macOS 通用包在 macOS 上用 Xcode 的 `lipo` 合并两个经过校验的 NSH 预编译运行时，签名前检查 arm64 和 x86_64。Android 使用对应版本的预编译运行时。NSH 在首次打包 Web 或 iOS 时按需下载对应的运行时，离线构建前可先执行 `node scripts/nsh.mjs component add web` 或在 macOS 上添加 `ios`。Linux 系统的 glibc 过旧时，`scripts/nsh.mjs` 会尝试 Docker。容器把 Web 运行时单独缓存在挂载的主目录中。用 `YUKI_NSH_IMAGE` 指定镜像时需提供新版 glibc、Git、curl 和 CA 证书。
 
 ## Blood 与 WebAssembly
 
@@ -53,7 +49,7 @@ PR 与 `main` 上的 GitHub Actions `Commit gate`（`.github/workflows/check.yml
 4. 增量 `pnpm lint:changed`（仅挡变更与新增文件上的新 `oxlint` 违规，不挡旧债）。
 5. 单测：根 vitest（4 分片），以及客户端 `nsh test`（`pnpm test:client`，8 分片）。
 
-客户端门禁将 `apps/client/ely` 的 `cargo test` 放在静态检查中执行一次。准备任务在缓存未命中时用 `glass.test.ts` 构建并验证 NSH 无头测试程序，完成后八个分片恢复同一份 Cargo 工作区和编译产物。`task-workspace.test.tsx` 和 `leader-workspace.test.tsx` 各占一个分片，其余文件按原权重分到另外六片。每个分片只把自己的测试文件传给 NSH。静态检查和无头测试分开缓存，Rust 源码、依赖锁、NSH 配置或门禁配置变化会更新缓存键。仅 Linux 无头测试使用 [CI 编译配置](../.github/client-test.toml)，本地和发布构建沿用原配置。
+静态检查和客户端八个分片直接并行，按运行平台、NSH 脚本和组件锁文件缓存 CLI 与已安装的组件。`task-workspace.test.tsx` 和 `leader-workspace.test.tsx` 各占一个分片，其余文件按权重分到另外六片。每个分片只把自己的测试文件传给 NSH。
 
 **已在 `Commit gate` 覆盖的测试不需要在本机重复跑**，直接推上 PR 由 CI `Commit gate` 执行并以其全绿结果为准；本机只需按需跑开发调试用的定向测试以及不在 `Commit gate` 里的检查（如 macOS/Windows 专有路径、真实环境/实验 sshd 或原生 LayerFS 验证）。
 

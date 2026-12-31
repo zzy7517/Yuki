@@ -1,4 +1,4 @@
-export { Kbd } from "ely/shadcn";
+export { Kbd } from "shadcn-nsh/kbd";
 export { Badge, UnreadPill } from "./badge";
 export { StatusDot, dotSize } from "./status-dot";
 export { Banner, type BannerTone } from "./banner";

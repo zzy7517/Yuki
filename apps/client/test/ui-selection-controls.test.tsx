@@ -34,7 +34,7 @@ test("radio cards move focus past disabled options and commit only on activation
   expect(app.shows("text:chosen:Ivy presses:2")).toBe(true);
 });
 
-test("labelled ELY controls report changes and follow external state", async () => {
+test("labelled shadcn-nsh controls report changes and follow external state", async () => {
   const app = await open("./fixtures/ui-selection-controls.tsx", {
     width: 390,
     height: 520,

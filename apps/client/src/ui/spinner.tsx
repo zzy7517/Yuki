@@ -1,6 +1,5 @@
 import {
   type MotionSpec,
-  type TextStyle,
   cleanup,
   createMotion,
   Easing,
@@ -12,8 +11,7 @@ import {
 } from "nsh";
 import type { IconName } from "./icons";
 import { colors, densityDefaults, type light } from "./theme";
-import { Spinner as ElySpinner } from "ely/shadcn";
-import { icon } from "./tokens";
+import { Spinner as ShadcnSpinner } from "shadcn-nsh/spinner";
 
 import { motion } from "./motion";
 import { Icon } from "./text";
@@ -64,26 +62,13 @@ export function Spinner(props: {
   const c = colors();
   const density = densityDefaults();
   const side = (): number => props.size ?? density().icon;
-  const arcStyle = (): TextStyle => ({
-    alignSelf: "center",
-    flexShrink: 0,
-    transform: [{ scale: side() / icon.md }],
-    color: c()[props.tone ?? "ink"],
-  });
-  // ELY draws a 16 pt arc. Scale within the reserved slot for compact rows.
   return (
-    <View
+    <ShadcnSpinner
       accessibilityElementsHidden
-      style={{
-        width: side(),
-        height: side(),
-        alignItems: "center",
-        justifyContent: "center",
-        flexShrink: 0,
-      }}
-    >
-      <ElySpinner label="" size="small" style={arcStyle()} />
-    </View>
+      diameter={side()}
+      tint={c()[props.tone ?? "ink"]}
+      style={{ flexShrink: 0 }}
+    />
   );
 }
 

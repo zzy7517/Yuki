@@ -87,7 +87,13 @@
       }
     }
   },
-  "rust": ["ely"],
-  "theme": "ely/theme.json",
-  "features": ["websocket"]
+  "theme": "theme.json",
+  "features": ["websocket"],
+  "dependencies": {
+    "shadcn-nsh": {
+      "github": "aningdev/shadcn-nsh",
+      "tag": "v0.33.0",
+      "version": "^0.33.0"
+    }
+  }
 }

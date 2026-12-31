@@ -140,7 +140,7 @@ function KeycapList(props: {
                 /
               </Label>
             </If>
-            <Kbd keys={[formatToken(token())]} size="large" />
+            <Kbd>{formatToken(token())}</Kbd>
           </>
         )}
       </Each>

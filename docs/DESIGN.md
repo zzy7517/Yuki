@@ -212,7 +212,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 7. 圆角梯子
 
-[共享尺寸](../apps/client/src/ui/tokens.ts)取自 [ELY 的设计值](https://github.com/ELY-Open-Source/ELY-NSH-Shadcn-Components/blob/v0.2.0/style/tokens.json)。保留 §6 的控件高度和手机触控区域。
+[共享尺寸](../apps/client/src/ui/tokens.ts)沿用 §6 的控件高度和手机触控区域。
 
 | 档      | 值  | 给什么                                   |
 | ------- | --- | ---------------------------------------- |
@@ -229,7 +229,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 8. 层级
 
-[阴影](../apps/client/src/ui/tokens.ts)按 ELY 的四档层级绘制。带框的按钮和输入控件取 `control`，实体卡片取 `card`，菜单取 `popover`，对话框和浮动通知分别取 `modal` 和 `float`。深色模式加深阴影。主按钮使用品牌实色。危险操作取主题的 `red` 作为 `destructiveFill`，按相对亮度选择黑或白的 `destructiveInk`，包括用户导入的主题。
+[阴影](../apps/client/src/ui/tokens.ts)按表面层级绘制。带框的按钮和输入控件取 `control`，实体卡片取 `card`，菜单取 `popover`，对话框和浮动通知分别取 `modal` 和 `float`。深色模式加深阴影。主按钮使用品牌实色。危险操作取主题的 `red` 作为 `destructiveFill`，按相对亮度选择黑或白的 `destructiveInk`，包括用户导入的主题。
 
 **桌面窗口。** 采用 [nsh #9376 的透出桌面方案](https://github.com/longbridge/nsh/blob/2b364e9576cff8331239488f87405c087b81d5f6/website/zh-CN/docs/design-guides.md#L1259-L1269)。[AppFrame](../apps/client/src/app/app-frame.tsx) 在主窗口打开前设置单层系统材质，明暗模式共用。两侧栏和停靠的工作区透出同一层窗口底色。中央阅读区、编辑器、终端和弹出抽屉保留实色，窗口失焦时底层恢复为 `surface`。
 
@@ -240,7 +240,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 **局部玻璃。** 按 [nsh #9376](https://github.com/longbridge/nsh/pull/9376) 在 [glass.ts](../apps/client/src/ui/glass.ts) 集中处理。菜单、下拉、浮层和富提示共用 [popupSurface](../apps/client/src/ui/popup-surface.ts)。聊天输入区、浮动工具条、通知、回到底部和悬浮状态胶囊各自只画一层。正文、整页抽屉和表单对话框保持实色。
 
 - macOS / iOS 26 起和 Android API 33 起使用 `regular`。背景透明，主题色只进 `glassTintColor`。浅色菜单取白色 34%，深色菜单取深色底色 42%，输入区取 32% 和 58%，聚焦时取 50% 和 64%。暗色的亮边放在内侧。发送与停止键使用 88% 的黑色（日间）或白色（夜间）着色。
-- 返回键、浮动胶囊、侧栏和工具栏的选中标签、分段控件的选中项将 `regular interactive` 直接放在点击目标上。次要控件的白色着色在日间为 56%，夜间为 8%。交互玻璃不叠实线、填充和投影，禁用时切换为 `regular`。胶囊使用圆形曲线。选中的 ELY 标签移除 1 点描边时，左右内边距各加 1 点，原本无边框的标签保持原间距。关闭标签的按钮独立接收点击。
+- 返回键、浮动胶囊、侧栏和工具栏的选中标签、分段控件的选中项将 `regular interactive` 直接放在点击目标上。次要控件的白色着色在日间为 56%，夜间为 8%。交互玻璃不叠实线、填充和投影，禁用时切换为 `regular`。胶囊使用圆形曲线。选中前后标签保留相同的内边距。关闭标签的按钮独立接收点击。
 - macOS 26 起，只有不含额外内容的轻量确认框用单层玻璃、22 点圆角和等宽胶囊按钮。保留取消在先的键盘顺序。
 - iOS 26 起限高的系统菜单抽屉只叠一层浅色 50% 或深色 60% 的底色。全高页面沿用实色。
 - 早期 Apple 系统、Android API 31–32 和支持模糊的 Web 使用 78% 底色加模糊。Windows 浮窗取 96%。Linux、低版本 Android、缺少滤镜支持或要求减少透明度的 Web 使用实色和常规阴影。Linux 窗口和侧栏也保持实色。
@@ -294,18 +294,18 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 `apps/client/src/ui/` 的原语。**必须**：能用原语就用原语，不用一个 `View` 加 `Label` 装成按钮；调用处只挑 variant，不改它的样子（不传 `style` 改圆角、高、线色）。
 
-**官方 ELY 接入**
+**shadcn-nsh 接入**
 
-[客户端的 Rust 入口](../apps/client/ely/Cargo.toml)固定 [ELY v0.2.0](https://github.com/ELY-Open-Source/ELY-NSH-Shadcn-Components/tree/v0.2.0)。NSH 加载 `ely/shadcn`，由 `ui/` 适配业务接口。普通按钮、图标按钮、键帽、分隔线、静态卡片、普通徽标、加载指示、传输进度条、页签、表单分组、同步偏好开关和复选框优先使用官方组件。常规桌面搜索框、适合官方弹层的工具栏选择器和已有对应字形的图标也走这条路径。删除被替代的绘制代码，不再为同一个用法维护另一套外观。
+[客户端配置](../apps/client/nsh.json)通过 [nsh.lock](../apps/client/nsh.lock) 固定 [shadcn-nsh v0.33.0](https://github.com/aningdev/shadcn-nsh/tree/v0.33.0)。`ui/` 按组件子路径导入 TSX，适配普通按钮、图标按钮、键帽、分隔线、静态卡片、普通徽标、加载指示、传输进度条、水平页签、表单分组、同步偏好开关、复选框、常规桌面搜索框和标准工具栏选择器。图标沿用 Yuki 的 Phosphor 路径。
 
-需要组合内容或特殊事件时在 `ui/` 扩展。例如带计数或关闭操作的页签、按住录音、输入法组字、须等待主机确认的开关、手机抽屉和带玻璃的弹层。页面只提供内容、状态和业务回调。内置日间和夜间颜色见 [theme.json](../apps/client/ely/theme.json)，本地配色通过 [elyTheme](../apps/client/src/components/theme.ts) 与 NSH 同步，切回默认配色时清除覆盖。
+需要组合内容或特殊事件时在 `ui/` 扩展。例如带计数或关闭操作的页签、按住录音、输入法组字、须等待主机确认的开关、手机抽屉和带玻璃的弹层。页面只提供内容、状态和业务回调。内置日间和夜间颜色见 [theme.json](../apps/client/theme.json)，[applyClientTheme](../apps/client/src/components/theme.ts) 将本地配色或默认配色同步给 NSH 与组件库。
 
 **组件放在哪里**
 
 - 多个页面共用的展示和交互放在 `ui/`。组件接收展示所需的数据、当前状态和回调。跨页面共享的业务组件放在 `components/`，例如读取栏宽偏好的 `PaneHandle`。
 - `components/` 可以使用 `ui/`，`ui/` 不能导入或转导出 `components/`。目录内部直接引用实现文件，避免通过自己的聚合出口形成循环依赖。页面和业务组件从 `ui` 导入通用控件、主题、动效和设计值。产品配色、侧栏选中边和业务状态图标留在 `components`。
 - 如果两处操作需要相同的领域判断，先在所属业务里共用逻辑。聊天的提议卡和手机审批页共用 `createProposal` 与 `ProposalActions`，实时工具步骤和执行记录共用 `ToolCallCard`。只有聊天用到的组件仍跟随聊天模块。
-- 页面决定哪些字段有业务含义、缺失值怎样解释、何时向主机提交。新增使用场景先查下表和 [ELY 的组件实现](https://github.com/ELY-Open-Source/ELY-NSH-Shadcn-Components/tree/v0.2.0/crates/ely-shadcn/src/styled)，再决定扩展现有组件或补一个新组件。
+- 页面决定哪些字段有业务含义、缺失值怎样解释、何时向主机提交。新增使用场景先查下表和 [shadcn-nsh 的组件实现](https://github.com/aningdev/shadcn-nsh/tree/v0.33.0/packages/ui)，再决定扩展现有组件或补一个新组件。
 
 | 原语                                        | 用途                            | 什么时候用                                                                                                     | 不要怎么用                                                                                |
 | ------------------------------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
@@ -613,6 +613,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 ## 17. 决定记录
 
 **2026-12-31 · 聊天阅读排版。** 参照 Lody 的对话页，将用户消息、流式回复、完成后的回复和公开执行说明统一为 14px 字号、24px 行高。深色模式下保留系统的笔画粗细，用更亮的颜色标出重点。舒适模式的正文上限改为 800px，保留用户选择的宽度档位和字体。见[正文样式](../apps/client/src/components/editor/look.ts)、[排版测试](../apps/client/test/text-view.test.tsx)和[消息间距测试](../apps/client/test/conversation-layout.test.tsx)。
+
+**2026-12-31 · 客户端改用 shadcn-nsh。** 通用组件从 TSX 包按需导入，移除自定义 Rust 模块。保留主题切换、原生玻璃材质和手机交互。
 
 **2026-12-31 · ELY shadcn 组件与 Liquid Glass。** 通过 NSH 的 Rust 模块接入官方 ELY 组件，适配范围见 §10。水平页签用下划线，分段切换有底轨，搜索图标常驻，选中卡片加浅底和实线。平台材质与回退见 §8。此次只改变客户端展示和控件反馈，主机能力、通信协议与数据格式不变。
 

@@ -7,7 +7,12 @@ import {
 } from "nsh";
 
 import { Input } from "nsh/base";
-import { FormField as ElyFormField } from "ely/shadcn";
+import {
+  Field as ShadcnField,
+  FieldLabel,
+  FieldDescription,
+  FieldError,
+} from "shadcn-nsh/field";
 import { pickerTarget } from "./element-picker";
 import {
   colors,
@@ -177,16 +182,29 @@ export function FormField(props: {
   style?: ViewStyle;
   children?: JSX.Element;
 }): JSX.Element {
-  // The control stays a slot. ELY TextField draws another visible label and
-  // cannot forward our input ref, selection, paste and composition events.
   return (
-    <ElyFormField
-      label={props.label}
-      hint={props.hint ?? ""}
-      error={props.error ?? ""}
+    <ShadcnField
+      role="group"
+      accessibilityLabel={
+        props.error !== undefined && props.error !== ""
+          ? `${props.label}, ${props.error}`
+          : props.label
+      }
+      invalid={Boolean(props.error)}
       style={{ gap: space[4], ...props.style }}
     >
+      <FieldLabel>{props.label}</FieldLabel>
       {props.children}
-    </ElyFormField>
+      <If
+        when={props.error}
+        else={
+          <If when={props.hint}>
+            {(hint) => <FieldDescription>{hint()}</FieldDescription>}
+          </If>
+        }
+      >
+        {(message) => <FieldError>{message()}</FieldError>}
+      </If>
+    </ShadcnField>
   );
 }

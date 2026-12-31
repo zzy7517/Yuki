@@ -1,7 +1,11 @@
-import { ProgressBar } from "ely/shadcn";
+import {
+  Progress as ProgressBar,
+  ProgressLabel,
+  ProgressValue,
+} from "shadcn-nsh/progress";
 import type { JSX } from "nsh";
 
-/** ELY draws the phase, optional readout and track, including the reduced-motion state. */
+/** shadcn-nsh draws the phase, optional readout and track, including the reduced-motion state. */
 export function Progress(props: {
   label: string;
   value?: number;
@@ -9,11 +13,14 @@ export function Progress(props: {
 }): JSX.Element {
   return (
     <ProgressBar
-      label={props.label}
-      size="small"
-      variant={props.value === undefined ? "indeterminate" : "default"}
+      accessibilityLabel={props.label}
+      indeterminate={props.value === undefined}
       value={props.value}
-      format={props.showPercent === true ? "{value}%" : ""}
-    />
+    >
+      <ProgressLabel>{props.label}</ProgressLabel>
+      <If when={props.showPercent === true && props.value !== undefined}>
+        <ProgressValue />
+      </If>
+    </ProgressBar>
   );
 }

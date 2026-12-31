@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  VERSION,
   acquireNshLock,
   defaultTestJobs,
   dockerArgsFor,
@@ -220,7 +221,7 @@ describe("scripts/nsh.mjs shared cache", () => {
       uid: 1000,
       gid: 1000,
     });
-    expect(external).toContain("--env=CARGO_HOME=/home/nsh/.cargo");
+    expect(external).not.toContain("--env=CARGO_HOME=/home/nsh/.cargo");
     expect(external).toContain(
       "--volume=/home/alice/.cache/yuki-nsh:/home/alice/.cache/yuki-nsh:ro",
     );
@@ -239,6 +240,26 @@ describe("scripts/nsh.mjs shared cache", () => {
     expect(internal).not.toContain(
       "--volume=/worktrees/task-1/.tools:/worktrees/task-1/.tools:ro",
     );
+  });
+
+  it("lets Docker install Web under its own home with a read-only CLI", () => {
+    const cli = `/home/nsh/web-v${VERSION}/bin/nsh`;
+    for (const argv of [
+      ["run", "--target", "web"],
+      ["package", "--target=web"],
+    ]) {
+      const args = dockerArgsFor({
+        repoRoot: "/repo",
+        appDir: "/repo/apps/client",
+        toolsDir: "/cache",
+        homeDir: "/cache/home",
+        pinnedPath: "/cache/bin/nsh",
+        argv,
+      });
+      expect(args).toContain("--volume=/cache/home:/home/nsh");
+      expect(args).toContain(`--volume=/cache/bin/nsh:${cli}:ro`);
+      expect(args).toContain(cli);
+    }
   });
 
   it("runs desktop target tests headless by default without breaking explicit window flags", () => {

@@ -17,12 +17,18 @@ for (const mode of ["light", "dark"] as const) {
     );
     expect(app.viewStyle("label:Toggle busy")?.borderWidths?.[0]).toBe(1);
     expect(app.viewStyle("label:Details")?.borderWidths?.[0] ?? 0).toBe(0);
-    // Only the native ELY token changes. The TSX palette provider stays the same.
+    // Only the NSH token changes. The TSX palette provider stays the same.
     await app.press("label:Apply theme");
     await app.waitUntil(
       () =>
         app.viewStyle("label:Follow")?.backgroundColor ===
         `${colors.selected}ff`,
+    );
+    await app.press("label:Reset theme");
+    await app.waitUntil(
+      () =>
+        app.viewStyle("label:Follow")?.backgroundColor ===
+        `${colors.surface}ff`,
     );
     await app.press("label:Details");
     expect(app.shows("text:count:0 nav:details")).toBe(true);

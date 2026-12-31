@@ -4,8 +4,8 @@
  *
  * nsh's Linux binary needs glibc 2.35. Where the system's is older (this project began on a
  * Rocky Linux 9 machine, with 2.34), the pinned binary runs in a container instead: the same
- * paths, the same user, a newer C library and Rust for the ELY components. Where a native nsh runs
- * (macOS, Windows, newer Linux), try `NSH=`, then the pinned one in the shared cache
+ * paths, the same user, only the C library newer. Where a native nsh runs (macOS, Windows, a
+ * newer Linux), that one is used: the one `NSH=` names, the pinned one in the shared cache
  * (`YUKI_NSH_CACHE_DIR` or the user cache directory), a legacy `.tools/` copy, or one on the PATH.
  * The pinned one is fetched from nsh's release into the shared cache when it is not there, on a
  * platform whose archive has a checksum here; elsewhere nsh is installed by hand. Keeping the
@@ -72,44 +72,8 @@ const GLOBAL_FLAGS = new Set(["-v", "--verbose"]);
 const GIB = 1024 ** 3;
 const DEFAULT_LOCK_POLL_MS = 150;
 const DEFAULT_CORRUPT_GRACE_MS = 5000;
-/** The Linux fallback needs both a newer glibc and the ELY build toolchain. */
-const IMAGE = "rust:1.97.0-trixie";
-
-/** The stock Rust image lacks the wasm target and clang. Use a separate
- * build context containing only the Dockerfile. */
-function dockerImage(argv) {
-  if (process.env.YUKI_NSH_IMAGE) {
-    return process.env.YUKI_NSH_IMAGE;
-  }
-  const web = argv.some(
-    (arg, i) =>
-      arg === "--target=web" || (arg === "--target" && argv[i + 1] === "web"),
-  );
-  if (!web) {
-    return IMAGE;
-  }
-  const build = spawnSync(
-    "docker",
-    [
-      "build",
-      "--quiet",
-      "--build-arg",
-      `RUST_IMAGE=${IMAGE}`,
-      join(import.meta.dirname, "nsh-web"),
-    ],
-    {
-      stdio: ["ignore", "pipe", "inherit"],
-      encoding: "utf8",
-    },
-  );
-  if (build.status !== 0 || !build.stdout?.trim()) {
-    throw new Error(
-      "Cannot prepare the NSH Web build image. Set YUKI_NSH_IMAGE to an image with Rust, wasm32-unknown-unknown, clang and LLVM.",
-    );
-  }
-  return build.stdout.trim();
-}
-
+/** Provide a recent glibc and Git with CA certificates for locked NSH packages. */
+const IMAGE = process.env.YUKI_NSH_IMAGE ?? "buildpack-deps:trixie-scm";
 /**
  * The commands that open the app; the rest (`--help`, `keygen`, `upgrade`, which replaces nsh
  * itself since 0.9 — `update` only moves the app's nshm now) need nothing written.
@@ -1121,6 +1085,16 @@ function portOf(argv) {
   return /^\d+$/u.test(value ?? "") ? value : undefined;
 }
 
+// NSH 0.11.1 installs Web beside bin/nsh. Give it its own writable
+// distribution under the container home, keeping the pinned CLI read-only.
+const webDistribution = `web-v${VERSION}`;
+function targetsWeb(argv) {
+  return argv.some(
+    (arg, i) =>
+      arg === "--target=web" || (arg === "--target" && argv[i + 1] === "web"),
+  );
+}
+
 /** Build docker run arguments, mounting `toolsDir` read-only when it sits outside `repoRoot`. */
 export function dockerArgsFor({
   repoRoot,
@@ -1134,23 +1108,26 @@ export function dockerArgsFor({
   gid = process.getgid?.() ?? 0,
 }) {
   const port = portOf(argv);
-  const mountTools = !isInsideDir(repoRoot, toolsDir)
-    ? [`--volume=${toolsDir}:${toolsDir}:ro`]
-    : [];
+  const web = targetsWeb(argv);
+  const cli = web ? `/home/nsh/${webDistribution}/bin/nsh` : pinnedPath;
+  const mountTools =
+    !web && !isInsideDir(repoRoot, toolsDir)
+      ? [`--volume=${toolsDir}:${toolsDir}:ro`]
+      : [];
   return [
     "run",
     "--rm",
     "--init",
     `--user=${uid}:${gid}`,
     "--env=HOME=/home/nsh",
-    "--env=CARGO_HOME=/home/nsh/.cargo",
     `--volume=${repoRoot}:${repoRoot}`,
     ...mountTools,
     `--volume=${homeDir}:/home/nsh`,
+    ...(web ? [`--volume=${pinnedPath}:${cli}:ro`] : []),
     ...(port ? [`--publish=127.0.0.1:${port}:${port}`] : []),
     `--workdir=${appDir}`,
     image,
-    pinnedPath,
+    cli,
     ...argv,
   ];
 }
@@ -1341,8 +1318,11 @@ async function main() {
   }
   const home = join(sharedTools, "nsh-home");
   mkdirSync(home, { recursive: true });
+  if (targetsWeb(argv)) {
+    mkdirSync(join(home, webDistribution, "bin"), { recursive: true });
+    mkdirSync(join(home, webDistribution, "runtime"), { recursive: true });
+  }
   const docker = dockerArgsFor({
-    image: dockerImage(argv),
     repoRoot: root,
     appDir: app,
     toolsDir: activeToolsDir,

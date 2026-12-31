@@ -1,5 +1,7 @@
 import { dark, light, border } from "../ui";
-import type { Theme, ViewStyle } from "nsh";
+import type { ViewStyle } from "nsh";
+import { defineTheme, selectTheme, type TokensSpec } from "shadcn-nsh/theme";
+import { shadcn } from "shadcn-nsh/themes/shadcn";
 import { type PaletteId, setPalette } from "./palettes";
 
 /** A missing or still-loading local theme uses the built-in pair. */
@@ -29,8 +31,8 @@ export function chosenEdge(
   };
 }
 
-/** ELY reads NSH tokens directly. Keep imported palettes in sync with Yuki's typed colors. */
-export function elyColors(c: typeof light): Record<string, string> {
+/** shadcn-nsh reads NSH tokens directly. Keep imported palettes in sync with Yuki's typed colors. */
+function clientTokens(c: typeof light): TokensSpec["light"] {
   return {
     background: c.canvas,
     foreground: c.ink,
@@ -47,19 +49,13 @@ export function elyColors(c: typeof light): Record<string, string> {
     popover: c.canvas,
     "popover-foreground": c.ink,
     destructive: c.red,
-    "destructive-fill": c.destructiveFill,
-    "destructive-foreground": c.destructiveInk,
     border: c.border,
+    line: c.border,
     input: c.strong,
-    field: c.input,
     ring: c.ring,
-    thumb: c.input,
     success: c.green,
     warning: c.warning,
     info: c.blue,
-    overlay: c.scrim,
-    stage: c.ink,
-    "stage-foreground": c.canvas,
     "chart-1": c.chartInput,
     "chart-2": c.chartOutput,
     "chart-3": c.chartCacheWrite,
@@ -68,14 +64,17 @@ export function elyColors(c: typeof light): Record<string, string> {
   };
 }
 
-export function elyTheme(id: PaletteId): Theme | null {
-  if (id === "default") {
-    return null;
-  }
-  return {
-    cssVars: {
-      light: elyColors(palette("light", id)),
-      dark: elyColors(palette("dark", id)),
-    },
-  };
+/** Select through the library so it also invalidates cached control colors. */
+export function applyClientTheme(day: typeof light, night: typeof light): void {
+  selectTheme(
+    defineTheme({
+      id: "yuki",
+      label: "Yuki",
+      extends: shadcn.spec,
+      tokens: {
+        light: clientTokens(day),
+        dark: clientTokens(night),
+      },
+    }),
+  );
 }
