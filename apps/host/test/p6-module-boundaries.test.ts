@@ -222,6 +222,7 @@ describe("P6 cross-module dependency & ownership boundaries", () => {
       "packages/reposcan/src/workspace-comparison-rules.ts",
       "packages/reposcan/src/worktree-base-rules.ts",
       "apps/remote",
+      "apps/relay",
       "scripts/remote.mjs",
     ];
     for (const rel of deletedFiles) {

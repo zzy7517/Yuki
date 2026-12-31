@@ -4,25 +4,24 @@
 
 定时任务按 Cron 周期在指定项目目录下自动开启一条**独立会话**执行提示词，完成后由主机记录结果，供全局 Leader 的「待我处理」展示，不进入任务看板。一期仅支持定时新建独立会话，不包含唤醒已有会话的 Heartbeat。
 
-本机项目的定时任务由主机（`apps/host`）直接调度执行；SSH 远端机器上的项目定时任务同步到该机器的远端守护进程（`apps/remote`），即使本机休眠或 SSH 断连，远端仍独立按时触发，重连后把运行记录幂等同步回主机并生成独立会话与收件箱条目。
+本机项目的定时任务由独立 Blood Host（`yuki-server host`）直接调度执行；SSH 远端机器上的项目定时任务同步到该机器的原生远端守护进程（`yuki-server remote-daemon`），即使本机休眠或 SSH 断连，远端仍独立按时触发，重连后把运行记录幂等同步回主机并生成独立会话与收件箱条目。
 
 ## 事实来源
 
 - 协议与共享 Cron 引擎：`packages/client-contracts/src/schedules.ts`（`parseCronExpression`、`validateCronExpression`、`validateScheduleTimezone`、`computeNextCronRunAt`、`advanceCronRunPast`、`previewNextCronRuns`、`minCronIntervalMinutes`、`ScheduleCreatorKind`、`ScheduleView`、`ScheduleRunView`、`RemoteScheduleSpec`、`RemoteScheduleRun`）。
-- 收件箱类型：`packages/client-contracts/src/inbox.ts`（`INBOX_ITEM_KINDS` 中的 `"schedule"`）与 `apps/host/src/tasks/inbox.ts`（`TaskInbox.schedule`）。
-- 主机持久化：`apps/host/src/migrations/0054-schedules.sql`（`schedule`、`schedule_run`）、`apps/host/src/migrations/0071-schedule-creator.sql`（`created_by_kind`、`created_by_agent_id`、`created_by_conversation_id`）与 `apps/host/src/schedules/store.ts`（`SchedulesStore`）。
-- [主机装配](../../apps/host/src/product.ts)创建 [HostSchedules](../../apps/host/src/schedules/index.ts)。它管理计划变更，把[客户端操作](../../apps/host/src/schedules/wire.ts)和[智能体工具](../../apps/host/src/schedules/tools.ts)接到同一套计划接口。只有用户操作提供 `runNow`。
-- [本机调度](../../apps/host/src/schedules/local.ts)管理计时器、执行占位和会话。[SSH 同步](../../apps/host/src/schedules/remote.ts)管理连接订阅、归属绑定、快照和确认。[结果入库](../../apps/host/src/schedules/results.ts)统一生成运行历史、独立会话和收件箱条目。
-- [远端守护进程](../../apps/remote/src/daemon/daemon.ts)通过[调度 RPC](../../apps/remote/src/daemon/schedule-rpc.ts)处理[协议](../../packages/remote-protocol/src/index.ts)请求。[远端调度](../../apps/remote/src/daemon/schedules.ts)中，`ScheduleStore` 管理计划归属、快照写入、运行占位和待确认回执，`createRemoteSchedules` 管理执行与停止。
+- 收件箱类型：`packages/client-contracts/src/inbox.ts`（`INBOX_ITEM_KINDS` 中的 `"schedule"`）与 [`native/server/domain_inbox_producers.blood`](../../native/server/domain_inbox_producers.blood)。
+- 主机持久化：`apps/host/src/migrations/0054-schedules.sql`（`schedule`、`schedule_run`）、`apps/host/src/migrations/0071-schedule-creator.sql`（`created_by_kind`、`created_by_agent_id`、`created_by_conversation_id`）与 [`native/server/schedules_engine.blood`](../../native/server/schedules_engine.blood) / [`schedules_engine_tz.blood`](../../native/server/schedules_engine_tz.blood)。
+- 主机调度与工具：[domain_schedules.blood](../../native/server/domain_schedules.blood) 管理计划变更与客户端操作，[domain_schedules_mcp.blood](../../native/server/domain_schedules_mcp.blood) 提供智能体工具，[domain_schedules_remote.blood](../../native/server/domain_schedules_remote.blood) 负责远端计划同步与变更核实。只有用户操作提供 `runNow`。
+- [原生远端守护进程](../../native/server/remote_daemon.blood)通过 [remote_daemon_schedules.blood](../../native/server/remote_daemon_schedules.blood) 与 [remote_daemon_schedules_exec.blood](../../native/server/remote_daemon_schedules_exec.blood) 处理[协议](../../packages/remote-protocol/src/index.ts)请求，管理计划归属、快照写入、运行占位和待确认回执。
 - 客户端界面：`apps/client/src/pages/schedules/schedules.tsx`、`apps/client/src/pages/schedules/schedule-form.tsx`，由 `useFeatures().schedules` 按 `hello.ops` 门控；智能体创建的定时任务以中性来源徽标展示创建者；点击「待我处理」或运行记录中有关联会话的条目直接打开对应独立会话。
 
 ## 主要运行路径
 
 ### 创建和编辑
 
-[计划定义](../../apps/host/src/schedules/definition.ts)校验五字段 Cron、IANA 时区、项目、目录和同机执行者。解析执行者返回后，主机按最新记录合并省略字段。若解析期间项目归档、目录归属改变、智能体被删除或绑定被其他编辑替换，主机返回 `version_conflict`，保留原记录。见[复盘 043](../../postmortem/043-schedule-binding-changed.md)。
+[计划定义](../../native/server/domain_schedules.blood)校验五字段 Cron、IANA 时区、项目、目录和同机执行者。解析执行者返回后，主机按最新记录合并省略字段。若解析期间项目归档、目录归属改变、智能体被删除或绑定被其他编辑替换，主机返回 `version_conflict`，保留原记录。见[复盘 043](../../postmortem/043-schedule-binding-changed.md)。
 
-智能体通过[对话工具](../../apps/host/src/tasks/conversation-tools.ts)调用 `list_schedules` 和 `manage_schedule`。[聊天范围检查](../../apps/host/src/schedules/agent-access.ts)决定可以操作哪些项目与计划。主机在写入前根据最终候选计划执行[智能体规则](../../apps/host/src/schedules/agent-policy.ts)。名额检查、重复检查和 SQLite 写入之间没有异步等待。用户手动操作不受智能体的频率和数量限制。见[复盘 044](../../postmortem/044-schedule-agent-quota-race.md)。
+智能体通过[定时任务工具](../../native/server/domain_schedules_mcp.blood)调用 `list_schedules` 和 `manage_schedule`。主机在写入前核对聊天范围、名额上限与重复策略，名额检查、重复检查和 SQLite 写入之间没有异步等待。用户手动操作不受智能体的频率和数量限制。见[复盘 044](../../postmortem/044-schedule-agent-quota-race.md)。
 
 ### 占位、执行与停止
 
@@ -50,15 +49,15 @@ SSH 连接建立后，主机先绑定归属、拉取并确认已完成的回执�
 
 [ADR-0013](../adr/0013-remote-schedule-changes.md)要求项目归档和删除、智能体和账号删除、计划暂停和删除，以及转移计划的原执行方，在变更前在线核实所有关联机器。离线、归属不明或连接中途更换时，拒绝本次请求。强制删除也必须核实。重连后用户可再次提交，主机没有离线操作队列。无关的本地项目不需要等待 SSH。
 
-[远端变更](../../apps/host/src/schedules/change.ts)使用按能力协商的 `schedules.guard`。每次请求都核实当前连接和守护进程的在途占位。首次发布时保存远端调度目录的标识，以后绑定必须匹配，防止同一机器记录改指别处时误判空闲。旧守护进程仍能按原有能力接新任务、回传回执，只在无法提供变更证明时要求重连升级。
+[远端变更](../../native/server/domain_schedules_remote.blood)使用按能力协商的 `schedules.guard`。每次请求都核实当前连接和守护进程的在途占位。首次发布时保存远端调度目录的标识，以后绑定必须匹配，防止同一机器记录改指别处时误判空闲。旧守护进程仍能按原有能力接新任务、回传回执，只在无法提供变更证明时要求重连升级。
 
-1. 主机先核对全部目标的连接和能力。各[远端](../../apps/remote/src/daemon/schedule-store.ts)按绑定和令牌检查计划、占位和账号，暂时阻止这些计划的新触发。删除遇到在途工作时拒绝。账号核对还包括远端实际保存的执行绑定和启动时的账号。
+1. 主机先核对全部目标的连接和能力。各[远端](../../native/server/remote_daemon_schedules.blood)按绑定和令牌检查计划、占位和账号，暂时阻止这些计划的新触发。删除遇到在途工作时拒绝。账号核对还包括远端实际保存的执行绑定和启动时的账号。
 2. 所有目标都同意后，远端将暂停或撤下定义写盘，保留未确认的回执。主机复核原连接和完整计划，再在同步事务中更新本机记录、暂停关联计划。项目软删除保留计划历史。SQLite 事务内不等待网络。
 3. 主机释放各连接的占位，连接断开时守护进程也会释放。跨机器写入没有分布式事务。若部分远端已写入、其余目标失败，本机保留原状态，仍在线的目标按本机快照恢复，掉线的目标重连后恢复。见[复盘 081](../../postmortem/081-ssh-schedule-offline-deletion.md)。
 
-同一机器的同步依次执行。同步途中收到的多次请求合并为下一轮，使用当时的连接和最新计划。新主机仍能恢复旧主机遗留的离线归档和软删除。已绑定的守护进程按快照移除失效计划。[旧协议](../../apps/host/src/schedules/legacy-snapshot.ts)只能逐条删除。远端计划 ID、机器、项目及目录必须与本地记录一致，且回执不能指向其他目标。软删除后保留的计划可以用于核对删除目标，不能据此确认回执。见[复盘 038](../../postmortem/038-remote-schedule-after-archive.md)。
+同一机器的同步依次执行。同步途中收到的多次请求合并为下一轮，使用当时的连接和最新计划。新主机仍能恢复旧主机遗留的离线归档和软删除。已绑定的守护进程按快照移除失效计划，旧协议只能逐条删除。远端计划 ID、机器、项目及目录必须与本地记录一致，且回执不能指向其他目标。软删除后保留的计划可以用于核对删除目标，不能据此确认回执。见[复盘 038](../../postmortem/038-remote-schedule-after-archive.md)。
 
-新版守护进程在运行占位写盘后，通过 `schedules.runUpdated` 向绑定的主机报告开始。重连时 `schedules.pullRuns` 也能返回运行中的占位。[主机](../../apps/host/src/schedules/remote.ts)核对计划、机器和执行时的项目目录，只在当前连接有效时将已核实的项目、执行者和启动时使用的账号计入[在途工作](../../apps/host/src/work-in-flight.ts)。结束回执或后续快照移除占用。远端撤销准备中的占位后，向所属主机发送 `schedules.runDiscarded`。主机按运行 ID 立即释放占用，并忽略同一轮拉取中该运行的旧状态。见[复盘 068](../../postmortem/068-ssh-schedule-discard.md)。运行中不写完成历史、不确认。缺少启动通知无法证明空闲。
+新版守护进程在运行占位写盘后，通过 `schedules.runUpdated` 向绑定的主机报告开始。重连时 `schedules.pullRuns` 也能返回运行中的占位。[主机](../../native/server/domain_schedules_remote.blood)核对计划、机器和执行时的项目目录，只在当前连接有效时将已核实的项目、执行者和启动时使用的账号计入在途工作。结束回执或后续快照移除占用。远端撤销准备中的占位后，向所属主机发送 `schedules.runDiscarded`。主机按运行 ID 立即释放占用，并忽略同一轮拉取中该运行的旧状态。见[复盘 068](../../postmortem/068-ssh-schedule-discard.md)。运行中不写完成历史、不确认。缺少启动通知无法证明空闲。
 
 ## 独立 Blood Host
 
@@ -66,7 +65,7 @@ SSH 连接建立后，主机先绑定归属、拉取并确认已完成的回执�
 
 [运行入口](../../native/server/host_api.blood)按计划区分幂等键，显式运行 ID 也必须属于目标计划。运行结果、会话与用量在同一事务提交后才发布完成事件。提交失败时仅重试数据库操作，不重复发送提示词。
 
-[项目归档或软删除](../../native/server/host_client_ops.blood)与暂停该项目启用中的本机计划在同一事务提交，成功后发布暂停事件。已发送的提示词继续收尾，删除项目须先归档并等待在途运行结束。创建、触发和到期扫描都核对项目是否存在且未归档。关联远端计划的项目无法在独立 Host 上归档或删除，暂停中的远端计划也需要在线核实。见[项目生命周期回归](../../apps/host/test/blood-n7-client-parity.test.ts)。
+[项目归档或软删除](../../native/server/domain_projects.blood)与暂停该项目启用中的本机计划在同一事务提交，成功后发布暂停事件。已发送的提示词继续收尾，删除项目须先归档并等待在途运行结束。创建、触发和到期扫描都核对项目是否存在且未归档。关联远端计划的项目无法在独立 Host 上归档或删除，暂停中的远端计划也需要在线核实。见[项目生命周期回归](../../apps/host/test/blood-n7-client-parity.test.ts)。
 
 独立 Host 当前只执行自身创建的 `primary` 本机计划。显式项目目录必须属于该项目且位于本机。独立 Host 尚无远端计划变更确认通道，因此拒绝创建、执行、暂停或删除远端计划，启动和关机清理也跳过远端占位。原有 SSH 计划继续由上文的主机与远端守护进程管理。
 
@@ -99,9 +98,6 @@ SSH 连接建立后，主机先绑定归属、拉取并确认已完成的回执�
 共享的触发、重启和清理规则由 `pnpm exec vitest run packages/runtimes/test/schedule-progress.test.ts packages/reposcan/test/schedule-worktree.test.ts` 验证。旧版及异常回执由 `pnpm exec vitest run packages/remote-protocol/test/schedule-run.test.ts` 验证。
 
 - Cron、预览与最小间隔：`pnpm exec vitest run packages/client-contracts/test/schedules.test.ts`
-- 主机定时任务、并发上限、撤销围栏与收件箱：`pnpm exec vitest run apps/host/test/schedules.test.ts`
-- 智能体 MCP 定时任务工具与安全护栏：`pnpm exec vitest run apps/host/test/schedule-tools.test.ts`
-- SSH 远端独立触发、并发上限、撤销围栏与重启恢复：`pnpm exec vitest run apps/remote/test/schedules.test.ts`
-- 多连接归属隔离与断线重连由 `pnpm exec vitest run apps/remote/test/daemon.test.ts` 验证。另见[复盘 024](../../postmortem/024-ssh-schedule-ownership.md)。
+- 独立 Blood Host 与远端定时任务回归：`node scripts/native.mjs server:test`（覆盖 `native/server/w3b8_schedules_tests.blood`、`native/server/tasks_schedules_tests.blood`、`native/server/remote_browser_sched_parity_tests.blood` 与 `apps/host/test/blood-w13-05-tasks-schedules.test.ts`；另见[复盘 024](../../postmortem/024-ssh-schedule-ownership.md)）
 - 客户端定时任务页与来源徽标：`pnpm --filter @yuki/client exec nsh test test/schedules.test.tsx --headless`
 - 全量提交门：`pnpm run check`

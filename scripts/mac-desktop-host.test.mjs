@@ -28,6 +28,7 @@ import {
   UNIVERSAL_MACOS_ARCHES,
   assertBloodRuntime,
   assertEmbedded,
+  assertEmbeddedAdapters,
   assertEmbeddedAssets,
   assertEmbeddedBloodBinaries,
   assertEmbeddedRemoteBins,
@@ -35,6 +36,7 @@ import {
   checkHostEntry,
   createUniversalBinary,
   deployHostArgs,
+  embedAdapters,
   embedBloodBinaries,
   embedRemoteBloodBinaries,
   embedServerAssets,
@@ -42,9 +44,11 @@ import {
   hostLayout,
   isMachOHeader,
   launcherScript,
+  refreshRemoteBinsManifest,
   verifyArchive,
   verifyUniversalBinary,
 } from "./mac-desktop-host.mjs";
+import { stageAdapterBundle } from "./blood-adapter-bundle.mjs";
 
 const MACH_O_64_LE = Buffer.from("cffaedfe00000000", "hex");
 const MACH_O_FAT = Buffer.concat([
@@ -111,6 +115,7 @@ test("places the launcher beside the nsh bundle and Node beside the host", () =>
     "/App/Contents/Resources/host/bin/libsqlite3.dylib",
   );
   assert.equal(layout.assets, "/App/Contents/Resources/host/assets");
+  assert.equal(layout.adapters, "/App/Contents/Resources/host/adapters");
 });
 
 test("the launcher starts the packaged host with the matching Node", () => {
@@ -555,6 +560,9 @@ test("relocated read-only Yuki.app host verifies embedded remote-bins and runs e
   const layout = hostLayout(join(dir, "Yuki.app", "Contents", "Resources"));
 
   stageHost(root, layout.runtime);
+  embedServerAssets(root, layout.assets);
+  mkdirSync(layout.bin, { recursive: true });
+  writeFileSync(layout.bloodServer, MACH_O_FAT, { mode: 0o755 });
   writeValidRemoteBinsSource(sourceBins);
   const staged = embedRemoteBloodBinaries({
     sourceRemoteBinsDir: sourceBins,
@@ -569,12 +577,137 @@ test("relocated read-only Yuki.app host verifies embedded remote-bins and runs e
     requireRemoteBins: true,
   });
   assert.deepEqual(verified.targets, ["linux-arm64-gnu", "linux-x86_64-gnu"]);
-  const version = checkHostEntry(process.execPath, layout.runtime, home);
+  const version = checkHostEntry(process.execPath, layout.runtime, home, {
+    expectBloodServer: true,
+  });
   assert.match(version, /^\d+\.\d+\.\d+/u);
   const loadedManifest = JSON.parse(
     readFileSync(join(layout.remoteBins, REMOTE_BINS_MANIFEST), "utf8"),
   );
   assert.deepEqual(loadedManifest, staged.manifest);
+});
+
+test("checkHostEntry fails closed when expectBloodServer is true and host/bin/yuki-server is missing", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-missing-blood-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const root = resolve(import.meta.dirname, "..");
+  const layout = hostLayout(join(dir, "Yuki.app", "Contents", "Resources"));
+  stageHost(root, layout.runtime);
+  assert.throws(
+    () =>
+      checkHostEntry(process.execPath, layout.runtime, dir, {
+        expectBloodServer: true,
+      }),
+    /missing.*yuki-server/u,
+  );
+});
+
+test("embedAdapters stages verified Lody adapters into host/adapters and assertEmbeddedAdapters catches tampering", async (t) => {
+  const { resolveAdaptersInput } = await import("./mac-release.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "yuki-adapters-pkg-"));
+  t.after(() => {
+    setReadOnlyRecursive(dir, false);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const srcRoot = join(dir, "dist-adapters");
+  const layout = hostLayout(join(dir, "Yuki.app", "Contents", "Resources"));
+  mkdirSync(layout.host, { recursive: true });
+
+  assert.deepEqual(assertEmbeddedAdapters(layout.host), {
+    bundled: false,
+    runtimes: [],
+  });
+  assert.throws(
+    () => assertEmbeddedAdapters(layout.host, { requireAdapters: true }),
+    /missing.*adapters/u,
+  );
+
+  const codexEntry = join(dir, "codex-entry.js");
+  const claudeEntry = join(dir, "claude-entry.js");
+  writeFileSync(codexEntry, "console.log('codex');\n");
+  writeFileSync(claudeEntry, "console.log('claude');\n");
+  stageAdapterBundle({
+    runtime: "codex",
+    entryFile: codexEntry,
+    outDir: join(srcRoot, "codex"),
+  });
+  stageAdapterBundle({
+    runtime: "claude",
+    entryFile: claudeEntry,
+    outDir: join(srcRoot, "claude"),
+  });
+
+  const staged = embedAdapters({
+    sourceAdaptersDir: srcRoot,
+    stagedHostDir: layout.host,
+  });
+  assert.equal(staged.bundled, true);
+  assert.equal(staged.adaptersDir, layout.adapters);
+  assert.deepEqual(staged.runtimes, ["claude", "codex"]);
+
+  // Read-only App Translocation check passes cleanly.
+  setReadOnlyRecursive(layout.host, true);
+  assert.deepEqual(
+    assertEmbeddedAdapters(layout.host, { requireAdapters: true }),
+    { bundled: true, runtimes: ["claude", "codex"] },
+  );
+  setReadOnlyRecursive(layout.host, false);
+
+  // Tampering staged adapter entrypoint triggers SHA-256 mismatch.
+  writeFileSync(
+    join(layout.adapters, "codex", "dist", "index.js"),
+    "console.log('tampered');\n",
+  );
+  assert.throws(
+    () => assertEmbeddedAdapters(layout.host, { requireAdapters: true }),
+    /SHA-256 mismatch/u,
+  );
+
+  // resolveAdaptersInput reads YUKI_ADAPTERS_DIR cleanly.
+  assert.equal(resolveAdaptersInput({}), undefined);
+  assert.equal(
+    resolveAdaptersInput({ YUKI_ADAPTERS_DIR: srcRoot }),
+    resolve(srcRoot),
+  );
+});
+
+test("refreshRemoteBinsManifest recomputes sha256 and size after post-stage binary mutation", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-refresh-manifest-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const srcDir = join(dir, "src");
+  const layout = hostLayout(join(dir, "Yuki.app", "Contents", "Resources"));
+  mkdirSync(layout.host, { recursive: true });
+  const darwinArm64 = Buffer.alloc(64);
+  darwinArm64.write("cffaedfe", 0, "hex");
+  darwinArm64.writeUInt32LE(16_777_228, 4);
+  mkdirSync(join(srcDir, "darwin-arm64"), { recursive: true });
+  writeFileSync(join(srcDir, "darwin-arm64", REMOTE_BIN_NAME), darwinArm64);
+  const initial = embedRemoteBloodBinaries({
+    sourceRemoteBinsDir: srcDir,
+    stagedHostDir: layout.host,
+    root: resolve(import.meta.dirname, ".."),
+  });
+
+  // Mutate the darwin Mach-O payload as codesign does.
+  const stagedBin = join(layout.remoteBins, "darwin-arm64", REMOTE_BIN_NAME);
+  const mutated = Buffer.concat([darwinArm64, Buffer.from("SIG-TRAILER")]);
+  writeFileSync(stagedBin, mutated);
+  assert.throws(
+    () => assertEmbeddedRemoteBins(layout.host, { requireRemoteBins: true }),
+    /size mismatch/u,
+  );
+
+  const refreshed = refreshRemoteBinsManifest(layout.host);
+  assert.equal(refreshed.manifest.targets["darwin-arm64"].size, mutated.length);
+  assert.notEqual(
+    refreshed.manifest.targets["darwin-arm64"].sha256,
+    initial.manifest.targets["darwin-arm64"].sha256,
+  );
+  assertEmbeddedRemoteBins(layout.host, { requireRemoteBins: true });
 });
 
 test("the relocated host loads its real entry, Blood launcher, and plugin worker outside the workspace", (t) => {

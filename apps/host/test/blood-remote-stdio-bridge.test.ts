@@ -319,6 +319,21 @@ describe("yuki-server remote-daemon --stdio-bridge", () => {
         // Daemon rejects the framing violation by closing the client socket, causing bridge to exit.
         const gone = await bridge.exit;
         expect(gone.code).toBe(0);
+        // Daemon must survive the bad client without crashing and continue accepting new bridges.
+        expect(daemon.exitCode).toBeNull();
+        expect(daemon.signalCode).toBeNull();
+        const secondBridge = spawnBridge(sockPath, ["--no-guard"]);
+        await until(
+          () => secondBridge.out().length >= SENTINEL.length,
+          "second bridge sentinel after bad client rejection",
+        );
+        expect(secondBridge.out().subarray(0, SENTINEL.length)).toEqual(
+          Buffer.from(SENTINEL),
+        );
+        expect(daemon.exitCode).toBeNull();
+        expectPresent(secondBridge.child.stdin).end();
+        const secondGone = await secondBridge.exit;
+        expect(secondGone.code).toBe(0);
         await killChild(daemon);
       });
 

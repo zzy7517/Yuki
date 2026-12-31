@@ -50,7 +50,7 @@ This document records the proactive macOS Apple Silicon (`darwin/arm64`) portabi
 
 ## Still Requires Real macOS Apple Silicon (`darwin/arm64`) Verification
 
-None of the following could be executed on this Linux x64 host and MUST be run on a real Apple Silicon Mac (macOS 15+, Blood `0.0.25`, Apple Clang / Xcode CLT) before claiming full macOS parity:
+None of the following could be executed on this Linux x64 host and MUST be run on a real Apple Silicon Mac (macOS 15+, Blood `0.0.28`, Apple Clang / Xcode CLT) before claiming full macOS parity:
 
 1. **Native compile & link (`node scripts/native.mjs server:build`):**
    - Confirm `package.blood` C flags (`-O2 -Wall -Wextra -Werror`) compile `sqlite_shim.c` and `pty_shim.c` cleanly under Apple Clang with real macOS SDK headers (`<mach-o/dyld.h>`, `<crt_externs.h>`, `TIOCPTYGNAME`, `waitid`).

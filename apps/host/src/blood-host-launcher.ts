@@ -12,7 +12,7 @@ import { lstatSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import process from "node:process";
 import {
-  defaultBloodServerBin,
+  defaultBloodServerCandidates,
   resolveBloodServerBinary,
 } from "./blood-server";
 
@@ -161,7 +161,7 @@ export function resolveHostBackend(
   );
   if (binaryPath === null) {
     throw new Error(
-      `Blood standalone host binary not found (checked bloodServerBin, YUKI_BLOOD_SERVER_BIN, and ${defaultBloodServerBin(platform)})`,
+      `Blood standalone host binary not found (checked bloodServerBin, YUKI_BLOOD_SERVER_BIN, and ${defaultBloodServerCandidates(platform).join(", ")})`,
     );
   }
   const explicitSqlite =
@@ -455,6 +455,84 @@ function buildHostArgs(
   return args;
 }
 
+function packagedAssetDirs(binaryPath: string): readonly string[] {
+  return [
+    resolvePath(dirname(binaryPath), "../assets"),
+    resolvePath(import.meta.dirname, "../../assets"),
+    resolvePath(import.meta.dirname, "../assets"),
+  ];
+}
+
+function packagedHostDirs(binaryPath: string): readonly string[] {
+  return [
+    resolvePath(dirname(binaryPath), ".."),
+    resolvePath(import.meta.dirname, "../.."),
+    resolvePath(import.meta.dirname, ".."),
+  ];
+}
+
+/**
+ * Resolve default packaged asset and adapter environment variables for a
+ * relocated `Yuki.app` host without ever overriding caller-provided values.
+ */
+export function resolvePackagedHostEnv(
+  binaryPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const defaults: Record<string, string> = {};
+  for (const assetsDir of packagedAssetDirs(binaryPath)) {
+    if (!isDirectory(assetsDir)) {
+      continue;
+    }
+    const libsDir = join(assetsDir, "artifacts-libs");
+    if (
+      nonEmpty(env.YUKI_ARTIFACTS_LIBS_DIR) === undefined &&
+      defaults.YUKI_ARTIFACTS_LIBS_DIR === undefined &&
+      isDirectory(libsDir)
+    ) {
+      defaults.YUKI_ARTIFACTS_LIBS_DIR = libsDir;
+    }
+    const templatesDir = join(assetsDir, "artifacts-templates");
+    if (
+      nonEmpty(env.YUKI_ARTIFACTS_TEMPLATES_DIR) === undefined &&
+      defaults.YUKI_ARTIFACTS_TEMPLATES_DIR === undefined &&
+      isDirectory(templatesDir)
+    ) {
+      defaults.YUKI_ARTIFACTS_TEMPLATES_DIR = templatesDir;
+    }
+    const pricesPath = join(assetsDir, "bundled-prices.json.gz");
+    if (
+      nonEmpty(env.YUKI_BUNDLED_PRICES_PATH) === undefined &&
+      defaults.YUKI_BUNDLED_PRICES_PATH === undefined &&
+      isFile(pricesPath)
+    ) {
+      defaults.YUKI_BUNDLED_PRICES_PATH = pricesPath;
+    }
+  }
+  if (nonEmpty(env.YUKI_DESKTOP_RESOURCES_DIR) === undefined) {
+    for (const hostDir of packagedHostDirs(binaryPath)) {
+      if (
+        isDirectory(join(hostDir, "adapters")) &&
+        isDirectory(join(hostDir, "node"))
+      ) {
+        defaults.YUKI_DESKTOP_RESOURCES_DIR = dirname(hostDir);
+        break;
+      }
+    }
+  }
+  return defaults;
+}
+
+function applyPackagedHostEnv(
+  env: NodeJS.ProcessEnv,
+  binaryPath: string,
+): void {
+  const defaults = resolvePackagedHostEnv(binaryPath, env);
+  for (const [key, value] of Object.entries(defaults)) {
+    env[key] = value;
+  }
+}
+
 /** Replace the CLI process. Blood owns the listener, signals and exit status. */
 export function execBloodHost(
   backend: Extract<ResolvedHostBackend, { backend: "blood" }>,
@@ -465,6 +543,7 @@ export function execBloodHost(
   }
   const env = { ...process.env };
   env.YUKI_PLUGINS_ROOT ??= join(import.meta.dirname, "plugins");
+  applyPackagedHostEnv(env, backend.binaryPath);
   if (backend.sqliteLib !== undefined) {
     env.YUKI_SQLITE_LIB = backend.sqliteLib;
   }
@@ -615,6 +694,7 @@ export async function launchStandaloneBloodHost(
   });
 
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  applyPackagedHostEnv(childEnv, resolved.binaryPath);
   if (resolved.sqliteLib !== undefined) {
     childEnv.YUKI_SQLITE_LIB = resolved.sqliteLib;
   }

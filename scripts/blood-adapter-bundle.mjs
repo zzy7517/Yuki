@@ -28,7 +28,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
@@ -418,9 +418,9 @@ export function locateBundledJsRuntime(layout, { probeVersion = true } = {}) {
     if (!isAbsolute(cand) || !isRegularExecFile(cand)) {
       continue;
     }
-    const prefix = `${layoutRoot}/`;
-    if (cand.startsWith(prefix)) {
-      assertNoSymlinkUnder(layoutRoot, cand.slice(prefix.length));
+    const rel = relative(layoutRoot, cand);
+    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) {
+      assertNoSymlinkUnder(layoutRoot, rel.replaceAll("\\", "/"));
     } else if (lstatSync(cand).isSymbolicLink()) {
       throw new Error(`Bundled JS runtime cannot be a symlink: ${cand}`);
     }

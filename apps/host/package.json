@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "The Yuki host: one process, one data directory; agents run through oar.",
+  "description": "The Yuki host: standalone Blood host launcher and isolated JS plugin worker.",
   "license": "Apache-2.0",
   "scripts": {
     "dev": "tsx watch src/main.ts --dev",
