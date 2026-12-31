@@ -336,11 +336,14 @@ export function textStyle(
   return { fontSize: typeface.size, lineHeight: typeface[leading] };
 }
 
-/** Preserve system stroke weight for reading. Dark controls keep their lighter edges. */
+/** Core Text darkens stems with auto. Keep regular prose distinct from emphasis on a dark Mac. */
 export function textSmoothing(
   usage: "ui" | "prose" = "ui",
+  os = platform.os,
 ): TextStyle["fontSmoothing"] {
-  return usage === "ui" && colorScheme() === "dark" ? "antialiased" : "auto";
+  return (usage === "ui" || os === "macos") && colorScheme() === "dark"
+    ? "antialiased"
+    : "auto";
 }
 
 /** The text style of a grouped `Select`'s group header. NSH draws its own text there, so without
