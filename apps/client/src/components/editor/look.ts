@@ -14,7 +14,11 @@ import {
   textStyle,
 } from "../../ui";
 import type { TextStyle } from "nsh";
-import type { RichEditorStyles, TextViewStyles } from "nsh/base";
+import type {
+  RichEditorStyles,
+  TextViewClasses,
+  TextViewStyles,
+} from "nsh/base";
 
 import { border, inlineCodeInset, space, weight } from "../../ui/tokens";
 
@@ -69,6 +73,26 @@ export function baseText(
   };
 }
 
+// TextView adds both margins to the column gap. Give the heading ownership
+// of its spacing so adjacent lists don't trim the same gap a second time.
+const blockGap = space[12];
+const afterHeading = `mb-[-${blockGap - space[8]}px] last:mb-0`;
+const headingGap = (above: number): string =>
+  `mt-[${above - blockGap}px] first:mt-0 ${afterHeading}`;
+
+export const readingClasses: TextViewClasses = {
+  heading1: headingGap(space[24]),
+  heading2: headingGap(space[20]),
+  heading3: headingGap(space[16]),
+  // A trailing sublist needs 2pt in addition to the next item's 2pt.
+  // A standalone list has no outer spacing.
+  list: `last:mb-[${space[2]}px] only:mb-0`,
+};
+
+// NSH 0.11 reserves 1.4 × 15pt for the marker and widens it for long
+// numbers. Add the difference rather than overriding that dynamic width.
+const listInset = space[24] - 21;
+
 /** Both the live reply and its Markdown process notes use the same reading hierarchy. */
 export function readingStyles(theme: TextTheme): TextViewStyles {
   const { colors: c, proseFont, mono, inlineMono } = theme;
@@ -76,7 +100,6 @@ export function readingStyles(theme: TextTheme): TextViewStyles {
     color: c.strongInk,
     fontWeight: weight.strong,
     letterSpacing: 0,
-    marginBottom: 0,
   };
   return {
     root: {
@@ -85,30 +108,32 @@ export function readingStyles(theme: TextTheme): TextViewStyles {
       fontSmoothing: textSmoothing("prose"),
       fontWeight: weight.regular,
       color: c.ink,
-      gap: space[12],
+      gap: blockGap,
     },
     heading1: {
       ...section,
       ...textStyle(readingFaces.title),
-      marginTop: space[12],
     },
     heading2: {
       ...section,
       ...textStyle(readingFaces.section),
-      marginTop: space[8],
     },
     heading3: {
       ...section,
       ...textStyle(readingFaces.body),
-      marginTop: space[4],
     },
     strong: { color: c.strongInk, fontWeight: weight.strong },
+    rule: {
+      borderTopWidth: border.hair,
+      borderColor: c.border,
+      marginVertical: space[4],
+    },
     blockquote: {
       borderLeftWidth: border.thick,
       borderColor: c.strong,
       paddingLeft: space[12],
       marginVertical: 0,
-      gap: 0,
+      gap: blockGap,
       color: c.muted,
     },
     code: {
@@ -120,8 +145,8 @@ export function readingStyles(theme: TextTheme): TextViewStyles {
     },
     codeBlockCode: { fontFamily: mono, ...textStyle(readingFaces.code) },
     listItem: { marginVertical: 0, gap: 0 },
-    listItemContent: { gap: 0 },
-    list: { marginVertical: 0, paddingLeft: 0, gap: space[2] },
+    listItemContent: { gap: space[4] },
+    list: { paddingStart: listInset, gap: space[2] },
   };
 }
 

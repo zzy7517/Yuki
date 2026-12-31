@@ -13,6 +13,7 @@ import { createEditor as makeEditor, Editor as EditorView } from "./editor";
 import {
   type TextTheme,
   baseText,
+  readingClasses,
   readingStyles,
   partsOf,
   useTextTheme,
@@ -326,6 +327,7 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
             }}
             links={onLinkPress ? "report" : "open"}
             onLinkPress={({ url }) => onLinkPress?.(url)}
+            classes={props.variant === "small" ? undefined : readingClasses}
             styles={styles(own.plugins, theme(), props.variant ?? "body")}
             renderCustom={(read) => {
               const node = direct()
