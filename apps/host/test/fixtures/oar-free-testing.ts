@@ -3,7 +3,7 @@
  * session/runtime contract types, and refusal fixtures.
  *
  * Keeps zero external runtime imports and zero workspace imports so
- * `apps/host/test`, `apps/remote/test`, and `packages/runtimes/test` can all
+ * `apps/host/test` and `packages/runtimes/test` can all
  * import it cleanly without cross-package resolution or merge conflicts.
  */
 import { randomUUID } from "node:crypto";

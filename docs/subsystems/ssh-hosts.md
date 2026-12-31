@@ -2,11 +2,11 @@
 
 ## 职责与边界
 
-一台 SSH 主机是用户登记的另一台机器。主机用系统的 `ssh` 连上去，把 `apps/remote` 放到那台机器的 `~/.yuki-remote/`，然后让目录、仓库、克隆、worktree 和会话在那边回答。本机不替那台机器读文件，也不在本机跑它的编码 CLI。
+一台 SSH 主机是用户登记的另一台机器。主机用系统的 `ssh` 连上去，把原生的 `yuki-server` 放到那台机器的 `~/.yuki-remote/`，启动 `yuki-server remote-daemon` 并经 `yuki-server remote-daemon --stdio-bridge` 通信，让目录、仓库、克隆、worktree 和会话在那边回答。本机不替那台机器读文件，也不在本机跑它的编码 CLI。旧版 TypeScript/Node 两文件远端程序（`apps/remote`、`scripts/remote.mjs`、`.TwoFileJs`）已退场。
 
 不在这一页里的：任务规则本身（[任务](tasks.md)）、会话如何折事件（[会话引擎](sessions.md)）。
 
-[帧协议](../../packages/remote-protocol/src/frames.mjs)由主机、守护程序、中继与本机 Broker 的 MCP 代理共用。[Blood](../../native/frame/frame.blood) 读写 13 字节大端帧头，检查 4 MiB 正文上限和分包完整性。Node 保存正文并按批交付，只有已经缓存完整下一帧才暂停读取，半帧继续接收。见[边界测试](../../packages/remote-protocol/test/frames.test.ts)和[协议测试](../../apps/remote/test/protocol.test.ts)。
+[帧协议](../../packages/remote-protocol/src/frames.mjs)由主机、守护程序、中继与本机 Broker 的 MCP 代理共用。[Blood](../../native/frame/frame.blood) 读写 13 字节大端帧头，检查 4 MiB 正文上限和分包完整性。Node 保存正文并按批交付，只有已经缓存完整下一帧才暂停读取，半帧继续接收。见[边界测试](../../packages/remote-protocol/test/frames.test.ts)、[协议测试](../../packages/remote-protocol/test/protocol.test.ts)与[原生 stdio 桥测试](../../apps/host/test/blood-remote-stdio-bridge.test.ts)。
 
 ## 事实来源
 
@@ -72,14 +72,13 @@ Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `wor
 
 Blood 优先选择 [SQLite](../../apps/host/src/mcp/idempotency.ts) 中 24 小时内的答复，其次复用同键的在途调用。只有 HTTP 转发成功的单行答复写入[原表](../../apps/host/src/migrations/0060-mcp-tool-idempotency.sql)。并发等待者在调用完成后再查一次缓存，未命中就转发本次返回的所有行，没有答复则返回 `bridge_disconnected`。验证见 [ssh-bridge.test.ts](../../apps/host/test/ssh-bridge.test.ts)、[daemon.test.ts](../../apps/remote/test/daemon.test.ts)、[resilience.test.ts](../../apps/remote/test/resilience.test.ts) 与 [ssh-agents-restart.test.ts](../../apps/host/test/ssh-agents-restart.test.ts)。
 
-## Blood 远端通道
+## Blood 远端通道与跨平台分发
 
-[SSH 部署入口](../../apps/host/src/ssh/deploy.ts)按[目标机器](../../apps/host/src/ssh/blood-remote.ts)选择通道。Linux x64、glibc ≥ 2.34 且有 `sha256sum`、`flock` 和 `setsid` 的执行机可用原生程序。Linux x64 Host 默认查找本地构建的 `yuki-server`，其他系统可通过 `YUKI_SSH_BLOOD_BIN` 指定供远端运行的 Linux x64 产物。未验证的平台或缺少产物时继续使用两份 JS 文件。
+SSH 远端执行已统一到原生 Blood `yuki-server remote-daemon`（含 `--stdio-bridge`），不再保留 `.TwoFileJs`（`yuki-remote.cjs` / `yuki-remote-relay.cjs`）或 Node 远端守护进程。
 
-- 默认模式保留完整的 Node 守护进程和两文件部署。原生程序用 `remote-daemon --stdio-bridge` 接入该守护进程的 socket。原生桥不可用时，原 JS 中继重新校验同一个守护进程。设置 `YUKI_SSH_BACKEND=node` 可直接使用原通道。
-- `YUKI_SSH_BACKEND=blood` 用于原生会话和 PTY 验证。执行机没有已有 Node 守护进程或其 socket 时，启动[原生守护进程](../../native/server/remote_daemon.blood)，使用独立的 `~/.yuki-remote/blood/agent.sock`。原生守护进程支持 ACP、PTY 和资源采样，尚未接管 Node 端 Git、运行时清单和定时计划。重连先找持有日志的进程，已有进程仍服务时保留旧版本，待其退出后再升级。
-
-[原生部署器](../../apps/host/src/ssh/blood-remote-deploy.ts)在独占临时目录核对摘要、版本及端到端 `hello`，随后在远端文件锁内复查当前版本并切换符号链接。失败只清理自己的临时目录。清理过期版本时再次持锁核对活动指针和排空标记。见[连接和接回测试](../../apps/host/test/blood-ssh-deploy.test.ts)与[并发及失败回归](../../apps/host/test/blood-n5-remote-ssh.test.ts)。
+- **目标三元组与无 Node 引导**：支持 `linux-x86_64-gnu`、`linux-arm64-gnu`、`linux-x86_64-musl`、`linux-arm64-musl`、`darwin-arm64` 与 `darwin-x86_64`（远端不再探测 Node.js）。引导脚本使用可移植 POSIX 锁（优先 `flock`，否则原子 `mkdir` 锁）、可移植 SHA-256 核验（`sha256sum` / `shasum -a 256`）与原子目录符号链接切换（`mv -Tf` / `mv -hf`）。
+- **四步确定性二进制解析**：按顺序查找（1）环境变量 `YUKI_SSH_BLOOD_BIN_<OS>_<ARCH>` / `YUKI_SSH_BLOOD_BIN`；（2）运行中的 `yuki-server` 自身（含 macOS Universal Mach-O）；（3）随包同级目录 `<exe_dir>/../remote-bins/<triple>/yuki-server` 与 `remote-bins/manifest.json`（`Yuki.app` 位于 `Contents/Resources/host/remote-bins/`，Linux ELF 以 `0644` 数据资源打包并通过 SHA-256 与魔数校验，绕开 Apple `codesign` 限制，由 `YUKI_REMOTE_BINS_DIR` 传入打包脚本）；（4）本机缓存 `<data_dir>/remote-bin/<triple>/yuki-server`（配对 `.sha256`）。缺失目标二进制时失败关闭，绝不静默联网下载。
+- **验证入口**：原生单测位于 `native/server/*_tests.blood`；跨平台 Wasm 与桥接回归见 [packages/native/test/sysmon.test.ts](../../packages/native/test/sysmon.test.ts)、[packages/remote-protocol/test/protocol.test.ts](../../packages/remote-protocol/test/protocol.test.ts)、[packages/reposcan/test/workspace-image.test.ts](../../packages/reposcan/test/workspace-image.test.ts)、[apps/host/test/blood-remote-stdio-bridge.test.ts](../../apps/host/test/blood-remote-stdio-bridge.test.ts) 与 [scripts/mac-desktop-host.test.mjs](../../scripts/mac-desktop-host.test.mjs)。
 
 独立 [Blood Host](../../native/server/domain_ssh.blood) 的手动连接只尝试一次。失败后显示错误并允许重试。手动输入别名时，默认端口 22 交给 OpenSSH 配置解析，其他端口用 `-p` 指定。连接探测、批处理和 PTY 使用相同的目标参数。
 

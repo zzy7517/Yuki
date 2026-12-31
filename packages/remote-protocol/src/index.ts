@@ -25,7 +25,7 @@ import type {
   WorkspaceStatusRequest,
 } from "@yuki/reposcan/workspace-ops";
 /*
- * The wire protocol between the Yuki host and its remote program (`apps/remote`): what a
+ * The wire protocol between the Yuki host and its remote daemon (`yuki-server remote-daemon`): what a
  * connection carries, framed for `ssh`'s stdio.
  *
  * The framing is orca's first-generation relay's (stablyai/orca, MIT, at the commit in

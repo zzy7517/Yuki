@@ -1,6 +1,6 @@
 /*
- * Zero-OAR structural wire contract types shared across `@yuki/remote-protocol`,
- * `@yuki/host`, and `@yuki/remote`.
+ * Zero-OAR structural wire contract types shared across `@yuki/remote-protocol`
+ * and `@yuki/host`.
  */
 import type {
   AnswerQuestionRejectionCode,

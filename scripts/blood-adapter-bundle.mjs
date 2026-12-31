@@ -10,8 +10,8 @@
  *     `@lodyai/acp-extension-claude` (0.79.0 Apache-2.0).
  *   - Fail-closed SHA-256 verification, symlink rejection, version/commit check,
  *     and credential-leak guard on manifests.
- *   - Supports Desktop bundle, Standalone Linux service, SSH remote cache
- *     (with verified 2-file legacy fallback), and explicit bundle dir.
+ *   - Supports Desktop bundle, Standalone Linux service, SSH remote cache,
+ *     and explicit bundle dir.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -67,12 +67,6 @@ export const PINNED_ADAPTERS = Object.freeze({
       "LodyAI/acp-extension-claude (Apache-2.0) + LodyAI/acp-extension-core 0.4.0 (MIT)",
     requiredCli: "claude",
   }),
-});
-
-export const LEGACY_REMOTE_FILES = Object.freeze({
-  meta: "yuki-remote.meta.json",
-  program: "yuki-remote.cjs",
-  relay: "yuki-remote-relay.cjs",
 });
 
 const SHA256_RE = /^[0-9a-f]{64}$/u;
@@ -381,47 +375,6 @@ export function verifyAdapterBundle(
 }
 
 /**
- * Verifies the legacy SSH 2-file remote fallback (`yuki-remote.meta.json`,
- * `yuki-remote.cjs`, `yuki-remote-relay.cjs`) with strict SHA-256 checks.
- */
-export function verifyLegacyTwoFileRemote(legacyDir) {
-  const root = resolve(legacyDir);
-  const metaPath = assertNoSymlinkUnder(root, LEGACY_REMOTE_FILES.meta);
-  const meta = JSON.parse(readFileSync(metaPath, "utf8"));
-  if (typeof meta?.sha256 !== "string" || !SHA256_RE.test(meta.sha256)) {
-    throw new Error("Legacy remote meta has invalid program sha256");
-  }
-  if (
-    typeof meta?.relay?.sha256 !== "string" ||
-    !SHA256_RE.test(meta.relay.sha256)
-  ) {
-    throw new Error("Legacy remote meta has invalid relay sha256");
-  }
-  const programPath = assertNoSymlinkUnder(root, LEGACY_REMOTE_FILES.program);
-  const relayPath = assertNoSymlinkUnder(root, LEGACY_REMOTE_FILES.relay);
-  const progSha = sha256Buffer(readFileSync(programPath));
-  if (progSha !== meta.sha256) {
-    throw new Error(
-      `Legacy remote program SHA-256 mismatch: expected ${meta.sha256}, got ${progSha}`,
-    );
-  }
-  const relaySha = sha256Buffer(readFileSync(relayPath));
-  if (relaySha !== meta.relay.sha256) {
-    throw new Error(
-      `Legacy remote relay SHA-256 mismatch: expected ${meta.relay.sha256}, got ${relaySha}`,
-    );
-  }
-  return {
-    kind: "legacy-2file",
-    metaPath,
-    programPath,
-    relayPath,
-    programSha256: progSha,
-    relaySha256: relaySha,
-  };
-}
-
-/**
  * Locates a compatible bundled JS runtime (`node`) for Desktop bundle,
  * Standalone Linux service, SSH remote cache, or explicit bundle dir —
  * NEVER falling back to global PATH `node`.
@@ -552,13 +505,8 @@ function runCli(argv) {
     console.log(JSON.stringify(result, null, 2));
     return;
   }
-  if (cmd === "verify-legacy") {
-    const result = verifyLegacyTwoFileRemote(flags.dir);
-    console.log(JSON.stringify(result, null, 2));
-    return;
-  }
   throw new Error(
-    "Usage: node scripts/blood-adapter-bundle.mjs <catalog|stage|verify|verify-legacy> [flags]",
+    "Usage: node scripts/blood-adapter-bundle.mjs <catalog|stage|verify> [flags]",
   );
 }
 

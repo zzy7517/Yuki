@@ -3,7 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 /**
  * How long an install may take before it is given up on. Nothing waits on it: the run goes on. Said
  * here for the host too: a worktree made on a machine reached over ssh has its dependencies put in
- * before the program answers (`apps/remote`, `worktree.create`), so the host's wait for that answer
+ * before the program answers (`yuki-server remote-daemon`, `worktree.create`), so the host's wait for that answer
  * is longer than its usual one for a request — by this, and more.
  */
 export const DEPS_INSTALL_TIMEOUT_MS = 15 * 60 * 1000;

@@ -1,7 +1,7 @@
 /**
  * Typed error taxonomy for `@yuki/browser-engine`.
  * Every failure boundary emits a closed `BrowserEngineErrorCode` so callers
- * (`apps/host`, `apps/remote`, desktop client) can map errors deterministically.
+ * (`apps/host`, `yuki-server remote-daemon`, desktop client) can map errors deterministically.
  */
 
 export type BrowserEngineErrorCode =

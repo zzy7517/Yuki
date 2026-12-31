@@ -8,7 +8,6 @@
  *   fails) or `hold-install` (it waits until that file is gone).
  * - `exec node ../../scripts/nsh.mjs package …` (the web client): writes a page into the
  *   `--out` directory it was given; `fail-build` makes it fail.
- * - `exec node scripts/remote.mjs build --out …`: writes the program's three files there.
  * - `run serve --version` (the new host's dry run): prints a version.
  * - `run serve …` (a real start): runs the host's entry with tsx's hooks, as tsx's wrapper gives
  *   them, unless the commit checked out is named in `exit-at-start` (it ends at once, as a
@@ -99,29 +98,10 @@ if (args[0] === "exec") {
       `<!doctype html><title>Yuki</title><!-- built for ${head.slice(0, 7)} -->\n`,
     );
     console.log(`packaged the web client into ${dir}`);
-  } else {
-    writeFileSync(
-      join(dir, "yuki-remote.cjs"),
-      `// yuki-remote ${head.slice(0, 7)}\n`,
-    );
-    writeFileSync(
-      join(dir, "yuki-remote-relay.cjs"),
-      `// relay ${head.slice(0, 7)}\n`,
-    );
-    writeFileSync(
-      join(dir, "yuki-remote.meta.json"),
-      `${JSON.stringify({
-        file: join("apps", "remote", "dist", "yuki-remote.cjs"),
-        sha256: head,
-        relay: {
-          file: join("apps", "remote", "dist", "yuki-remote-relay.cjs"),
-          sha256: head,
-        },
-      })}\n`,
-    );
-    console.log(`built the remote program into ${dir}`);
+    process.exit(0);
   }
-  process.exit(0);
+  console.error(`fake pnpm: unexpected exec ${JSON.stringify(args)}`);
+  process.exit(2);
 }
 
 if (args[0] === "run" && args[1] === "serve") {

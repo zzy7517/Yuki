@@ -10,7 +10,7 @@
  *   host/assets/               relocated Blood runtime assets (`native/server/assets/`)
  *   host/node/<arch>/          official Node 24.22.3 for that Mac architecture
  *   host/runtime/              deployed @yuki/host tree + @yuki/browser-engine companion
- *   host/apps/remote/dist/     prebuilt @yuki/remote bundle for SSH deploys
+ *   host/remote-bins/          optional cross-platform Blood yuki-server binaries + manifest.json
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -33,7 +33,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { join, resolve, sep } from "node:path";
 
 const THIN_MACH_O_MAGICS = new Set([
   "feedface", // MH_MAGIC (32-bit BE)
@@ -67,11 +67,23 @@ export const DARWIN_NODE = {
   },
 };
 
-export const REMOTE_BUNDLE_FILES = {
-  meta: "yuki-remote.meta.json",
-  program: "yuki-remote.cjs",
-  relay: "yuki-remote-relay.cjs",
-};
+export const REMOTE_BINS_MANIFEST = "manifest.json";
+export const REMOTE_BIN_NAME = "yuki-server";
+export const SUPPORTED_REMOTE_BIN_TRIPLES = [
+  "linux-x86_64-gnu",
+  "linux-arm64-gnu",
+  "linux-x86_64-musl",
+  "linux-arm64-musl",
+  "darwin-arm64",
+  "darwin-x86_64",
+];
+const SUPPORTED_REMOTE_BIN_TRIPLE_SET = new Set(SUPPORTED_REMOTE_BIN_TRIPLES);
+const ELF_MAGIC = "7f454c46";
+const ELF_CLASS_64 = 2;
+const ELF_DATA_LSB = 1;
+const ELF_MACHINE_X86_64 = 62; // EM_X86_64 (0x3E)
+const ELF_MACHINE_ARM64 = 183; // EM_AARCH64 (0xB7)
+const DEFAULT_SERVER_VERSION = "0.1.0-n0";
 
 export const SERVER_ASSET_PATHS = {
   artifactsLibs: "artifacts-libs",
@@ -103,7 +115,7 @@ export function hostLayout(resources) {
     bloodSqlite: join(bin, "libsqlite3.dylib"),
     assets: join(host, "assets"),
     runtime: join(host, "runtime"),
-    remoteDist: join(host, "apps", "remote", "dist"),
+    remoteBins: join(host, "remote-bins"),
     node: (arch) => join(host, "node", arch, "bin", "node"),
   };
 }
@@ -388,92 +400,256 @@ export function deployHost(root, dest) {
   assertBloodRuntime(dest);
 }
 
-/**
- * Build fresh `@yuki/remote` SSH deployment artifacts directly into the
- * packaged `host/apps/remote/dist` directory without modifying the checkout.
- */
-export function buildEmbeddedRemote(root, dest) {
-  rmSync(dest, { recursive: true, force: true });
-  mkdirSync(dest, { recursive: true });
-  run(
-    process.execPath,
-    [
-      join(root, "scripts", "remote.mjs"),
-      "build",
-      "--out",
-      dest,
-      "--as",
-      "apps/remote/dist",
-    ],
-    root,
-  );
+function matchesRemoteTripleHeader(header, fileSize, triple) {
+  if (triple.startsWith("darwin-")) {
+    return isMachOHeader(header, fileSize);
+  }
+  if (!triple.startsWith("linux-") || header.length < 20 || fileSize < 20) {
+    return false;
+  }
+  if (
+    header.toString("hex", 0, 4) !== ELF_MAGIC ||
+    header[4] !== ELF_CLASS_64 ||
+    header[5] !== ELF_DATA_LSB
+  ) {
+    return false;
+  }
+  const machine = header.readUInt16LE(18);
+  if (triple.startsWith("linux-x86_64-")) {
+    return machine === ELF_MACHINE_X86_64;
+  }
+  if (triple.startsWith("linux-arm64-")) {
+    return machine === ELF_MACHINE_ARM64;
+  }
+  return false;
+}
+
+function isMatchingRemoteBinary(filePath, triple) {
+  let fd = -1;
+  try {
+    const stats = lstatSync(filePath);
+    if (stats.isSymbolicLink() || !stats.isFile() || stats.size < 20) {
+      return false;
+    }
+    fd = openSync(filePath, "r");
+    const buf = Buffer.alloc(Math.min(20, stats.size));
+    const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+    return matchesRemoteTripleHeader(
+      buf.subarray(0, bytesRead),
+      stats.size,
+      triple,
+    );
+  } finally {
+    if (fd >= 0) {
+      closeSync(fd);
+    }
+  }
+}
+
+function readBloodServerVersion(root) {
+  if (!root) {
+    return DEFAULT_SERVER_VERSION;
+  }
+  const mainBlood = join(root, "native", "server", "main.blood");
+  if (!existsSync(mainBlood)) {
+    return DEFAULT_SERVER_VERSION;
+  }
+  const source = readFileSync(mainBlood, "utf8");
+  const match = /pub const SERVER_VERSION:\s*str\s*=\s*"([^"]+)"/u.exec(source);
+  return match?.[1] ?? DEFAULT_SERVER_VERSION;
 }
 
 /**
- * Verify that `host/apps/remote/dist` contains a complete, hash-verified
- * `@yuki/remote` bundle that `bundleOf` can read directly on a read-only app.
+ * Copy verified cross-platform Blood `yuki-server` binaries from
+ * `sourceRemoteBinsDir/<triple>/yuki-server` into
+ * `<stagedHostDir>/remote-bins/<triple>/yuki-server` (mode 0644 data resource
+ * so Apple notarization skips Linux ELF files) and write a SHA-256 `manifest.json`.
  */
-export function assertEmbeddedRemote(hostDir) {
-  const remoteDist = join(hostDir, "apps", "remote", "dist");
-  const metaPath = join(remoteDist, REMOTE_BUNDLE_FILES.meta);
-  if (!existsSync(metaPath)) {
-    throw new Error(`Packaged host is missing ${metaPath}`);
+export function embedRemoteBloodBinaries({
+  sourceRemoteBinsDir,
+  stagedHostDir,
+  root,
+  serverVersion,
+}) {
+  const srcRoot = resolve(sourceRemoteBinsDir);
+  if (!existsSync(srcRoot) || !statSync(srcRoot).isDirectory()) {
+    throw new Error(`Remote Blood binaries directory not found: ${srcRoot}`);
   }
-  let meta;
-  try {
-    meta = JSON.parse(readFileSync(metaPath, "utf8"));
-  } catch (error) {
+  const destRoot = join(stagedHostDir, "remote-bins");
+  rmSync(destRoot, { recursive: true, force: true });
+  mkdirSync(destRoot, { recursive: true });
+
+  const targets = {};
+  const entries = readdirSync(srcRoot, { withFileTypes: true }).toSorted(
+    (a, b) => a.name.localeCompare(b.name),
+  );
+  for (const entry of entries) {
+    if (!SUPPORTED_REMOTE_BIN_TRIPLE_SET.has(entry.name)) {
+      continue;
+    }
+    if (entry.isSymbolicLink() || !entry.isDirectory()) {
+      throw new Error(
+        `Remote binary target entry must be a regular directory: ${join(srcRoot, entry.name)}`,
+      );
+    }
+    const triple = entry.name;
+    const srcBin = join(srcRoot, triple, REMOTE_BIN_NAME);
+    if (!existsSync(srcBin) || lstatSync(srcBin).isSymbolicLink()) {
+      throw new Error(
+        `Missing or symlinked remote binary for ${triple}: ${srcBin}`,
+      );
+    }
+    if (!isMatchingRemoteBinary(srcBin, triple)) {
+      throw new Error(
+        `Remote binary header does not match target ${triple}: ${srcBin}`,
+      );
+    }
+    const destTripleDir = join(destRoot, triple);
+    mkdirSync(destTripleDir, { recursive: true });
+    const destBin = join(destTripleDir, REMOTE_BIN_NAME);
+    copyFileSync(srcBin, destBin);
+    chmodSync(destBin, 0o644);
+    targets[triple] = {
+      sha256: sha256(destBin),
+      size: statSync(destBin).size,
+    };
+  }
+
+  const targetNames = Object.keys(targets);
+  if (targetNames.length === 0) {
     throw new Error(
-      `Packaged remote metadata ${metaPath} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      `No supported remote Blood binaries found under ${srcRoot}`,
     );
   }
-  const checks = [
-    {
-      label: "program",
-      file: meta?.file,
-      expectedSha256: meta?.sha256,
-      expectedPath: resolve(remoteDist, REMOTE_BUNDLE_FILES.program),
-    },
-    {
-      label: "relay",
-      file: meta?.relay?.file,
-      expectedSha256: meta?.relay?.sha256,
-      expectedPath: resolve(remoteDist, REMOTE_BUNDLE_FILES.relay),
-    },
-  ];
-  for (const { label, file, expectedSha256, expectedPath } of checks) {
-    if (typeof file !== "string" || file.length === 0 || isAbsolute(file)) {
-      throw new Error(
-        `Packaged remote metadata has invalid ${label} path: ${String(file)}`,
-      );
-    }
-    const resolvedFile = resolve(hostDir, file);
-    if (resolvedFile !== expectedPath) {
-      throw new Error(
-        `Packaged remote metadata ${label} path ${file} resolves to ${resolvedFile}, expected ${expectedPath}`,
-      );
-    }
-    if (
-      typeof expectedSha256 !== "string" ||
-      !SHA256_HEX.test(expectedSha256)
-    ) {
-      throw new Error(
-        `Packaged remote metadata has invalid ${label} sha256: ${String(expectedSha256)}`,
-      );
-    }
-    if (!existsSync(resolvedFile) || !statSync(resolvedFile).isFile()) {
-      throw new Error(`Packaged host is missing ${resolvedFile}`);
-    }
-    if (statSync(resolvedFile).size === 0) {
-      throw new Error(`Packaged remote ${label} is empty: ${resolvedFile}`);
-    }
-    const actualSha256 = sha256(resolvedFile);
-    if (actualSha256 !== expectedSha256) {
-      throw new Error(
-        `Packaged remote ${label} checksum ${actualSha256} does not match metadata ${expectedSha256}`,
-      );
-    }
+  const version = serverVersion ?? readBloodServerVersion(root);
+  const manifest = { version, targets };
+  const manifestPath = join(destRoot, REMOTE_BINS_MANIFEST);
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, {
+    mode: 0o644,
+  });
+  return {
+    bundled: true,
+    remoteBinsDir: destRoot,
+    manifestPath,
+    manifest,
+  };
+}
+
+function validateRemoteBinEntry(remoteBinsDir, triple, entry) {
+  if (!SUPPORTED_REMOTE_BIN_TRIPLE_SET.has(triple)) {
+    throw new Error(`Unsupported remote binary target in manifest: ${triple}`);
   }
+  if (
+    typeof entry !== "object" ||
+    entry === null ||
+    typeof entry.sha256 !== "string" ||
+    !SHA256_HEX.test(entry.sha256)
+  ) {
+    throw new Error(`Invalid sha256 in remote-bins manifest for ${triple}`);
+  }
+  if (!Number.isSafeInteger(entry.size) || entry.size <= 0) {
+    throw new Error(`Invalid size in remote-bins manifest for ${triple}`);
+  }
+  const tripleDir = join(remoteBinsDir, triple);
+  if (
+    !existsSync(tripleDir) ||
+    lstatSync(tripleDir).isSymbolicLink() ||
+    !statSync(tripleDir).isDirectory()
+  ) {
+    throw new Error(
+      `Packaged remote binary directory is missing: ${tripleDir}`,
+    );
+  }
+  const binPath = join(tripleDir, REMOTE_BIN_NAME);
+  if (!existsSync(binPath) || lstatSync(binPath).isSymbolicLink()) {
+    throw new Error(
+      `Packaged remote binary is missing or symlinked: ${binPath}`,
+    );
+  }
+  const stats = statSync(binPath);
+  if (!stats.isFile() || stats.size !== entry.size) {
+    throw new Error(
+      `Packaged remote binary size mismatch for ${triple}: got ${String(stats.size)}, expected ${String(entry.size)}`,
+    );
+  }
+  if (!isMatchingRemoteBinary(binPath, triple)) {
+    throw new Error(
+      `Packaged remote binary header does not match ${triple}: ${binPath}`,
+    );
+  }
+  const actualSha = sha256(binPath);
+  if (actualSha !== entry.sha256) {
+    throw new Error(
+      `Packaged remote binary checksum mismatch for ${triple}: got ${actualSha}, expected ${entry.sha256}`,
+    );
+  }
+}
+
+/**
+ * Verify `<hostDir>/remote-bins/manifest.json` and every declared
+ * `<triple>/yuki-server` binary (header magic, size, symlink-free path, SHA-256).
+ */
+export function assertEmbeddedRemoteBins(
+  hostDir,
+  { requireRemoteBins = false } = {},
+) {
+  const remoteBinsDir = join(hostDir, "remote-bins");
+  if (!existsSync(remoteBinsDir)) {
+    if (requireRemoteBins) {
+      throw new Error(`Packaged host is missing ${remoteBinsDir}`);
+    }
+    return { bundled: false, version: null, targets: [] };
+  }
+  if (
+    lstatSync(remoteBinsDir).isSymbolicLink() ||
+    !statSync(remoteBinsDir).isDirectory()
+  ) {
+    throw new Error(
+      `Packaged remote-bins must be a regular directory: ${remoteBinsDir}`,
+    );
+  }
+  const manifestPath = join(remoteBinsDir, REMOTE_BINS_MANIFEST);
+  if (
+    !existsSync(manifestPath) ||
+    lstatSync(manifestPath).isSymbolicLink() ||
+    !statSync(manifestPath).isFile()
+  ) {
+    throw new Error(`Packaged host is missing ${manifestPath}`);
+  }
+  let manifest = null;
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  } catch (error) {
+    throw new Error(
+      `Packaged remote-bins manifest ${manifestPath} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+  if (
+    typeof manifest !== "object" ||
+    manifest === null ||
+    typeof manifest.version !== "string" ||
+    manifest.version.length === 0 ||
+    typeof manifest.targets !== "object" ||
+    manifest.targets === null ||
+    Array.isArray(manifest.targets)
+  ) {
+    throw new Error(`Invalid remote-bins manifest structure: ${manifestPath}`);
+  }
+  const targetEntries = Object.entries(manifest.targets);
+  if (targetEntries.length === 0) {
+    throw new Error(
+      `Packaged remote-bins manifest has no targets: ${manifestPath}`,
+    );
+  }
+  for (const [triple, entry] of targetEntries) {
+    validateRemoteBinEntry(remoteBinsDir, triple, entry);
+  }
+  return {
+    bundled: true,
+    version: manifest.version,
+    targets: targetEntries.map(([triple]) => triple).toSorted(),
+  };
 }
 
 /**
@@ -689,6 +865,7 @@ export async function embedDesktopHost({
   cacheDir,
   bloodServer,
   bloodSqlite,
+  remoteBinsDir,
   verifyUniversal = true,
   exec = run,
 }) {
@@ -716,7 +893,18 @@ export async function embedDesktopHost({
   }
   deployHost(root, layout.runtime);
   embedServerAssets(root, layout.assets);
-  buildEmbeddedRemote(root, layout.remoteDist);
+  const resolvedRemoteBinsDir =
+    remoteBinsDir ??
+    (existsSync(join(root, "dist", "remote-bins"))
+      ? join(root, "dist", "remote-bins")
+      : undefined);
+  if (resolvedRemoteBinsDir !== undefined) {
+    embedRemoteBloodBinaries({
+      sourceRemoteBinsDir: resolvedRemoteBinsDir,
+      stagedHostDir: layout.host,
+      root,
+    });
+  }
   embedBloodBinaries({
     resources,
     bloodServer,
@@ -745,7 +933,7 @@ export function assertEmbedded(bundle, options = {}) {
   }
   assertUniversalRuntime(layout.runtime);
   assertEmbeddedAssets(layout.host);
-  assertEmbeddedRemote(layout.host);
+  assertEmbeddedRemoteBins(layout.host, options);
   assertEmbeddedBloodBinaries(bundle, options);
   return layout;
 }

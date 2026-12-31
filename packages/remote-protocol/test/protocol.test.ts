@@ -1,6 +1,6 @@
 /*
- * The framing of the host's connection to the remote program: a 13-byte header and a payload,
- * read as it comes, and the sentinel the relay prints first.
+ * The framing of the host's connection to the remote daemon: a 13-byte header and a payload,
+ * read as it comes, and the sentinel the stdio bridge prints first.
  */
 import { expectPresent } from "../../../test/expect-present";
 import {
@@ -37,10 +37,6 @@ import {
   type ParamsOf,
   type ReplyOf,
 } from "@yuki/remote-protocol";
-import {
-  FrameDecoder as LegacyFrameDecoder,
-  PROTOCOL as legacyProtocol,
-} from "@yuki/remote/protocol";
 
 const frame = (type: number, id: number, ack: number, text: string): Buffer =>
   encodeFrame(type, id, ack, text);
@@ -78,17 +74,6 @@ describe("session.control", () => {
 });
 
 describe("frames", () => {
-  it("keeps the original daemon entry point on the shared wire format", () => {
-    expect(legacyProtocol).toBe(PROTOCOL);
-    expect(
-      new LegacyFrameDecoder().feed(
-        encodeFrame(FrameType.Regular, 1, 0, "hello"),
-      ),
-    ).toEqual([
-      { type: FrameType.Regular, id: 1, ack: 0, payload: Buffer.from("hello") },
-    ]);
-  });
-
   it("are a 13-byte header and the payload: type, the sender's count, its ack, the length", () => {
     const bytes = frame(FrameType.Regular, 7, 42, "hello");
     expect(bytes.length).toBe(HEADER + 5);
@@ -138,11 +123,8 @@ describe("frames", () => {
     // And what is held back for a paused reader is bounded: past what may be retained, the connection is bad.
     const held = new FrameDecoder({ maxFramesPerTurn: 1 });
     const first = frame(FrameType.Regular, 1, 0, "first");
-    expect(
-      held.feed(
-        Buffer.concat([first, Buffer.alloc(MAX_RETAINED - first.length)]),
-      ),
-    ).toHaveLength(1);
+    const filler = Buffer.alloc(MAX_RETAINED - first.length);
+    expect(held.feed(Buffer.concat([first, filler]))).toHaveLength(1);
     expect(held.buffered).toBe(MAX_RETAINED - first.length);
     expect(() => held.feed(Buffer.alloc(first.length + 1))).toThrow(
       /retained/u,
@@ -219,7 +201,8 @@ describe("the sentinel", () => {
     expect(
       reader.feed(Buffer.from("Welcome to the lab\nLast login: yesterday\n")),
     ).toMatchObject({ kind: "waiting" });
-    expect(reader.feed(Buffer.concat([Buffer.from(SENTINEL), rest]))).toEqual({
+    const readyPayload = Buffer.concat([Buffer.from(SENTINEL), rest]);
+    expect(reader.feed(readyPayload)).toEqual({
       kind: "ready",
       rest,
       preamble: "Welcome to the lab\nLast login: yesterday\n",
@@ -250,9 +233,10 @@ describe("the sentinel", () => {
       kind: "refused",
     });
     const lines = new SentinelReader();
-    expect(
-      lines.feed(Buffer.from(`${"line\n".repeat(MAX_PREAMBLE / 5 + 1)}`)),
-    ).toMatchObject({ kind: "refused" });
+    const repeatedLines = "line\n".repeat(MAX_PREAMBLE / 5 + 1);
+    expect(lines.feed(Buffer.from(repeatedLines))).toMatchObject({
+      kind: "refused",
+    });
   });
 
   it("matches the client-contracts remote frame byte ceiling", () => {
@@ -326,7 +310,7 @@ describe("embedded browser remote protocol", () => {
     });
   });
 
-  it("declares all 7 browser RPC methods and 3 daemon push notifications assignable to Record<string, unknown>", () => {
+  it("declares all 7 browser RPC methods and 5 daemon push notifications assignable to Record<string, unknown>", () => {
     const browserMethods: Record<BrowserMethodName, true> = {
       "browser.probe": true,
       "browser.open": true,
@@ -456,8 +440,6 @@ describe("embedded browser remote protocol", () => {
       reason: "idle_timeout",
     };
 
-    // Every param and notification payload must be directly assignable to Record<string, unknown>
-    // so `RemoteProgram.request` -> `#ask` compiles once Wave 2 extends `Methods`.
     const wirePayloads: readonly Record<string, unknown>[] = [
       probeParams,
       openParams,

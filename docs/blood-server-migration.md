@@ -30,7 +30,7 @@
 
 **目标架构**。Blood 负责启动、客户端连接、存储、会话、任务、远端执行和恢复。仅使用 ACP Agent 时，关闭 Yuki 的 Node Host 仍能聊天、执行工具和任务、重启续聊。JS 插件可按需使用独立进程，插件进程退出不能中断其他会话。外部 Agent 自身的运行时与 Yuki 的服务端分开核算。
 
-**进度快照 · 2026-12-30 · Wave 12**。Linux x64 使用临时目录、离线夹具和本机回环验证。下文区分 Node Host 调用 Blood 子服务与独立 Blood Host。首批 macOS、Linux 切换条件见 [Wave 14](#wave-14)。
+**进度快照 · 2026-12-31 · 远端 Blood 统一收口**。SSH 远端执行已全面切换至原生 Blood `yuki-server remote-daemon`（含 `--stdio-bridge`）与跨平台 `remote-bins/<triple>/yuki-server` 分发，旧版 `apps/remote/`、`scripts/remote.mjs` 与 `.TwoFileJs`（`yuki-remote.cjs`）已彻底移除；跨平台共享测试已迁至 `packages/remote-protocol/test/protocol.test.ts`、`packages/reposcan/test/workspace-image.test.ts`、`packages/native/test/sysmon.test.ts` 与 `apps/host/test/blood-remote-stdio-bridge.test.ts`；3 个内置 JS 插件（`code-review`、`generative-ui`、`market-watch`）继续运行在按需隔离的 `blood-plugin-host.ts --worker` 中。首批 macOS、Linux 真机切换条件见 [Wave 14](#wave-14)。
 
 **Wave 9 复审**（[复盘 196](../postmortem/196-leader-driver-retired.md)）。Linux x64 和 Apple Silicon 在存在可执行的 `yuki-server` 时自动选择 Blood Broker。本机 Codex、Claude 的受限启动使用内置 `leader-acp`，复用 [Leader 权限策略](../packages/runtimes/src/leader.ts)。两文件 SSH 部署由 Node 守护进程直接托管 Claude 和受限 Codex，见[复盘 197](../postmortem/197-ssh-cli-session.md)。已撤销 `YUKI_RUNTIME_ADAPTERS=oar`。验收时分开记录注册、启动、首轮、重连，不能从注册表的 17/16 项推断可用性。
 

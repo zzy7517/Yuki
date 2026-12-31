@@ -154,6 +154,15 @@ export function resolveBloodUniversalInputs(env = process.env) {
 }
 
 /**
+ * Resolve optional prebuilt cross-platform remote Blood `yuki-server` binaries
+ * directory (`<dir>/<triple>/yuki-server`) for `Yuki.app/Contents/Resources/host/remote-bins/`.
+ */
+export function resolveRemoteBinsInput(env = process.env) {
+  const rawDir = env.YUKI_REMOTE_BINS_DIR?.trim();
+  return rawDir ? resolve(rawDir) : undefined;
+}
+
+/**
  * Re-sign `Yuki.app` from the inside out after embedding Node, `@yuki/host`,
  * and optional Universal Blood binaries (`host/bin/yuki-server`,
  * `host/bin/libsqlite3.dylib`), preserving any entitlements `nsh package`
@@ -303,6 +312,7 @@ async function main() {
       "x86_64",
     );
     const { bloodServer, bloodSqlite } = resolveBloodUniversalInputs();
+    const remoteBinsDir = resolveRemoteBinsInput();
     const runArray = (cmd, args) => run(cmd, ...args);
     await embedDesktopHost({
       root,
@@ -310,11 +320,13 @@ async function main() {
       cacheDir: join(temp, "yuki-node-runtime"),
       bloodServer,
       bloodSqlite,
+      remoteBinsDir,
       verifyUniversal: true,
       exec: runArray,
     });
     const layout = assertEmbedded(bundle, {
       verifyUniversal: true,
+      requireRemoteBins: Boolean(remoteBinsDir),
       exec: runArray,
     });
     resignBundle({ bundle, identity, entitlementsDir: dir });

@@ -27,7 +27,6 @@
     "@yuki/mcp-bridge": "*",
     "@yuki/places": "*",
     "@yuki/relay-contract": "*",
-    "@yuki/remote": "*",
     "@yuki/remote-protocol": "*",
     "@yuki/reposcan": "*",
     "@yuki/runtimes": "*",
