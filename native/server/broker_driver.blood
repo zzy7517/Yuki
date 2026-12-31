@@ -784,6 +784,134 @@ priv fn subagent_update_parse(raw_json: str) -> (Option<str>, Option<str>, Optio
     )
 }
 
+priv fn session_lody_opt(opt: Option<str>) -> Option<str> {
+    match opt { .Some(s) if !s.trim().is_empty() => .Some(s.trim()), _ => .None }
+}
+
+priv fn session_lody_or(a: Option<str>, b: Option<str>) -> Option<str> {
+    if a.is_some() { a.clone() } else { b.clone() }
+}
+
+priv fn session_lody_ev(root_id: str, move agent_path: Vec<str>, seq: i64, at_ms: i64, move kind: SessionEventKind) -> SessionEvent {
+    SessionEvent { session_id: root_id.clone(), agent_path, span_id: .None, seq, received_at_ms: at_ms, kind }
+}
+
+priv fn session_lody_boot(
+    mut ch: SessionChildren, root_id: str, run_id: str, desc: Option<str>, model: Option<str>, seq: i64, at_ms: i64,
+) -> bool {
+    let bseq = if seq > 0i64 { seq - 1i64 } else { seq }
+    ch.observe_event(session_lody_ev(root_id, [], bseq, at_ms, .TaskStarted {
+        task_id: run_id.clone(), task_type: "agent", description: desc.clone(),
+        child_session_id: .Some(run_id.clone()), model: model.clone(), background: true, ambient: false,
+    }), root_id)
+}
+
+/// Projects Lody Core 0.4.0 `_lody/subagents/event` signals (`subagent`, `subagent_truncated`,
+/// `subagent_lost`) into `SessionChildren` for both Broker and standalone Host.
+pub fn session_apply_lody_subagent_signal(
+    mut ch: SessionChildren, root_id: str, name: str, data: str, seq: i64, at_ms: i64,
+) -> bool {
+    let cur = std.json.Cursor.new(data)
+    let run_id = ext_str(cur, "runId")
+    if run_id.is_empty() { return false }
+    let kb = std.bytes.Bytes.new()
+    kb.push_byte('['); std.json.push_str(mut kb, root_id); kb.push_byte(','); std.json.push_str(mut kb, run_id); kb.push_byte(']')
+    let existing = ch.snapshot_detail(root_id, kb.into_str_lossy(), .None, true)
+    if name == "subagent_lost" {
+        let r = ext_str(cur, "reason")
+        let sum = if r.is_empty() { "Subagent connection lost" } else { "Subagent connection lost ($r)" }
+        let booted = if existing.is_none() { session_lody_boot(mut ch, root_id, run_id, .Some(run_id.clone()), .None, seq, at_ms) } else { false }
+        return ch.observe_event(session_lody_ev(root_id, [], seq, at_ms, .TaskEnded { task_id: run_id, status: "stopped", output: .None, summary: .Some(sum) }), root_id) || booted
+    }
+    if name == "subagent_truncated" {
+        let r = ext_str(cur, "reason")
+        let sum = if r.is_empty() { "Output truncated" } else { "Output truncated ($r)" }
+        let booted = if existing.is_none() { session_lody_boot(mut ch, root_id, run_id, .Some(run_id.clone()), .None, seq, at_ms) } else { false }
+        return ch.observe_event(session_lody_ev(root_id, [], seq, at_ms, .TaskUpdated { task_id: run_id, status: .None, description: .None, summary: .Some(sum) }), root_id) || booted
+    }
+    if name != "subagent" { return false }
+    let kind = ext_str(cur, "type")
+    if kind == "snapshot" && acp_json_opt_field(cur, "snapshot") is .Some(snap) {
+        let st = ext_str(snap, "state")
+        let desc_opt = session_lody_opt(acp_json_opt_str(snap, "description"))
+        let sum_opt = session_lody_opt(acp_json_opt_str(snap, "summary"))
+        let model_opt = session_lody_opt(acp_json_opt_str(snap, "modelId"))
+        let reason_opt: Option<str> = match acp_json_opt_field(snap, "reason") {
+            .Some(r) => session_lody_or(session_lody_opt(acp_json_opt_str(r, "message")), session_lody_opt(acp_json_opt_str(r, "code"))),
+            .None => .None,
+        }
+        let title_opt = session_lody_or(session_lody_opt(acp_json_opt_str(snap, "name")), session_lody_or(desc_opt, sum_opt))
+        let inc_opt: Option<str> = if acp_json_bool_or(snap, "outputIncomplete", false) { .Some("Output incomplete") } else { desc_opt }
+        let eff_sum = session_lody_or(sum_opt, session_lody_or(reason_opt, inc_opt))
+        if st == "pending" || st == "running" {
+            if existing is .Some(d) && d.view.status == .Running {
+                return ch.observe_event(session_lody_ev(root_id, [], seq, at_ms, .TaskUpdated { task_id: run_id, status: .Some("running"), description: title_opt, summary: eff_sum }), root_id)
+            }
+            return ch.observe_event(session_lody_ev(root_id, [], seq, at_ms, .TaskStarted {
+                task_id: run_id.clone(), task_type: "agent", description: session_lody_or(title_opt, .Some(run_id.clone())),
+                child_session_id: .Some(run_id), model: model_opt, background: true, ambient: false,
+            }), root_id)
+        }
+        if st == "completed" || st == "failed" || st == "cancelled" || st == "unknown" {
+            let end_st = if st == "completed" { "completed" } else if st == "failed" { "failed" } else { "stopped" }
+            let booted = if existing.is_none() { session_lody_boot(mut ch, root_id, run_id, session_lody_or(title_opt, .Some(run_id.clone())), model_opt, seq, at_ms) } else { false }
+            return ch.observe_event(session_lody_ev(root_id, [], seq, at_ms, .TaskEnded { task_id: run_id, status: end_st, output: reason_opt, summary: eff_sum }), root_id) || booted
+        }
+        return false
+    }
+    if kind == "progress" && acp_json_opt_field(cur, "progress") is .Some(prog) {
+        let sum_opt = session_lody_opt(acp_json_opt_str(prog, "summary"))
+        let tool_opt: Option<str> = match session_lody_opt(acp_json_opt_str(prog, "lastToolName")) {
+            .Some(t) => .Some("Running $t"),
+            .None => if acp_json_opt_u64(prog, "toolCallCount") is .Some(tc) { .Some("$tc tool calls") }
+                else if acp_json_opt_u64(prog, "turnCount") is .Some(tn) { .Some("Turn $tn") } else { .None },
+        }
+        let booted = if existing.is_none() { session_lody_boot(mut ch, root_id, run_id, .Some(run_id.clone()), .None, seq, at_ms) } else { false }
+        return ch.observe_event(session_lody_ev(root_id, [], seq, at_ms, .TaskUpdated { task_id: run_id, status: .None, description: .None, summary: session_lody_or(sum_opt, tool_opt) }), root_id) || booted
+    }
+    if kind == "output" && acp_json_opt_field(cur, "update") is .Some(upd) {
+        let booted = if existing.is_none() { session_lody_boot(mut ch, root_id, run_id, .Some(run_id.clone()), .None, seq, at_ms) } else { false }
+        let uk = ext_str(upd, "sessionUpdate")
+        if (uk == "agent_message_chunk" || uk == "agent_thought_chunk") && acp_json_opt_field(upd, "content") is .Some(ct) {
+            if acp_extract_content_text(ct) is .Some(txt) && !txt.is_empty() {
+                return ch.observe_event(session_lody_ev(root_id, [run_id], seq, at_ms, .TextDelta { text: txt, message_id: acp_json_opt_str(upd, "messageId") }), root_id) || booted
+            }
+        } else if uk == "tool_call" || uk == "tool_call_update" {
+            let cid = ext_str(upd, "toolCallId")
+            if !cid.is_empty() {
+                let st = ext_str(upd, "status")
+                let body: Option<str> = match acp_json_opt_field(upd, "content") { .Some(cf) => acp_extract_content_text(cf), .None => .None }
+                if st == "completed" || st == "failed" {
+                    let parts: Vec<SessionToolOutputPart> = match body { .Some(t) if !t.is_empty() => [.Text { text: t }], _ => [] }
+                    return ch.observe_event(session_lody_ev(root_id, [run_id], seq, at_ms, .ToolCallEnded { call_id: cid, parts, failed: st == "failed", exit_code: .None }), root_id) || booted
+                }
+                if uk == "tool_call" {
+                    let tn = session_lody_or(session_lody_opt(acp_json_opt_str(upd, "name")), session_lody_or(session_lody_opt(acp_json_opt_str(upd, "title")), session_lody_opt(acp_json_opt_str(upd, "kind")))) ?? "tool"
+                    return ch.observe_event(session_lody_ev(root_id, [run_id], seq, at_ms, .ToolCallStarted { call_id: cid, tool: tn, input: session_lody_opt(acp_json_opt_str(upd, "title")) }), root_id) || booted
+                }
+                if session_lody_or(body, session_lody_opt(acp_json_opt_str(upd, "title"))) is .Some(inp) {
+                    return ch.observe_event(session_lody_ev(root_id, [run_id], seq, at_ms, .ToolCallInput { call_id: cid, input: inp }), root_id) || booted
+                }
+            }
+        } else if uk == "plan" && acp_json_opt_field(upd, "entries") is .Some(arr) {
+            let pick: Option<str> = .None
+            let it = arr
+            loop {
+                let .Some(el) = acp_json_next_elem(mut it) else { break }
+                if session_lody_opt(acp_json_opt_str(el, "content")) is .Some(ct) {
+                    if ext_str(el, "status") == "in_progress" { pick = .Some(ct); break }
+                    if pick.is_none() { pick = .Some(ct) }
+                }
+            }
+            if pick.is_some() {
+                return ch.observe_event(session_lody_ev(root_id, [], seq, at_ms, .TaskUpdated { task_id: run_id, status: .None, description: .None, summary: pick }), root_id) || booted
+            }
+        }
+        return booted
+    }
+    false
+}
+
 pub fn broker_goal_json(goal: Option<str>, status: Option<str>, budget: Option<i64>) -> str {
     let .Some(obj) = goal else { return "null" }
     let w = std.json.Writer.with_capacity(128)
@@ -971,6 +1099,17 @@ pub fn broker_ingest_driver_events(
                     extra_notifies.push(broker_control_receipt(conn_gen,host_id,session_id,BrokerControlReceipt {
                         turn: ext_str(src,"turnId"),op: "cancelSubagent",id: ext_str(src,"requestId"),outcome,
                     }))
+                }
+                if name == "subagent" || name == "subagent_truncated" || name == "subagent_lost" {
+                    if std.mem.take(mut session.engine) is .Some(eng) {
+                        if session_apply_lody_subagent_signal(mut eng.children, session_id, name, data, rseq, at_ms) {
+                            children_dirty = true
+                        }
+                        if eng.phase == .Idle {
+                            skip_fold_for_idle_child = true
+                        }
+                        session.engine = .Some(move eng)
+                    }
                 }
                 if name == "session_metadata"
                     && acp_json_opt_field(src,"activity") is .Some(act)
