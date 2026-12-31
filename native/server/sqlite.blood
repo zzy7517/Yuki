@@ -15,16 +15,16 @@ pub const SQLITE_ERR_TRAILING_SQL: i32 = -5
 pub const SQLITE_ERR_EMPTY_SQL: i32 = -6
 pub const SQLITE_ERR_NULL_COLUMN: i32 = -7
 
-shareable extern service SqliteFfi {
+pub shareable extern service SqliteFfi {
     fn init() -> i32 = "yuki_sqlite_init"
     fn version(mut out: [u8]) -> i32 = "yuki_sqlite_version"
     fn libversion_number() -> i32 = "yuki_sqlite_libversion_number"
-    fn open(path: [u8], flags: i32, @ptr mut out_db: [u64]) -> i32 = "yuki_sqlite_open"
-    fn open_readonly(path: [u8], live_wal_reader: i32, @ptr mut out_db: [u64]) -> i32 = "yuki_sqlite_open_readonly"
+    fn open(path: [u8], flags: i32, mut out_db: u64) -> i32 = "yuki_sqlite_open"
+    fn open_readonly(path: [u8], live_wal_reader: i32, mut out_db: u64) -> i32 = "yuki_sqlite_open_readonly"
     fn close(db: u64) -> i32 = "yuki_sqlite_close"
     fn busy_timeout(db: u64, ms: i32) -> i32 = "yuki_sqlite_busy_timeout"
-    fn exec(db: u64, sql: [u8], mut err_buf: [u8], @ptr mut err_len: [u32]) -> i32 = "yuki_sqlite_exec"
-    fn prepare(db: u64, sql: [u8], @ptr mut out_stmt: [u64]) -> i32 = "yuki_sqlite_prepare"
+    fn exec(db: u64, sql: [u8], mut err_buf: [u8], mut err_len: u32) -> i32 = "yuki_sqlite_exec"
+    fn prepare(db: u64, sql: [u8], mut out_stmt: u64) -> i32 = "yuki_sqlite_prepare"
     fn bind_int64(stmt: u64, idx: i32, val: i64) -> i32 = "yuki_sqlite_bind_int64"
     fn bind_text(stmt: u64, idx: i32, val: [u8]) -> i32 = "yuki_sqlite_bind_text"
     fn bind_null(stmt: u64, idx: i32) -> i32 = "yuki_sqlite_bind_null"
@@ -55,12 +55,6 @@ pub linear struct SqliteStmt {
 pub enum StepResult {
     Row
     Done
-}
-
-priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    b.push_str(s)
-    b
 }
 
 priv fn read_errmsg_raw(db_raw: u64) -> str needs { SqliteFfi } {
@@ -112,14 +106,13 @@ pub fn SqliteDb.open(path: str, busy_timeout_ms: i32) -> SqliteDb needs { Sqlite
     if init_rc != SQLITE_OK {
         fail ServerError.Sqlite { code: init_rc, detail: "failed to load libsqlite3 via dlopen" }
     }
-    let pbytes = str_to_bytes(path)
-    let out_db: Vec<u64> = [0]
+    let out_db: u64 = 0
     let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-    let rc = SqliteFfi.open(pbytes.view_of(), flags, mut out_db.slice_mut(0, 1))
-    if rc != SQLITE_OK || out_db[0] == 0 {
+    let rc = SqliteFfi.open(path, flags, mut out_db)
+    if rc != SQLITE_OK || out_db == 0 {
         fail ServerError.Sqlite { code: rc, detail: "sqlite3_open_v2 failed for $path" }
     }
-    let db = SqliteDb { raw: out_db[0] }
+    let db = SqliteDb { raw: out_db }
     let timeout_rc = SqliteFfi.busy_timeout(db.raw, busy_timeout_ms)
     if timeout_rc != SQLITE_OK {
         let msg = read_errmsg_raw(db.raw)
@@ -145,13 +138,12 @@ pub fn SqliteDb.open_readonly(path: str, busy_timeout_ms: i32) -> SqliteDb needs
     if init_rc != SQLITE_OK {
         fail ServerError.Sqlite { code: init_rc, detail: "failed to load libsqlite3 via dlopen" }
     }
-    let pbytes = str_to_bytes(path)
-    let out_db: Vec<u64> = [0]
-    let rc = SqliteFfi.open_readonly(pbytes.view_of(), 1, mut out_db.slice_mut(0, 1))
-    if rc != SQLITE_OK || out_db[0] == 0 {
+    let out_db: u64 = 0
+    let rc = SqliteFfi.open_readonly(path, 1, mut out_db)
+    if rc != SQLITE_OK || out_db == 0 {
         fail ServerError.Sqlite { code: rc, detail: "yuki_sqlite_open_readonly failed for $path" }
     }
-    let db = SqliteDb { raw: out_db[0] }
+    let db = SqliteDb { raw: out_db }
     let timeout_rc = SqliteFfi.busy_timeout(db.raw, busy_timeout_ms)
     if timeout_rc != SQLITE_OK {
         let msg = read_errmsg_raw(db.raw)
@@ -180,13 +172,12 @@ pub fn SqliteDb.close_quiet(move db: SqliteDb) needs { SqliteFfi } {
 
 /// Executes one or more semicolon-separated SQL statements.
 pub fn SqliteDb.exec(db: SqliteDb, sql: str) needs { SqliteFfi } fails { ServerError } {
-    let sbytes = str_to_bytes(sql)
     let err_buf = std.bytes.Bytes.new()
     err_buf.resize(512, 0)
-    let err_len: Vec<u32> = [0]
-    let rc = SqliteFfi.exec(db.raw, sbytes.view_of(), mut err_buf.slice_mut(0, 512), mut err_len.slice_mut(0, 1))
+    let err_len: u32 = 0
+    let rc = SqliteFfi.exec(db.raw, sql, mut err_buf.slice_mut(0, 512), mut err_len)
     if rc != SQLITE_OK {
-        let len = if err_len[0].to_u64() > 512 { 512 } else { err_len[0].to_u64() }
+        let len = if err_len.to_u64() > 512 { 512 } else { err_len.to_u64() }
         let detail = if len > 0 {
             err_buf.truncate(len)
             err_buf.into_str_lossy()
@@ -200,20 +191,19 @@ pub fn SqliteDb.exec(db: SqliteDb, sql: str) needs { SqliteFfi } fails { ServerE
 /// Prepares a single parameterized SQL statement. Rejects empty/whitespace SQL and trailing
 /// multi-statement SQL (`pzTail`).
 pub fn SqliteDb.prepare(db: SqliteDb, sql: str) -> SqliteStmt needs { SqliteFfi } fails { ServerError } {
-    let sbytes = str_to_bytes(sql)
-    let out_stmt: Vec<u64> = [0]
-    let rc = SqliteFfi.prepare(db.raw, sbytes.view_of(), mut out_stmt.slice_mut(0, 1))
+    let out_stmt: u64 = 0
+    let rc = SqliteFfi.prepare(db.raw, sql, mut out_stmt)
     if rc == SQLITE_ERR_EMPTY_SQL {
         fail ServerError.Sqlite { code: rc, detail: "prepare rejected empty or whitespace-only SQL" }
     }
     if rc == SQLITE_ERR_TRAILING_SQL {
         fail ServerError.Sqlite { code: rc, detail: "prepare rejected trailing multi-statement SQL" }
     }
-    if rc != SQLITE_OK || out_stmt[0] == 0 {
+    if rc != SQLITE_OK || out_stmt == 0 {
         let msg = read_errmsg_raw(db.raw)
         fail ServerError.Sqlite { code: rc, detail: "prepare failed: $msg" }
     }
-    SqliteStmt { raw: out_stmt[0], db_raw: db.raw }
+    SqliteStmt { raw: out_stmt, db_raw: db.raw }
 }
 
 /// Begins an IMMEDIATE transaction, runs `body`, commits on success, or rolls back on failure.
@@ -274,8 +264,7 @@ pub fn SqliteStmt.bind_i64(stmt: SqliteStmt, idx: i32, val: i64) needs { SqliteF
 }
 
 pub fn SqliteStmt.bind_text(stmt: SqliteStmt, idx: i32, val: str) needs { SqliteFfi } fails { ServerError } {
-    let bytes = str_to_bytes(val)
-    let rc = SqliteFfi.bind_text(stmt.raw, idx, bytes.view_of())
+    let rc = SqliteFfi.bind_text(stmt.raw, idx, val)
     if rc != SQLITE_OK {
         fail ServerError.Sqlite { code: rc, detail: read_errmsg_raw(stmt.db_raw) }
     }
@@ -421,11 +410,10 @@ test "sqlite open_readonly handles clean WAL (zero sidecars + special URI chars)
         assert !std.sys.Fs.exists(shm_path)?
 
         {
-            let pbytes = str_to_bytes(clean_path)
-            let out_ro: Vec<u64> = [0]
-            let ro_rc = SqliteFfi.open_readonly(pbytes.view_of(), 0, mut out_ro.slice_mut(0, 1))
-            assert ro_rc == SQLITE_OK && out_ro[0] != 0
-            let ro_clean = SqliteDb { raw: out_ro[0] }
+            let out_ro: u64 = 0
+            let ro_rc = SqliteFfi.open_readonly(clean_path, 0, mut out_ro)
+            assert ro_rc == SQLITE_OK && out_ro != 0
+            let ro_clean = SqliteDb { raw: out_ro }
             defer ro_clean.close_quiet()
             assert ro_clean.query_text("SELECT val FROM items WHERE id = 1;")? == "clean-wal"
             assert ro_clean.query_i64("PRAGMA query_only;")? == 1
@@ -494,11 +482,10 @@ test "sqlite open_readonly handles clean WAL (zero sidecars + special URI chars)
 
         // Offline open (live_wal_reader=0) on the SAME active WAL DB MUST detect -wal/-shm and see the row!
         {
-            let lpbytes = str_to_bytes(live_path)
-            let out_off: Vec<u64> = [0]
-            let off_rc = SqliteFfi.open_readonly(lpbytes.view_of(), 0, mut out_off.slice_mut(0, 1))
-            assert off_rc == SQLITE_OK && out_off[0] != 0
-            let off_ro = SqliteDb { raw: out_off[0] }
+            let out_off: u64 = 0
+            let off_rc = SqliteFfi.open_readonly(live_path, 0, mut out_off)
+            assert off_rc == SQLITE_OK && out_off != 0
+            let off_ro = SqliteDb { raw: out_off }
             defer off_ro.close_quiet()
             assert off_ro.query_text("SELECT body FROM log WHERE id = 1;")? == "uncheckpointed-wal-row"
         }

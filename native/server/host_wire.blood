@@ -28,8 +28,6 @@ pub const HOST_WS_CLOSE_UNSUPPORTED: u16 = 1003
 pub const HOST_WS_CLOSE_INVALID_PAYLOAD: u16 = 1007
 pub const HOST_WS_CLOSE_TOO_BIG: u16 = 1009
 
-priv const HOST_B64_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
 // ============================================================================
 // Pure Blood SHA-1 (FIPS 180-4) + RFC 4648 Base64 (zero OpenSSL / libc.so.6 only)
 // ============================================================================
@@ -146,123 +144,31 @@ pub fn host_sha1(data: [u8]) -> std.bytes.Bytes {
     digest
 }
 
-/// Encodes `src` bytes as standard RFC 4648 Base64 in pure Blood.
+/// Encodes `src` bytes as standard RFC 4648 Base64.
 pub fn host_base64_encode(src: [u8]) -> str {
-    let n = src.len
-    if n == 0 {
-        return ""
-    }
-    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
-    let i: u64 = 0
-    while i < n {
-        let b0 = src[i].to_u32()
-        let has1 = i + 1 < n
-        let has2 = i + 2 < n
-        let b1 = if has1 { src[i + 1].to_u32() } else { 0u32 }
-        let b2 = if has2 { src[i + 2].to_u32() } else { 0u32 }
-        let triple = (b0 << 16) | (b1 << 8) | b2
-        out.push_byte(HOST_B64_ALPHABET.byte(((triple >> 18) & 63u32).to_u64()))
-        out.push_byte(HOST_B64_ALPHABET.byte(((triple >> 12) & 63u32).to_u64()))
-        if has1 {
-            out.push_byte(HOST_B64_ALPHABET.byte(((triple >> 6) & 63u32).to_u64()))
-        } else {
-            out.push_byte('=')
-        }
-        if has2 {
-            out.push_byte(HOST_B64_ALPHABET.byte((triple & 63u32).to_u64()))
-        } else {
-            out.push_byte('=')
-        }
-        i += 3
-    }
-    out.into_str_lossy()
+    std.enc.base64_str(src, .Standard)
 }
 
-priv fn host_b64_val(b: u8) -> i32 {
-    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
-    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 26 }
-    if b >= '0' && b <= '9' { return (b - '0').to_i32() + 52 }
-    if b == '+' { return 62 }
-    if b == '/' { return 63 }
-    -1
-}
-
-/// Decodes standard RFC 4648 Base64 into raw bytes in pure Blood.
+/// Decodes standard RFC 4648 Base64 into raw bytes.
 pub fn host_base64_decode(src: str) -> std.bytes.Bytes fails { ServerError } {
-    let n = src.len()
-    if n == 0 {
-        return std.bytes.Bytes.new()
+    let decoded = try {
+        std.enc.base64_decode_vec(src, .Standard)?
+    } catch {
+        std.Malformed { .. } => fail ServerError.InvalidArg { detail: "invalid base64" },
     }
-    if n % 4 != 0 {
-        fail ServerError.InvalidArg { detail: "invalid base64 length" }
-    }
-    let out = std.bytes.Bytes.with_capacity((n / 4) * 3)
-    let i: u64 = 0
-    while i < n {
-        let c0 = src.byte(i)
-        let c1 = src.byte(i + 1)
-        let c2 = src.byte(i + 2)
-        let c3 = src.byte(i + 3)
-        let v0 = host_b64_val(c0)
-        let v1 = host_b64_val(c1)
-        if v0 < 0 || v1 < 0 {
-            fail ServerError.InvalidArg { detail: "invalid base64 character" }
-        }
-        let pad2 = c2 == '='
-        let pad3 = c3 == '='
-        if pad2 && !pad3 {
-            fail ServerError.InvalidArg { detail: "invalid base64 padding" }
-        }
-        if (pad2 || pad3) && i + 4 != n {
-            fail ServerError.InvalidArg { detail: "base64 padding before end" }
-        }
-        let v2 = if pad2 { 0 } else { host_b64_val(c2) }
-        let v3 = if pad3 { 0 } else { host_b64_val(c3) }
-        if v2 < 0 || v3 < 0 {
-            fail ServerError.InvalidArg { detail: "invalid base64 character" }
-        }
-        let triple = (v0.to_u32() << 18) | (v1.to_u32() << 12) | (v2.to_u32() << 6) | v3.to_u32()
-        out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
-        if !pad2 {
-            out.push_byte(((triple >> 8) & 0xFFu32).to_u8())
-        }
-        if !pad3 {
-            out.push_byte((triple & 0xFFu32).to_u8())
-        }
-        i += 4
-    }
-    out
+    std.bytes.Bytes.from_vec(move decoded)
 }
 
 /// Computes RFC 6455 `Sec-WebSocket-Accept` = `Base64(SHA-1(key || GUID))`.
 pub fn host_ws_accept_key(sec_ws_key: str) -> str {
     let trimmed = sec_ws_key.trim()
-    let combined = std.bytes.Bytes.with_capacity(trimmed.len() + HOST_WS_GUID.len())
-    combined.push_str(trimmed)
-    combined.push_str(HOST_WS_GUID)
-    let digest = host_sha1(combined.view_of())
-    host_base64_encode(digest.view_of())
+    let digest = host_sha1("$trimmed$HOST_WS_GUID")
+    std.enc.base64_str(digest, .Standard)
 }
 
 // ============================================================================
 // HTTP header parsing, constant-time Bearer auth gate, and WebSocket upgrade
 // ============================================================================
-
-priv fn wire_ascii_lower(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-}
-
-priv fn wire_eq_ci(a: str, b: str) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    for i in 0..a.len() {
-        if wire_ascii_lower(a.byte(i)) != wire_ascii_lower(b.byte(i)) {
-            return false
-        }
-    }
-    true
-}
 
 priv fn wire_sub(text: str, start: u64, end: u64) -> str {
     if end <= start || start >= text.len() {
@@ -299,7 +205,7 @@ pub fn host_header_get(headers_text: str, target_name: str) -> Option<str> {
         }
         if colon > pos && colon < line_end {
             let name = wire_sub(headers_text, pos, colon).trim()
-            if wire_eq_ci(name, target_name) {
+            if std.text.eq_ignore_ascii_case(name, target_name) {
                 return .Some(wire_sub(headers_text, colon + 1, line_end).trim())
             }
         }
@@ -325,7 +231,7 @@ priv fn wire_header_contains_token_ci(val: str, token: str) -> bool {
             end += 1
         }
         let piece = wire_sub(val, pos, end).trim()
-        if wire_eq_ci(piece, token) {
+        if std.text.eq_ignore_ascii_case(piece, token) {
             return true
         }
         pos = end + 1
@@ -338,12 +244,8 @@ pub fn host_token_matches(candidate: str, expected: str) -> bool {
     if candidate.is_empty() || expected.is_empty() {
         return false
     }
-    let cb = std.bytes.Bytes.with_capacity(candidate.len())
-    cb.push_str(candidate)
-    let eb = std.bytes.Bytes.with_capacity(expected.len())
-    eb.push_str(expected)
-    let cd = std.crypto.sha256(cb.view_of())
-    let ed = std.crypto.sha256(eb.view_of())
+    let cd = std.crypto.sha256(candidate)
+    let ed = std.crypto.sha256(expected)
     let diff: u8 = 0u8
     for i in 0u64..32u64 {
         diff |= cd[i] ^ ed[i]
@@ -356,7 +258,7 @@ pub fn host_extract_request_token(headers_text: str) -> Option<str> {
     if host_header_get(headers_text, "authorization") is .Some(auth) {
         if auth.len() > 7 {
             let prefix = wire_sub(auth, 0, 7)
-            if wire_eq_ci(prefix, "bearer ") {
+            if std.text.eq_ignore_ascii_case(prefix, "bearer ") {
                 let tok = wire_sub(auth, 7, auth.len()).trim()
                 if !tok.is_empty() {
                     return .Some(tok)
@@ -399,7 +301,7 @@ pub fn host_ws_check_upgrade(method: str, path: str, headers_text: str) -> HostW
     let is_ws_path = path == "/ws" || path == "/wire"
     let upgrade_hdr = host_header_get(headers_text, "upgrade")
     let wants_ws = match upgrade_hdr {
-        .Some(u) => wire_eq_ci(u, "websocket"),
+        .Some(u) => std.text.eq_ignore_ascii_case(u, "websocket"),
         .None => false,
     }
     if !is_ws_path && !wants_ws {
@@ -556,8 +458,8 @@ pub fn host_ws_decode_frame(buf: std.bytes.Bytes, max_frame_bytes: u64) -> HostW
 
 /// Reassembles fragmented WebSocket Text messages while permitting interleaved control frames.
 pub struct HostWsFragmenter {
-    in_progress: bool
-    buf: std.bytes.Bytes
+    pub in_progress: bool
+    pub buf: std.bytes.Bytes
 }
 
 pub fn HostWsFragmenter.new() -> HostWsFragmenter {
@@ -579,81 +481,7 @@ pub enum HostWsEvent {
 
 /// Strict RFC 3629 UTF-8 validator (rejects overlong encodings, UTF-16 surrogates, > U+10FFFF, and truncated sequences).
 pub fn host_is_valid_utf8(data: [u8]) -> bool {
-    let n = data.len
-    let i: u64 = 0
-    while i < n {
-        let b0 = data[i]
-        if b0 <= 0x7Fu8 {
-            i += 1
-            continue
-        }
-        if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
-            if i + 1 >= n { return false }
-            let b1 = data[i + 1]
-            if (b1 & 0xC0u8) != 0x80u8 { return false }
-            i += 2
-            continue
-        }
-        if b0 == 0xE0u8 {
-            if i + 2 >= n { return false }
-            let b1 = data[i + 1]
-            let b2 = data[i + 2]
-            if b1 < 0xA0u8 || b1 > 0xBFu8 || (b2 & 0xC0u8) != 0x80u8 { return false }
-            i += 3
-            continue
-        }
-        if (b0 >= 0xE1u8 && b0 <= 0xECu8) || (b0 >= 0xEEu8 && b0 <= 0xEFu8) {
-            if i + 2 >= n { return false }
-            let b1 = data[i + 1]
-            let b2 = data[i + 2]
-            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return false }
-            i += 3
-            continue
-        }
-        if b0 == 0xEDu8 {
-            if i + 2 >= n { return false }
-            let b1 = data[i + 1]
-            let b2 = data[i + 2]
-            if b1 < 0x80u8 || b1 > 0x9Fu8 || (b2 & 0xC0u8) != 0x80u8 { return false }
-            i += 3
-            continue
-        }
-        if b0 == 0xF0u8 {
-            if i + 3 >= n { return false }
-            let b1 = data[i + 1]
-            let b2 = data[i + 2]
-            let b3 = data[i + 3]
-            if b1 < 0x90u8 || b1 > 0xBFu8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
-                return false
-            }
-            i += 4
-            continue
-        }
-        if b0 >= 0xF1u8 && b0 <= 0xF3u8 {
-            if i + 3 >= n { return false }
-            let b1 = data[i + 1]
-            let b2 = data[i + 2]
-            let b3 = data[i + 3]
-            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
-                return false
-            }
-            i += 4
-            continue
-        }
-        if b0 == 0xF4u8 {
-            if i + 3 >= n { return false }
-            let b1 = data[i + 1]
-            let b2 = data[i + 2]
-            let b3 = data[i + 3]
-            if b1 < 0x80u8 || b1 > 0x8Fu8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
-                return false
-            }
-            i += 4
-            continue
-        }
-        return false
-    }
-    true
+    std.bytes.is_valid_utf8(data)
 }
 
 /// Validates RFC 6455 §7.4.1 / §7.4.2 wire close status codes.
@@ -795,9 +623,7 @@ pub fn host_ws_encode_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8])
 
 /// Encodes a server UTF-8 Text frame into `out`.
 pub fn host_ws_encode_text(mut out: std.bytes.Bytes, text: str) {
-    let b = std.bytes.Bytes.with_capacity(text.len())
-    b.push_str(text)
-    host_ws_encode_frame(mut out, HOST_WS_OP_TEXT, b.view_of())
+    host_ws_encode_frame(mut out, HOST_WS_OP_TEXT, text)
 }
 
 /// Encodes a server Pong frame echoing `payload` into `out`.
