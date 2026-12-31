@@ -162,7 +162,12 @@ describe("client shard execution", () => {
     const app = join(root, "apps", "client");
     mkdirSync(join(root, "scripts"));
     mkdirSync(join(app, "test", "nested"), { recursive: true });
-    const files = ["a.test.tsx", "nested/b.test.ts", "c.test.tsx"];
+    const files = [
+      ...Array.from({ length: 16 }, (_, i) => `ui-${i}.test.tsx`),
+      "nested/b.test.ts",
+      "task-workspace.test.tsx",
+      "leader-workspace.test.tsx",
+    ];
     for (const file of files) {
       writeFileSync(join(app, "test", file), "fixture");
     }
@@ -172,12 +177,16 @@ describe("client shard execution", () => {
        if (!${JSON.stringify(files)}.every(f => existsSync("test/" + f))) process.exit(1);
        appendFileSync("calls", process.argv.slice(2).join(" ") + "\n");`,
     );
-    for (const index of [1, 2]) {
-      const result = await runClientShard({ index, total: 2 }, root);
+    for (let index = 1; index <= 8; index += 1) {
+      const result = await runClientShard({ index, total: 8 }, root);
       expect(result.code).toBe(0);
     }
     const calls = readFileSync(join(app, "calls"), "utf8").trim().split("\n");
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(8);
+    expect(calls).toContain(`test ${join("test", "task-workspace.test.tsx")}`);
+    expect(calls).toContain(
+      `test ${join("test", "leader-workspace.test.tsx")}`,
+    );
     const paths = calls.flatMap((call) => {
       const [command, ...args] = call.split(" ");
       expect(command).toBe("test");
@@ -199,8 +208,9 @@ describe("Commit gate workflow wiring", () => {
     expect(checkYml).toContain(
       "node scripts/ci-test-shard.mjs host ${{ matrix.shard }}/4",
     );
+    expect(checkYml).toContain("shard: [1, 2, 3, 4, 5, 6, 7, 8]");
     expect(checkYml).toContain(
-      "node scripts/ci-test-shard.mjs client ${{ matrix.shard }}/4",
+      "node scripts/ci-test-shard.mjs client ${{ matrix.shard }}/8",
     );
     expect(checkYml).toContain("needs: prepare-client");
     expect(checkYml).toContain("apps/client/target/debug");
