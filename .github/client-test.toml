@@ -1,0 +1,8 @@
+# Only installed by the Linux headless test jobs. NSH otherwise builds
+# dependencies at -O3 even in dev. Leave its per-crate hot paths intact.
+[profile.dev.package."*"]
+opt-level = 0
+debug = false
+
+[profile.dev]
+debug = false
