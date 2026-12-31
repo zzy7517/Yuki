@@ -18,13 +18,13 @@ import {
 } from "../../../ui";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
-import { problemText } from "../../../services/problem-text";
 import { runtimeLogo } from "../../../components/runtime-logos";
 import { SettingsPageContainer } from "../layout";
 import { LetterBox, leadingBoxWidth } from "../section";
 import {
   accountIdentitySummary,
   compactQuotaSummary,
+  createLocalCliApproval,
   formatCommandArgs,
   isCustomAcpRuntime,
   isFailedReason,
@@ -60,8 +60,10 @@ function ProviderRow(props: {
 }): JSX.Element {
   const c = colors();
   const host = useHost();
-  const approving = signal(false);
-  const approvalError = signal("");
+  const { approving, approvalError, approveLocal } = createLocalCliApproval(
+    props,
+    () => props.runtime.id,
+  );
 
   const custom = (): boolean => isCustomAcpRuntime(props.runtime);
   const probing = (): boolean =>
@@ -155,24 +157,6 @@ function ProviderRow(props: {
       ...(autoStartSignIn ? { autoStartSignIn: true } : {}),
     });
   };
-
-  async function approveLocal(): Promise<void> {
-    if (approving()) {
-      return;
-    }
-    approving.set(true);
-    approvalError.set("");
-    try {
-      await props.listing.configureRuntime(props.machine, {
-        runtime: props.runtime.id,
-        reuseLocalCli: true,
-      });
-    } catch (error) {
-      approvalError.set(problemText(error, host.names));
-    } finally {
-      approving.set(false);
-    }
-  }
 
   const version = (): string | undefined => versionOf(props.runtime);
 

@@ -430,6 +430,44 @@ function BuiltinPathSection(props: {
   );
 }
 
+export function createLocalCliApproval(
+  props: {
+    listing: RuntimeListing;
+    machine: MachineView;
+    onUpdated?: () => void;
+  },
+  runtime: () => AgentRuntime,
+): {
+  approving: () => boolean;
+  approvalError: () => string;
+  approveLocal: () => Promise<void>;
+} {
+  const host = useHost();
+  const approving = signal(false);
+  const approvalError = signal("");
+
+  async function approveLocal(): Promise<void> {
+    if (approving()) {
+      return;
+    }
+    approving.set(true);
+    approvalError.set("");
+    try {
+      await props.listing.configureRuntime(props.machine, {
+        runtime: runtime(),
+        reuseLocalCli: true,
+      });
+      props.onUpdated?.();
+    } catch (error) {
+      approvalError.set(problemText(error, host.names));
+    } finally {
+      approving.set(false);
+    }
+  }
+
+  return { approving, approvalError, approveLocal };
+}
+
 function BuiltinDialogBody(props: {
   initial: AgentRuntimeInfo;
   autoStartSignIn?: boolean;
@@ -440,8 +478,10 @@ function BuiltinDialogBody(props: {
   onUpdated?: () => void;
 }): JSX.Element {
   const host = useHost();
-  const approving = signal(false);
-  const approveError = signal("");
+  const { approving, approvalError, approveLocal } = createLocalCliApproval(
+    props,
+    () => props.initial.id,
+  );
 
   const runtime = (): AgentRuntimeInfo =>
     props.listing
@@ -481,25 +521,6 @@ function BuiltinDialogBody(props: {
     (isIsolatedProfileRuntime(runtime().id) ||
       isMultiAccountRestrictedRuntime(runtime().id));
 
-  async function approveLocal(): Promise<void> {
-    if (approving()) {
-      return;
-    }
-    approving.set(true);
-    approveError.set("");
-    try {
-      await props.listing.configureRuntime(props.machine, {
-        runtime: runtime().id,
-        reuseLocalCli: true,
-      });
-      props.onUpdated?.();
-    } catch (error) {
-      approveError.set(problemText(error, host.names));
-    } finally {
-      approving.set(false);
-    }
-  }
-
   return (
     <View style={{ padding: space[16], gap: space[16] }}>
       <If
@@ -527,9 +548,9 @@ function BuiltinDialogBody(props: {
               onPress={() => void approveLocal()}
             />
           </View>
-          <If when={approveError() !== ""}>
+          <If when={approvalError() !== ""}>
             <Label variant="small" tone="red">
-              {approveError()}
+              {approvalError()}
             </Label>
           </If>
         </View>
