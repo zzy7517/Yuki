@@ -30,9 +30,7 @@ it("checks the container before returning a complete bounded frame", async () =>
       height: 1,
       data,
     });
-    expect(
-      await workspaceImage(mime, bytes.subarray(0, bytes.length - 2)),
-    ).toBeUndefined();
+    expect(await workspaceImage(mime, bytes.subarray(0, -2))).toBeUndefined();
     expect(
       await workspaceImage(mime, Buffer.from("<svg onload='alert(1)'/>")),
     ).toBeUndefined();
@@ -45,7 +43,7 @@ it("checks the container before returning a complete bounded frame", async () =>
   }
 });
 
-function chunk(type: string, payload: Buffer) {
+function chunk(type: string, payload: Buffer): Buffer {
   const out = Buffer.alloc(payload.length + 12);
   out.writeUInt32BE(payload.length);
   out.write(type, 4);
@@ -74,10 +72,11 @@ it("checks PNG integrity, pixel count and the complete file size, not just a pre
     png.subarray(33),
   ]);
   expect(await workspaceImage("image/png", large)).toBeUndefined();
-  const insert = (extra: Buffer) =>
+  const insert = (extra: Buffer): Buffer =>
     Buffer.concat([png.subarray(0, 33), extra, png.subarray(33)]);
+  const animatedChunk = chunk("acTL", Buffer.alloc(8));
   expect(
-    await workspaceImage("image/png", insert(chunk("acTL", Buffer.alloc(8)))),
+    await workspaceImage("image/png", insert(animatedChunk)),
   ).toBeUndefined();
   for (const excess of [0, 1]) {
     const bytes = insert(
@@ -86,8 +85,9 @@ it("checks PNG integrity, pixel count and the complete file size, not just a pre
         Buffer.alloc(WORKSPACE_IMAGE_BYTES - png.length - 12 + excess),
       ),
     );
-    expect((await workspaceImage("image/png", bytes))?.data.length).toBe(
-      excess ? undefined : Math.ceil(bytes.length / 3) * 4,
+    const frame = await workspaceImage("image/png", bytes);
+    expect(frame?.data.length).toBe(
+      excess === 0 ? Math.ceil(bytes.length / 3) * 4 : undefined,
     );
   }
 });
@@ -95,7 +95,7 @@ it("checks PNG integrity, pixel count and the complete file size, not just a pre
 it("rejects every truncated prefix and oversized unsigned chunk lengths", async () => {
   for (const [mime, data] of examples) {
     const bytes = Buffer.from(data, "base64");
-    for (let length = 0; length < bytes.length; length++) {
+    for (let length = 0; length < bytes.length; length += 1) {
       expect(
         await workspaceImage(mime, bytes.subarray(0, length)),
       ).toBeUndefined();

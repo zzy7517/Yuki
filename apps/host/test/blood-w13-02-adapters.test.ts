@@ -1439,7 +1439,7 @@ done
       }, "explicit override chat reply");
     }, 45_000);
 
-    it("fails closed on missing bundle, wrong SHA-256 digest, wrong version, symlink traversal, and verifies SSH 2-file legacy fallback", async () => {
+    it("fails closed on missing bundle, wrong SHA-256 digest, wrong version, symlink traversal, and rejects retired verify-legacy mode", async () => {
       const root = makeTempDir("ys-w13-02-fail-");
       const binDir = join(root, "isolated-bin");
       const bundleDir = join(root, "adapters");
@@ -1561,37 +1561,17 @@ done
         available: true,
       });
 
-      // 5. SSH remote cache missing native bundle -> verified 2-file legacy fallback!
+      // 5. Retired verify-legacy CLI mode fails closed; empty SSH remote cache reports missing_bundle.
       const sshCacheDir = join(root, "ssh-empty-cache");
-      const legacyDir = join(root, "legacy-remote");
       const sshDataDir = makePrivateDataDir(root, "ssh-data");
       mkdirSync(sshCacheDir, { recursive: true });
-      mkdirSync(legacyDir, { recursive: true });
-      const progBody = "/* yuki-remote */ module.exports = {};\n";
-      const relayBody = "/* yuki-remote-relay */ module.exports = {};\n";
-      writeFileSync(join(legacyDir, "yuki-remote.cjs"), progBody, "utf8");
-      writeFileSync(
-        join(legacyDir, "yuki-remote-relay.cjs"),
-        relayBody,
-        "utf8",
-      );
-      writeFileSync(
-        join(legacyDir, "yuki-remote.meta.json"),
-        JSON.stringify({
-          file: "apps/remote/dist/yuki-remote.cjs",
-          sha256: sha256Hex(progBody),
-          relay: {
-            file: "apps/remote/dist/yuki-remote-relay.cjs",
-            sha256: sha256Hex(relayBody),
-          },
-        }),
-        "utf8",
-      );
-      execFileSync(
-        process.execPath,
-        [bundleScript, "verify-legacy", "--dir", legacyDir],
-        { encoding: "utf8" },
-      );
+      expect(() =>
+        execFileSync(
+          process.execPath,
+          [bundleScript, "verify-legacy", "--dir", sshCacheDir],
+          { stdio: "pipe" },
+        ),
+      ).toThrow();
 
       const sshHost = await launchStandaloneBloodHost({
         dataDir: sshDataDir,
@@ -1600,7 +1580,6 @@ done
         sqliteLib: resolveTestSqliteLib(),
         env: buildIsolatedEnv(root, [binDir], {
           YUKI_REMOTE_CACHE_DIR: sshCacheDir,
-          YUKI_LEGACY_REMOTE_DIR: legacyDir,
         }),
       });
       hosts.push(sshHost);
@@ -1613,12 +1592,12 @@ done
       });
       expect(sshCheck).toEqual({
         kind: "update",
-        installed: "legacy-2file",
+        installed: "missing_bundle",
         latest: "1.12.0",
-        available: false,
+        available: true,
       });
 
-      // 6. Symlinked manifest.json on SshRemoteCache MUST fail closed with symlink_blocked (NEVER downgrade to legacy-2file!).
+      // 6. Symlinked manifest.json on SshRemoteCache MUST fail closed with symlink_blocked.
       const outsideMan = join(root, "outside-manifest.json");
       writeFileSync(
         outsideMan,

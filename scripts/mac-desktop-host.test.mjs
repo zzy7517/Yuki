@@ -11,18 +11,18 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
 import {
   DARWIN_NODE,
   NODE_VERSION,
-  REMOTE_BUNDLE_FILES,
+  REMOTE_BINS_MANIFEST,
+  REMOTE_BIN_NAME,
   REQUIRED_ARTIFACT_TEMPLATES,
   SERVER_ASSET_PATHS,
   UNIVERSAL_MACOS_ARCHES,
@@ -30,13 +30,13 @@ import {
   assertEmbedded,
   assertEmbeddedAssets,
   assertEmbeddedBloodBinaries,
-  assertEmbeddedRemote,
+  assertEmbeddedRemoteBins,
   assertUniversalRuntime,
-  buildEmbeddedRemote,
   checkHostEntry,
   createUniversalBinary,
   deployHostArgs,
   embedBloodBinaries,
+  embedRemoteBloodBinaries,
   embedServerAssets,
   findMachOBinaries,
   hostLayout,
@@ -56,6 +56,18 @@ const JAVA_CLASS = Buffer.concat([
   Buffer.alloc(64),
 ]);
 const LINUX_ELF = Buffer.from("7f454c4602010100", "hex");
+const LINUX_ELF64_X86_64 = (() => {
+  const buf = Buffer.alloc(64);
+  Buffer.from("7f454c4602010100", "hex").copy(buf, 0);
+  buf.writeUInt16LE(62, 18);
+  return buf;
+})();
+const LINUX_ELF64_ARM64 = (() => {
+  const buf = Buffer.alloc(64);
+  Buffer.from("7f454c4602010100", "hex").copy(buf, 0);
+  buf.writeUInt16LE(183, 18);
+  return buf;
+})();
 const WINDOWS_PE = Buffer.from("4d5a900003000000", "hex");
 const WASM_MODULE = Buffer.from("0061736d01000000", "hex");
 
@@ -88,10 +100,7 @@ test("places the launcher beside the nsh bundle and Node beside the host", () =>
     "/App/Contents/Resources/host/node/arm64/bin/node",
   );
   assert.equal(layout.runtime, "/App/Contents/Resources/host/runtime");
-  assert.equal(
-    layout.remoteDist,
-    "/App/Contents/Resources/host/apps/remote/dist",
-  );
+  assert.equal(layout.remoteBins, "/App/Contents/Resources/host/remote-bins");
   assert.equal(layout.bin, "/App/Contents/Resources/host/bin");
   assert.equal(
     layout.bloodServer,
@@ -223,28 +232,15 @@ test("assertUniversalRuntime rejects single-arch or empty native stores and acce
   assertUniversalRuntime(dir);
 });
 
-function writeValidRemoteFixture(remoteDist) {
-  mkdirSync(remoteDist, { recursive: true });
-  const programBody = "module.exports = 'remote-program';\n";
-  const relayBody = "module.exports = 'remote-relay';\n";
-  writeFileSync(join(remoteDist, REMOTE_BUNDLE_FILES.program), programBody);
-  writeFileSync(join(remoteDist, REMOTE_BUNDLE_FILES.relay), relayBody);
-  const sha256 = (text) => createHash("sha256").update(text).digest("hex");
-  writeFileSync(
-    join(remoteDist, REMOTE_BUNDLE_FILES.meta),
-    `${JSON.stringify(
-      {
-        file: `apps/remote/dist/${REMOTE_BUNDLE_FILES.program}`,
-        sha256: sha256(programBody),
-        relay: {
-          file: `apps/remote/dist/${REMOTE_BUNDLE_FILES.relay}`,
-          sha256: sha256(relayBody),
-        },
-      },
-      null,
-      2,
-    )}\n`,
-  );
+function writeValidRemoteBinsSource(sourceDir) {
+  for (const [triple, bytes] of [
+    ["linux-x86_64-gnu", LINUX_ELF64_X86_64],
+    ["linux-arm64-gnu", LINUX_ELF64_ARM64],
+  ]) {
+    const dir = join(sourceDir, triple);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, REMOTE_BIN_NAME), bytes, { mode: 0o755 });
+  }
 }
 
 function setReadOnlyRecursive(rootDir, readOnly) {
@@ -285,7 +281,7 @@ function writeValidAssetsFixture(assetsDir) {
   );
 }
 
-test("a bundle without the host payload, universal native packages, assets, or remote dist is not a packaged desktop host", (t) => {
+test("a bundle without the host payload, universal native packages, or assets is not a packaged desktop host", (t) => {
   assert.throws(() => assertEmbedded("/missing/Yuki.app"), /missing/u);
 
   const bundle = mkdtempSync(join(tmpdir(), "yuki-bundle-"));
@@ -314,13 +310,11 @@ test("a bundle without the host payload, universal native packages, assets, or r
   assert.throws(() => assertEmbedded(bundle), /missing.*artifacts-libs/u);
 
   writeValidAssetsFixture(layout.assets);
-  assert.throws(
-    () => assertEmbedded(bundle),
-    /missing.*yuki-remote\.meta\.json/u,
-  );
-
-  writeValidRemoteFixture(layout.remoteDist);
   assert.equal(assertEmbedded(bundle).runtime, layout.runtime);
+  assert.throws(
+    () => assertEmbedded(bundle, { requireRemoteBins: true }),
+    /missing.*remote-bins/u,
+  );
 });
 
 test("embedServerAssets copies native/server/assets and packaging uses @yuki/browser-engine companion", (t) => {
@@ -363,200 +357,102 @@ test("embedServerAssets copies native/server/assets and packaging uses @yuki/bro
   assert.ok(!agentBin.includes("apps/host/src/browser-companion.ts"));
 });
 
-test("assertEmbeddedRemote rejects missing, malformed, escaped, empty, or hash-mismatched remote artifacts", (t) => {
-  const hostDir = mkdtempSync(join(tmpdir(), "yuki-remote-assert-"));
-  t.after(() => {
-    rmSync(hostDir, { recursive: true, force: true });
-  });
-  const remoteDist = join(hostDir, "apps", "remote", "dist");
-
-  assert.throws(() => {
-    assertEmbeddedRemote(hostDir);
-  }, /missing.*yuki-remote\.meta\.json/u);
-
-  mkdirSync(remoteDist, { recursive: true });
-  writeFileSync(join(remoteDist, REMOTE_BUNDLE_FILES.meta), "{not-json");
-  assert.throws(() => {
-    assertEmbeddedRemote(hostDir);
-  }, /not valid JSON/u);
-
-  writeValidRemoteFixture(remoteDist);
-  assertEmbeddedRemote(hostDir);
-
-  // Tamper with relay bytes -> checksum mismatch
-  writeFileSync(
-    join(remoteDist, REMOTE_BUNDLE_FILES.relay),
-    "module.exports = 'tampered';\n",
-  );
-  assert.throws(() => {
-    assertEmbeddedRemote(hostDir);
-  }, /relay checksum/u);
-
-  // Empty program file -> rejected
-  writeValidRemoteFixture(remoteDist);
-  writeFileSync(join(remoteDist, REMOTE_BUNDLE_FILES.program), "");
-  assert.throws(() => {
-    assertEmbeddedRemote(hostDir);
-  }, /program is empty/u);
-
-  // Missing relay file -> rejected
-  writeValidRemoteFixture(remoteDist);
-  rmSync(join(remoteDist, REMOTE_BUNDLE_FILES.relay));
-  assert.throws(() => {
-    assertEmbeddedRemote(hostDir);
-  }, /missing.*yuki-remote-relay\.cjs/u);
-
-  // Absolute path in meta -> rejected
-  writeValidRemoteFixture(remoteDist);
-  const metaPath = join(remoteDist, REMOTE_BUNDLE_FILES.meta);
-  const badMeta = JSON.parse(readFileSync(metaPath, "utf8"));
-  badMeta.file = join(remoteDist, REMOTE_BUNDLE_FILES.program);
-  writeFileSync(metaPath, `${JSON.stringify(badMeta, null, 2)}\n`);
-  assert.throws(() => {
-    assertEmbeddedRemote(hostDir);
-  }, /invalid program path/u);
-});
-
-function makeBundleFixture(t) {
-  // Canonicalize tmpdir so macOS /var -> /private/var symlinks match Node's resolved paths.
-  const rawRoot = mkdtempSync(join(tmpdir(), "yuki-build-edit-"));
-  const root = realpathSync(rawRoot);
-  t.after(() => {
-    rmSync(root, { recursive: true, force: true });
-  });
-  const repo = resolve(import.meta.dirname, "..");
-  const dist = join(root, "apps/remote/dist");
-  writeValidRemoteFixture(dist);
-  const put = (name, contents) => {
-    mkdirSync(dirname(join(root, name)), { recursive: true });
-    writeFileSync(join(root, name), contents);
-  };
-  put("scripts/remote.mjs", readFileSync(join(repo, "scripts/remote.mjs")));
-  put("apps/remote/package.json", '{"version":"1.0.0"}');
-  put("tsconfig.base.json", "{}");
-  put("apps/remote/tsconfig.json", '{"extends":"../../tsconfig.base.json"}');
-  put("apps/remote/src/main.ts", "console.log(__LIBRARY_MIGRATIONS__);");
-  put("apps/remote/src/relay-main.ts", "console.log('relay');");
-  put("packages/machine-library/src/library-migrations.json", '["test"]');
-  put("packages/machine-library/src/migrations/test.sql", "SELECT 1;");
-  for (const file of [
-    "pnpm-workspace.yaml",
-    "pnpm-lock.yaml",
-    "patches/test.patch",
-    "LICENSE",
-  ]) {
-    put(file, "");
-  }
-  return { dist, put, repo, root };
-}
-
-test("a remote build resolves import.meta properties without changing strings", (t) => {
-  const { dist, put, repo, root } = makeBundleFixture(t);
-  const compiler = createRequire(
-    join(repo, "apps/remote/package.json"),
-  ).resolve("esbuild");
-  put("apps/remote/node_modules/esbuild/package.json", '{"main":"index.mjs"}');
-  put(
-    "apps/remote/node_modules/esbuild/index.mjs",
-    `export { build } from ${JSON.stringify(pathToFileURL(compiler).href)};`,
-  );
-  put(
-    "apps/remote/src/main.ts",
-    `
-    console.log(JSON.stringify([
-      import.meta.dir, import.meta.dirname, import.meta.url, "import.meta.dir"
-    ]));
-  `,
-  );
-  const options = {
-    cwd: root,
-    encoding: "utf8",
-    env: { ...process.env, HOME: root, USERPROFILE: root },
-    timeout: 30_000,
-  };
-  const built = spawnSync(
-    process.execPath,
-    ["scripts/remote.mjs", "build"],
-    options,
-  );
-  assert.equal(built.status, 0, built.stderr);
-  const program = join(dist, REMOTE_BUNDLE_FILES.program);
-  const run = spawnSync(process.execPath, [program], options);
-  assert.equal(run.status, 0, run.stderr);
-  assert.deepEqual(JSON.parse(run.stdout), [
-    dist,
-    dist,
-    pathToFileURL(program).href,
-    "import.meta.dir",
-  ]);
-});
-
-test("an edit during a remote build preserves the previous program, relay and manifest", (t) => {
-  const { dist, put, repo, root } = makeBundleFixture(t);
-  // Delay the edit until esbuild has consumed both entry graphs. Only the
-  // scratch checkout changes, and the real compiler writes all three builds.
-  const compiler = createRequire(
-    join(repo, "apps/remote/package.json"),
-  ).resolve("esbuild");
-  put("apps/remote/node_modules/esbuild/package.json", '{"main":"index.mjs"}');
-  put(
-    "apps/remote/node_modules/esbuild/index.mjs",
-    `
-    import { appendFileSync } from "node:fs";
-    import * as esbuild from ${JSON.stringify(pathToFileURL(compiler).href)};
-    export async function build(options) {
-      const result = await esbuild.build(options);
-      if (options.entryPoints[0].endsWith("relay-main.ts")) appendFileSync(process.env.EDIT, "\\n");
-      return result;
-    }
-  `,
-  );
-  for (const name of [
-    "apps/remote/src/main.ts",
-    "tsconfig.base.json",
-    "packages/machine-library/src/migrations/test.sql",
-  ]) {
-    const run = spawnSync(
-      process.execPath,
-      ["scripts/remote.mjs", "build", "--out", dist],
-      {
-        cwd: root,
-        encoding: "utf8",
-        env: { ...process.env, HOME: root, EDIT: name },
-      },
-    );
-    assert.notEqual(run.status, 0, name);
-    assert.match(run.stderr, /changed during build/u);
-    assert.ok(run.stderr.includes(name), run.stderr);
-    assertEmbeddedRemote(root);
-    assert.equal(
-      readFileSync(join(dist, REMOTE_BUNDLE_FILES.program), "utf8"),
-      "module.exports = 'remote-program';\n",
-    );
-    assert.equal(readdirSync(dist).length, 3);
-  }
-});
-
-test("buildEmbeddedRemote builds fresh remote artifacts directly into Resources/host/apps/remote/dist and passes read-only verification", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "yuki-build-remote-"));
+test("embedRemoteBloodBinaries stages verified ELF targets with 0644 mode and SHA-256 manifest, and assertEmbeddedRemoteBins catches tampering", async (t) => {
+  const { resolveRemoteBinsInput } = await import("./mac-release.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "yuki-remote-bins-"));
   t.after(() => {
     setReadOnlyRecursive(dir, false);
     rmSync(dir, { recursive: true, force: true });
   });
-  const repoRoot = resolve(import.meta.dirname, "..");
+  const sourceDir = join(dir, "dist-remote-bins");
   const layout = hostLayout(join(dir, "Yuki.app", "Contents", "Resources"));
-  buildEmbeddedRemote(repoRoot, layout.remoteDist);
-  assertEmbeddedRemote(layout.host);
+  mkdirSync(layout.host, { recursive: true });
 
-  const meta = JSON.parse(
-    readFileSync(join(layout.remoteDist, REMOTE_BUNDLE_FILES.meta), "utf8"),
+  // Absent remote-bins is optional unless requireRemoteBins is set.
+  assert.deepEqual(assertEmbeddedRemoteBins(layout.host), {
+    bundled: false,
+    version: null,
+    targets: [],
+  });
+  assert.throws(
+    () => assertEmbeddedRemoteBins(layout.host, { requireRemoteBins: true }),
+    /missing.*remote-bins/u,
   );
-  assert.equal(meta.file, "apps/remote/dist/yuki-remote.cjs");
-  assert.equal(meta.relay.file, "apps/remote/dist/yuki-remote-relay.cjs");
 
-  // Simulate read-only App Translocation mount and verify metadata + files stay readable.
+  writeValidRemoteBinsSource(sourceDir);
+  const repoRoot = resolve(import.meta.dirname, "..");
+  const staged = embedRemoteBloodBinaries({
+    sourceRemoteBinsDir: sourceDir,
+    stagedHostDir: layout.host,
+    root: repoRoot,
+  });
+  assert.equal(staged.bundled, true);
+  assert.equal(staged.remoteBinsDir, layout.remoteBins);
+  assert.equal(staged.manifest.version, "0.1.0-n0");
+  assert.deepEqual(Object.keys(staged.manifest.targets).toSorted(), [
+    "linux-arm64-gnu",
+    "linux-x86_64-gnu",
+  ]);
+
+  // Linux ELF files must be packaged as non-executable 0644 data resources
+  // and skipped by findMachOBinaries so Apple notarization stays clean.
+  for (const triple of ["linux-x86_64-gnu", "linux-arm64-gnu"]) {
+    const binPath = join(layout.remoteBins, triple, REMOTE_BIN_NAME);
+    assert.equal(statSync(binPath).mode & 0o777, 0o644);
+  }
+  assert.deepEqual(findMachOBinaries(layout.remoteBins), []);
+
+  const verified = assertEmbeddedRemoteBins(layout.host, {
+    requireRemoteBins: true,
+  });
+  assert.deepEqual(verified, {
+    bundled: true,
+    version: "0.1.0-n0",
+    targets: ["linux-arm64-gnu", "linux-x86_64-gnu"],
+  });
+
+  // Read-only App Translocation check passes cleanly.
   setReadOnlyRecursive(layout.host, true);
-  assertEmbeddedRemote(layout.host);
+  assertEmbeddedRemoteBins(layout.host, { requireRemoteBins: true });
+  setReadOnlyRecursive(layout.host, false);
+
+  // Tampering bytes without changing size triggers checksum mismatch.
+  const x64Bin = join(layout.remoteBins, "linux-x86_64-gnu", REMOTE_BIN_NAME);
+  const tampered = Buffer.from(LINUX_ELF64_X86_64);
+  tampered[63] = 255;
+  writeFileSync(x64Bin, tampered);
+  assert.throws(
+    () => assertEmbeddedRemoteBins(layout.host),
+    /checksum mismatch.*linux-x86_64-gnu/u,
+  );
+
+  // Wrong ELF architecture for target triple is rejected at staging time.
+  const wrongArchSrc = join(dir, "wrong-arch");
+  mkdirSync(join(wrongArchSrc, "linux-arm64-gnu"), { recursive: true });
+  writeFileSync(
+    join(wrongArchSrc, "linux-arm64-gnu", REMOTE_BIN_NAME),
+    LINUX_ELF64_X86_64,
+  );
+  assert.throws(
+    () =>
+      embedRemoteBloodBinaries({
+        sourceRemoteBinsDir: wrongArchSrc,
+        stagedHostDir: join(dir, "host-wrong"),
+        root: repoRoot,
+      }),
+    /header does not match target linux-arm64-gnu/u,
+  );
+
+  // Malformed manifest JSON is rejected.
+  writeFileSync(join(layout.remoteBins, REMOTE_BINS_MANIFEST), "{bad");
+  assert.throws(() => assertEmbeddedRemoteBins(layout.host), /not valid JSON/u);
+
+  // resolveRemoteBinsInput reads YUKI_REMOTE_BINS_DIR cleanly.
+  assert.equal(resolveRemoteBinsInput({}), undefined);
+  assert.equal(
+    resolveRemoteBinsInput({ YUKI_REMOTE_BINS_DIR: sourceDir }),
+    resolve(sourceDir),
+  );
 });
 
 // Stage every production workspace package once, using only relocatable links between them.
@@ -583,7 +479,7 @@ function stageHost(root, runtime) {
           "node_modules",
           name,
         );
-        stage((folder === "remote" ? "apps/" : "packages/") + folder, pkg);
+        stage(`packages/${folder}`, pkg);
         symlinkSync(relative(dirname(link), pkg), link);
       } else {
         symlinkSync(join(from, "node_modules", name), link);
@@ -594,60 +490,41 @@ function stageHost(root, runtime) {
   stage("apps/host", runtime);
 }
 
-test("relocated read-only Yuki.app host loads embedded remote bundle via bundleOf without scripts/", (t) => {
+test("relocated read-only Yuki.app host verifies embedded remote-bins and runs entry outside checkout", (t) => {
   const rawDir = mkdtempSync(join(tmpdir(), "yuki-packaged-ro-e2e-"));
   const dir = realpathSync(rawDir);
   const home = mkdtempSync(join(tmpdir(), "yuki-packaged-home-"));
+  const sourceBins = mkdtempSync(join(tmpdir(), "yuki-remote-bins-src-"));
   t.after(() => {
     setReadOnlyRecursive(dir, false);
     rmSync(dir, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
+    rmSync(sourceBins, { recursive: true, force: true });
   });
   const root = resolve(import.meta.dirname, "..");
   const layout = hostLayout(join(dir, "Yuki.app", "Contents", "Resources"));
 
   stageHost(root, layout.runtime);
-  buildEmbeddedRemote(root, layout.remoteDist);
-  assertEmbeddedRemote(layout.host);
-  const built = JSON.parse(
-    readFileSync(join(layout.remoteDist, REMOTE_BUNDLE_FILES.meta), "utf8"),
-  );
-  for (const name of [
-    "tsconfig.base.json",
-    "apps/remote/tsconfig.json",
-    "packages/host-core/tsconfig.json",
-    "packages/host-core/src/json-columns.ts",
-    "packages/mcp-bridge/src/jsonrpc-bridge.ts",
-    "packages/machine-library/src/migrations/0025-mcp-catalog.sql",
-    "apps/remote/src/relay-main.ts",
-  ]) {
-    assert.equal(
-      built.inputs[name],
-      createHash("sha256")
-        .update(readFileSync(join(root, name)))
-        .digest("hex"),
-      name,
-    );
-  }
-  assert.ok(
-    !Object.keys(built.inputs).some((path) => path.startsWith("apps/host/")),
-  );
-
-  const expectedMeta = JSON.parse(
-    readFileSync(join(layout.remoteDist, REMOTE_BUNDLE_FILES.meta), "utf8"),
-  );
+  writeValidRemoteBinsSource(sourceBins);
+  const staged = embedRemoteBloodBinaries({
+    sourceRemoteBinsDir: sourceBins,
+    stagedHostDir: layout.host,
+    root,
+  });
 
   // Lock the entire packaged app tree read-only (App Translocation simulation).
   setReadOnlyRecursive(join(dir, "Yuki.app"), true);
 
-  assertEmbeddedRemote(layout.host);
+  const verified = assertEmbeddedRemoteBins(layout.host, {
+    requireRemoteBins: true,
+  });
+  assert.deepEqual(verified.targets, ["linux-arm64-gnu", "linux-x86_64-gnu"]);
   const version = checkHostEntry(process.execPath, layout.runtime, home);
   assert.match(version, /^\d+\.\d+\.\d+/u);
-  const loadedMeta = JSON.parse(
-    readFileSync(join(layout.remoteDist, REMOTE_BUNDLE_FILES.meta), "utf8"),
+  const loadedManifest = JSON.parse(
+    readFileSync(join(layout.remoteBins, REMOTE_BINS_MANIFEST), "utf8"),
   );
-  assert.equal(loadedMeta.sha256, expectedMeta.sha256);
-  assert.equal(loadedMeta.relay.sha256, expectedMeta.relay.sha256);
+  assert.deepEqual(loadedManifest, staged.manifest);
 });
 
 test("the relocated host loads its real entry, Blood launcher, and plugin worker outside the workspace", (t) => {

@@ -10,7 +10,7 @@
  *   (and optional Blood-ACP) comparison. Build "node scripts/native.mjs server:build" first.
  *
  * Exercises REAL Yuki Host (`apps/host/src/host.ts`), LocalDaemon (`apps/host/src/local-daemon`),
- * SessionBroker (`@yuki/remote/daemon` or compiled Blood `yuki-server broker`), SQLite store,
+ * SessionBroker (compiled Blood `yuki-server broker`), SQLite store,
  * MCP HTTP-to-stdio bridge, and WebSocket Wire client (`@yuki/client-transport`) against an
  * offline deterministic mock agent running in an isolated temporary directory.
  *

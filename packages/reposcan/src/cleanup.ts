@@ -1,7 +1,7 @@
 /*
  * What a task's worktree holds, and taking it away as a cleanup asks: the rules both programs
  * apply — the host on its own machine (`apps/host/src/tasks/cleanup.ts`) and the remote program
- * on a machine reached over ssh (`apps/remote/src/daemon/services.ts`) — beside the making of one
+ * on a machine reached over ssh (`yuki-server remote-daemon`) — beside the making of one
  * (`worktree.ts`), whose one rule of a finished task's worktree (`removeWorktree` there) is these
  * with nothing asked for.
  *

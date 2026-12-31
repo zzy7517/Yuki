@@ -99,7 +99,6 @@
         "apps/**/test/**",
         "packages/**/test/**",
         "apps/host/test/**",
-        "apps/remote/test/**",
         "apps/client/test/**"
       ],
       "rules": {

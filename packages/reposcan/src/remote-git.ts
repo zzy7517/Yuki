@@ -1,6 +1,6 @@
 /*
  * Shared remote Git safety rules used across `@yuki/reposcan`, `@yuki/places`,
- * `@yuki/remote`, and `@yuki/host`:
+ * `yuki-server remote-daemon` and `@yuki/host`:
  * - `isValidBranchRef`: strict `git check-ref-format` + refspec-injection guard;
  * - non-interactive SSH / external-transport CLI flags (`BatchMode=yes`,
  *   `protocol.ext.allow=never`, `credential.interactive=never`);

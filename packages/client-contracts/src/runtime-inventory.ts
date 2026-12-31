@@ -38,7 +38,7 @@ export interface SlashList {
   status?: "ok" | "partial" | "unavailable" | "unsupported";
 }
 
-/** Maximum payload size of a single remote-daemon frame (`apps/remote` `MAX_FRAME`). */
+/** Maximum payload size of a single remote-daemon frame (`MAX_FRAME`). */
 export const REMOTE_MAX_FRAME_BYTES = 4 * 1024 * 1024;
 
 /** Exact base64 character length for a payload of `bytes` raw bytes. */

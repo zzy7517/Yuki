@@ -5,7 +5,7 @@
  * - Zero runtime import cycles across `apps/host/src`, `packages/reposcan/src`, and `packages/native/src`
  * - Strict directional boundaries across U / S / T / G / H / M (including transitive re-exports)
  * - Deleted legacy wrappers/files/symbols stay deleted (zero dual-track re-introduction)
- * - Distribution isolation: Cloudflare Worker, SSH bootstrap relay, and client/nsh never pull `core.gen.mjs`
+ * - Distribution isolation: Cloudflare Worker and client/nsh never pull `core.gen.mjs`
  *
  * Headless static AST audit; never touches `~/.yuki`.
  */
@@ -123,11 +123,6 @@ function resolveRelative(fromFile: string, specifier: string): string | null {
   return null;
 }
 
-function isInside(file: string, dir: string): boolean {
-  const rel = path.relative(dir, file);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
-}
-
 function findRuntimeCycles(rootDir: string): string[] {
   const files = listCodeFiles(rootDir);
   const fileSet = new Set(files);
@@ -226,6 +221,8 @@ describe("P6 cross-module dependency & ownership boundaries", () => {
       "apps/host/src/tasks/cleanup-policy.ts",
       "packages/reposcan/src/workspace-comparison-rules.ts",
       "packages/reposcan/src/worktree-base-rules.ts",
+      "apps/remote",
+      "scripts/remote.mjs",
     ];
     for (const rel of deletedFiles) {
       expect(existsSync(path.join(ROOT, rel)), `${rel} must stay deleted`).toBe(
@@ -234,7 +231,7 @@ describe("P6 cross-module dependency & ownership boundaries", () => {
     }
   });
 
-  it("isolates Cloudflare Worker, SSH bootstrap relay, and client/nsh from core.gen.mjs and host engines", () => {
+  it("isolates Cloudflare Worker and client/nsh from core.gen.mjs and host engines", () => {
     // 1. Cloudflare Worker must ONLY touch `@yuki/native/transport` or `transport.gen.mjs`, never core/runtime/host.
     const workerLeaks: string[] = [];
     for (const file of listCodeFiles(
@@ -258,44 +255,7 @@ describe("P6 cross-module dependency & ownership boundaries", () => {
     }
     expect(workerLeaks).toEqual([]);
 
-    // 2. SSH bootstrap relay (`apps/remote/src/relay-main.ts`, `relay.ts`) must NOT import core.gen.mjs, transport.gen.mjs, or runtime.mjs.
-    const relayEntries = [
-      path.join(ROOT, "apps/remote/src/relay-main.ts"),
-      path.join(ROOT, "apps/remote/src/relay.ts"),
-    ];
-    const relayLeaks: string[] = [];
-    const visitedRelay = new Set<string>();
-    const walkRelay = (file: string): void => {
-      if (visitedRelay.has(file)) {
-        return;
-      }
-      visitedRelay.add(file);
-      for (const { specifier } of collectModuleSpecs(
-        file,
-        readFileSync(file, "utf8"),
-      )) {
-        const forbidden =
-          specifier === "@yuki/native" ||
-          specifier.includes("core.gen") ||
-          specifier.includes("transport.gen") ||
-          specifier.includes("runtime.mjs") ||
-          specifier.startsWith("@yuki/reposcan");
-        if (forbidden) {
-          relayLeaks.push(`${path.relative(ROOT, file)} -> ${specifier}`);
-        }
-        const resolved = resolveRelative(file, specifier);
-        if (resolved !== null && isInside(resolved, ROOT)) {
-          walkRelay(resolved);
-        }
-      }
-    };
-    for (const entry of relayEntries) {
-      expect(isRegularFile(entry)).toBe(true);
-      walkRelay(entry);
-    }
-    expect(relayLeaks).toEqual([]);
-
-    // 3. Client (nsh) and client-* packages must NEVER import @yuki/native or any *.gen.mjs.
+    // 2. Client (nsh) and client-* packages must NEVER import @yuki/native or any *.gen.mjs.
     const clientRoots = [
       path.join(ROOT, "apps/client/src"),
       path.join(ROOT, "packages/client-contracts/src"),

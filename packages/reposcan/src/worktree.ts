@@ -1,7 +1,7 @@
 /*
  * A task's worktree, made: the rules both programs apply — the host on its own machine
  * (`apps/host/src/tasks/workspace.ts`) and the remote program on a machine reached over ssh
- * (`apps/remote/src/daemon/services.ts`) — where each had a copy, line for line, and the two had
+ * (`yuki-server remote-daemon`) — where each had a copy, line for line, and the two had
  * drifted.
  *
  * What is here is the knowledge: the branch a worktree is made on (`branches.ts`), the git

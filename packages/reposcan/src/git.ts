@@ -2,7 +2,7 @@
  * Git's environment, the one every git of the two programs is run in: the host's for a project's
  * worktree (`apps/host/src/tasks/workspace.ts`), for a question about a directory and for a new
  * repository (`apps/host/src/git.ts`), and the remote program's for the same worktree and for
- * what the host asks of its git (`apps/remote/src/daemon/services.ts`). In the environment it
+ * what the host asks of its git (`yuki-server remote-daemon`). In the environment it
  * starts with there may be a variable naming another repository (`GIT_DIR`, `GIT_WORK_TREE`: the
  * host is a coding tool's process, and a machine's login shell may export one), and a prompt of
  * any kind would wait on a person who is not there.

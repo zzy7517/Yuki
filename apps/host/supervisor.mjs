@@ -24,7 +24,7 @@
  * (`<dataDir>/upgrade-status.json`, the same file the host writes: the fields are the
  * contract's, `UpgradeStatusView`, and two of its own, `owner` and `pid`):
  *
- * 1. `stopping`: the new builds are swapped in (`apps/client/dist`, `apps/remote/dist`: what
+ * 1. `stopping`: the new builds are swapped in (`apps/client/dist`: what
  *    the host built into `.upgrade-next` beside the old ones; the old ones are kept in
  *    `.upgrade-prev` until the new host holds).
  * 2. `backing-up`: the database (`VACUUM INTO`, checked), under `<dataDir>/backups/`; the last
