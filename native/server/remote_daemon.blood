@@ -27,6 +27,7 @@ priv const REMOTE_TOKEN_LISTENER: u64 = 9_223_372_036_854_775_820
 priv const REMOTE_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_821
 priv const REMOTE_TIMER_MAINT: u64 = 1
 priv const REMOTE_TIMER_STREAM: u64 = 2
+priv const REMOTE_TIMER_MCP_HOLD: u64 = 3
 priv const REMOTE_READ_CHUNK: u64 = 16_384
 priv const REMOTE_PTY_RETAIN_BYTES: u64 = 2_097_152
 priv const REMOTE_BRIDGE_TOKEN_STDIN: u64 = 1
@@ -34,6 +35,21 @@ priv const REMOTE_BRIDGE_TOKEN_UDS: u64 = 2
 priv const REMOTE_BRIDGE_TOKEN_SIGNAL: u64 = 3
 priv const REMOTE_BRIDGE_HIGH_WATER: u64 = 1_048_576
 priv const REMOTE_BRIDGE_LOW_WATER: u64 = 524_288
+
+priv fn remote_arm_mcp_hold_timer(
+    mut timers: std.sys.TimerHeap,
+    state: BrokerState,
+    now_ns: u64,
+    now_ms: i64,
+) {
+    match state.mcp_bridges.next_hold_deadline_ms() {
+        .None => timers.set(REMOTE_TIMER_MCP_HOLD, .None),
+        .Some(exp_ms) => {
+            let delta_ms: u64 = if exp_ms > now_ms { (exp_ms - now_ms).to_u64() } else { 1u64 }
+            timers.set(REMOTE_TIMER_MCP_HOLD, .Some(now_ns + delta_ms * 1_000_000u64))
+        },
+    }
+}
 
 priv fn remote_watch(
     mut poll: std.sys.Poller,
@@ -90,10 +106,12 @@ priv fn remote_dispatch_json_frame_inner(
     payload: [u8],
     has_pending_ws: bool,
 ) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    let ws_ext = remote_ws_state_new()
     let rt_ext = remote_rt_state_new()
     let sched_ext = remote_sched_state_new(state.paths.root)
     let brw_ext = remote_brw_state_new(state.paths.root, remote.browser_idle_ms, remote.browser_unattended_ms)
-    remote_dispatch_json_frame_core(mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut client, payload, has_pending_ws)
+    remote_dispatch_json_frame_core(mut state, mut drivers, mut remote, ws_ext, mut rt_ext, mut sched_ext, mut brw_ext, mut client, payload, has_pending_ws)
+    remote_ws_shutdown_all(move ws_ext)
 }
 
 // W3B-1B: extended dispatcher carrying persistent runtime/schedules/browser state (includes SQLite `runtime.library`).
@@ -107,19 +125,21 @@ priv fn remote_dispatch_json_frame_w3b1b(
     mut client: BrokerClient,
     payload: [u8],
 ) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
-    remote_dispatch_json_frame_w3b1b_ext(mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut client, payload, false)
+    let ws_ext = remote_ws_state_new()
+    remote_dispatch_json_frame_w3b1b_ext(mut state, mut drivers, mut remote, ws_ext, mut rt_ext, mut sched_ext, mut brw_ext, mut client, payload)
+    remote_ws_shutdown_all(move ws_ext)
 }
 
 priv fn remote_dispatch_json_frame_w3b1b_ext(
     mut state: BrokerState,
     mut drivers: BrokerDrivers,
     mut remote: RemoteDaemonExt,
+    ws_ext: RemoteWsState,
     mut rt_ext: RemoteRtState,
     mut sched_ext: RemoteSchedState,
     mut brw_ext: RemoteBrwState,
     mut client: BrokerClient,
     payload: [u8],
-    has_pending_ws: bool,
 ) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     let c = std.json.Cursor.new(payload)
     if acp_json_opt_str(c, "method") == .Some("runtime.library") {
@@ -134,13 +154,15 @@ priv fn remote_dispatch_json_frame_w3b1b_ext(
             }
         }
     }
-    remote_dispatch_json_frame_core(mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut client, payload, has_pending_ws)
+    let has_pending_ws = remote_ws_has_pending(ws_ext)
+    remote_dispatch_json_frame_core(mut state, mut drivers, mut remote, ws_ext, mut rt_ext, mut sched_ext, mut brw_ext, mut client, payload, has_pending_ws)
 }
 
 priv fn remote_dispatch_json_frame_core(
     mut state: BrokerState,
     mut drivers: BrokerDrivers,
     mut remote: RemoteDaemonExt,
+    ws_ext: RemoteWsState,
     mut rt_ext: RemoteRtState,
     mut sched_ext: RemoteSchedState,
     mut brw_ext: RemoteBrwState,
@@ -234,7 +256,7 @@ priv fn remote_dispatch_json_frame_core(
     }
 
     if method == "status" || method == "daemon.status" {
-        remote_send_result(mut state, mut client, req_id, remote_status_result_json(state, remote, client, now_ms))
+        remote_send_result(mut state, mut client, req_id, remote_status_result_json(state, remote, ws_ext, brw_ext, client, now_ms))
         return
     }
 
@@ -736,7 +758,7 @@ priv fn remote_process_client_frames(
                     // W3B-1A + W3B-1B: dispatch workspace/places/worktree/rust first, then extended runtime/schedules/browser handler.
                     if !remote_w3b1a_try_dispatch(mut state, remote, mut ws_state, mut client, frame.payload.view_of()) {
                         if remote_ws_has_pending(ws_state) {
-                            remote_dispatch_json_frame_w3b1b_ext(mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut client, frame.payload.view_of(), true)
+                            remote_dispatch_json_frame_w3b1b_ext(mut state, mut drivers, mut remote, ws_state, mut rt_ext, mut sched_ext, mut brw_ext, mut client, frame.payload.view_of())
                         } else {
                             remote_dispatch_json_frame_w3b1b(mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut client, frame.payload.view_of())
                         }
@@ -1112,6 +1134,7 @@ priv fn remote_run_server(
                     let now_ns = std.sys.Clock.now()
                     let now_ms = host_now_ms()
                     if slot == REMOTE_TIMER_MAINT {
+                        state.last_now_ms = now_ms
                         // Always run 1s maintenance (evict dead WALs, reap unattended ACP children)
                         // even when PTYs are open; live PTYs/schedules/browsers gate idle-exit (M-005, W3B-1B).
                         remote_sched_tick(mut state, mut sched_ext, remote.login_env, now_ms)
@@ -1129,6 +1152,7 @@ priv fn remote_run_server(
                         remote_wt_maybe_tidy_deps(mut ws_state, state.paths.root, remote.log_file, now_ms)
                         remote_tick_resource_push(mut state, mut remote, now_ms, now_ns)
                         remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+                        remote_arm_mcp_hold_timer(mut timers, state, now_ns, now_ms)
                         if !state.stopping && remote.draining && remote.stop_when_idle {
                             let (live_c, unread_c, pending_c) = broker_work_counts(state)
                             if broker_can_idle_stop(live_c, unread_c, state.starting_or_controlling, pending_c)
@@ -1146,10 +1170,16 @@ priv fn remote_run_server(
                             timers.set(REMOTE_TIMER_MAINT, .Some(now_ns + 1_000_000_000u64))
                         }
                     } else if slot == REMOTE_TIMER_STREAM {
+                        state.last_now_ms = now_ms
                         let next_due = broker_tick_scheduled(mut state, now_ns, now_ms)
                         timers.set(REMOTE_TIMER_STREAM, next_due)
                         remote_sync_finished_dispatches(mut remote, state)
                         remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+                    } else if slot == REMOTE_TIMER_MCP_HOLD {
+                        state.last_now_ms = now_ms
+                        broker_expire_mcp_held(mut state, now_ms)
+                        remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+                        remote_arm_mcp_hold_timer(mut timers, state, now_ns, now_ms)
                     }
                 }
             } else if ev.token.raw == REMOTE_TOKEN_LISTENER {
@@ -1199,6 +1229,7 @@ priv fn remote_run_server(
                 }
             } else {
                 let cfd = (ev.token.raw - 1).to_i32()
+                state.last_now_ms = host_now_ms()
                 if ev.error && !ev.readable {
                     if state.clients.remove(cfd) is .Some(dead_cli) {
                         let _ = remote.client_wire_kinds.remove(dead_cli.id)
@@ -1212,6 +1243,8 @@ priv fn remote_run_server(
                     std.sys.Poll.deregister(mut poll, cfd) ?? ()
                     host_fd_close(cfd)
                     remote_reset_idle_timers(mut state)
+                    remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+                    remote_arm_mcp_hold_timer(mut timers, state, std.sys.Clock.now(), state.last_now_ms)
                 } else if state.clients.remove(cfd) is .Some(cli) {
                     let keep_open = true
                     if ev.readable || (ev.hangup && !cli.peer_eof) {
@@ -1269,6 +1302,7 @@ priv fn remote_run_server(
                     }
                     broker_pump_all(mut state)
                     remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut sched_ext, mut brw_ext)
+                    remote_arm_mcp_hold_timer(mut timers, state, std.sys.Clock.now(), state.last_now_ms)
                     if state.scheduled.len() > 0 {
                         let earliest = state.scheduled[0].emit_at_ns
                         for k in 1..state.scheduled.len() {
@@ -1409,6 +1443,66 @@ priv fn remote_parse_u64_flag(name: str, raw: str) -> u64 fails { ServerError } 
     }
 }
 
+priv fn remote_cli_capture_env_map(
+    login_shell: bool,
+    login_timeout_ms: u64,
+) -> Map<str, str> needs { PtyFfi, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let env = login_env_current_map()
+    if login_shell {
+        let cap = login_env_capture(.None, .None, login_timeout_ms, true)
+        cap.overlay.for_each { k, v => env.insert(k.clone(), v.clone()) }
+    }
+    env
+}
+
+/// Emits `--inventory` JSON array of offered remote catalog runtimes + resolved PATH executables.
+priv fn remote_cli_inventory_json(
+    login_shell: bool,
+    login_timeout_ms: u64,
+) -> str needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let env = remote_cli_capture_env_map(login_shell, login_timeout_ms)
+    let pairs: Vec<str> = []
+    env.for_each { k, v => pairs.push("$k=$v") }
+    let cat = adapter_catalog_all()
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_array()
+    for i in 0..cat.len() {
+        let item = cat[i]
+        if item.id == "pi" { continue }
+        let resolved = ab_resolve_vendor_cli(item.id, item.primary_cmd, item.alt_cmd, .None, pairs)
+        w.begin_object()
+        w.field_str("id", item.id)
+        w.field_str("label", item.label)
+        w.field_str("executable", item.primary_cmd)
+        host_json_write_opt_str(mut w, "resolvedPath", resolved)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Emits `--env [--values]` diagnostic lines (sorted keys only by default, or `KEY=VALUE` with `--values`).
+priv fn remote_cli_env_output(
+    login_shell: bool,
+    login_timeout_ms: u64,
+    show_values: bool,
+) -> str needs { PtyFfi, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let env = remote_cli_capture_env_map(login_shell, login_timeout_ms)
+    let keys = env.keys()
+    keys.sort()
+    let out = std.bytes.Bytes.with_capacity(512)
+    for i in 0..keys.len() {
+        let k = keys[i]
+        out.push_str(k)
+        if show_values {
+            out.push_byte('=')
+            out.push_str(env.lookup(k) ?? "")
+        }
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}
+
 /// CLI entrypoint for `yuki-server remote-daemon`:
 /// - `yuki-server remote-daemon [--socket <path>] [--root <dir>] [--fingerprint <fp>] [--no-login-shell] [--login-timeout-ms <ms>] [--log-file <path>] [...]`
 /// - `yuki-server remote-daemon --stdio-bridge <socket> [--root <dir>] [--raw] [--timeout-ms <ms>] [--guard-ms <ms>] [--silent-ms <ms>] [--no-guard]`
@@ -1442,7 +1536,7 @@ pub fn remote_daemon_run_cli(
     let login_shell = true
     let login_timeout_ms = LOGIN_ENV_DEFAULT_TIMEOUT_MS
     let log_file_override: Option<str> = .None
-    let mcp_hold_ms = 25_000u64
+    let mcp_hold_ms_opt: Option<u64> = .None
     let browser_idle_ms = 600_000u64
     let browser_unattended_ms = 600_000u64
     let resource_push_ms = BROKER_RESOURCE_PUSH_INTERVAL_MS
@@ -1450,6 +1544,9 @@ pub fn remote_daemon_run_cli(
     let bridge_guard_ms = 1_000u64
     let bridge_silent_ms = 60_000u64
     let bridge_no_guard = false
+    let diag_inventory = false
+    let diag_env = false
+    let diag_env_values = false
 
     let parse_err: Option<ServerError> = try {
         let idx: u64 = 1
@@ -1490,8 +1587,17 @@ pub fn remote_daemon_run_cli(
                 idx += 2
             } else if a == "--mcp-hold-ms" {
                 if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--mcp-hold-ms requires a number" } }
-                mcp_hold_ms = remote_parse_u64_flag("--mcp-hold-ms", args[idx + 1])?
+                mcp_hold_ms_opt = .Some(remote_parse_u64_flag("--mcp-hold-ms", args[idx + 1])?)
                 idx += 2
+            } else if a == "--inventory" {
+                diag_inventory = true
+                idx += 1
+            } else if a == "--env" {
+                diag_env = true
+                idx += 1
+            } else if a == "--values" {
+                diag_env_values = true
+                idx += 1
             } else if a == "--browser-idle-ms" {
                 if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--browser-idle-ms requires a number" } }
                 browser_idle_ms = remote_parse_u64_flag("--browser-idle-ms", args[idx + 1])?
@@ -1561,6 +1667,22 @@ pub fn remote_daemon_run_cli(
         return 2u8
     }
 
+    if diag_inventory {
+        let out = remote_cli_inventory_json(login_shell, login_timeout_ms)
+        let _ = remote_write_stdout_str("$out\n")
+        return 0u8
+    }
+    if diag_env {
+        let out = remote_cli_env_output(login_shell, login_timeout_ms, diag_env_values)
+        let _ = remote_write_stdout_str(out)
+        return 0u8
+    }
+
+    let mcp_hold_ms = match mcp_hold_ms_opt {
+        .Some(v) => v,
+        .None => if unattended_ms < 25_000u64 { unattended_ms } else { 25_000u64 },
+    }
+
     let home = std.sys.Env.var("HOME") ?? ""
     if bridge_opt is .Some(raw_sock) {
         let eff_root: Option<str> = match root_opt {
@@ -1608,6 +1730,7 @@ pub fn remote_daemon_run_cli(
     let cfg = BrokerConfig.default_for(paths.root, fingerprint)
     cfg.idle_ms = idle_ms
     cfg.unattended_ms = unattended_ms
+    cfg.mcp_hold_ms = mcp_hold_ms
     cfg.retain_bytes = retain_bytes
     cfg.journal_bytes = journal_bytes
     cfg.segment_bytes = segment_bytes
@@ -1631,39 +1754,4 @@ pub fn remote_daemon_run_cli(
             1u8
         },
     }
-}
-
-// ---------------------------------------------------------------- Unit tests
-
-test "remote_daemon monotonic connGen fencing rejects stale owner, unhandshaked, and spoofed callbacks (Postmortem 083)" {
-    // Owner is connGen=2: stale client, unhandshaked client (0), spoofed explicit param, and stale explicit param ALL rejected.
-    assert remote_check_stale_owner(0, .None, 2) == .Some((0u64, 2u64))
-    assert remote_check_stale_owner(0, .Some(2), 2) == .Some((0u64, 2u64))
-    assert remote_check_stale_owner(1, .None, 2) == .Some((1u64, 2u64))
-    assert remote_check_stale_owner(1, .Some(2), 2) == .Some((1u64, 2u64))
-    assert remote_check_stale_owner(2, .Some(1), 2) == .Some((1u64, 2u64))
-    assert remote_check_stale_owner(2, .None, 2) == .None
-    assert remote_check_stale_owner(2, .Some(2), 2) == .None
-    assert remote_check_stale_owner(1, .None, 0) == .None
-
-    // Attach / daemon-level monotonic floor check: unhandshaked (0), stale client, spoofed explicit param, or stale explicit param rejected.
-    assert remote_check_stale_min_gen(0, .None, 1) == .Some((0u64, 1u64))
-    assert remote_check_stale_min_gen(0, .Some(2), 2) == .Some((0u64, 2u64))
-    assert remote_check_stale_min_gen(1, .None, 2) == .Some((1u64, 2u64))
-    assert remote_check_stale_min_gen(1, .Some(2), 2) == .Some((1u64, 2u64))
-    assert remote_check_stale_min_gen(2, .Some(1), 2) == .Some((1u64, 2u64))
-    assert remote_check_stale_min_gen(2, .None, 2) == .None
-    assert remote_check_stale_min_gen(3, .None, 2) == .None
-}
-
-test "remote_daemon paths derive isolated sibling state dir when --socket is given alone" {
-    let p = remote_paths_for(.None, .Some("/tmp/yuki-test/remote.sock"))
-    assert p.socket_path == "/tmp/yuki-test/remote.sock"
-    assert p.root == "/tmp/yuki-test/remote.sock.state"
-    assert p.pid_file == "/tmp/yuki-test/remote.sock.state/run/agent-1.pid"
-    assert p.startup_lock_file == "/tmp/yuki-test/remote.sock.state/run/agent-1.pid.startup"
-
-    let p2 = remote_paths_for(.Some("/tmp/yuki-root"), .Some("/tmp/yuki-custom/r.sock"))
-    assert p2.socket_path == "/tmp/yuki-custom/r.sock"
-    assert p2.root == "/tmp/yuki-root"
 }

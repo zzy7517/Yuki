@@ -93,11 +93,16 @@ test "W13-07 machine identity verification, platform negotiation, SHA-256 eq, an
     assert ssh_glibc_meets_min("2.34", 2u32, 34u32)
     assert ssh_glibc_meets_min("2.39", 2u32, 34u32)
     assert !ssh_glibc_meets_min("2.33", 2u32, 34u32)
-    assert ssh_negotiate_remote_channel("Linux", "x86_64", "ldd (GNU libc) 2.35") is .BloodNative { .. }
-    assert ssh_negotiate_remote_channel("Linux", "x86_64", "ldd (GNU libc) 2.31") is .TwoFileJs { reason: "glibc_too_old" }
-    assert ssh_negotiate_remote_channel("Darwin", "arm64", "") is .TwoFileJs { reason: "unsupported_os" }
-    assert ssh_negotiate_remote_channel("Linux", "aarch64", "ldd (GNU libc) 2.39") is .TwoFileJs { reason: "unsupported_arch" }
-    assert ssh_negotiate_remote_channel("Linux", "x86_64", "musl libc") is .TwoFileJs { reason: "musl_libc" }
+    assert ssh_negotiate_remote_target("Linux", "x86_64", "ldd (GNU libc) 2.35", false) is .Supported { triple: "linux-x86_64-gnu", .. }
+    assert ssh_negotiate_remote_target("Linux", "aarch64", "ldd (GNU libc) 2.39", false) is .Supported { triple: "linux-arm64-gnu", .. }
+    assert ssh_negotiate_remote_target("Linux", "x86_64", "ldd (GNU libc) 2.31", false) is .Unsupported { reason: "glibc_too_old", .. }
+    assert ssh_negotiate_remote_target("Linux", "x86_64", "ldd (GNU libc) 2.31", true) is .Supported { triple: "linux-x86_64-musl", .. }
+    assert ssh_negotiate_remote_target("Linux", "x86_64", "musl libc", false) is .Supported { triple: "linux-x86_64-musl", .. }
+    assert ssh_negotiate_remote_target("Linux", "aarch64", "musl libc", false) is .Supported { triple: "linux-arm64-musl", .. }
+    assert ssh_negotiate_remote_target("Darwin", "arm64", "", false) is .Supported { triple: "darwin-arm64", .. }
+    assert ssh_negotiate_remote_target("Darwin", "x86_64", "", false) is .Supported { triple: "darwin-x86_64", .. }
+    assert ssh_negotiate_remote_target("FreeBSD", "x86_64", "", false) is .Unsupported { reason: "unsupported_os", .. }
+    assert ssh_negotiate_remote_target("Linux", "riscv64", "ldd (GNU libc) 2.39", false) is .Unsupported { reason: "unsupported_arch", .. }
 
     let h_lo = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     let h_hi = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
@@ -1112,4 +1117,362 @@ test "D05 domain_ssh security & atomicity: importConfig all-or-none, confined In
         assert args_str.contains("UpdateHostKeys=no")
         assert args_str.contains("|--|box.local|")
     }
+}
+
+priv fn t3_make_elf_bytes(e_machine: u16, tag: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_byte(0x7Fu8); b.push_byte(0x45u8); b.push_byte(0x4Cu8); b.push_byte(0x46u8)
+    b.push_byte(2u8); b.push_byte(1u8); b.push_byte(1u8)
+    for _ in 0..11 { b.push_byte(0u8) }
+    b.push_byte((e_machine & 0xFFu16).to_u8())
+    b.push_byte(((e_machine >> 8u16) & 0xFFu16).to_u8())
+    b.push_str(tag)
+    move b
+}
+
+priv fn t3_make_macho64_bytes(cputype: u32, tag: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_byte(0xCFu8); b.push_byte(0xFAu8); b.push_byte(0xEDu8); b.push_byte(0xFEu8)
+    b.push_byte((cputype & 0xFFu32).to_u8())
+    b.push_byte(((cputype >> 8u32) & 0xFFu32).to_u8())
+    b.push_byte(((cputype >> 16u32) & 0xFFu32).to_u8())
+    b.push_byte(((cputype >> 24u32) & 0xFFu32).to_u8())
+    b.push_str(tag)
+    move b
+}
+
+priv fn t3_make_fat_macho_bytes(tag: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(80)
+    // 0xCAFEBABE, nfat_arch = 2 (big-endian)
+    b.push_byte(0xCAu8); b.push_byte(0xFEu8); b.push_byte(0xBAu8); b.push_byte(0xBEu8)
+    b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(2u8)
+    // Slice 0: CPU_TYPE_ARM64 (0x0100000C) + 16 zero bytes
+    b.push_byte(0x01u8); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0x0Cu8)
+    for _ in 0..16 { b.push_byte(0u8) }
+    // Slice 1: CPU_TYPE_X86_64 (0x01000007) + 16 zero bytes
+    b.push_byte(0x01u8); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0x07u8)
+    for _ in 0..16 { b.push_byte(0u8) }
+    b.push_str(tag)
+    move b
+}
+
+priv fn t3_write_bytes_mode(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+test "Track3 Gap5: hello.runtimes emits 16 remote catalog runtimes (no pi) and live daemon.status bridges/places/browsers" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-gap5")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "fp-t3-gap5")
+        let now_ms = 1_700_000_000_000i64
+        let state = BrokerState.new(move cfg, move paths, std.os.current_pid(), now_ms, std.sys.Clock.now())
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        let ws_ext = remote_ws_state_new()
+        defer { remote_ws_shutdown_all(move ws_ext) }
+        let brw_ext = remote_brw_state_new(root, 60_000u64, 60_000u64)
+        let cli = BrokerClient.new(1u64, 41i32, now_ms)
+
+        // 1. `hello.runtimes` lists all 16 remote catalog runtimes (no host-only "pi") + acp/blood-echo/blood-script.
+        let hello_json = remote_hello_result_json(mut state, remote, 1u64, now_ms, std.sys.Clock.now())
+        let h_cur = std.json.Cursor.new(host_str_bytes(hello_json).view_of())
+        let rts = remote_parse_str_array(h_cur, "runtimes")
+        assert rts.len() == 19u64
+        assert host_vec_contains_str(rts, "claude")
+        assert host_vec_contains_str(rts, "codex")
+        assert host_vec_contains_str(rts, "opencode")
+        assert host_vec_contains_str(rts, "cursor")
+        assert host_vec_contains_str(rts, "antigravity")
+        assert host_vec_contains_str(rts, "vibe")
+        assert host_vec_contains_str(rts, "kimi")
+        assert host_vec_contains_str(rts, "acp")
+        assert host_vec_contains_str(rts, "blood-echo")
+        assert host_vec_contains_str(rts, "blood-script")
+        assert !host_vec_contains_str(rts, "pi")
+
+        // 2. Register 1 live MCP bridge, 1 active browser tab, and 1 active place op -> live `daemon.status`.
+        let br_ids = state.mcp_bridges.register("host-g5", cli.fd, cli.id, [BrokerMcpServerRef { bridge_id: "br-live-1", name: "yuki" }])
+        assert br_ids.len() == 1u64 && br_ids[0] == "br-live-1"
+        let open_req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"browser.open\",\"params\":{\"scope\":\"sc-1\",\"mode\":\"managed\",\"url\":\"https://example.com\"}}"
+        let oc = std.json.Cursor.new(host_str_bytes(open_req).view_of())
+        let op = acp_json_opt_field(oc, "params") ?? oc
+        assert remote_brw_handle_rpc(mut state, mut brw_ext, mut cli, 10i64, "browser.open", op, now_ms)
+        let dummy_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut dummy_cmd, "-c")
+        std.sys.arg(mut dummy_cmd, "sleep 5")
+        let dummy_child = std.sys.spawn_io(dummy_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+        ws_ext.active_places.push(RemoteActivePlaceJob {
+            call_id: "place-call-42",
+            client_fd: cli.fd,
+            client_id: cli.id,
+            req_id: 11i64,
+            target: root.clone(),
+            home: root.clone(),
+            child: move dummy_child,
+            stderr_buf: std.bytes.Bytes.new(),
+            stderr_tail: "",
+            last_phase: "cloning",
+            last_percent: 10i64,
+            deadline_ns: std.sys.Clock.now() + 30_000_000_000u64,
+        })
+
+        let status_json = remote_status_result_json(state, remote, ws_ext, brw_ext, cli, now_ms + 50i64)
+        assert status_json.contains("\"bridges\":[")
+        assert status_json.contains("\"br-live-1\"")
+        assert status_json.contains("\"places\":[\"place-call-42\"]")
+        assert status_json.contains("\"browsers\":{\"activeTabs\":1,\"engines\":1")
+        assert status_json.contains("\"claude\"")
+        assert !status_json.contains("\"pi\"")
+    }
+}
+
+test "Track3 Gap6: --mcp-hold-ms timer sub-second expiry and --inventory/--env CLI diagnostics" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-gap6")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let fake_bin_dir = std.path.join(root, "fakebin")
+        std.sys.Fs.create_dir(fake_bin_dir)?
+        let fake_claude = std.path.join(fake_bin_dir, "claude")
+        t3_write_bytes_mode(fake_claude, host_str_bytes("#!/bin/sh\necho ok\n").view_of(), 493u32)?
+
+        // 1. `--inventory` & `--env [--values]` hermetic checks.
+        let (inv_json, env_keys, env_vals) = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", fake_bin_dir)
+            std.sys.Env.Test.set("YUKI_TEST_DIAG_SECRET", "super-secret-value-777")
+            (
+                remote_cli_inventory_json(false, 1000u64),
+                remote_cli_env_output(false, 1000u64, false),
+                remote_cli_env_output(false, 1000u64, true),
+            )
+        }
+        assert inv_json.contains("\"id\":\"claude\"")
+        assert inv_json.contains(fake_claude)
+        assert !inv_json.contains("\"id\":\"pi\"")
+        assert env_keys.contains("YUKI_TEST_DIAG_SECRET\n")
+        assert !env_keys.contains("super-secret-value-777")
+        assert env_vals.contains("YUKI_TEST_DIAG_SECRET=super-secret-value-777\n")
+
+        // 2. Sub-second `--mcp-hold-ms 60` arms `REMOTE_TIMER_MCP_HOLD`, wakes `Poll.wait_timers` < 400ms, and expires held requests.
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "fp-t3-gap6")
+        cfg.mcp_hold_ms = 60u64
+        let t0 = 1_700_000_000_000i64
+        let now_ns = std.sys.Clock.now()
+        let state = BrokerState.new(move cfg, move paths, std.os.current_pid(), t0, now_ns)
+        let host_cli = BrokerClient.new(10u64, 50i32, t0)
+        let shim_cli = BrokerClient.new(11u64, 51i32, t0)
+        state.clients.insert(50i32, move host_cli)
+        state.clients.insert(51i32, move shim_cli)
+
+        let _ = state.mcp_bridges.register("host-hold", 50i32, 10u64, [BrokerMcpServerRef { bridge_id: "br-hold-1", name: "yuki" }])
+        let (shim_ok, _) = state.mcp_bridges.open_shim(51i32, 11u64, "br-hold-1", .None, .None)
+        assert shim_ok
+        // Host disconnects -> bridge enters hold state.
+        state.last_now_ms = t0
+        broker_on_client_disconnected(mut state, 10u64, 1u64)
+        // Shim sends a request at `t0 + 10` while host is disconnected -> held until `disconnectedAt + 60` (`t0 + 60`)!
+        let _ = state.mcp_bridges.write(51i32, 11u64, "shim", "br-hold-1", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}", t0 + 10i64)
+        assert state.mcp_bridges.next_hold_deadline_ms() == .Some(t0 + 60i64)
+
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let timers = std.sys.TimerHeap.new()
+        let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        let t_arm = std.sys.Clock.now()
+        remote_arm_mcp_hold_timer(mut timers, state, t_arm, t0 + 10i64)
+        let _ = std.sys.Poll.wait_timers(mut poll, mut timers, mut ready, .Some(1_000_000_000u64))?
+        let elapsed_ms = (std.sys.Clock.now() - t_arm) / 1_000_000u64
+        assert elapsed_ms < 400u64
+        assert timers.take_fired(REMOTE_TIMER_MCP_HOLD)
+        // At `t0 + 61`, `broker_expire_mcp_held` delivers disconnect error to shim client immediately!
+        broker_expire_mcp_held(mut state, t0 + 61i64)
+        let .Some(shim_after) = state.clients.remove(51i32) else { assert false; return }
+        let out_str = shim_after.outbox.into_str_lossy()
+        assert out_str.contains("mcp.write") && out_str.contains("-32009")
+        assert state.mcp_bridges.next_hold_deadline_ms().is_none()
+    }
+}
+
+test "Track3 PartB: binary magic inspection, 4-step offline resolver & portable macOS/Linux bootstrap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-partb")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        // 1. Magic byte inspection: ELF64 x86_64/arm64, Mach-O 64 arm64/x86_64, Universal Fat, Java .class rejection.
+        let elf_x64 = t3_make_elf_bytes(0x003Eu16, "elf-x64")
+        let elf_arm64 = t3_make_elf_bytes(0x00B7u16, "elf-arm64")
+        let macho_arm64 = t3_make_macho64_bytes(0x0100_000Cu32, "macho-arm64")
+        let macho_x64 = t3_make_macho64_bytes(0x0100_0007u32, "macho-x64")
+        let fat_macho = t3_make_fat_macho_bytes("macho-fat")
+        let java_cls = std.bytes.Bytes.with_capacity(16)
+        java_cls.push_byte(0xCAu8); java_cls.push_byte(0xFEu8); java_cls.push_byte(0xBAu8); java_cls.push_byte(0xBEu8)
+        java_cls.push_byte(0u8); java_cls.push_byte(0u8); java_cls.push_byte(0u8); java_cls.push_byte(52u8)
+
+        assert ssh_magic_matches_triple(ssh_inspect_binary_magic(elf_x64.view_of()), "linux-x86_64-gnu", false)
+        assert ssh_magic_matches_triple(ssh_inspect_binary_magic(elf_x64.view_of()), "linux-x86_64-musl", false)
+        assert !ssh_magic_matches_triple(ssh_inspect_binary_magic(elf_x64.view_of()), "linux-arm64-gnu", false)
+        assert ssh_magic_matches_triple(ssh_inspect_binary_magic(elf_arm64.view_of()), "linux-arm64-gnu", false)
+        assert ssh_magic_matches_triple(ssh_inspect_binary_magic(macho_arm64.view_of()), "darwin-arm64", false)
+        assert !ssh_magic_matches_triple(ssh_inspect_binary_magic(macho_arm64.view_of()), "darwin-x86_64", false)
+        assert ssh_magic_matches_triple(ssh_inspect_binary_magic(macho_x64.view_of()), "darwin-x86_64", false)
+        assert ssh_magic_matches_triple(ssh_inspect_binary_magic(fat_macho.view_of()), "darwin-arm64", false)
+        assert ssh_magic_matches_triple(ssh_inspect_binary_magic(fat_macho.view_of()), "darwin-x86_64", false)
+        assert !ssh_magic_matches_triple(ssh_inspect_binary_magic(fat_macho.view_of()), "linux-arm64-gnu", false)
+        assert ssh_inspect_binary_magic(java_cls.view_of()) is .Unknown
+
+        // 2. Step 1 (env override) & wrong-arch rejection.
+        let ov_arm = std.path.join(root, "ov-arm64")
+        t3_write_bytes_mode(ov_arm, elf_arm64.view_of(), 448u32)?
+        let ov_x64 = std.path.join(root, "ov-x64")
+        t3_write_bytes_mode(ov_x64, elf_x64.view_of(), 448u32)?
+        let ov_map: Map<str, str> = Map.new()
+        ov_map.insert("YUKI_SSH_BLOOD_BIN_LINUX_ARM64", ov_arm.clone())
+        let cfg_s1 = SshRemoteBinConfig { data_dir: root.clone(), exe_path: .None, exe_dir: .None, overrides: ov_map }
+        assert ssh_remote_bin_resolve(cfg_s1, SshRemoteBinQuery { os: "linux", arch: "arm64", triple: "linux-arm64-gnu", host_label: "arm.lab" }) is .Ok(SshResolvedRemoteBin { source: "env", .. })
+        let bad_ov_map: Map<str, str> = Map.new()
+        bad_ov_map.insert("YUKI_SSH_BLOOD_BIN_LINUX_ARM64", ov_x64.clone())
+        let cfg_s1_bad = SshRemoteBinConfig { data_dir: root.clone(), exe_path: .None, exe_dir: .None, overrides: bad_ov_map }
+        assert ssh_remote_bin_resolve(cfg_s1_bad, SshRemoteBinQuery { os: "linux", arch: "arm64", triple: "linux-arm64-gnu", host_label: "arm.lab" }) is .Err(_)
+
+        // 3. Step 2 (self Universal Fat binary satisfies BOTH darwin-arm64 & darwin-x86_64).
+        let self_dir = std.path.join(root, "app/bin")
+        std.sys.Fs.make_dir_all(self_dir)?
+        let self_bin = std.path.join(self_dir, "yuki-server")
+        t3_write_bytes_mode(self_bin, fat_macho.view_of(), 448u32)?
+        let cfg_s2 = SshRemoteBinConfig {
+            data_dir: std.path.join(root, "empty-data"),
+            exe_path: .Some(self_bin.clone()),
+            exe_dir: .Some(self_dir.clone()),
+            overrides: Map.new(),
+        }
+        assert ssh_remote_bin_resolve(cfg_s2, SshRemoteBinQuery { os: "darwin", arch: "arm64", triple: "darwin-arm64", host_label: "mac1" }) is .Ok(SshResolvedRemoteBin { source: "self", .. })
+        assert ssh_remote_bin_resolve(cfg_s2, SshRemoteBinQuery { os: "darwin", arch: "x86_64", triple: "darwin-x86_64", host_label: "mac2" }) is .Ok(SshResolvedRemoteBin { source: "self", .. })
+
+        // 4. Step 3 (co-located `<exe_dir>/../remote-bins/manifest.json` + tamper rejection + musl fallback).
+        let rb_pkg = std.path.join(root, "app/remote-bins")
+        let pkg_arm_dir = std.path.join(rb_pkg, "linux-arm64-gnu")
+        let pkg_musl_dir = std.path.join(rb_pkg, "linux-x86_64-musl")
+        std.sys.Fs.make_dir_all(pkg_arm_dir)?
+        std.sys.Fs.make_dir_all(pkg_musl_dir)?
+        let pkg_arm_bin = std.path.join(pkg_arm_dir, "yuki-server")
+        let pkg_musl_bin = std.path.join(pkg_musl_dir, "yuki-server")
+        t3_write_bytes_mode(pkg_arm_bin, elf_arm64.view_of(), 420u32)?
+        t3_write_bytes_mode(pkg_musl_bin, elf_x64.view_of(), 420u32)?
+        let arm_sha = host_sha256_hex(elf_arm64.view_of())
+        let musl_sha = host_sha256_hex(elf_x64.view_of())
+        let man_json = "{\"version\":\"$SERVER_VERSION\",\"targets\":{\"linux-arm64-gnu\":{\"sha256\":\"$arm_sha\",\"size\":${elf_arm64.len()}},\"linux-x86_64-musl\":{\"sha256\":\"$musl_sha\",\"size\":${elf_x64.len()}}}}"
+        std.sys.write_text(std.path.join(rb_pkg, "manifest.json"), man_json)?
+        assert ssh_remote_bin_resolve(cfg_s2, SshRemoteBinQuery { os: "linux", arch: "arm64", triple: "linux-arm64-gnu", host_label: "arm.lab" }) is .Ok(SshResolvedRemoteBin { source: "packaged", .. })
+        // Static musl in packaged dir also satisfies linux-x86_64-gnu!
+        assert ssh_remote_bin_resolve(cfg_s2, SshRemoteBinQuery { os: "linux", arch: "x86_64", triple: "linux-x86_64-gnu", host_label: "x64.lab" }) is .Ok(SshResolvedRemoteBin { source: "packaged", triple: "linux-x86_64-musl", .. })
+        // Tamper packaged binary -> fails closed!
+        std.sys.Fs.remove(pkg_arm_bin)?
+        let tampered_arm = t3_make_elf_bytes(0x00B7u16, "tampered-arm64")
+        t3_write_bytes_mode(pkg_arm_bin, tampered_arm.view_of(), 420u32)?
+        assert ssh_remote_bin_resolve(cfg_s2, SshRemoteBinQuery { os: "linux", arch: "arm64", triple: "linux-arm64-gnu", host_label: "arm.lab" }) is .Err(_)
+
+        // 5. Step 4 (`<data_dir>/remote-bin/<triple>/yuki-server` + `.sha256`, `0700` dir, tamper & perm rejection).
+        let data_s4 = std.path.join(root, "data-s4")
+        std.sys.Fs.create_dir_mode(data_s4, 448u32)?
+        let cache_base = std.path.join(data_s4, "remote-bin")
+        std.sys.Fs.create_dir_mode(cache_base, 448u32)?
+        let cache_mac = std.path.join(cache_base, "darwin-arm64")
+        std.sys.Fs.create_dir_mode(cache_mac, 448u32)?
+        let cache_bin = std.path.join(cache_mac, "yuki-server")
+        t3_write_bytes_mode(cache_bin, macho_arm64.view_of(), 448u32)?
+        let mac_sha = host_sha256_hex(macho_arm64.view_of())
+        std.sys.write_text(std.path.join(cache_mac, "yuki-server.sha256"), "$mac_sha  yuki-server\n")?
+        let cfg_s4 = SshRemoteBinConfig { data_dir: data_s4.clone(), exe_path: .None, exe_dir: .None, overrides: Map.new() }
+        assert ssh_remote_bin_resolve(cfg_s4, SshRemoteBinQuery { os: "darwin", arch: "arm64", triple: "darwin-arm64", host_label: "mac.lab" }) is .Ok(SshResolvedRemoteBin { source: "cache", .. })
+        // Tampered `.sha256` -> fails closed with actionable error naming triple, path & env var!
+        std.sys.write_text(std.path.join(cache_mac, "yuki-server.sha256"), "0000000000000000000000000000000000000000000000000000000000000000\n")?
+        let err_res = ssh_remote_bin_resolve(cfg_s4, SshRemoteBinQuery { os: "darwin", arch: "arm64", triple: "darwin-arm64", host_label: "mac.lab" })
+        let .Err(err_msg) = err_res else { assert false; return }
+        assert err_msg.contains("darwin-arm64")
+        assert err_msg.contains("remote-bin/darwin-arm64/yuki-server")
+        assert err_msg.contains("YUKI_SSH_BLOOD_BIN_DARWIN_ARM64")
+
+        // 6. Portable macOS/Linux bootstrap & publish script checks + live `/bin/sh` mkdir-lock fallback execution!
+        let boot_cmd = dssh_build_blood_bootstrap_cmd("/tmp/yuki-r", mac_sha)
+        assert boot_cmd.contains("flock -x 9")
+        assert boot_cmd.contains("mkdir \"$$LOCKDIR\"")
+        assert boot_cmd.contains("shasum -a 256")
+        assert boot_cmd.contains("sha256sum")
+        assert boot_cmd.contains("HELD_LOCK")
+
+        let pub_root = std.path.join(root, "pub-test")
+        let vdir = std.path.join(pub_root, "versions/blood-$mac_sha")
+        std.sys.Fs.make_dir_all(vdir)?
+        let vbin = std.path.join(vdir, "yuki-server")
+        t3_write_bytes_mode(vbin, macho_arm64.view_of(), 448u32)?
+        let pub_cmd = dssh_build_blood_publish_cmd(DsshPublishCmdSpec {
+            remote_root: pub_root.clone(),
+            binary_path: vbin,
+            candidate_dir: vdir.clone(),
+            prev_target: "",
+            prev_dir: "",
+        })
+        assert pub_cmd.contains("mv -hf")
+        assert pub_cmd.contains("mv -Tf")
+        assert pub_cmd.contains("mkdir \"$$LOCKDIR\"")
+
+        // Execute publish script with PATH containing only symlinks to core utils (NO `flock`!) to exercise mkdir lock fallback.
+        let noflock_bin = std.path.join(root, "noflock-bin")
+        std.sys.Fs.create_dir(noflock_bin)?
+        for tool in ["sh", "mkdir", "rm", "mv", "ln", "readlink", "cat", "kill", "sleep"] {
+            if places_find_in_path(tool) is .Some(tp) {
+                std.sys.Fs.symlink(tp, std.path.join(noflock_bin, tool)) ?? ()
+            }
+        }
+        let sh_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut sh_cmd, "-c")
+        std.sys.arg(mut sh_cmd, pub_cmd)
+        sh_cmd.env = .Some(["PATH=$noflock_bin"])
+        let out = std.sys.Process.run_status(sh_cmd)?
+        assert out.status is .Code { code: 0u8 }
+        assert std.sys.Fs.resolve(std.path.join(pub_root, "versions/current"))? == std.sys.Fs.resolve(vdir)?
+        assert !std.sys.Fs.exists(std.path.join(pub_root, "versions/.lock.d"))?
+    }
+}
+
+test "remote_daemon monotonic connGen fencing rejects stale owner, unhandshaked, and spoofed callbacks (Postmortem 083)" {
+    assert remote_check_stale_owner(0, .None, 2) == .Some((0u64, 2u64))
+    assert remote_check_stale_owner(0, .Some(2), 2) == .Some((0u64, 2u64))
+    assert remote_check_stale_owner(1, .None, 2) == .Some((1u64, 2u64))
+    assert remote_check_stale_owner(1, .Some(2), 2) == .Some((1u64, 2u64))
+    assert remote_check_stale_owner(2, .Some(1), 2) == .Some((1u64, 2u64))
+    assert remote_check_stale_owner(2, .None, 2) == .None
+    assert remote_check_stale_owner(2, .Some(2), 2) == .None
+    assert remote_check_stale_owner(1, .None, 0) == .None
+
+    assert remote_check_stale_min_gen(0, .None, 1) == .Some((0u64, 1u64))
+    assert remote_check_stale_min_gen(0, .Some(2), 2) == .Some((0u64, 2u64))
+    assert remote_check_stale_min_gen(1, .None, 2) == .Some((1u64, 2u64))
+    assert remote_check_stale_min_gen(1, .Some(2), 2) == .Some((1u64, 2u64))
+    assert remote_check_stale_min_gen(2, .Some(1), 2) == .Some((1u64, 2u64))
+    assert remote_check_stale_min_gen(2, .None, 2) == .None
+    assert remote_check_stale_min_gen(3, .None, 2) == .None
+}
+
+test "remote_daemon paths derive isolated sibling state dir when --socket is given alone" {
+    let p = remote_paths_for(.None, .Some("/tmp/yuki-test/remote.sock"))
+    assert p.socket_path == "/tmp/yuki-test/remote.sock"
+    assert p.root == "/tmp/yuki-test/remote.sock.state"
+    assert p.pid_file == "/tmp/yuki-test/remote.sock.state/run/agent-1.pid"
+    assert p.startup_lock_file == "/tmp/yuki-test/remote.sock.state/run/agent-1.pid.startup"
+
+    let p2 = remote_paths_for(.Some("/tmp/yuki-root"), .Some("/tmp/yuki-custom/r.sock"))
+    assert p2.socket_path == "/tmp/yuki-custom/r.sock"
+    assert p2.root == "/tmp/yuki-root"
 }

@@ -696,12 +696,6 @@ if [ "$1" = "exec" ] && [ "$3" = "../../scripts/nsh.mjs" ]; then
   echo "built web"
   exit 0
 fi
-if [ "$1" = "exec" ] && [ "$3" = "scripts/remote.mjs" ]; then
-  mkdir -p "$6"
-  echo "// remote v2" > "$6/yuki-remote.cjs"
-  echo "built remote"
-  exit 0
-fi
 if [ "$1" = "run" ] && [ "$2" = "serve" ] && [ "$3" = "--version" ]; then
   echo "yuki-host 2.0.0"
   exit 0
@@ -816,13 +810,12 @@ setTimeout(() => process.exit(0), 25000);
         assert exit_req
         assert domain_upgrade_checkout_head(work_dir) == .Some(v2_sha.clone())
         assert std.sys.Fs.exists(std.path.join(work_dir, "apps/client/dist/.upgrade-next/index.html"))?
-        assert std.sys.Fs.exists(std.path.join(work_dir, "apps/remote/dist/.upgrade-next/yuki-remote.cjs"))?
         let req_raw = std.sys.Fs.read_text(restart_log)?
         assert req_raw.contains(upg_id)
         assert req_raw.contains(v1_sha)
         assert req_raw.contains(v2_sha)
         assert req_raw.contains("apps/client/dist")
-        assert req_raw.contains("apps/remote/dist")
+        assert !req_raw.contains("apps/remote/dist")
 
         // Cooperative `UpgStatusWriter` MUST yield once supervisor wrote `owner: "supervisor"`!
         let coop = upg_writer_attach(data_dir, upg_id, "host", std.sys.Process.pid().to_i64(), tick_ms)
@@ -908,9 +901,6 @@ if [ "$1" = "install" ]; then exit 0; fi
 if [ "$1" = "exec" ] && [ "$3" = "../../scripts/nsh.mjs" ]; then
   mkdir -p dist/.upgrade-next && echo "x" > dist/.upgrade-next/app.js && exit 0
 fi
-if [ "$1" = "exec" ] && [ "$3" = "scripts/remote.mjs" ]; then
-  mkdir -p "$6" && echo "x" > "$6/remote.cjs" && exit 0
-fi
 echo "ModuleNotFoundError: broken dry-run" >&2
 exit 1
 "#,
@@ -931,7 +921,6 @@ exit 1
         // Checkout MUST be rolled back to v1_sha, `.upgrade-next` removed, state == "failed"!
         assert domain_upgrade_checkout_head(work_dir) == .Some(v1_sha.clone())
         assert !std.sys.Fs.exists(std.path.join(work_dir, "apps/client/dist/.upgrade-next"))?
-        assert !std.sys.Fs.exists(std.path.join(work_dir, "apps/remote/dist/.upgrade-next"))?
         let .Some(fail_st) = upg_read_public_status(data_dir, tick_ms) else { assert false; return }
         assert fail_st.state == "failed"
         assert (fail_st.error ?? "").contains("ModuleNotFoundError")
@@ -1014,12 +1003,22 @@ test "W3C11 M-112: remotes SQL/4 standings, busy chats/daemon-hosted/bg-sessions
         assert (dv.get("blocked")?.as_str() ?? "") == "no-supervisor"
 
         // 1. `upg_collect_remotes`: fixed SQL (`sh.machine_id`, `COALESCE(NULLIF(sh.label,''), m.name, sh.host)`)
-        //    and all 4 standings (`current`, `older`, `pending`, `offline`), excluding `removed_at IS NOT NULL`.
-        std.sys.Fs.make_dir_all(std.path.join(work_dir, "apps/remote/dist"))?
-        w3c11_write_file(
-            std.path.join(work_dir, "apps/remote/dist/yuki-remote.meta.json"),
-            "{\"sha256\":\"sha-current-123\"}",
-        )?
+        //    and all 4 standings (`current`, `older`, `pending`, `offline`), excluding `removed_at IS NOT NULL`,
+        //    using SHA-256 of the resolved Blood `yuki-server` binary via `ssh_remote_bin.blood`.
+        let rb_base = std.path.join(data_dir, "remote-bin")
+        std.sys.Fs.create_dir_mode(rb_base, 448u32)?
+        let rb_triple_dir = std.path.join(rb_base, "linux-x86_64-gnu")
+        std.sys.Fs.create_dir_mode(rb_triple_dir, 448u32)?
+        let elf_buf = std.bytes.Bytes.with_capacity(64)
+        elf_buf.push_byte(0x7Fu8); elf_buf.push_byte(0x45u8); elf_buf.push_byte(0x4Cu8); elf_buf.push_byte(0x46u8)
+        elf_buf.push_byte(2u8); elf_buf.push_byte(1u8); elf_buf.push_byte(1u8)
+        for _ in 0..11 { elf_buf.push_byte(0u8) }
+        elf_buf.push_byte(0x3Eu8); elf_buf.push_byte(0x00u8)
+        elf_buf.push_str("yuki-server-upgrade-test-payload")
+        let cur_bin_sha = host_sha256_hex(elf_buf.view_of())
+        let rb_bin_path = std.path.join(rb_triple_dir, "yuki-server")
+        t3_write_bytes_mode(rb_bin_path, elf_buf.view_of(), 448u32)?
+        w3c11_write_file(std.path.join(rb_triple_dir, "yuki-server.sha256"), "$cur_bin_sha  yuki-server\n")?
         db.exec(
             "INSERT INTO machine (id, kind, name, status, created_at) VALUES
                ('primary', 'primary', 'Local', 'online', 1),
@@ -1035,18 +1034,18 @@ test "W3C11 M-112: remotes SQL/4 standings, busy chats/daemon-hosted/bg-sessions
                ('sh-pend', 'm-pend', '', 'pend.local', 22, '', 'manual', 4, 4, NULL),
                ('sh-off', 'm-off', '', 'off.local', 22, '', 'manual', 5, 5, NULL),
                ('sh-gone', 'm-gone', 'Removed', 'gone.local', 22, '', 'manual', 6, 6, 999);
-             INSERT INTO ssh_connection (host_id, status, at, remote_version) VALUES
-               ('sh-cur', 'connected', 10, 'sha-current-123'),
-               ('sh-old', 'connected', 10, 'sha-older-000'),
-               ('sh-pend', 'connected', 10, 'sha-older-000'),
-               ('sh-off', 'disconnected', 10, 'sha-current-123');
+             INSERT INTO ssh_connection (host_id, status, at, remote_version, remote_platform, remote_arch, remote_libc) VALUES
+               ('sh-cur', 'connected', 10, '$cur_bin_sha', 'linux', 'x86_64', 'glibc'),
+               ('sh-old', 'connected', 10, 'sha-older-000', 'linux', 'x86_64', 'glibc'),
+               ('sh-pend', 'connected', 10, 'sha-older-000', 'linux', 'x86_64', 'glibc'),
+               ('sh-off', 'disconnected', 10, '$cur_bin_sha', 'linux', 'x86_64', 'glibc');
              INSERT INTO ssh_host_runtime (host_id, conn_gen, deploy_meta_json, updated_at) VALUES
                ('sh-cur', 1, '{\"programStatus\":\"running\"}', 10),
                ('sh-old', 1, '{\"programStatus\":\"running\"}', 10),
                ('sh-pend', 1, '{\"programStatus\":\"update-pending\"}', 10),
                ('sh-off', 1, '{\"programStatus\":\"failed\"}', 10);",
         )?
-        let rems = upg_collect_remotes(db, work_dir)
+        let rems = provide { std.sys.Env.Empty } { upg_collect_remotes(db, data_dir) }
         assert rems.len() == 4u64
         let saw_cur = false
         let saw_old = false

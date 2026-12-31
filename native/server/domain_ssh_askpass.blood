@@ -346,17 +346,6 @@ priv fn dssh_self_exe_path() -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-priv fn dssh_self_is_yuki_server() -> Option<str> needs { std.sys.Fs } {
-    let .Some(p) = dssh_self_exe_path() else { return .None }
-    if places_basename(p) == "yuki-server" {
-        match try std.sys.Fs.stat(p) {
-            .Ok(st) if st.kind == .File => return .Some(p),
-            _ => (),
-        }
-    }
-    .None
-}
-
 priv fn dssh_resolve_askpass_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("YUKI_SSH_ASKPASS_BIN") is .Some(v) {
         let trimmed = v.trim()
@@ -367,7 +356,13 @@ priv fn dssh_resolve_askpass_bin() -> Option<str> needs { std.sys.Env, std.sys.F
             }
         }
     }
-    dssh_self_is_yuki_server()
+    if ssh_resolve_self_exe_path_env() is .Some(p) && places_basename(p) == "yuki-server" {
+        match try std.sys.Fs.stat(p) {
+            .Ok(st) if st.kind == .File => return .Some(p),
+            _ => (),
+        }
+    }
+    .None
 }
 
 priv fn dssh_ensure_askpass_wrapper(data_dir: str, askpass_bin: str) -> Option<str> needs { std.sys.Fs } {

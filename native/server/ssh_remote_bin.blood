@@ -1,0 +1,681 @@
+namespace yuki_server
+
+// ============================================================================
+// Cross-Platform Offline SSH Blood Binary Resolver (`native/server/ssh_remote_bin.blood`)
+//
+// Deterministic 4-step offline resolver (zero background downloaders):
+//   1. Explicit env override: `YUKI_SSH_BLOOD_BIN_<OS>_<ARCH>`, then `YUKI_SSH_BLOOD_BIN`
+//   2. Running `yuki-server` self binary (Linux `/proc/self/exe` & macOS resolved `arg(0)`,
+//      inspecting ELF64, Mach-O 64, and Mach-O Universal Fat `0xCAFEBABE` slices)
+//   3. Co-located multi-arch packaged dir `<exe_dir>/../remote-bins/<triple>/yuki-server`
+//      verified against `<remote-bins>/manifest.json` SHA-256 + magic header
+//   4. Local user cache `<data_dir>/remote-bin/<triple>/yuki-server` + `.sha256`
+//      (`0700` dir, regular files, zero symlinks, SHA-256 + magic header verified)
+//   5. Fail closed with actionable diagnostic naming `<triple>`, cache path, and env var.
+// ============================================================================
+
+priv const SSH_BIN_MAGIC_READ_MAX: u64 = 512
+priv const SSH_BIN_MAX_MANIFEST_BYTES: u64 = 262_144
+priv const SSH_BIN_MAX_SHA_FILE_BYTES: u64 = 4_096
+
+/// Parsed binary format & supported target triples from the first header bytes.
+pub enum SshBinaryMagic {
+    Elf64 { arch: str }
+    MachO64 { arches: Vec<str> }
+    Script
+    Unknown
+}
+
+/// Captured startup / connect binary resolution inputs (usable without `std.sys.Env` during reconnects).
+pub struct SshRemoteBinConfig {
+    pub data_dir: str
+    pub exe_path: Option<str>
+    pub exe_dir: Option<str>
+    pub overrides: Map<str, str>
+}
+
+/// Verified local `yuki-server` binary ready for SSH upload.
+pub struct SshResolvedRemoteBin {
+    pub path: str
+    pub sha256: str
+    pub triple: str
+    pub source: str
+}
+
+/// Target query parameters for offline binary resolution.
+pub struct SshRemoteBinQuery {
+    pub os: str
+    pub arch: str
+    pub triple: str
+    pub host_label: str
+}
+
+/// Parameters for generating the portable atomic symlink publish script.
+pub struct DsshPublishCmdSpec {
+    pub remote_root: str
+    pub binary_path: str
+    pub candidate_dir: str
+    pub prev_target: str
+    pub prev_dir: str
+}
+
+priv fn ssh_bin_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn ssh_bin_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8u16) | b[off + 1u64].to_u16()
+}
+
+priv fn ssh_bin_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn ssh_bin_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn ssh_macho_cputype_arch(cputype: u32) -> Option<str> {
+    if cputype == 0x0100_000Cu32 { return .Some("arm64") }
+    if cputype == 0x0100_0007u32 { return .Some("x86_64") }
+    .None
+}
+
+/// Inspects raw binary header bytes for ELF64 (x86_64/arm64), Mach-O 64 (arm64/x86_64),
+/// Mach-O Universal Fat (`0xCAFEBABE` / `0xCAFEBABF`), or POSIX `#!` test script.
+pub fn ssh_inspect_binary_magic(header: [u8]) -> SshBinaryMagic {
+    if header.len >= 2u64 && header[0] == 0x23u8 && header[1] == 0x21u8 {
+        return .Script
+    }
+    // ELF64: `\x7fELF`, EI_CLASS=2 (64-bit), EI_DATA=1 (LE) or 2 (BE), e_machine at offset 18.
+    if header.len >= 20u64
+        && header[0] == 0x7Fu8
+        && header[1] == 0x45u8
+        && header[2] == 0x4Cu8
+        && header[3] == 0x46u8
+        && header[4] == 2u8
+    {
+        let e_machine = if header[5] == 1u8 {
+            ssh_bin_u16_le(header, 18u64)
+        } else if header[5] == 2u8 {
+            ssh_bin_u16_be(header, 18u64)
+        } else {
+            0u16
+        }
+        if e_machine == 0x003Eu16 {
+            return .Elf64 { arch: "x86_64" }
+        }
+        if e_machine == 0x00B7u16 {
+            return .Elf64 { arch: "arm64" }
+        }
+        return .Unknown
+    }
+    // Mach-O 64-bit little-endian (`0xFEEDFACF` stored as CF FA ED FE) or big-endian (FE ED FA CF).
+    if header.len >= 8u64 {
+        let is_le = header[0] == 0xCFu8 && header[1] == 0xFAu8 && header[2] == 0xEDu8 && header[3] == 0xFEu8
+        let is_be = header[0] == 0xFEu8 && header[1] == 0xEDu8 && header[2] == 0xFAu8 && header[3] == 0xCFu8
+        if is_le || is_be {
+            let cputype = if is_le { ssh_bin_u32_le(header, 4u64) } else { ssh_bin_u32_be(header, 4u64) }
+            if ssh_macho_cputype_arch(cputype) is .Some(arch) {
+                return .MachO64 { arches: [arch] }
+            }
+            return .Unknown
+        }
+        // Mach-O Universal Fat Binary: `0xCAFEBABE` (32-bit fat_arch, 20B/entry) or `0xCAFEBABF` (64-bit, 32B/entry).
+        let is_fat32 = header[0] == 0xCAu8 && header[1] == 0xFEu8 && header[2] == 0xBAu8 && header[3] == 0xBEu8
+        let is_fat64 = header[0] == 0xCAu8 && header[1] == 0xFEu8 && header[2] == 0xBAu8 && header[3] == 0xBFu8
+        if is_fat32 || is_fat64 {
+            let nfat = ssh_bin_u32_be(header, 4u64).to_u64()
+            let stride: u64 = if is_fat64 { 32u64 } else { 20u64 }
+            if nfat == 0u64 || nfat > 16u64 {
+                return .Unknown
+            }
+            let arches: Vec<str> = []
+            for i in 0..nfat {
+                let off = 8u64 + i * stride
+                if off + 4u64 > header.len { break }
+                let cputype = ssh_bin_u32_be(header, off)
+                if ssh_macho_cputype_arch(cputype) is .Some(a) {
+                    if !host_vec_contains_str(arches, a) {
+                        arches.push(a)
+                    }
+                }
+            }
+            if !arches.is_empty() {
+                return .MachO64 { arches }
+            }
+            return .Unknown
+        }
+    }
+    .Unknown
+}
+
+/// Checks whether a parsed binary header matches a target triple (`linux-{x86_64,arm64}-{gnu,musl}`, `darwin-{arm64,x86_64}`).
+pub fn ssh_magic_matches_triple(magic: SshBinaryMagic, triple: str, allow_script: bool) -> bool {
+    match magic {
+        .Script => allow_script,
+        .Unknown => false,
+        .Elf64 { arch } => {
+            triple == "linux-$arch-gnu" || triple == "linux-$arch-musl"
+        },
+        .MachO64 { arches } => {
+            if !host_starts_with(triple, "darwin-") {
+                return false
+            }
+            let want_arch = host_str_slice(triple, 7u64, triple.len())
+            host_vec_contains_str(arches, want_arch)
+        },
+    }
+}
+
+priv fn ssh_bin_read_header(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open(path, .Read) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(SSH_BIN_MAGIC_READ_MAX)
+    let chunk = std.bytes.Bytes.with_capacity(SSH_BIN_MAGIC_READ_MAX)
+    while buf.len() < SSH_BIN_MAGIC_READ_MAX {
+        chunk.clear()
+        let got = match try std.sys.Fs.read_some(fd, mut chunk) {
+            .Ok(n) => n,
+            .Err(_) => return .None,
+        }
+        if got == 0u64 { break }
+        let rem = SSH_BIN_MAGIC_READ_MAX - buf.len()
+        let take = if got < rem { got } else { rem }
+        buf.push_bytes(chunk.view_of()[0..take])
+    }
+    .Some(move buf)
+}
+
+/// Reads the header of `path` and verifies it matches `triple`.
+pub fn ssh_binary_matches_triple(path: str, triple: str, allow_script: bool) -> bool needs { std.sys.Fs } {
+    let .Some(hdr) = ssh_bin_read_header(path) else { return false }
+    ssh_magic_matches_triple(ssh_inspect_binary_magic(hdr.view_of()), triple, allow_script)
+}
+
+priv fn ssh_bin_hash_file(path: str) -> Option<(str, u64)> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(path, mut buf)) is .Err(_) {
+        return .None
+    }
+    let sz = buf.len()
+    if sz == 0u64 { return .None }
+    .Some((host_sha256_hex(buf.view_of()), sz))
+}
+
+priv fn ssh_bin_is_regular_no_symlink(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+priv fn ssh_bin_is_dir_no_symlink(path: str) -> Option<u16> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) if st.kind == .Dir => .Some(st.mode & 511u16),
+        _ => .None,
+    }
+}
+
+/// Parses the first 64-hex digest token from a `.sha256` sidecar (`<sha>` or `<sha>  filename`).
+pub fn ssh_bin_parse_sha256_file(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.len() < 64u64 { return .None }
+    let end: u64 = 0u64
+    while end < trimmed.len() && !is_ascii_ws(trimmed.byte(end)) {
+        end += 1u64
+    }
+    let tok = host_str_slice(trimmed, 0u64, end)
+    if ssh_sha256_hex_eq(tok, tok) {
+        .Some(to_ascii_lower(tok))
+    } else {
+        .None
+    }
+}
+
+/// Resolves the running executable path on both Linux (`/proc/self/exe`) and macOS (`arg(0)` + `Fs.resolve`).
+pub fn ssh_resolve_self_exe_path_env() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Linux {
+        if (try std.sys.Fs.resolve("/proc/self/exe")) is .Ok(p) {
+            if !p.is_empty() && p.byte(0) == '/' {
+                return .Some(p)
+            }
+        }
+    }
+    if std.sys.Env.arg(0) is .Some(a0) {
+        let trimmed = a0.trim()
+        if !trimmed.is_empty() {
+            if trimmed.contains("/") {
+                if (try std.sys.Fs.resolve(trimmed)) is .Ok(rp) && !rp.is_empty() && rp.byte(0) == '/' {
+                    return .Some(rp)
+                }
+                if trimmed.byte(0) == '/' {
+                    return .Some(trimmed)
+                }
+            } else if places_find_in_path(trimmed) is .Some(found) {
+                if (try std.sys.Fs.resolve(found)) is .Ok(rp) && !rp.is_empty() && rp.byte(0) == '/' {
+                    return .Some(rp)
+                }
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+/// Captures `SshRemoteBinConfig` using `std.sys.Env` + `std.sys.Fs` so background reconnects can reuse it env-free.
+pub fn ssh_remote_bin_capture_config(data_dir: str) -> SshRemoteBinConfig needs { std.sys.Env, std.sys.Fs } {
+    let exe_path = ssh_resolve_self_exe_path_env()
+    let exe_dir: Option<str> = match exe_path {
+        .Some(p) => places_parent_path(p),
+        .None => .None,
+    }
+    let overrides: Map<str, str> = Map.new()
+    for name in [
+        "YUKI_SSH_BLOOD_BIN",
+        "YUKI_SSH_BLOOD_BIN_LINUX_X86_64",
+        "YUKI_SSH_BLOOD_BIN_LINUX_ARM64",
+        "YUKI_SSH_BLOOD_BIN_DARWIN_ARM64",
+        "YUKI_SSH_BLOOD_BIN_DARWIN_X86_64",
+    ] {
+        if std.sys.Env.var(name) is .Some(v) {
+            let trimmed = v.trim()
+            if !trimmed.is_empty() {
+                overrides.insert(name.clone(), trimmed)
+            }
+        }
+    }
+    SshRemoteBinConfig {
+        data_dir: data_dir.clone(),
+        exe_path,
+        exe_dir,
+        overrides,
+    }
+}
+
+/// Checks Step 3: `<exe_dir>/../remote-bins/<triple>/yuki-server` verified against `manifest.json` + magic.
+priv fn ssh_bin_try_packaged(
+    exe_dir: str,
+    triple: str,
+) -> Option<SshResolvedRemoteBin> needs { std.sys.Fs } {
+    let .Some(parent_dir) = places_parent_path(exe_dir) else { return .None }
+    let bins_dir = std.path.join(parent_dir, "remote-bins")
+    if ssh_bin_is_dir_no_symlink(bins_dir).is_none() { return .None }
+    let manifest_path = std.path.join(bins_dir, "manifest.json")
+    if !ssh_bin_is_regular_no_symlink(manifest_path) { return .None }
+    let man_raw = match try std.sys.Fs.read(manifest_path) {
+        .Ok(b) if b.len() > 0u64 && b.len() <= SSH_BIN_MAX_MANIFEST_BYTES => b,
+        _ => return .None,
+    }
+    let man_buf = std.bytes.Bytes.with_capacity(man_raw.len())
+    man_buf.push_bytes(man_raw.slice(0, man_raw.len()))
+    let cur = std.json.Cursor.new(man_buf.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    if acp_json_opt_str(doc, "version") is .Some(ver) && !ver.is_empty() && ver != SERVER_VERSION {
+        return .None
+    }
+    let .Some(targets_obj) = acp_json_opt_field(doc, "targets") else { return .None }
+    let .Some(entry_obj) = acp_json_opt_field(targets_obj, triple) else { return .None }
+    let .Some(exp_sha) = acp_json_opt_str(entry_obj, "sha256") else { return .None }
+    if !ssh_sha256_hex_eq(exp_sha, exp_sha) { return .None }
+    let exp_size_opt = acp_json_opt_u64(entry_obj, "size")
+
+    let triple_dir = std.path.join(bins_dir, triple)
+    if ssh_bin_is_dir_no_symlink(triple_dir).is_none() { return .None }
+    let bin_path = std.path.join(triple_dir, "yuki-server")
+    if !ssh_bin_is_regular_no_symlink(bin_path) { return .None }
+    if !ssh_binary_matches_triple(bin_path, triple, false) { return .None }
+    let .Some((actual_sha, actual_size)) = ssh_bin_hash_file(bin_path) else { return .None }
+    if exp_size_opt is .Some(exp_sz) && exp_sz != actual_size { return .None }
+    if !ssh_sha256_hex_eq(exp_sha, actual_sha) { return .None }
+    .Some(SshResolvedRemoteBin {
+        path: bin_path,
+        sha256: actual_sha,
+        triple: triple.clone(),
+        source: "packaged",
+    })
+}
+
+/// Checks Step 4: `<data_dir>/remote-bin/<triple>/yuki-server` + `.sha256` (`0700` dir, no symlinks, SHA-256 + magic).
+priv fn ssh_bin_try_user_cache(
+    data_dir: str,
+    triple: str,
+) -> Option<SshResolvedRemoteBin> needs { std.sys.Fs } {
+    if data_dir.is_empty() { return .None }
+    let base_dir = std.path.join(data_dir, "remote-bin")
+    if ssh_bin_is_dir_no_symlink(base_dir).is_none() { return .None }
+    let triple_dir = std.path.join(base_dir, triple)
+    let .Some(dir_mode) = ssh_bin_is_dir_no_symlink(triple_dir) else { return .None }
+    // Require strict private `0700` directory mode (no group/other bits).
+    if dir_mode != 448u16 { return .None }
+    let bin_path = std.path.join(triple_dir, "yuki-server")
+    let sha_path = std.path.join(triple_dir, "yuki-server.sha256")
+    if !ssh_bin_is_regular_no_symlink(bin_path) || !ssh_bin_is_regular_no_symlink(sha_path) {
+        return .None
+    }
+    let sha_raw = match try std.sys.Fs.read(sha_path) {
+        .Ok(b) if b.len() > 0u64 && b.len() <= SSH_BIN_MAX_SHA_FILE_BYTES => b,
+        _ => return .None,
+    }
+    let sha_buf = std.bytes.Bytes.with_capacity(sha_raw.len())
+    sha_buf.push_bytes(sha_raw.slice(0, sha_raw.len()))
+    let .Some(exp_sha) = ssh_bin_parse_sha256_file(sha_buf.into_str_lossy()) else { return .None }
+    if !ssh_binary_matches_triple(bin_path, triple, false) { return .None }
+    let .Some((actual_sha, _)) = ssh_bin_hash_file(bin_path) else { return .None }
+    if !ssh_sha256_hex_eq(exp_sha, actual_sha) { return .None }
+    .Some(SshResolvedRemoteBin {
+        path: bin_path,
+        sha256: actual_sha,
+        triple: triple.clone(),
+        source: "cache",
+    })
+}
+
+/// Checks whether a verified static `linux-<arch>-musl` binary is locally installed.
+pub fn ssh_remote_bin_has_musl_fallback(
+    cfg: SshRemoteBinConfig,
+    arch: str,
+) -> bool needs { std.sys.Fs } {
+    let norm_arch = ssh_normalize_remote_arch(arch)
+    if norm_arch.is_empty() { return false }
+    ssh_remote_bin_resolve(cfg, SshRemoteBinQuery {
+        os: "linux",
+        arch: norm_arch.clone(),
+        triple: "linux-$norm_arch-musl",
+        host_label: "probe",
+    }) is .Ok(_)
+}
+
+/// Deterministic 4-step offline resolver for cross-platform `yuki-server` SSH binaries.
+pub fn ssh_remote_bin_resolve(
+    cfg: SshRemoteBinConfig,
+    query: SshRemoteBinQuery,
+) -> Result<SshResolvedRemoteBin, str> needs { std.sys.Fs } {
+    let norm_os = ssh_normalize_remote_os(query.os)
+    let norm_arch = ssh_normalize_remote_arch(query.arch)
+    let target_triple = query.triple
+    let host_label = query.host_label
+    let env_name = ssh_target_env_override_name(norm_os, norm_arch)
+
+    // Step 1a: Target-specific env override (`YUKI_SSH_BLOOD_BIN_<OS>_<ARCH>`), strictly magic-verified.
+    if cfg.overrides.lookup(env_name) is .Some(p) && !p.is_empty() {
+        let is_file = match try std.sys.Fs.stat(p) {
+            .Ok(st) => st.kind == .File,
+            .Err(_) => false,
+        }
+        if is_file && ssh_binary_matches_triple(p, target_triple, false) {
+            if ssh_bin_hash_file(p) is .Some((sha, _)) {
+                return .Ok(SshResolvedRemoteBin { path: p, sha256: sha, triple: target_triple.clone(), source: "env" })
+            }
+        }
+        return .Err("SSH binary override $env_name='$p' is missing or does not match target '$target_triple'.")
+    }
+
+    // Step 1b: Generic env override (`YUKI_SSH_BLOOD_BIN`); header-verified against target triple
+    // (permits `#!` mock scripts in hermetic tests, rejects wrong-arch ELF/Mach-O or unknown bytes).
+    if cfg.overrides.lookup("YUKI_SSH_BLOOD_BIN") is .Some(p) && !p.is_empty() {
+        let is_file = match try std.sys.Fs.stat(p) {
+            .Ok(st) => st.kind == .File,
+            .Err(_) => false,
+        }
+        if is_file && ssh_binary_matches_triple(p, target_triple, true) {
+            if ssh_bin_hash_file(p) is .Some((sha, _)) {
+                return .Ok(SshResolvedRemoteBin { path: p, sha256: sha, triple: target_triple.clone(), source: "env" })
+            }
+        }
+    }
+
+    // Step 2: Running `yuki-server` self binary (Linux ELF64 or macOS Mach-O 64 / Universal Fat).
+    // Note: glibc-linked Linux self binaries match `linux-<arch>-gnu` (never blindly matched as `-musl`).
+    if cfg.exe_path is .Some(self_p) && !self_p.is_empty() && places_basename(self_p) == "yuki-server" {
+        let allow_self_triple = !host_ends_with(target_triple, "-musl")
+        if allow_self_triple && ssh_binary_matches_triple(self_p, target_triple, false) {
+            let is_file = match try std.sys.Fs.stat(self_p) {
+                .Ok(st) => st.kind == .File,
+                .Err(_) => false,
+            }
+            if is_file {
+                if ssh_bin_hash_file(self_p) is .Some((sha, _)) {
+                    return .Ok(SshResolvedRemoteBin { path: self_p.clone(), sha256: sha, triple: target_triple.clone(), source: "self" })
+                }
+            }
+        }
+    }
+
+    // Step 3: Co-located multi-arch packaged dir (`<exe_dir>/../remote-bins/<triple>/yuki-server` + `manifest.json`).
+    if cfg.exe_dir is .Some(ed) && !ed.is_empty() {
+        if ssh_bin_try_packaged(ed, target_triple) is .Some(hit) {
+            return .Ok(hit)
+        }
+        // Static `linux-<arch>-musl` also satisfies `linux-<arch>-gnu` targets when packaged.
+        if norm_os == "linux" && host_ends_with(target_triple, "-gnu") && !norm_arch.is_empty() {
+            if ssh_bin_try_packaged(ed, "linux-$norm_arch-musl") is .Some(hit) {
+                return .Ok(hit)
+            }
+        }
+    }
+
+    // Step 4: Local user cache dir (`<data_dir>/remote-bin/<triple>/yuki-server` + `.sha256`, `0700`, no symlinks).
+    if ssh_bin_try_user_cache(cfg.data_dir, target_triple) is .Some(hit) {
+        return .Ok(hit)
+    }
+    if norm_os == "linux" && host_ends_with(target_triple, "-gnu") && !norm_arch.is_empty() {
+        if ssh_bin_try_user_cache(cfg.data_dir, "linux-$norm_arch-musl") is .Some(hit) {
+            return .Ok(hit)
+        }
+    }
+
+    // Step 5: Fail closed with clear actionable message (zero silent network downloads).
+    let cache_hint = if !cfg.data_dir.is_empty() {
+        std.path.join(std.path.join(std.path.join(cfg.data_dir, "remote-bin"), target_triple), "yuki-server")
+    } else {
+        "<data_dir>/remote-bin/$target_triple/yuki-server"
+    }
+    .Err("SSH target $host_label requires yuki-server for '$target_triple', which is not installed locally. Place a verified '$target_triple' yuki-server binary (+ .sha256) at $cache_hint or set $env_name.")
+}
+
+// ============================================================================
+// Portable Linux / macOS Remote Bootstrap & Atomic Publish Scripts
+// ============================================================================
+
+/// Validates that a `readlink` target for `versions/current` is confined under `<root>/versions/blood-<64hex>`.
+pub fn dssh_is_confined_remote_version(remote_root: str, target: str) -> bool {
+    let clean_root = places_normalize_posix_abs(remote_root)
+    let pfx = "$clean_root/versions/blood-"
+    if !host_starts_with(target, pfx) { return false }
+    let rest = host_str_slice(target, pfx.len(), target.len())
+    let sha_part = if host_ends_with(rest, "/yuki-server") {
+        host_str_slice(rest, 0u64, rest.len() - 12u64)
+    } else { rest }
+    ssh_sha256_hex_eq(sha_part, sha_part)
+}
+
+/// Builds the portable Linux/macOS POSIX bootstrap & upload shell command for `yuki-server`.
+/// Uses `flock` with atomic `mkdir` lock fallback (+ stale-PID check & ownership-fenced `trap`)
+/// and `sha256sum || shasum -a 256` verification before installing under `<root>/versions/blood-<sha>`.
+pub fn dssh_build_blood_bootstrap_cmd(remote_root: str, expected_sha: str) -> str {
+    let q_root = ssh_shell_quote(remote_root)
+    let q_sha = ssh_shell_quote(expected_sha)
+    "umask 077; ROOT=$q_root; EXP=$q_sha; mkdir -p \"$$ROOT/versions\" \"$$ROOT/blood\" && chmod 700 \"$$ROOT/versions\" \"$$ROOT/blood\" || exit 1; PREV=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); case \"$$PREV\" in ''|\"$$ROOT/versions/blood-\"*) ;; *) PREV='';; esac; STAGE=$$(mktemp -d \"$$ROOT/versions/.stage-XXXXXX\") || exit 1; chmod 700 \"$$STAGE\"; HELD_LOCK=''; trap 'rm -rf \"$$STAGE\"; [ -n \"$$HELD_LOCK\" ] && rm -rf \"$$HELD_LOCK\"' EXIT HUP TERM INT; cat > \"$$STAGE/yuki-server\" || { printf 'YUKI_DEPLOY_ERR\\twrite_failed\\t\\t%s\\n' \"$$PREV\"; exit 1; }; chmod 700 \"$$STAGE/yuki-server\" || { printf 'YUKI_DEPLOY_ERR\\tchmod_failed\\t\\t%s\\n' \"$$PREV\"; exit 1; }; if command -v sha256sum >/dev/null 2>&1; then ACTUAL=$$(sha256sum < \"$$STAGE/yuki-server\" | cut -d' ' -f1); elif command -v shasum >/dev/null 2>&1; then ACTUAL=$$(shasum -a 256 < \"$$STAGE/yuki-server\" | cut -d' ' -f1); else ACTUAL='no-sha256'; fi; if [ \"$$ACTUAL\" != \"$$EXP\" ]; then printf 'YUKI_DEPLOY_ERR\\tsha256_mismatch\\t%s\\t%s\\n' \"$$ACTUAL\" \"$$PREV\"; exit 1; fi; VER_OUT=$$(\"$$STAGE/yuki-server\" --version 2>&1); RC=$$?; if [ \"$$RC\" -ne 0 ] || ! printf '%s' \"$$VER_OUT\" | grep -q 'yuki-server'; then printf 'YUKI_DEPLOY_ERR\\thealth_check_failed\\t%s\\t%s\\n' \"$$RC\" \"$$PREV\"; exit 1; fi; if command -v flock >/dev/null 2>&1; then exec 9>\"$$ROOT/versions/.lock\" && flock -x 9 || exit 1; else LOCKDIR=\"$$ROOT/versions/.lock.d\"; _i=0; while ! mkdir \"$$LOCKDIR\" 2>/dev/null; do if [ -f \"$$LOCKDIR/pid\" ]; then _opid=$$(cat \"$$LOCKDIR/pid\" 2>/dev/null || true); if [ -n \"$$_opid\" ] && ! kill -0 \"$$_opid\" 2>/dev/null; then rm -rf \"$$LOCKDIR\" 2>/dev/null || true; continue; fi; fi; _i=$$((_i + 1)); [ \"$$_i\" -ge 150 ] && exit 1; sleep 0.1; done; HELD_LOCK=\"$$LOCKDIR\"; printf '%s\\n' \"$$$$\" > \"$$LOCKDIR/pid\"; fi; PREV=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); case \"$$PREV\" in ''|\"$$ROOT/versions/blood-\"*) ;; *) PREV='';; esac; VDIR=\"$$ROOT/versions/blood-$$EXP\"; mkdir -p \"$$VDIR\" && chmod 700 \"$$VDIR\" && mv -f \"$$STAGE/yuki-server\" \"$$VDIR/yuki-server\" && printf 'YUKI_DEPLOY_OK\\t%s\\t%s\\t%s\\n' \"$$VDIR/yuki-server\" \"$$ACTUAL\" \"$$PREV\""
+}
+
+/// Builds the portable Linux/macOS atomic symlink publish & old-version prune shell command.
+/// Uses `flock` with `mkdir` lock fallback and `mv -Tf || mv -hf` for atomic symlink replacement.
+pub fn dssh_build_blood_publish_cmd(spec: DsshPublishCmdSpec) -> str {
+    "umask 077; ROOT=${ssh_shell_quote(spec.remote_root)}; NEWBIN=${ssh_shell_quote(spec.binary_path)}; NEWDIR=${ssh_shell_quote(spec.candidate_dir)}; PREV=${ssh_shell_quote(spec.prev_target)}; PREVDIR=${ssh_shell_quote(spec.prev_dir)}; cd \"$$ROOT/versions\" || exit 1; HELD_LOCK=''; trap '[ -n \"$$HELD_LOCK\" ] && rm -rf \"$$HELD_LOCK\"' EXIT HUP TERM INT; if command -v flock >/dev/null 2>&1; then exec 9>\"$$ROOT/versions/.lock\" && flock -x 9 || exit 1; else LOCKDIR=\"$$ROOT/versions/.lock.d\"; _i=0; while ! mkdir \"$$LOCKDIR\" 2>/dev/null; do if [ -f \"$$LOCKDIR/pid\" ]; then _opid=$$(cat \"$$LOCKDIR/pid\" 2>/dev/null || true); if [ -n \"$$_opid\" ] && ! kill -0 \"$$_opid\" 2>/dev/null; then rm -rf \"$$LOCKDIR\" 2>/dev/null || true; continue; fi; fi; _i=$$((_i + 1)); [ \"$$_i\" -ge 150 ] && exit 1; sleep 0.1; done; HELD_LOCK=\"$$LOCKDIR\"; printf '%s\\n' \"$$$$\" > \"$$LOCKDIR/pid\"; fi; CUR=$$(readlink current 2>/dev/null || true); if [ \"$$CUR\" != \"$$NEWBIN\" ] && [ \"$$CUR\" != \"$$NEWDIR\" ]; then [ \"$$CUR\" = \"$$PREV\" ] || [ \"$$CUR\" = \"$$PREVDIR\" ] || exit 1; ln -s \"$$NEWDIR\" .current.$$$$ && (mv -Tf .current.$$$$ current 2>/dev/null || mv -hf .current.$$$$ current) || { rm -f .current.$$$$; exit 1; }; fi; for d in \"$$ROOT/versions\"/blood-*; do [ -d \"$$d\" ] || continue; [ \"$$d\" = \"$$NEWDIR\" ] && continue; [ -n \"$$PREVDIR\" ] && [ \"$$d\" = \"$$PREVDIR\" ] && continue; [ -f \"$$d/.draining\" ] && continue; rm -rf \"$$d\"; done"
+}
+
+// ============================================================================
+// Cross-Platform Target Negotiation & Deploy Outcome Parsing
+// ============================================================================
+
+/// Remote Blood deployment target negotiated from `uname -s`, `uname -m`, and `ldd --version`.
+/// Zero Node.js or legacy JS channel exists; unsupported platforms fail closed.
+pub enum SshRemoteTarget {
+    Supported {
+        triple: str
+        os: str
+        arch: str
+        libc: str
+    }
+    Unsupported {
+        reason: str
+        detail: str
+    }
+}
+
+/// Normalizes `uname -s` / platform strings to `"linux"`, `"darwin"`, or `""`.
+pub fn ssh_normalize_remote_os(os: str) -> str {
+    let os_l = to_ascii_lower(os.trim())
+    if os_l == "linux" { return "linux" }
+    if os_l == "darwin" || os_l == "macos" { return "darwin" }
+    ""
+}
+
+/// Normalizes `uname -m` / arch strings to `"x86_64"`, `"arm64"`, or `""`.
+pub fn ssh_normalize_remote_arch(arch: str) -> str {
+    let arch_l = to_ascii_lower(arch.trim())
+    if arch_l == "x86_64" || arch_l == "amd64" || arch_l == "x64" { return "x86_64" }
+    if arch_l == "aarch64" || arch_l == "arm64" { return "arm64" }
+    ""
+}
+
+/// Returns the target-specific binary override env var name (e.g. `YUKI_SSH_BLOOD_BIN_LINUX_ARM64`).
+pub fn ssh_target_env_override_name(os: str, arch: str) -> str {
+    let norm_os = ssh_normalize_remote_os(os)
+    let norm_arch = ssh_normalize_remote_arch(arch)
+    let os_tok = if norm_os == "darwin" { "DARWIN" } else { "LINUX" }
+    let arch_tok = if norm_arch == "arm64" { "ARM64" } else { "X86_64" }
+    "YUKI_SSH_BLOOD_BIN_${os_tok}_${arch_tok}"
+}
+
+/// Negotiates the cross-platform Blood remote target triple from remote platform probe.
+/// Supports `linux-{x86_64,arm64}-{gnu,musl}` and `darwin-{arm64,x86_64}` with zero Node.js requirement.
+/// When Linux glibc < 2.34 (or unreadable) and `has_musl_fallback` is true, selects `linux-<arch>-musl`.
+pub fn ssh_negotiate_remote_target(
+    os: str,
+    arch: str,
+    ldd_output: str,
+    has_musl_fallback: bool,
+) -> SshRemoteTarget {
+    let norm_os = ssh_normalize_remote_os(os)
+    if norm_os.is_empty() {
+        return .Unsupported {
+            reason: "unsupported_os",
+            detail: "Remote OS '${os.trim()}' is not supported by native Blood SSH daemon (supported: Linux, macOS).",
+        }
+    }
+    let norm_arch = ssh_normalize_remote_arch(arch)
+    if norm_arch.is_empty() {
+        return .Unsupported {
+            reason: "unsupported_arch",
+            detail: "Remote architecture '${arch.trim()}' on $norm_os is not supported (supported: x86_64, arm64).",
+        }
+    }
+    if norm_os == "darwin" {
+        return .Supported {
+            triple: "darwin-$norm_arch",
+            os: "darwin",
+            arch: norm_arch,
+            libc: "darwin",
+        }
+    }
+    let (libc, ver_opt) = ssh_parse_ldd_glibc(ldd_output)
+    if libc == "musl" {
+        return .Supported {
+            triple: "linux-$norm_arch-musl",
+            os: "linux",
+            arch: norm_arch,
+            libc: "musl",
+        }
+    }
+    if ver_opt is .Some(ver) {
+        if ssh_glibc_meets_min(ver, 2u32, 34u32) {
+            return .Supported {
+                triple: "linux-$norm_arch-gnu",
+                os: "linux",
+                arch: norm_arch,
+                libc: "gnu",
+            }
+        }
+        if has_musl_fallback {
+            return .Supported {
+                triple: "linux-$norm_arch-musl",
+                os: "linux",
+                arch: norm_arch,
+                libc: "musl",
+            }
+        }
+        return .Unsupported {
+            reason: "glibc_too_old",
+            detail: "Remote Linux glibc $ver < 2.34 and no static linux-$norm_arch-musl yuki-server binary is installed.",
+        }
+    }
+    if has_musl_fallback {
+        return .Supported {
+            triple: "linux-$norm_arch-musl",
+            os: "linux",
+            arch: norm_arch,
+            libc: "musl",
+        }
+    }
+    .Unsupported {
+        reason: "glibc_too_old",
+        detail: "Could not verify remote Linux glibc >= 2.34 and no static linux-$norm_arch-musl yuki-server binary is installed.",
+    }
+}
+
+priv struct DsshDeployOutcome {
+    ok: bool
+    rolled_back: bool
+    binary_path: str
+    previous_target: str
+    reason: str
+}
+
+priv fn dssh_parse_deploy_outcome(
+    code: i32,
+    stdout: str,
+    stderr: str,
+    timed_out: bool,
+    expected_sha: str,
+) -> DsshDeployOutcome {
+    let pos: u64 = 0u64
+    let n = stdout.len()
+    while pos <= n {
+        let end = pos
+        while end < n && stdout.byte(end) != '\n' { end += 1u64 }
+        let line = host_str_slice(stdout, pos, end).trim()
+        pos = end + 1u64
+        if host_starts_with(line, "YUKI_DEPLOY_OK\t") {
+            let parts = dssh_split_tabs(line)
+            let bpath = if parts.len() >= 2u64 { parts[1].clone() } else { "" }
+            let actual = if parts.len() >= 3u64 { parts[2].clone() } else { "" }
+            let prev = if parts.len() >= 4u64 { parts[3].clone() } else { "" }
+            if code == 0 && !timed_out && !bpath.is_empty() && ssh_sha256_hex_eq(expected_sha, actual) {
+                return DsshDeployOutcome { ok: true, rolled_back: false, binary_path: bpath, previous_target: prev, reason: "" }
+            }
+        }
+        if host_starts_with(line, "YUKI_DEPLOY_ERR\t") {
+            let parts = dssh_split_tabs(line)
+            let rsn = if parts.len() >= 2u64 { parts[1].clone() } else { "deploy_failed" }
+            let prev = if parts.len() >= 4u64 { parts[3].clone() } else { "" }
+            let prev_bin = if prev.is_empty() { "" } else if host_ends_with(prev, "/yuki-server") { prev.clone() } else { "$prev/yuki-server" }
+            return DsshDeployOutcome { ok: false, rolled_back: true, binary_path: prev_bin, previous_target: prev, reason: rsn }
+        }
+    }
+    DsshDeployOutcome {
+        ok: false, rolled_back: true, binary_path: "", previous_target: "",
+        reason: if timed_out { "deploy_timeout" } else if !stderr.is_empty() { stderr.clone() } else { "deploy_exit_$code" },
+    }
+}

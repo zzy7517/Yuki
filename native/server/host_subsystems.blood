@@ -70,6 +70,9 @@ pub struct HostSubsystemsState {
     priv magpie_probes: Vec<MagpieProbe>
     priv quota_probes: Vec<DsubProbe>
     priv ssh_connects: Vec<DsshConnectJob>
+    pub ssh_exe_path: Option<str>
+    pub ssh_exe_dir: Option<str>
+    pub ssh_remote_bin_overrides: Map<str, str>
     pub plugin_cmd: Option<str>
     pub plugin_args: Vec<str>
 }
@@ -102,6 +105,9 @@ pub fn HostSubsystemsState.new(
         magpie_probes: [],
         quota_probes: [],
         ssh_connects: [],
+        ssh_exe_path: .None,
+        ssh_exe_dir: .None,
+        ssh_remote_bin_overrides: Map.new(),
         plugin_cmd: match plugin_cmd {
             .Some(c) => .Some(c.clone()),
             .None => .None,

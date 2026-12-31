@@ -11,8 +11,7 @@ namespace yuki_server
 //     -> fetching (`git fetch` w/ `core.sshCommand` + 60s timeout)
 //     -> ff (`git merge --ff-only`)
 //     -> installing (`pnpm install --frozen-lockfile`, `CI=true`)
-//     -> building_web (`apps/client/dist/.upgrade-next`, skipped if `--web-dir`)
-//     -> building_remote (`apps/remote/dist/.upgrade-next`) + `staged()` verify
+//     -> building_web (`apps/client/dist/.upgrade-next`, skipped if `--web-dir`) + `staged()` verify
 //     -> dry_run (`pnpm run serve --version`) + pre-handoff busy re-check
 //     -> stopping (`POST /restart { id, from, to, root, dataDir, swaps }`
 //        + `isUpgradeOwnedBy(..., "supervisor")` hand-off confirmation)
@@ -419,11 +418,8 @@ priv fn upg_busy_text(item: UpgBusyItem) -> str {
     }
 }
 
-priv fn upg_dirs_of(root: str) -> (str, str) {
-    (
-        std.path.join(std.path.join(std.path.join(root, "apps"), "client"), "dist"),
-        std.path.join(std.path.join(std.path.join(root, "apps"), "remote"), "dist"),
-    )
+priv fn upg_web_dir_of(root: str) -> str {
+    std.path.join(std.path.join(std.path.join(root, "apps"), "client"), "dist")
 }
 
 /// Checks whether `<dir>/.upgrade-next` exists and contains at least one non-dot entry.
@@ -788,9 +784,8 @@ priv fn upg_put_back(
             return .Some("its dependencies were not installed again")
         }
     }
-    let (web_dir, rem_dir) = upg_dirs_of(run.checkout_dir)
+    let web_dir = upg_web_dir_of(run.checkout_dir)
     upg_rm_tree_quiet(std.path.join(web_dir, UPG_NEXT_DIR))
-    upg_rm_tree_quiet(std.path.join(rem_dir, UPG_NEXT_DIR))
     .None
 }
 
@@ -907,7 +902,7 @@ priv fn upg_start_runner(
 }
 
 /// Non-blocking tick of any active self-upgrade run (`M-111`).
-/// Advances `waiting -> fetching -> ff -> installing -> building_web -> building_remote -> dry_run -> stopping`.
+/// Advances `waiting -> fetching -> ff -> installing -> building_web -> dry_run -> stopping`.
 /// Returns `true` once the supervisor has confirmed `POST /restart` hand-off and the host should exit cleanly.
 pub fn domain_upgrade_poll(
     db: SqliteDb,
@@ -1172,7 +1167,7 @@ pub fn domain_upgrade_poll(
         return false
     }
 
-    // Stage 4 completion: `installing` -> `building_web` (or `building_remote` if `--web-dir` set).
+    // Stage 4 completion: `installing` -> `building_web` (or `dry_run` if `--web-dir` set).
     if run.stage == "installing" {
         upg_writer_phase(mut writer, "building", .None, now_ms)
         if run.web_dir.is_none() {
@@ -1189,52 +1184,31 @@ pub fn domain_upgrade_poll(
             upg_runner_save(data_dir, run)
             return false
         }
-        let (_, rem_dir) = upg_dirs_of(run.checkout_dir)
-        let rem_next = std.path.join(rem_dir, UPG_NEXT_DIR)
+        let host_dir = std.path.join(std.path.join(run.checkout_dir, "apps"), "host")
         if upg_spawn_pnpm_async(
             db, mut rt, mut writer, mut run,
-            ["exec", "node", "scripts/remote.mjs", "build", "--out", rem_next, "--as", rem_dir],
-            run.checkout_dir, run.build_ms, false, now_ms,
+            ["run", "serve", "--version"],
+            host_dir, run.dry_run_ms, false, now_ms,
         ) is .Err(msg) {
             upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
             return false
         }
-        run.stage = "building_remote"
+        run.stage = "dry_run"
         upg_runner_save(data_dir, run)
         return false
     }
 
-    // Stage 5 completion: `building_web` -> `building_remote`.
+    // Stage 5 completion: `building_web` -> verify staged `.upgrade-next` -> `dry_run`.
     if run.stage == "building_web" {
-        let (_, rem_dir) = upg_dirs_of(run.checkout_dir)
-        let rem_next = std.path.join(rem_dir, UPG_NEXT_DIR)
-        if upg_spawn_pnpm_async(
-            db, mut rt, mut writer, mut run,
-            ["exec", "node", "scripts/remote.mjs", "build", "--out", rem_next, "--as", rem_dir],
-            run.checkout_dir, run.build_ms, false, now_ms,
-        ) is .Err(msg) {
-            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+        let web_dir = upg_web_dir_of(run.checkout_dir)
+        if !upg_is_staged(web_dir) {
+            let next_p = std.path.join(web_dir, UPG_NEXT_DIR)
+            upg_fail_or_cancel_run(
+                db, mut rt, run, mut writer, false,
+                "nothing was built into $next_p: the build wrote nowhere",
+                now_ms, mut events, mut dirty,
+            )
             return false
-        }
-        run.stage = "building_remote"
-        upg_runner_save(data_dir, run)
-        return false
-    }
-
-    // Stage 6 completion: `building_remote` -> verify staged `.upgrade-next` dirs -> `dry_run`.
-    if run.stage == "building_remote" {
-        let (web_dir, rem_dir) = upg_dirs_of(run.checkout_dir)
-        let swaps: Vec<str> = if run.web_dir.is_none() { [web_dir, rem_dir] } else { [rem_dir] }
-        for i in 0..swaps.len() {
-            if !upg_is_staged(swaps[i]) {
-                let next_p = std.path.join(swaps[i], UPG_NEXT_DIR)
-                upg_fail_or_cancel_run(
-                    db, mut rt, run, mut writer, false,
-                    "nothing was built into $next_p: the build wrote nowhere",
-                    now_ms, mut events, mut dirty,
-                )
-                return false
-            }
         }
         let host_dir = std.path.join(std.path.join(run.checkout_dir, "apps"), "host")
         if upg_spawn_pnpm_async(
@@ -1250,7 +1224,7 @@ pub fn domain_upgrade_poll(
         return false
     }
 
-    // Stage 7 completion: `dry_run` -> pre-handoff busy check -> `POST /restart` to `supervisor.mjs`!
+    // Stage 6 completion: `dry_run` -> pre-handoff busy check -> `POST /restart` to `supervisor.mjs`!
     if run.stage == "dry_run" {
         upg_writer_log(mut writer, "the new host loads", now_ms)
         if !run.force && !upg_collect_busy(db, rt).is_empty() {
@@ -1266,8 +1240,8 @@ pub fn domain_upgrade_poll(
         upg_runner_save(data_dir, run)
         upg_writer_phase(mut writer, "stopping", .None, now_ms)
 
-        let (web_dir, rem_dir) = upg_dirs_of(run.checkout_dir)
-        let swaps: Vec<str> = if run.web_dir.is_none() { [web_dir, rem_dir] } else { [rem_dir] }
+        let web_dir = upg_web_dir_of(run.checkout_dir)
+        let swaps: Vec<str> = if run.web_dir.is_none() { [web_dir] } else { [] }
         let body_w = std.json.Writer.with_capacity(384)
         body_w.begin_object()
         body_w.field_str("id", run.id)
